@@ -35246,6 +35246,7 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * G17P bind tail so following draws never assume it survived the jump. */
       hk_cmd_buffer_mark_stream_linked_gpu(cmd, target);
       cs->stream_linked = true;
+      cs->chunk_only_linked = false;
       if (agx_chip_native_agx3(dev->dev.chip))
          cs->g17p_bind_tail.valid = false;
    }
@@ -35360,6 +35361,7 @@ hk_emit_dgc_draw_indexed(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (empty_draw_jump) {
       hk_cmd_buffer_mark_stream_linked_gpu(cmd, target);
       cs->stream_linked = true;
+      cs->chunk_only_linked = false;
       if (agx_chip_native_agx3(dev->dev.chip))
          cs->g17p_bind_tail.valid = false;
    }
@@ -38919,6 +38921,7 @@ hk_g17p_queue_mesh_skip_link(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * stream as unlinked. */
    hk_cmd_buffer_mark_stream_linked_gpu(cmd, patch_addr);
    cs->stream_linked = true;
+   cs->chunk_only_linked = false;
 
    const struct libagx_g17p_mesh_skip_job skip_job = {
       .patch_addr = patch_addr,
@@ -40900,6 +40903,7 @@ hk_agx3_emit_indirect_multi_spans(struct hk_cmd_buffer *cmd,
       if (batch) {
          hk_cmd_buffer_mark_stream_linked_gpu(cmd, initial_chunk_gpu);
          cs->stream_linked = true;
+         cs->chunk_only_linked = false;
          batch->draw.b.ptr = buffer + (uint64_t)stride * (start + emitted - 1);
          cs->stats.robust_index_draws += emitted;
          if (native_agx3)
@@ -41013,6 +41017,7 @@ hk_agx3_close_dangling_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    memcpy(cs->current, link.bytes, link.length);
    cs->current += link.length;
    cs->stream_linked = true;
+   cs->chunk_only_linked = false;
    cs->restart_index_set = false;
    hk_cs_invalidate_vdm_vertex_state(cs);
    cs->g17p_bind_tail.valid = false;
@@ -41746,6 +41751,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    memcpy(cs->current, jump_link.bytes, jump_link.length);
    cs->current += jump_link.length;
    cs->stream_linked = true;
+   cs->chunk_only_linked = false;
    cs->restart_index_set = false;
    hk_cs_invalidate_vdm_vertex_state(cs);
    if (g17p)
@@ -43117,6 +43123,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    if (hk_g17p_cached_cmd_memory(&dev->dev))
       hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans.spans[0].base_addr);
    cs->stream_linked = true;
+   cs->chunk_only_linked = false;
 
    uint64_t spans_gpu =
       hk_pool_upload(cmd, spans.spans,
@@ -43438,6 +43445,7 @@ hk_cmd_dgc_vdm_truncate_end(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_mark_stream_linked_gpu(cmd,
                                            trunc->spans.spans[0].base_addr);
    cs->stream_linked = true;
+   cs->chunk_only_linked = false;
 
    const uint64_t spans_gpu = hk_pool_upload(
       cmd, trunc->spans.spans,
@@ -44280,6 +44288,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    memcpy(cs->current, jump_link.bytes, jump_link.length);
    cs->current += jump_link.length;
    cs->stream_linked = true;
+   cs->chunk_only_linked = false;
    cs->restart_index_set = false;
    hk_cs_invalidate_vdm_vertex_state(cs);
    if (g17p)
