@@ -5214,36 +5214,63 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    nir_builder b = nir_builder_create(impl);
 
    /* Hoist the warp-uniform SCS init (0x6000..0x6068 + savebase 256..288) once
-    * when all launches share a dominating AS and either sit inside a loop
-    * (pulling warp-init out of the loop) or have multiple launch sites
-    * (deduplicating 2-6 copies). Guard with `common_as != 0` so null-AS
-    * shaders still emit zero SCS writes. */
+    * when launches sit inside a loop or occur at multiple sites. When all
+    * launches share one dominating AS, also hoist its root-bounds header load;
+    * when a shader traces multiple dominating ASes (e.g. near + far TLAS),
+    * still hoist the AS-independent warp init guarded by `(as0 | as1 | ...) != 0`
+    * so null-AS shaders emit zero SCS writes. */
    nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_dominance_lca);
    nir_index_instrs(impl);
    nir_def *common_as_def = NULL;
    uint64_t common_as_const = 0;
    bool has_init = false;
+   bool common_as_seen = false;
    bool common_as_is_const = false;
    bool common_as_ok = true;
+   nir_def *distinct_as[8];
+   unsigned num_distinct_as = 0;
+   bool distinct_as_ok = true;
+   bool any_nonzero_const_as = false;
    unsigned num_launch_ops = 0;
    nir_block *lca = NULL;
    util_dynarray_foreach(&ops, struct gen1_rq_op, op) {
       nir_intrinsic_instr *intr = op->intr;
       const struct gen1_rq_state *state = &queries_data[op->query_idx];
       if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+         has_init = true;
          bool is_const = nir_src_is_const(intr->src[1]);
          uint64_t cval = is_const ? nir_src_as_uint(intr->src[1]) : 0;
          if (is_const && cval == 0) {
             common_as_ok = false;
-         } else if (!has_init) {
-            has_init = true;
-            common_as_is_const = is_const;
-            common_as_const = cval;
-            common_as_def = intr->src[1].ssa;
-         } else if (common_as_is_const != is_const ||
-                    (is_const ? (cval != common_as_const)
-                              : (intr->src[1].ssa != common_as_def))) {
-            common_as_ok = false;
+         } else {
+            if (is_const) {
+               any_nonzero_const_as = true;
+            } else {
+               nir_def *as_def = intr->src[1].ssa;
+               bool found = false;
+               for (unsigned i = 0; i < num_distinct_as; ++i) {
+                  if (distinct_as[i] == as_def) {
+                     found = true;
+                     break;
+                  }
+               }
+               if (!found) {
+                  if (num_distinct_as < ARRAY_SIZE(distinct_as))
+                     distinct_as[num_distinct_as++] = as_def;
+                  else
+                     distinct_as_ok = false;
+               }
+            }
+            if (!common_as_seen) {
+               common_as_seen = true;
+               common_as_is_const = is_const;
+               common_as_const = cval;
+               common_as_def = intr->src[1].ssa;
+            } else if (common_as_is_const != is_const ||
+                       (is_const ? (cval != common_as_const)
+                                 : (intr->src[1].ssa != common_as_def))) {
+               common_as_ok = false;
+            }
          }
       }
       const bool is_launch = state->eager_launch
@@ -5255,7 +5282,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       }
    }
 
-   if (has_init && common_as_ok && num_launch_ops > 0 && lca) {
+   if (has_init && num_launch_ops > 0 && lca) {
       nir_loop *outermost_loop = NULL;
       for (nir_cf_node *n = lca->cf_node.parent; n; n = n->parent) {
          if (n->type == nir_cf_node_loop)
@@ -5299,7 +5326,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             }
          }
 
-         if (have_cursor) {
+         if (have_cursor && common_as_ok && common_as_seen) {
             bool as_dominates = common_as_is_const;
             if (!as_dominates) {
                nir_instr *as_instr = nir_def_instr(common_as_def);
@@ -5387,6 +5414,40 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                      .valid_bounds = h_vb,
                   };
                }
+               warp_init_hoisted = true;
+            }
+         } else if (have_cursor &&
+                    (any_nonzero_const_as ||
+                     (distinct_as_ok && num_distinct_as > 0))) {
+            bool all_dominate = true;
+            if (!any_nonzero_const_as) {
+               for (unsigned i = 0; i < num_distinct_as; ++i) {
+                  nir_instr *as_instr = nir_def_instr(distinct_as[i]);
+                  nir_block *as_block = as_instr->block;
+                  bool dom = false;
+                  if (as_block != hoist_block) {
+                     dom = nir_block_dominates(as_block, hoist_block);
+                  } else if (!first_launch_in_lca ||
+                             as_instr->index < first_launch_in_lca->instr.index) {
+                     dom = true;
+                  }
+                  if (!dom) {
+                     all_dominate = false;
+                     break;
+                  }
+               }
+            }
+            if (any_nonzero_const_as || all_dominate) {
+               b.cursor = hoist_cursor;
+               if (!any_nonzero_const_as) {
+                  nir_def *any_as = distinct_as[0];
+                  for (unsigned i = 1; i < num_distinct_as; ++i)
+                     any_as = nir_ior(&b, any_as, distinct_as[i]);
+                  nir_push_if(&b, nir_ine_imm(&b, any_as, 0));
+               }
+               gen1_rq_emit_warp_init(&b, layout, fragment);
+               if (!any_nonzero_const_as)
+                  nir_pop_if(&b, NULL);
                warp_init_hoisted = true;
             }
          }

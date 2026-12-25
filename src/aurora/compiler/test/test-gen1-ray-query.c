@@ -4187,6 +4187,142 @@ unpeel_dxc_rotated_proceed_loop(void)
    printf("Gen1_UNPEEL_DXC_ROTATED_PROCEED_LOOP_PASS\n");
 }
 
+static void
+multi_as_warp_init_hoist(void)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
+      .launch_header = 0x210000,
+   };
+
+   /* 1. Active multi-AS hoisting: two queries tracing two distinct dominating
+    * acceleration structures (e.g. near + far TLAS) must share one hoisted
+    * warp-init (7 context stores in 0x6000..0x6068) guarded by (as0 | as1) != 0. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "Gen1 multi-AS warp-init hoist");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 2;
+
+      nir_def *as0 = nir_load_preamble(&b, 1, 64, .base = 200);
+      nir_def *as1 = nir_load_preamble(&b, 1, 64, .base = 204);
+      nir_def *ases[2] = { as0, as1 };
+      nir_def *sum = nir_imm_int(&b, 0);
+
+      for (unsigned i = 0; i < 2; i++) {
+         nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(),
+                                                     i ? "q1" : "q0");
+         q->data.ray_query = true;
+         nir_def *rq = &nir_build_deref_var(&b, q)->def;
+         nir_rq_initialize(&b, rq, ases[i],
+                           nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
+                                              SpvRayFlagsSkipAABBsKHRMask),
+                           nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, 0),
+                           nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, -1),
+                           nir_imm_float(&b, 10));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_pop_loop(&b, NULL);
+         nir_def *ht = nir_rq_load(&b, 1, 32, rq,
+            .ray_query_value = nir_ray_query_value_intersection_type,
+            .committed = true);
+         sum = nir_iadd(&b, sum, ht);
+      }
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x100030900c0ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "multi-AS warp-init hoist");
+
+      unsigned ctx_stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_scs_agx &&
+                nir_intrinsic_base(intr) >= 0x6000 &&
+                nir_intrinsic_base(intr) <= 0x6068)
+               ctx_stores++;
+         }
+      }
+      CHECK(ctx_stores == 7);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. All-null multi-AS elimination: when all distinct ASes fold to 0,
+    * (as0 | as1) != 0 folds false and zero SCS stores or launches remain. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "Gen1 multi-AS warp-init all-null safety");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 2;
+
+      nir_def *as0 = nir_load_preamble(&b, 1, 64, .base = 200);
+      nir_def *as1 = nir_load_preamble(&b, 1, 64, .base = 204);
+      nir_def *ases[2] = { as0, as1 };
+      for (unsigned i = 0; i < 2; i++) {
+         nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(),
+                                                     i ? "q1" : "q0");
+         q->data.ray_query = true;
+         nir_def *rq = &nir_build_deref_var(&b, q)->def;
+         nir_rq_initialize(&b, rq, ases[i], nir_imm_int(&b, 0),
+                           nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, 0),
+                           nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, -1),
+                           nir_imm_float(&b, 9));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_rq_terminate(&b, rq);
+         nir_pop_loop(&b, NULL);
+      }
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_builder fix = nir_builder_at(nir_before_instr(nir_def_instr(as0)));
+      nir_def_rewrite_uses(as0, nir_imm_int64(&fix, 0));
+      nir_def_rewrite_uses(as1, nir_imm_int64(&fix, 0));
+      bool progress;
+      do {
+         progress = nir_lower_vars_to_ssa(b.shader);
+         progress |= nir_opt_copy_prop(b.shader);
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dead_cf(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      unsigned scs = 0, native = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            scs += intr->intrinsic == nir_intrinsic_store_scs_agx;
+            native += intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx;
+         }
+      }
+      CHECK(scs == 0 && native == 0);
+      nir_validate_shader(b.shader, "multi-AS warp-init all-null safety");
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_MULTI_AS_WARP_INIT_HOIST_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -4226,6 +4362,7 @@ int main(void) {
  gen1_scs_single_exit_reuse_and_vis_confirm();
  gen1_rq_terminate_overwrite_committed_scs();
  unpeel_dxc_rotated_proceed_loop();
+ multi_as_warp_init_hoist();
  glsl_type_singleton_decref();
  return 0;
 }
