@@ -31054,6 +31054,105 @@ TEST_F(AGX3PackBinary, G18GSplitCoordsPackAndTranscodeAboveLow64Bank)
    }
 }
 
+/* G18G (AGX3D) texture samples and fetches write full-file destinations
+ * (>= 128 halves, encoded in smp f2) and stage wide split X/Y/3D-Z coordinates
+ * (>= 128 halves) through wide scalar COPY (copy.ep1), keeping only 2D_ARRAY
+ * layer Z below half 128 for PACK_SMPIR. Verify pack, AGX3D transcode, and
+ * full agx3d_table instruction decode. */
+TEST_F(AGX3PackBinary, G18GHighDestAndWideSplitCoordsPackTranscodeAndDecode)
+{
+   auto verify_decode = [](const util_dynarray &bin, unsigned expected_dst) {
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      unsigned smp_hits = 0;
+      unsigned wide_stage_copies = 0;
+      for (size_t at = 0; at < bin.size;) {
+         int len = agx3d_instr_length(code + at, bin.size - at, nullptr);
+         ASSERT_GT(len, 0) << "invalid AGX3D length at +0x" << std::hex << at;
+         int32_t form = agx3_decode(&agx3d_table, code + at, len,
+                                    AGX3_MN_NONE, f);
+         ASSERT_GE(form, 0) << "AGX3D decode failed at +0x" << std::hex << at;
+         uint16_t mn = agx3d_table.forms[form].mnemonic;
+         if (mn == AGX3_MN_smp) {
+            EXPECT_EQ(f[2], expected_dst);
+            smp_hits++;
+         } else if (mn == AGX3_MN_copy && f[9] == 5 && f[16] >= 128) {
+            wide_stage_copies++;
+         }
+         at += (size_t)len;
+      }
+      EXPECT_EQ(smp_hits, 1u);
+      EXPECT_GE(wide_stage_copies, 2u);
+   };
+
+   for (bool is_load : {false, true}) {
+      for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+         SCOPED_TRACE(testing::Message()
+                      << (is_load ? "fetch" : "sample") << " dim=" << dim);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 215;
+
+         /* Wide X/Y/3D-Z above half 128; 2D_ARRAY layer stays below 128. */
+         agx_index x = agx_register(140, AGX_SIZE_32);
+         agx_index y = agx_register(164, AGX_SIZE_32);
+         agx_index z = dim == AGX_DIM_2D
+                          ? agx_null()
+                          : agx_register(dim == AGX_DIM_2D_ARRAY ? 112 : 188,
+                                         AGX_SIZE_32);
+         x.discard = true;
+         y.discard = true;
+         if (dim != AGX_DIM_2D)
+            z.discard = true;
+
+         agx_index tex = agx_register(0, AGX_SIZE_64);
+         tex.cache = true;
+         agx_index dst = agx_register(196, AGX_SIZE_32);
+         dst.channels_m1 = 0;
+
+         agx_instr *I = agx_alloc_instr(
+            b, is_load ? AGX_OPCODE_TEXTURE_LOAD : AGX_OPCODE_TEXTURE_SAMPLE,
+            1, 8);
+         I->dest[0] = dst;
+         I->src[0] = x;
+         if (is_load) {
+            I->src[1] = agx_immediate(0);
+            I->src[4] = agx_immediate(0);
+         } else {
+            agx_index lod = agx_register(14, AGX_SIZE_16);
+            lod.discard = true;
+            agx_index smp = agx_register(2, AGX_SIZE_64);
+            smp.cache = true;
+            I->src[1] = lod;
+            I->src[4] = smp;
+         }
+         I->src[2] = agx_immediate(0);
+         I->src[3] = tex;
+         I->src[5] = agx_null();
+         I->src[6] = y;
+         I->src[7] = z;
+         I->dim = dim;
+         I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+         I->mask = 0x1;
+         I->agx3_split_coords = true;
+         agx_builder_insert(&b->cursor, I);
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+            << (why ? why : "?");
+         ASSERT_NO_FATAL_FAILURE(verify_decode(bin, 196u));
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, EmptyLoopBodyBackedge)
 {
    /* An exitless loop whose body was removed by DCE places JMP_EXEC_ANY

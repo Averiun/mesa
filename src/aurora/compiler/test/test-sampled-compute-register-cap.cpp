@@ -93,7 +93,7 @@ build_sampled_compute_air(void *mem, agx_builder **b_out, agx_shader_key *key,
    b->shader->ra_budget_cut = ra_budget_cut;
    b->shader->sampled_cap_level = sampled_cap_level;
 
-   agx_index texels[4] = {};
+   agx_index *texels = ralloc_array(mem, agx_index, tex_loads);
    for (unsigned i = 0; i < tex_loads; ++i) {
       texels[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_index x = agx_mov(b, agx_uniform(8 + 4 * i, AGX_SIZE_32));
@@ -678,17 +678,17 @@ TEST(SampledComputeRegisterCap, DenseCapSkips136When16HalfAlignmentRequired)
    EXPECT_LE(b->shader->max_reg, 144u);
    ralloc_free(mem);
 
-   /* G18G (AGX3C + emit_agx3d) skips the 136-half dense tier and reports
-    * AGX_SAMPLED_CAP_TIGHT so a retry advances directly to LOOSE (160). */
+   /* G18G (AGX3C + emit_agx3d) enables the 136-half dense tier on parity with
+    * non-G18G AGX3C and reports AGX_SAMPLED_CAP_DENSE. */
    {
       void *g18_mem = ralloc_context(NULL);
       agx_builder *gb = NULL;
       agx_shader_key gkey = {};
       build_sampled_compute_air(g18_mem, &gb, &gkey, AGX_CHIP_G18G, 0,
-                                AGX_SAMPLED_CAP_DENSE, true, 4, 80);
+                                AGX_SAMPLED_CAP_DENSE, true, 6, 80);
       unsigned lvl = AGX_SAMPLED_CAP_DENSE;
-      EXPECT_EQ(agx_sampled_compute_cap_for_ctx(gb->shader, &lvl), 144u);
-      EXPECT_EQ(lvl, AGX_SAMPLED_CAP_TIGHT);
+      EXPECT_EQ(agx_sampled_compute_cap_for_ctx(gb->shader, &lvl), 136u);
+      EXPECT_EQ(lvl, AGX_SAMPLED_CAP_DENSE);
       ralloc_free(g18_mem);
    }
 }
@@ -2422,7 +2422,7 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
 {
    glsl_type_singleton_init_or_ref();
 
-   auto build_loose_nir = [](bool with_tex) {
+   auto build_loose_nir = [](bool with_tex, bool var_scale) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "loose sampled remat");
       b.shader->info.workgroup_size[0] = 32;
@@ -2512,9 +2512,13 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
          nir_pop_loop(&b, NULL);
 
          nir_def *outer_sum = nir_load_var(&b, acc_var);
+         nir_def *outer_scale = var_scale ? nir_u2f32(&b, oi) : NULL;
          for (unsigned i = 0; i < ARRAY_SIZE(sels); ++i)
-            outer_sum =
-               nir_fadd(&b, nir_fmul_imm(&b, outer_sum, 1.5f), sels[i]);
+            outer_sum = nir_fadd(
+               &b,
+               var_scale ? nir_fmul(&b, outer_sum, outer_scale)
+                         : nir_fmul_imm(&b, outer_sum, 1.5f),
+               sels[i]);
          nir_store_var(&b, acc_var, outer_sum, 1);
          nir_store_var(&b, oi_var, nir_iadd_imm(&b, oi, 1), 1);
       }
@@ -2537,7 +2541,7 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
 
    auto compile = [&](bool with_tex, bool opt_spills, bool emit_agx3d,
                       agx_shader_part *part) {
-      nir_shader *nir = build_loose_nir(with_tex);
+      nir_shader *nir = build_loose_nir(with_tex, emit_agx3d);
       ASSERT_NE(nir, nullptr);
       agx_shader_key key = {};
       agx_device_key_set_target(&key.dev,
@@ -2573,8 +2577,21 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
    EXPECT_LE(loose.info.stats.cf_drains, base.info.stats.cf_drains);
    EXPECT_GT(agx_occupancy_for_register_count(loose.info.nr_gprs).max_threads,
              agx_occupancy_for_register_count(base.info.nr_gprs).max_threads);
-   /* G18G and pure non-texture AGX3C compute must remain untouched. */
-   EXPECT_EQ(g18g_opt.info.nr_gprs, g18g_base.info.nr_gprs);
+   /* G18G (AGX3D) gets the same zero-spill loose remat lift on sampled compute,
+    * while pure non-texture AGX3C compute remains untouched. */
+   EXPECT_FALSE(g18g_base.info.sampled_cap_dense);
+   EXPECT_FALSE(g18g_opt.info.sampled_cap_dense);
+   EXPECT_EQ(g18g_opt.info.scratch_size, 0u);
+   EXPECT_EQ(g18g_opt.info.stats.spills, 0u);
+   EXPECT_EQ(g18g_opt.info.stats.fills, 0u);
+   EXPECT_LE(g18g_opt.info.stats.texture_operations,
+             g18g_base.info.stats.texture_operations);
+   EXPECT_LE(g18g_opt.info.device_loads, g18g_base.info.device_loads);
+   EXPECT_LE(g18g_opt.info.stats.carriers, g18g_base.info.stats.carriers);
+   EXPECT_LE(g18g_opt.info.stats.cf_drains, g18g_base.info.stats.cf_drains);
+   EXPECT_GT(
+      agx_occupancy_for_register_count(g18g_opt.info.nr_gprs).max_threads,
+      agx_occupancy_for_register_count(g18g_base.info.nr_gprs).max_threads);
    EXPECT_EQ(notex_opt.info.nr_gprs, notex_base.info.nr_gprs);
 
    free(base.binary);

@@ -339,7 +339,6 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
        !ctx->key->dev.emit_agx3d && ctx->stage != MESA_SHADER_FRAGMENT)
       return;
 
-   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    /* AGX2 inserts scoreboard waits (agx_insert_waits) before this pass, so
     * forwarding an in-flight async STACK_LOAD into a synchronous register copy
     * would read its destination before the matching WAIT. On AGX3, waits are
@@ -463,7 +462,7 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
                }
 
                /* 3. Forward contiguous uniform stored to TPS -> uniform copy. */
-               if (!is_g18g && (tps_val[0] & AGX_VAL_UNI_TAG)) {
+               if (tps_val[0] & AGX_VAL_UNI_TAG) {
                   const uint32_t u = tps_val[0] & ~AGX_VAL_UNI_TAG;
                   const bool uni_ok =
                      stack_count == 1
@@ -486,7 +485,7 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
                }
 
                /* 4. Forward from another live physical register -> reg copy. */
-               if (!is_g18g || stack_count == 2) {
+               {
                   unsigned match_sr = AGX_NUM_REGS;
                   for (unsigned sr = 0; sr + stack_count <= AGX_NUM_REGS;
                        sr += stack_count) {
