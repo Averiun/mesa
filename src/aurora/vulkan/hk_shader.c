@@ -13912,13 +13912,16 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
 {
    /* Physical BDA sparse lowering reads dev->physical_sparse_map, which only
     * M5 allocates and lowers (hk_lower_nir_ex()). With soft faults leaving
-    * unbound pages unmapped, BDA loads read zero in hardware and only BDA
-    * atomics and read-back BDA stores need guards. */
+    * unbound pages unmapped, BDA, SSBO, and ordinary texel-buffer reads return
+    * zero in hardware and only atomics and stores that can leave dirty cache
+    * lines visible to readers (BDA/SSBO read-back stores and storage texel
+    * buffer writes/atomics) need software residency guards. */
+   const bool soft_unmapped = hk_sparse_buffer_unmapped(&dev->dev);
    const bool check_phys_load =
-      agx_chip_g17_m5(dev->dev.chip) && !hk_sparse_buffer_unmapped(&dev->dev);
+      agx_chip_g17_m5(dev->dev.chip) && !soft_unmapped;
    const bool check_phys_write =
-      agx_chip_g17_m5(dev->dev.chip) && hk_sparse_buffer_unmapped(&dev->dev);
-   const bool check_ssbo = hk_sparse_buffer_unmapped(&dev->dev);
+      agx_chip_g17_m5(dev->dev.chip) && soft_unmapped;
+   const bool check_ssbo = soft_unmapped;
    bool phys_store = false;
    bool ssbo_store = false;
    nir_foreach_function_impl(impl, nir) {
@@ -13934,7 +13937,8 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
             }
 
             if (instr->type == nir_instr_type_tex) {
-               if (nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+               if (!soft_unmapped &&
+                   nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_BUF)
                   return true;
                continue;
             }
@@ -13944,16 +13948,35 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
 
             const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (nir_intrinsic_has_image_dim(intr) &&
-                nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
-               return true;
+                nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+               if (!soft_unmapped ||
+                   intr->intrinsic == nir_intrinsic_bindless_image_store ||
+                   intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+                   intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap ||
+                   intr->intrinsic == nir_intrinsic_image_deref_store ||
+                   intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+                   intr->intrinsic == nir_intrinsic_image_deref_atomic_swap)
+                  return true;
+               continue;
+            }
 
             switch (intr->intrinsic) {
             case nir_intrinsic_image_deref_load:
             case nir_intrinsic_image_deref_sparse_load:
+            case nir_intrinsic_image_deref_size:
+               if (!soft_unmapped) {
+                  const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                  if (d) {
+                     const struct glsl_type *t = glsl_without_array(d->type);
+                     if (glsl_type_is_image(t) &&
+                         glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
+                        return true;
+                  }
+               }
+               break;
             case nir_intrinsic_image_deref_store:
             case nir_intrinsic_image_deref_atomic:
-            case nir_intrinsic_image_deref_atomic_swap:
-            case nir_intrinsic_image_deref_size: {
+            case nir_intrinsic_image_deref_atomic_swap: {
                const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
                if (d) {
                   const struct glsl_type *t = glsl_without_array(d->type);
@@ -14707,8 +14730,13 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
          tex_gen |= AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
       if (!allow_long_texel)
          tex_gen |= AGX_NIR_TEXTURE_NO_LONG_BUFFER;
-      const bool sparse_texel_residency =
+      const bool sparse_texel_active =
          lower_sparse_texel && dev->vk.enabled_features.sparseResidencyBuffer;
+      const bool sparse_texel_unmapped = hk_sparse_buffer_unmapped(&dev->dev);
+      if (sparse_texel_active && sparse_texel_unmapped)
+         tex_gen |= AGX_NIR_TEXTURE_SPARSE_BUFFER_STORES;
+      const bool sparse_texel_residency =
+         sparse_texel_active && !sparse_texel_unmapped;
       NIR_PASS(_, nir, agx_nir_lower_texture_with_buffer_metadata,
                tex_gen,
                rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,

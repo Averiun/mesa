@@ -3535,10 +3535,45 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
       nir_foreach_function_impl(impl, nir) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
+               /* A uniform texel buffer fetch can alias any storage buffer in
+                * the shader, so guard SSBO stores when the shader also reads a
+                * texel buffer (matching shader_has_sparse_buffer_reads()). */
+               if (pass == 0 && instr->type == nir_instr_type_tex) {
+                  if (nir_instr_as_tex(instr)->sampler_dim ==
+                      GLSL_SAMPLER_DIM_BUF)
+                     read_unknown = true;
+                  continue;
+               }
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
 
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (pass == 0) {
+                  switch (intr->intrinsic) {
+                  case nir_intrinsic_image_deref_load:
+                  case nir_intrinsic_image_deref_sparse_load:
+                  case nir_intrinsic_image_deref_atomic:
+                  case nir_intrinsic_image_deref_atomic_swap: {
+                     const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                     if (d) {
+                        const struct glsl_type *t = glsl_without_array(d->type);
+                        if (glsl_type_is_image(t) &&
+                            glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
+                           read_unknown = true;
+                     }
+                     continue;
+                  }
+                  case nir_intrinsic_bindless_image_load:
+                  case nir_intrinsic_bindless_image_sparse_load:
+                  case nir_intrinsic_bindless_image_atomic:
+                  case nir_intrinsic_bindless_image_atomic_swap:
+                     if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                        read_unknown = true;
+                     continue;
+                  default:
+                     break;
+                  }
+               }
                const bool load =
                   intr->intrinsic == nir_intrinsic_load_deref ||
                   intr->intrinsic == nir_intrinsic_load_deref_block_intel ||
