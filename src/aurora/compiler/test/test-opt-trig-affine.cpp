@@ -761,3 +761,366 @@ TEST(OptTrigIdentities, HalfToFloatSincAGX3Compiles)
       ralloc_free(b.shader);
    }
 }
+
+static void
+compile_for_all_chips(const char *name,
+                      void (*build_body)(nir_builder *b, nir_def *in_ptr,
+                                         nir_def *out_ptr, nir_def *lane))
+{
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+
+   for (enum agx_chip chip : chips) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      nir_def *in_ptr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *out_ptr = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+
+      build_body(&b, in_ptr, out_ptr, lane);
+      nir_validate_shader(b.shader, "initial shader");
+
+      switch (chip) {
+      case AGX_CHIP_G13G:
+         agx_preprocess_nir(b.shader);
+         break;
+      case AGX_CHIP_G17P:
+         agx_preprocess_nir_g17p(b.shader);
+         break;
+      case AGX_CHIP_G17S:
+         agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17S);
+         break;
+      case AGX_CHIP_G18G:
+         agx_preprocess_nir_g18g(b.shader);
+         break;
+      default:
+         UNREACHABLE("unexpected chip");
+      }
+      nir_validate_shader(b.shader, "after preprocess");
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+
+      agx_shader_part part = {};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      EXPECT_TRUE(ok) << "chip=" << chip << " err="
+                      << (agx_last_compile_refusal() ? agx_last_compile_refusal()
+                                                     : "(none)");
+      if (ok) {
+         EXPECT_NE(part.binary, nullptr);
+      }
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+static nir_def *
+load_f32_at(nir_builder *b, nir_def *base_ptr, nir_def *lane, unsigned slot)
+{
+   nir_def *off =
+      nir_u2u64(b, nir_imul_imm(b, nir_iadd_imm(b, nir_imul_imm(b, lane, 8), slot), 4));
+   return nir_load_global(b, 1, 32, nir_iadd(b, base_ptr, off), .align_mul = 4);
+}
+
+static void
+store_f32_at(nir_builder *b, nir_def *base_ptr, nir_def *lane, unsigned slot,
+             nir_def *val)
+{
+   nir_def *off =
+      nir_u2u64(b, nir_imul_imm(b, nir_iadd_imm(b, nir_imul_imm(b, lane, 8), slot), 4));
+   nir_intrinsic_instr *st =
+      nir_store_global(b, val, nir_iadd(b, base_ptr, off));
+   nir_intrinsic_set_align(st, 4, 0);
+}
+
+TEST(OptAffineFP, RcpProductChainedReplacement)
+{
+   /* Exact reproducer #1: 1/a + 1/b, 1/c, 1/(a*b), 1/((a*b)*c) plus chained
+    * consumers of the replaced 1/(a*b) result. */
+   {
+      nir_builder b = make_compute_shader("rcp_product_chain");
+      nir_def *a = nir_fadd_imm(&b, load_in(&b, 0), 1.0f);
+      nir_def *b_v = nir_fadd_imm(&b, load_in(&b, 1), 2.0f);
+      nir_def *c = nir_fadd_imm(&b, load_in(&b, 2), 3.0f);
+
+      nir_def *ra = nir_frcp(&b, a);
+      nir_def *rb = nir_frcp(&b, b_v);
+      nir_def *rc = nir_frcp(&b, c);
+      nir_def *ab = nir_fmul(&b, a, b_v);
+      nir_def *rab = nir_frcp(&b, ab);
+      nir_def *rabc = nir_frcp(&b, nir_fmul(&b, ab, c));
+      /* Also feed the replaced rab into subsequent frcp and frcp(rab * c). */
+      nir_def *rrab = nir_frcp(&b, rab);
+      nir_def *rrabc = nir_frcp(&b, nir_fmul(&b, rab, c));
+
+      store_out(&b, 0, nir_fadd(&b, ra, rb));
+      store_out(&b, 1, rc);
+      store_out(&b, 2, rab);
+      store_out(&b, 3, rabc);
+      store_out(&b, 4, rrab);
+      store_out(&b, 5, rrabc);
+
+      EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+      nir_validate_shader(b.shader, "after opt_rcp_product chain");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after opt_rcp_product chain dce");
+
+      /* 1/(a*b), 1/((a*b)*c), and 1/(rab*c) all fold -> 4 frcps remain
+       * (a, b, c, rab). */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 4u);
+
+      auto out = eval_shader(b.shader, {1.0f, 1.0f, 1.0f});
+      double av = 2.0, bv = 3.0, cv = 4.0;
+      EXPECT_NEAR(out[0], 1.0 / av + 1.0 / bv, 1e-6);
+      EXPECT_NEAR(out[1], 1.0 / cv, 1e-6);
+      EXPECT_NEAR(out[2], 1.0 / (av * bv), 1e-6);
+      EXPECT_NEAR(out[3], 1.0 / (av * bv * cv), 1e-6);
+      EXPECT_NEAR(out[4], av * bv, 1e-5);
+      EXPECT_NEAR(out[5], (av * bv) / cv, 1e-5);
+      ralloc_free(b.shader);
+   }
+
+   compile_for_all_chips(
+      "rcp_product_chain_compile",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         nir_def *a = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 0), 1.0f);
+         nir_def *bv = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 1), 2.0f);
+         nir_def *c = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 2), 3.0f);
+         nir_def *sum = nir_fadd(b, nir_fdiv(b, nir_imm_float(b, 1.0f), a),
+                                 nir_fdiv(b, nir_imm_float(b, 1.0f), bv));
+         nir_def *rc = nir_fdiv(b, nir_imm_float(b, 1.0f), c);
+         nir_def *ab = nir_fmul(b, a, bv);
+         nir_def *rab = nir_fdiv(b, nir_imm_float(b, 1.0f), ab);
+         nir_def *rabc = nir_fdiv(b, nir_imm_float(b, 1.0f), nir_fmul(b, ab, c));
+         store_f32_at(b, out_ptr, lane, 0, sum);
+         store_f32_at(b, out_ptr, lane, 1, rc);
+         store_f32_at(b, out_ptr, lane, 2, rab);
+         store_f32_at(b, out_ptr, lane, 3, rabc);
+      });
+}
+
+TEST(OptTrigIdentities, DoubleAngleChainedReplacement)
+{
+   /* Exact reproducer #2: x = cos(2*a), then cos(a), sin(x), sin(2*x),
+    * plus chained y = sin(2*a), cos(a), sin(y), sin(2*y). */
+   for (bool has_native_sinc : {false, true}) {
+      nir_builder b = make_compute_shader("double_angle_chain");
+      nir_def *a = nir_fadd_imm(&b, load_in(&b, 0), 0.25f);
+
+      nir_def *x = nir_fcos(&b, nir_fmul_imm(&b, a, 2.0f));
+      nir_def *ca = nir_fcos(&b, a);
+      nir_def *sx = nir_fsin(&b, x);
+      nir_def *s2x = nir_fsin(&b, nir_fmul_imm(&b, x, 2.0f));
+
+      nir_def *y = nir_fsin(&b, nir_fmul_imm(&b, a, 2.0f));
+      nir_def *s2y = nir_fsin(&b, nir_fmul_imm(&b, y, 2.0f));
+      nir_def *sy = nir_fsin(&b, y);
+
+      store_out(&b, 0, x);
+      store_out(&b, 1, ca);
+      store_out(&b, 2, sx);
+      store_out(&b, 3, s2x);
+      store_out(&b, 4, y);
+      store_out(&b, 5, sy);
+      store_out(&b, 6, s2y);
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, has_native_sinc));
+      nir_validate_shader(b.shader, "after opt_double_angle_trig chain");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after opt_double_angle_trig chain dce");
+
+      auto out = eval_shader(b.shader, {0.4f});
+      double av = 0.65;
+      double xv = cos(2.0 * av);
+      double yv = sin(2.0 * av);
+      EXPECT_NEAR(out[0], xv, 1e-6);
+      EXPECT_NEAR(out[1], cos(av), 1e-6);
+      EXPECT_NEAR(out[2], sin(xv), 1e-6);
+      EXPECT_NEAR(out[3], sin(2.0 * xv), 1e-6);
+      EXPECT_NEAR(out[4], yv, 1e-6);
+      EXPECT_NEAR(out[5], sin(yv), 1e-6);
+      EXPECT_NEAR(out[6], sin(2.0 * yv), 1e-6);
+      ralloc_free(b.shader);
+   }
+
+   compile_for_all_chips(
+      "double_angle_chain_compile",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         nir_def *a = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 0), 0.25f);
+         nir_def *x = nir_fcos(b, nir_fmul_imm(b, a, 2.0f));
+         nir_def *ca = nir_fcos(b, a);
+         nir_def *sx = nir_fsin(b, x);
+         nir_def *s2x = nir_fsin(b, nir_fmul_imm(b, x, 2.0f));
+         store_f32_at(b, out_ptr, lane, 0, x);
+         store_f32_at(b, out_ptr, lane, 1, ca);
+         store_f32_at(b, out_ptr, lane, 2, sx);
+         store_f32_at(b, out_ptr, lane, 3, s2x);
+      });
+}
+
+TEST(OptTrigIdentities, Pow2ScaledRcpChainedReplacement)
+{
+   /* Exact reproducer #3: w = b/(4*a), then c/a, c/w, d/(2*w), plus chained
+    * frcp(4*a) -> frcp(a) -> c/w2 -> d/(2*w2). */
+   for (bool has_native_sinc : {false, true}) {
+      nir_builder b = make_compute_shader("pow2_rcp_chain");
+      nir_def *a = nir_fadd_imm(&b, load_in(&b, 0), 1.5f);
+      nir_def *bv = nir_fadd_imm(&b, load_in(&b, 1), 2.5f);
+      nir_def *c = nir_fadd_imm(&b, load_in(&b, 2), 3.5f);
+      nir_def *d = nir_fadd_imm(&b, load_in(&b, 3), 4.5f);
+
+      nir_def *w = nir_fdiv(&b, bv, nir_fmul_imm(&b, a, 4.0f));
+      nir_def *ca = nir_fdiv(&b, c, a);
+      nir_def *cw = nir_fdiv(&b, c, w);
+      nir_def *d2w = nir_fdiv(&b, d, nir_fmul_imm(&b, w, 2.0f));
+
+      nir_def *w2 = nir_frcp(&b, nir_fmul_imm(&b, a, 4.0f));
+      nir_def *r2 = nir_frcp(&b, a);
+      nir_def *cw2 = nir_fdiv(&b, c, w2);
+      nir_def *d2w2 = nir_fdiv(&b, d, nir_fmul_imm(&b, w2, 2.0f));
+
+      store_out(&b, 0, w);
+      store_out(&b, 1, ca);
+      store_out(&b, 2, cw);
+      store_out(&b, 3, d2w);
+      store_out(&b, 4, r2);
+      store_out(&b, 5, cw2);
+      store_out(&b, 6, d2w2);
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, has_native_sinc));
+      nir_validate_shader(b.shader, "after opt_pow2_scaled_rcp chain");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after opt_pow2_scaled_rcp chain dce");
+
+      auto out = eval_shader(b.shader, {0.5f, 1.5f, 0.5f, 1.5f});
+      double av = 2.0, bval = 4.0, cv = 4.0, dv = 6.0;
+      double wv = bval / (4.0 * av);
+      double w2v = 1.0 / (4.0 * av);
+      EXPECT_NEAR(out[0], wv, 1e-6);
+      EXPECT_NEAR(out[1], cv / av, 1e-6);
+      EXPECT_NEAR(out[2], cv / wv, 1e-5);
+      EXPECT_NEAR(out[3], dv / (2.0 * wv), 1e-5);
+      EXPECT_NEAR(out[4], 1.0 / av, 1e-6);
+      EXPECT_NEAR(out[5], cv / w2v, 1e-5);
+      EXPECT_NEAR(out[6], dv / (2.0 * w2v), 1e-5);
+      ralloc_free(b.shader);
+   }
+
+   compile_for_all_chips(
+      "pow2_rcp_chain_compile",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         nir_def *a = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 0), 1.5f);
+         nir_def *bv = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 1), 2.5f);
+         nir_def *c = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 2), 3.5f);
+         nir_def *d = nir_fadd_imm(b, load_f32_at(b, in_ptr, lane, 3), 4.5f);
+         nir_def *w = nir_fdiv(b, bv, nir_fmul_imm(b, a, 4.0f));
+         nir_def *ca = nir_fdiv(b, c, a);
+         nir_def *cw = nir_fdiv(b, c, w);
+         nir_def *d2w = nir_fdiv(b, d, nir_fmul_imm(b, w, 2.0f));
+         store_f32_at(b, out_ptr, lane, 0, w);
+         store_f32_at(b, out_ptr, lane, 1, ca);
+         store_f32_at(b, out_ptr, lane, 2, cw);
+         store_f32_at(b, out_ptr, lane, 3, d2w);
+      });
+}
+
+TEST(OptAffineFP, SeparableExp2ChainedGroups)
+{
+   /* Group 1 (3x3, scale -2.0) replaces e1[0..8]; Group 2 (3x3, scale -3.0)
+    * squares e1[0..2] as 1D terms and must see their live replacements. */
+   nir_builder b = make_compute_shader("separable_exp2_chain");
+   nir_def *dx[3] = {load_in(&b, 0), load_in(&b, 1), load_in(&b, 2)};
+   nir_def *dy[3] = {load_in(&b, 3), load_in(&b, 4), load_in(&b, 5)};
+   nir_def *dz[3] = {load_in(&b, 6), load_in(&b, 7), load_in(&b, 8)};
+
+   nir_def *c1 = nir_imm_float(&b, -2.0f);
+   nir_def *e1[9];
+   unsigned idx = 0;
+   for (int j = 0; j < 3; j++) {
+      nir_def *dy2 = nir_fmul(&b, dy[j], dy[j]);
+      for (int i = 0; i < 3; i++) {
+         nir_def *d2 = nir_ffma(&b, dx[i], dx[i], dy2);
+         e1[idx] = nir_fexp2(&b, nir_fmul(&b, d2, c1));
+         store_out(&b, idx, e1[idx]);
+         idx++;
+      }
+   }
+
+   nir_def *c2 = nir_imm_float(&b, -3.0f);
+   for (int j = 0; j < 3; j++) {
+      nir_def *dz2 = nir_fmul(&b, dz[j], dz[j]);
+      for (int i = 0; i < 3; i++) {
+         nir_def *d2 = nir_ffma(&b, e1[i], e1[i], dz2);
+         store_out(&b, idx++, nir_fexp2(&b, nir_fmul(&b, d2, c2)));
+      }
+   }
+
+   EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+   nir_validate_shader(b.shader, "after separable_exp2_chain");
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after separable_exp2_chain dce");
+
+   /* 9 + 9 = 18 fexp2s collapse to 6 + 6 = 12 fexp2s. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fexp2), 12u);
+
+   std::vector<float> in = {0.3f, 0.7f, 1.1f, 0.2f, 0.5f, 0.9f, 0.1f, 0.4f, 0.8f};
+   auto out = eval_shader(b.shader, in);
+   double e1v[9];
+   for (int j = 0; j < 3; j++) {
+      for (int i = 0; i < 3; i++) {
+         double d2 = (double)in[i] * in[i] + (double)in[3 + j] * in[3 + j];
+         e1v[j * 3 + i] = exp2(-2.0 * d2);
+         EXPECT_NEAR(out[j * 3 + i], e1v[j * 3 + i], 1e-6);
+      }
+   }
+   for (int j = 0; j < 3; j++) {
+      for (int i = 0; i < 3; i++) {
+         double d2 = e1v[i] * e1v[i] + (double)in[6 + j] * in[6 + j];
+         EXPECT_NEAR(out[9 + j * 3 + i], exp2(-3.0 * d2), 1e-6);
+      }
+   }
+   ralloc_free(b.shader);
+}
+
+TEST(OptAffineFP, ConjugateMinMaxWideTreeDoesNotDropLeaves)
+{
+   nir_builder b = make_compute_shader("conjugate_wide_tree");
+   nir_def *a = load_in(&b, 0);
+   nir_def *d = load_in(&b, 1);
+
+   nir_def *p = nir_fadd(&b, a, d);
+   nir_def *m = nir_fsub(&b, a, d);
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *acc = nir_fmax_agx(&b, p, m);
+   /* Add 16 more distinct leaves so total = 18 > 16 leaf buffer cap. */
+   for (unsigned i = 0; i < 16; i++) {
+      acc = nir_fmax_agx(&b, acc, load_in(&b, 2 + i));
+   }
+   store_out(&b, 0, acc);
+
+   agx_nir_opt_affine_fp(b.shader);
+   nir_validate_shader(b.shader, "after conjugate_wide_tree");
+   nir_opt_dce(b.shader);
+
+   /* Put the maximum value in the very last leaf (leaf 17). */
+   std::vector<float> in(18, 0.0f);
+   in[0] = 1.0f;
+   in[1] = 0.5f;
+   in[17] = 42.0f;
+   auto out = eval_shader(b.shader, in);
+   EXPECT_NEAR(out[0], 42.0, 1e-6);
+   ralloc_free(b.shader);
+}

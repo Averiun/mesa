@@ -602,42 +602,55 @@ compute_intervals_and_fold_guards(nir_function_impl *impl,
 }
 
 /* Decompose a 32-bit scalar float into scale * base where scale is a finite
- * non-zero float32 constant (or 1.0 if unscaled). */
+ * non-zero normal float32 constant (or 1.0 if unscaled). Only combines nested
+ * multiplicative constants when at least one factor is an exact power of two so
+ * combining the constants introduces zero rounding. */
 static void
 decompose_fp_scale(nir_scalar s, nir_scalar *base_out, float *scale_out)
 {
    float scale = 1.0f;
    s = nir_scalar_chase_movs(s);
 
-   while (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fneg) {
-      scale = -scale;
-      s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
-   }
+   for (unsigned iter = 0; iter < 8; iter++) {
+      if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fneg) {
+         scale = -scale;
+         s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+         continue;
+      }
 
-   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fmul) {
-      nir_alu_instr *alu = nir_def_as_alu(s.def);
-      if (!(alu->fp_math_ctrl & nir_fp_exact)) {
-         for (unsigned i = 0; i < 2; i++) {
-            nir_scalar sc =
-               nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
-            if (nir_scalar_is_const(sc)) {
-               float c = (float)nir_scalar_as_float(sc);
-               if (isfinite(c) && c != 0.0f) {
-                  nir_scalar other =
-                     nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
-                  while (nir_scalar_is_alu(other) &&
-                         nir_scalar_alu_op(other) == nir_op_fneg) {
-                     c = -c;
-                     other = nir_scalar_chase_movs(
-                        nir_scalar_chase_alu_src(other, 0));
+      if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fmul) {
+         nir_alu_instr *alu = nir_def_as_alu(s.def);
+         if (!(alu->fp_math_ctrl & nir_fp_exact)) {
+            bool peeled = false;
+            for (unsigned i = 0; i < 2; i++) {
+               nir_scalar sc =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+               if (nir_scalar_is_const(sc)) {
+                  float c = (float)nir_scalar_as_float(sc);
+                  if (!isfinite(c) || c == 0.0f)
+                     continue;
+                  uint32_t us = fui(fabsf(scale));
+                  uint32_t uc = fui(fabsf(c));
+                  if (((us & 0x7fffff) != 0) && ((uc & 0x7fffff) != 0))
+                     continue;
+                  float next = scale * c;
+                  uint32_t un = fui(fabsf(next));
+                  unsigned exp = (un >> 23) & 0xff;
+                  if (exp > 0 && exp < 0xff) {
+                     scale = next;
+                     s = nir_scalar_chase_movs(
+                        nir_scalar_chase_alu_src(s, 1 - i));
+                     peeled = true;
+                     break;
                   }
-                  *base_out = other;
-                  *scale_out = scale * c;
-                  return;
                }
             }
+            if (peeled)
+               continue;
          }
       }
+
+      break;
    }
 
    *base_out = s;
@@ -698,7 +711,7 @@ def_dominates_instr(nir_def *def, const nir_instr *target)
 static bool
 can_hoist_before(nir_instr *src_instr, nir_instr *target, unsigned depth)
 {
-   if (src_instr->block != target->block)
+   if (src_instr == target || src_instr->block != target->block)
       return false;
    if (instr_precedes_in_block(src_instr, target))
       return true;
@@ -759,9 +772,6 @@ ensure_dominates(nir_def *def, nir_instr *target)
 
 struct trig_entry {
    nir_alu_instr *alu;
-   nir_def *arg;
-   nir_scalar base;
-   float scale;
    bool is_cos;
    bool removed;
 };
@@ -792,14 +802,8 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
             cap *= 2;
             entries = realloc(entries, cap * sizeof(*entries));
          }
-         nir_scalar base;
-         float scale;
-         decompose_fp_scale(nir_get_scalar(alu->src[0].src.ssa, 0), &base, &scale);
          entries[count++] = (struct trig_entry){
             .alu = alu,
-            .arg = alu->src[0].src.ssa,
-            .base = base,
-            .scale = scale,
             .is_cos = alu->op == nir_op_fcos,
             .removed = false,
          };
@@ -819,6 +823,15 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
       if (e2->removed || (e2->alu->fp_math_ctrl & nir_fp_exact))
          continue;
 
+      /* Read the current operand live from the instruction because earlier
+       * nir_def_replace() calls may have rewritten it. */
+      nir_def *e2_arg = e2->alu->src[0].src.ssa;
+      if (e2_arg->num_components != 1)
+         continue;
+      nir_scalar base2;
+      float scale2;
+      decompose_fp_scale(nir_get_scalar(e2_arg, 0), &base2, &scale2);
+
       /* Find matching sin(u) and/or cos(u) with arg2 == +-2 * arg1. */
       int sin_idx = -1, cos_idx = -1;
       int match_sign = 1;
@@ -827,10 +840,17 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          if (i == j || entries[j].removed)
             continue;
          struct trig_entry *e1 = &entries[j];
-         if (!nir_scalar_equal(e2->base, e1->base))
+         nir_def *e1_arg = e1->alu->src[0].src.ssa;
+         if (e1_arg->num_components != 1)
+            continue;
+         nir_scalar base1;
+         float scale1;
+         decompose_fp_scale(nir_get_scalar(e1_arg, 0), &base1, &scale1);
+
+         if (!nir_scalar_equal(base2, base1))
             continue;
          int sgn = 1, exp = 0;
-         if (!exact_pow2_ratio(e2->scale, e1->scale, 1, &sgn, &exp) || exp != 1)
+         if (!exact_pow2_ratio(scale2, scale1, 1, &sgn, &exp) || exp != 1)
             continue;
          /* Require e1 to be in the same block or a strictly dominating block. */
          nir_block *b1 = e1->alu->instr.block;
@@ -900,17 +920,15 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
 
          b.cursor = nir_before_instr(&e2->alu->instr);
          b.fp_math_ctrl = e2->alu->fp_math_ctrl;
+         nir_def *e1_arg = e1->alu->src[0].src.ssa;
          nir_def *partner =
-            e1->is_cos ? nir_fsin(&b, e1->arg) : nir_fcos(&b, e1->arg);
+            e1->is_cos ? nir_fsin(&b, e1_arg) : nir_fcos(&b, e1_arg);
          nir_def *s_def = e1->is_cos ? partner : &e1->alu->def;
          nir_def *c_def = e1->is_cos ? &e1->alu->def : partner;
          nir_def *prod = nir_fmul(&b, s_def, c_def);
          nir_def *res =
             nir_fmul_imm(&b, prod, match_sign < 0 ? -2.0f : 2.0f);
          nir_def_replace(&e2->alu->def, res);
-         unsigned idx = 0;
-         nir_foreach_instr(it, e2->alu->instr.block)
-            it->index = idx++;
          e2->removed = true;
          progress = true;
       }
@@ -960,6 +978,7 @@ build_scaled_rcp_product(nir_builder *b, nir_def *num, nir_def *rcp_u,
                   nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
                if (nir_scalar_is_alu(op) &&
                    nir_scalar_alu_op(op) == nir_op_fsin &&
+                   op.def->num_components == 1 &&
                    nir_def_as_alu(op.def)->src[0].src.ssa == u) {
                   nir_scalar other =
                      nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
@@ -979,12 +998,15 @@ build_scaled_rcp_product(nir_builder *b, nir_def *num, nir_def *rcp_u,
 
 struct div_entry {
    nir_alu_instr *alu;
-   nir_def *denom;
-   nir_scalar base;
-   float scale;
    bool is_fdiv;
    bool handled;
 };
+
+static inline nir_def *
+div_entry_denom(const nir_alu_instr *alu)
+{
+   return alu->op == nir_op_frcp ? alu->src[0].src.ssa : alu->src[1].src.ssa;
+}
 
 static bool
 has_non_div_uses(nir_def *def)
@@ -1024,23 +1046,18 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
              (nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan))
             continue;
 
-         nir_def *denom = alu->op == nir_op_frcp ? alu->src[0].src.ssa
-                                                 : alu->src[1].src.ssa;
+         nir_def *denom = div_entry_denom(alu);
          if (denom->num_components != 1)
+            continue;
+         if (alu->op == nir_op_fdiv && alu->src[0].src.ssa->num_components != 1)
             continue;
 
          if (count == cap) {
             cap *= 2;
             entries = realloc(entries, cap * sizeof(*entries));
          }
-         nir_scalar base;
-         float scale;
-         decompose_fp_scale(nir_get_scalar(denom, 0), &base, &scale);
          entries[count++] = (struct div_entry){
             .alu = alu,
-            .denom = denom,
-            .base = base,
-            .scale = scale,
             .is_fdiv = alu->op == nir_op_fdiv,
             .handled = false,
          };
@@ -1059,26 +1076,47 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
       if (entries[i].handled)
          continue;
 
+      /* Read denominators live from still-live instructions because earlier
+       * groups may have replaced a denominator def via nir_def_replace(). */
+      nir_def *denom_i = div_entry_denom(entries[i].alu);
+      if (denom_i->num_components != 1)
+         continue;
+      nir_scalar base_i;
+      float scale_i;
+      decompose_fp_scale(nir_get_scalar(denom_i, 0), &base_i, &scale_i);
+
       /* Gather all entries in the same block (or dominated by entries[i])
        * that share the same base with an exact power-of-two scale ratio. */
       unsigned group[16];
+      float group_scales[16];
       unsigned gcnt = 0;
-      group[gcnt++] = i;
+      group[gcnt] = i;
+      group_scales[gcnt] = scale_i;
+      gcnt++;
 
       for (unsigned j = i + 1; j < count && gcnt < ARRAY_SIZE(group); j++) {
          if (entries[j].handled)
             continue;
-         if (!nir_scalar_equal(entries[i].base, entries[j].base))
+         nir_def *denom_j = div_entry_denom(entries[j].alu);
+         if (denom_j->num_components != 1)
+            continue;
+         nir_scalar base_j;
+         float scale_j;
+         decompose_fp_scale(nir_get_scalar(denom_j, 0), &base_j, &scale_j);
+
+         if (!nir_scalar_equal(base_i, base_j))
             continue;
          int sgn = 1, exp = 0;
-         if (!exact_pow2_ratio(entries[j].scale, entries[i].scale, 4, &sgn, &exp))
+         if (!exact_pow2_ratio(scale_j, scale_i, 4, &sgn, &exp))
             continue;
          /* Only combine distinct denominators (same denominator is standard CSE). */
          nir_block *bi = entries[i].alu->instr.block;
          nir_block *bj = entries[j].alu->instr.block;
          if (bi != bj && !nir_block_dominates(bi, bj))
             continue;
-         group[gcnt++] = j;
+         group[gcnt] = j;
+         group_scales[gcnt] = scale_j;
+         gcnt++;
       }
 
       if (gcnt < 2)
@@ -1087,7 +1125,7 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
       /* Verify at least two distinct scales exist in the group. */
       bool has_diff_scale = false;
       for (unsigned k = 1; k < gcnt; k++) {
-         if (entries[group[k]].scale != entries[group[0]].scale) {
+         if (group_scales[k] != group_scales[0]) {
             has_diff_scale = true;
             break;
          }
@@ -1101,34 +1139,32 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
       nir_instr *earliest = &entries[group[0]].alu->instr;
       unsigned canon_k = 0;
       for (unsigned k = 0; k < gcnt; k++) {
-         struct div_entry *ek = &entries[group[k]];
-         if (has_non_div_uses(ek->denom) &&
-             (def_dominates_instr(ek->denom, earliest) ||
-              can_hoist_before(nir_def_instr(ek->denom), earliest, 4))) {
+         nir_def *dk = div_entry_denom(entries[group[k]].alu);
+         if (has_non_div_uses(dk) &&
+             (def_dominates_instr(dk, earliest) ||
+              can_hoist_before(nir_def_instr(dk), earliest, 4))) {
             canon_k = k;
             break;
          }
       }
 
-      struct div_entry *ec = &entries[group[canon_k]];
-      if (!ensure_dominates(ec->denom, earliest)) {
+      nir_def *canon_denom = div_entry_denom(entries[group[canon_k]].alu);
+      float canon_scale = group_scales[canon_k];
+      if (!ensure_dominates(canon_denom, earliest)) {
          canon_k = 0;
-         ec = &entries[group[0]];
+         canon_denom = div_entry_denom(entries[group[0]].alu);
+         canon_scale = group_scales[0];
       }
 
       /* Emit a single frcp(canon_denom) right before `earliest`. */
       b.cursor = nir_before_instr(earliest);
-      b.fp_math_ctrl = ec->alu->fp_math_ctrl;
-      nir_def *rcp_canon = nir_frcp(&b, ec->denom);
-
-      unsigned idx = 0;
-      nir_foreach_instr(it, earliest->block)
-         it->index = idx++;
+      b.fp_math_ctrl = entries[group[canon_k]].alu->fp_math_ctrl;
+      nir_def *rcp_canon = nir_frcp(&b, canon_denom);
 
       for (unsigned k = 0; k < gcnt; k++) {
          struct div_entry *ek = &entries[group[k]];
          int sgn = 1, exp = 0;
-         if (!exact_pow2_ratio(ek->scale, ec->scale, 4, &sgn, &exp))
+         if (!exact_pow2_ratio(group_scales[k], canon_scale, 4, &sgn, &exp))
             continue;
 
          float rcp_scale = ldexpf((float)sgn, -exp);
@@ -1140,7 +1176,7 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
             nir_def *res =
                (rcp_scale == 1.0f)
                   ? nir_fmul(&b, num, rcp_canon)
-                  : build_scaled_rcp_product(&b, num, rcp_canon, ec->denom,
+                  : build_scaled_rcp_product(&b, num, rcp_canon, canon_denom,
                                              rcp_scale);
             nir_def_replace(&ek->alu->def, res);
          } else if (rcp_scale == 1.0f) {
@@ -1162,8 +1198,11 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
                            ? um->src[1].src.ssa
                            : um->src[0].src.ssa;
                      nir_scalar os =
-                        nir_scalar_chase_movs(nir_get_scalar(other, 0));
-                     if (nir_scalar_is_alu(os) &&
+                        other->num_components == 1
+                           ? nir_scalar_chase_movs(nir_get_scalar(other, 0))
+                           : nir_get_scalar(other, 0);
+                     if (other->num_components == 1 &&
+                         nir_scalar_is_alu(os) &&
                          nir_scalar_alu_op(os) == nir_op_fmul &&
                          !(nir_def_as_alu(os.def)->fp_math_ctrl & nir_fp_exact)) {
                         for (unsigned si = 0; si < 2; si++) {
@@ -1171,8 +1210,9 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
                               nir_scalar_chase_alu_src(os, si));
                            if (nir_scalar_is_alu(op) &&
                                nir_scalar_alu_op(op) == nir_op_fsin &&
+                               op.def->num_components == 1 &&
                                nir_def_as_alu(op.def)->src[0].src.ssa ==
-                                  ec->denom) {
+                                  canon_denom) {
                               nir_scalar rem = nir_scalar_chase_movs(
                                  nir_scalar_chase_alu_src(os, 1 - si));
                               if (rem.def->num_components == 1) {
@@ -1182,6 +1222,8 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
                                     nir_fmul(&b, op.def, rcp_canon);
                                  nir_def_replace(&um->def,
                                                  nir_fmul(&b, rem.def, sinc));
+                                 if (list_is_empty(&ek->alu->def.uses))
+                                    nir_instr_remove(&ek->alu->instr);
                                  ek->handled = true;
                                  progress = true;
                                  goto next_group_entry;
@@ -1211,12 +1253,15 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
                         (um->src[0].src.ssa == &ek->alu->def)
                            ? um->src[1].src.ssa
                            : um->src[0].src.ssa;
-                     if (strip_const_factor(other, 1.0f / rcp_scale)) {
+                     if (other->num_components == 1 &&
+                         strip_const_factor(other, 1.0f / rcp_scale)) {
                         b.cursor = nir_before_instr(&um->instr);
                         b.fp_math_ctrl = um->fp_math_ctrl;
                         nir_def *res = build_scaled_rcp_product(
-                           &b, other, rcp_canon, ec->denom, rcp_scale);
+                           &b, other, rcp_canon, canon_denom, rcp_scale);
                         nir_def_replace(&um->def, res);
+                        if (list_is_empty(&ek->alu->def.uses))
+                           nir_instr_remove(&ek->alu->instr);
                         ek->handled = true;
                         progress = true;
                         continue;
@@ -1336,6 +1381,7 @@ opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
                   continue;
                if (a0->op == nir_op_fsin &&
                    !(a0->fp_math_ctrl & nir_fp_exact) &&
+                   a0->src[0].src.ssa->num_components == 1 &&
                    a0->src[0].src.ssa == a1->src[0].src.ssa) {
                   sin_alu = a0;
                   u = a0->src[0].src.ssa;
@@ -1354,6 +1400,7 @@ opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
                      nir_alu_instr *ca = nir_def_as_alu(c0);
                      if (ca->op == nir_op_fsin &&
                          !(ca->fp_math_ctrl & nir_fp_exact) &&
+                         ca->src[0].src.ssa->num_components == 1 &&
                          ca->src[0].src.ssa == a1->src[0].src.ssa) {
                         sin_alu = ca;
                         u = ca->src[0].src.ssa;

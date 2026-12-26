@@ -68,56 +68,52 @@ opt_rcp_product(nir_function_impl *impl)
 
    unsigned cap = 32, count = 0;
    struct rcp_record *recs = malloc(cap * sizeof(*recs));
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
 
    nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
+      nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
          nir_alu_instr *alu = nir_instr_as_alu(instr);
          if (alu->op != nir_op_frcp || !is_fast_f32_alu(alu))
             continue;
+
+         nir_scalar s = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         nir_def *rcp_def = &alu->def;
+
+         if (count >= 2 && nir_scalar_is_alu(s) &&
+             nir_scalar_alu_op(s) == nir_op_fmul) {
+            nir_alu_instr *mul = nir_def_as_alu(s.def);
+            if (is_fast_f32_alu(mul)) {
+               nir_scalar a =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+               nir_scalar b_s =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+
+               /* recs[0..count-1] strictly precede instr in NIR forward order. */
+               nir_def *ra = find_dominating_rcp(recs, count, a, instr);
+               nir_def *rb = find_dominating_rcp(recs, count, b_s, instr);
+               if (ra && rb) {
+                  b.cursor = nir_before_instr(instr);
+                  b.fp_math_ctrl = nir_fp_fast_math;
+                  rcp_def = nir_fmul(&b, ra, rb);
+                  nir_def_replace(&alu->def, rcp_def);
+                  progress = true;
+               }
+            }
+         }
+
          if (count == cap) {
             cap *= 2;
             recs = realloc(recs, cap * sizeof(*recs));
          }
          recs[count++] = (struct rcp_record){
-            .src = nir_scalar_chase_movs(nir_get_scalar(alu->src[0].src.ssa,
-                                                        alu->src[0].swizzle[0])),
-            .rcp_def = &alu->def,
+            .src = s,
+            .rcp_def = rcp_def,
          };
       }
-   }
-
-   if (count < 3) {
-      free(recs);
-      return false;
-   }
-
-   nir_builder b = nir_builder_create(impl);
-   bool progress = false;
-
-   for (unsigned i = 0; i < count; i++) {
-      nir_scalar s = recs[i].src;
-      if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
-         continue;
-      nir_alu_instr *mul = nir_def_as_alu(s.def);
-      if (!is_fast_f32_alu(mul))
-         continue;
-
-      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
-      nir_scalar b_s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
-      nir_instr *rcp_instr = nir_def_instr(recs[i].rcp_def);
-
-      /* recs[0..i-1] strictly precede recs[i] in NIR forward order. */
-      nir_def *ra = find_dominating_rcp(recs, i, a, rcp_instr);
-      nir_def *rb = find_dominating_rcp(recs, i, b_s, rcp_instr);
-      if (!ra || !rb)
-         continue;
-
-      b.cursor = nir_before_instr(rcp_instr);
-      b.fp_math_ctrl = nir_fp_fast_math;
-      nir_def_replace(recs[i].rcp_def, nir_fmul(&b, ra, rb));
-      progress = true;
    }
 
    free(recs);
@@ -1052,6 +1048,9 @@ can_flatten_minmax(const nir_alu_instr *alu, bool want_max)
       return false;
    if (alu->def.num_components != 1 || alu->def.bit_size != 32)
       return false;
+   if (alu->src[0].src.ssa->num_components != 1 ||
+       alu->src[1].src.ssa->num_components != 1)
+      return false;
    if (alu->fp_math_ctrl & (nir_fp_exact | nir_fp_preserve_signed_zero))
       return false;
    return true;
@@ -1060,8 +1059,10 @@ can_flatten_minmax(const nir_alu_instr *alu, bool want_max)
 static void
 collect_minmax_leaves(nir_def *def, bool want_max, nir_def **leaves,
                       unsigned *nleaves, unsigned max_leaves,
-                      uint32_t *ctrl_union, bool is_root)
+                      uint32_t *ctrl_union, bool is_root, bool *overflow)
 {
+   if (*overflow)
+      return;
    if (nir_def_instr(def)->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_def_as_alu(def);
       if (can_flatten_minmax(alu, want_max) &&
@@ -1069,14 +1070,16 @@ collect_minmax_leaves(nir_def *def, bool want_max, nir_def **leaves,
           *nleaves + 1 < max_leaves) {
          *ctrl_union |= alu->fp_math_ctrl;
          collect_minmax_leaves(alu->src[0].src.ssa, want_max, leaves, nleaves,
-                               max_leaves, ctrl_union, false);
+                               max_leaves, ctrl_union, false, overflow);
          collect_minmax_leaves(alu->src[1].src.ssa, want_max, leaves, nleaves,
-                               max_leaves, ctrl_union, false);
+                               max_leaves, ctrl_union, false, overflow);
          return;
       }
    }
    if (*nleaves < max_leaves)
       leaves[(*nleaves)++] = def;
+   else
+      *overflow = true;
 }
 
 /* Match fast-math `a + b` or `a - b` returning (a, b, sign_b). */
@@ -1228,9 +1231,11 @@ opt_conjugate_minmax(nir_function_impl *impl)
          nir_def *leaves[16];
          unsigned nleaves = 0;
          uint32_t ctrl_union = alu->fp_math_ctrl;
+         bool overflow = false;
          collect_minmax_leaves(&alu->def, want_max, leaves, &nleaves,
-                               ARRAY_SIZE(leaves), &ctrl_union, true);
-         if (nleaves < 2)
+                               ARRAY_SIZE(leaves), &ctrl_union, true,
+                               &overflow);
+         if (overflow || nleaves < 2)
             continue;
 
          bool folded_any = false;
@@ -1281,6 +1286,8 @@ opt_conjugate_minmax(nir_function_impl *impl)
             if (leaves[i])
                compact[ncomp++] = leaves[i];
          }
+         if (ncomp == 0)
+            continue;
 
          b.fp_math_ctrl = ctrl_union;
          nir_def *acc = compact[0];
@@ -1542,11 +1549,69 @@ match_nonneg_term(nir_scalar s, struct exp_term *out)
 struct exp2_entry {
    nir_alu_instr *exp2_alu;
    uint32_t c_bits;
-   float c_val;
-   struct exp_term t0;
-   struct exp_term t1;
    bool grouped;
 };
+
+static bool
+match_exp2_entry(nir_alu_instr *alu, float *c_out, struct exp_term *t0_out,
+                 struct exp_term *t1_out)
+{
+   nir_scalar arg = nir_scalar_chase_movs(
+      nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0));
+   if (!nir_scalar_is_alu(arg) || nir_scalar_alu_op(arg) != nir_op_fmul ||
+       !is_fast_f32_alu(nir_def_as_alu(arg.def)))
+      return false;
+
+   nir_scalar m0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(arg, 0));
+   nir_scalar m1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(arg, 1));
+   float c = 0.0f;
+   nir_scalar sum;
+   if (nir_scalar_is_const(m0)) {
+      c = (float)nir_scalar_as_float(m0);
+      sum = m1;
+   } else if (nir_scalar_is_const(m1)) {
+      c = (float)nir_scalar_as_float(m1);
+      sum = m0;
+   } else {
+      return false;
+   }
+
+   /* Strictly require negative finite c so every 1D exponent is <= 0. */
+   if (!isfinite(c) || c >= 0.0f)
+      return false;
+   if (!nir_scalar_is_alu(sum) || !is_fast_f32_alu(nir_def_as_alu(sum.def)))
+      return false;
+
+   nir_alu_instr *sa = nir_def_as_alu(sum.def);
+   struct exp_term t0, t1;
+   bool matched = false;
+   if (sa->op == nir_op_ffma) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 0));
+      nir_scalar b_s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 1));
+      nir_scalar add = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 2));
+      if (nir_scalar_equal(a, b_s) && match_nonneg_term(add, &t1)) {
+         t0 = (struct exp_term){
+            .base = a,
+            .is_square = true,
+            .existing_sq = NULL,
+         };
+         matched = true;
+      }
+   } else if (sa->op == nir_op_fadd) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 0));
+      nir_scalar b_s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 1));
+      if (match_nonneg_term(a, &t0) && match_nonneg_term(b_s, &t1))
+         matched = true;
+   }
+
+   if (!matched || exp_term_equal(t0, t1))
+      return false;
+
+   *c_out = c;
+   *t0_out = t0;
+   *t1_out = t1;
+   return true;
+}
 
 static bool
 opt_separable_exp2(nir_function_impl *impl)
@@ -1567,63 +1632,14 @@ opt_separable_exp2(nir_function_impl *impl)
          if (alu->op != nir_op_fexp2 || !is_fast_f32_alu(alu))
             continue;
 
-         nir_scalar arg =
-            nir_scalar_chase_movs(nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0));
-         if (!nir_scalar_is_alu(arg) || nir_scalar_alu_op(arg) != nir_op_fmul ||
-             !is_fast_f32_alu(nir_def_as_alu(arg.def)))
-            continue;
-
-         nir_scalar m0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(arg, 0));
-         nir_scalar m1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(arg, 1));
          float c = 0.0f;
-         nir_scalar sum;
-         if (nir_scalar_is_const(m0)) {
-            c = (float)nir_scalar_as_float(m0);
-            sum = m1;
-         } else if (nir_scalar_is_const(m1)) {
-            c = (float)nir_scalar_as_float(m1);
-            sum = m0;
-         } else {
-            continue;
-         }
-
-         /* Strictly require negative finite c so every 1D exponent is <= 0. */
-         if (!isfinite(c) || c >= 0.0f)
-            continue;
-         if (!nir_scalar_is_alu(sum) || !is_fast_f32_alu(nir_def_as_alu(sum.def)))
-            continue;
-
-         nir_alu_instr *sa = nir_def_as_alu(sum.def);
          struct exp_term t0, t1;
-         bool matched = false;
-         if (sa->op == nir_op_ffma) {
-            nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 0));
-            nir_scalar b_s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 1));
-            nir_scalar add = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 2));
-            if (nir_scalar_equal(a, b_s) && match_nonneg_term(add, &t1)) {
-               t0 = (struct exp_term){
-                  .base = a,
-                  .is_square = true,
-                  .existing_sq = NULL,
-               };
-               matched = true;
-            }
-         } else if (sa->op == nir_op_fadd) {
-            nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 0));
-            nir_scalar b_s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 1));
-            if (match_nonneg_term(a, &t0) && match_nonneg_term(b_s, &t1))
-               matched = true;
-         }
-
-         if (!matched || exp_term_equal(t0, t1))
+         if (!match_exp2_entry(alu, &c, &t0, &t1))
             continue;
 
          entries[count++] = (struct exp2_entry){
             .exp2_alu = alu,
             .c_bits = fui(c),
-            .c_val = c,
-            .t0 = t0,
-            .t1 = t1,
             .grouped = false,
          };
       }
@@ -1636,11 +1652,24 @@ opt_separable_exp2(nir_function_impl *impl)
             continue;
 
          unsigned group[32];
+         struct exp_term group_t0[32], group_t1[32];
+         float c = 0.0f;
          unsigned gcnt = 0;
          for (unsigned j = i; j < count; j++) {
             if (!entries[j].grouped && entries[j].c_bits == entries[i].c_bits) {
-               group[gcnt++] = j;
                entries[j].grouped = true;
+               /* Re-read operands live from the still-live fexp2 so replacements
+                * from earlier groups never leave stale base nir_def pointers. */
+               float cj = 0.0f;
+               struct exp_term t0, t1;
+               if (match_exp2_entry(entries[j].exp2_alu, &cj, &t0, &t1) &&
+                   fui(cj) == entries[i].c_bits) {
+                  group[gcnt] = j;
+                  group_t0[gcnt] = t0;
+                  group_t1[gcnt] = t1;
+                  c = cj;
+                  gcnt++;
+               }
             }
          }
 
@@ -1654,8 +1683,7 @@ opt_separable_exp2(nir_function_impl *impl)
          bool too_many_terms = false;
 
          for (unsigned k = 0; k < gcnt; k++) {
-            struct exp2_entry *e = &entries[group[k]];
-            struct exp_term ts[2] = {e->t0, e->t1};
+            struct exp_term ts[2] = {group_t0[k], group_t1[k]};
             unsigned idxs[2];
             for (unsigned side = 0; side < 2; side++) {
                unsigned found = ucnt;
@@ -1707,7 +1735,6 @@ opt_separable_exp2(nir_function_impl *impl)
          /* Materialize each 1D fexp2(c * term) right after its base def (or at
           * block entry after phis when the base strictly dominates `block`). */
          nir_def *exp1d[12] = {NULL};
-         float c = entries[group[0]].c_val;
          for (unsigned u = 0; u < ucnt; u++) {
             nir_instr *base_i = nir_def_instr(uniq[u].base.def);
             if (base_i->block == block && base_i->type != nir_instr_type_phi)
