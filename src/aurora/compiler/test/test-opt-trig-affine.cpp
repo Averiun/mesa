@@ -1,0 +1,763 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <array>
+#include <cmath>
+#include <vector>
+
+#include "nir_builder.h"
+#include "nir_constant_expressions.h"
+
+extern "C" {
+#include "agx_compile.h"
+#include "agx_compiler.h"
+#include "agx_debug.h"
+#include "agx_nir.h"
+}
+
+#include <gtest/gtest.h>
+#include "agx_test.h"
+
+static unsigned
+count_alu_op(nir_shader *s, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static unsigned
+count_ifs(nir_shader *s)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      foreach_list_typed(nir_cf_node, cf, node, &impl->body) {
+         if (cf->type == nir_cf_node_if)
+            n++;
+      }
+   }
+   return n;
+}
+
+/* Simple SSA evaluator for straight-line / structured-if test shaders.
+ * Also asserts every fsinc_agx3 argument lies in [-1, 1]. */
+static void
+eval_cf_list(const struct exec_list *cf_list,
+             std::vector<std::array<nir_const_value, NIR_MAX_VEC_COMPONENTS>> &vals,
+             const std::vector<float> &inputs, std::vector<float> &outputs,
+             nir_block *&prev_block)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_phi) {
+               nir_phi_instr *phi = nir_instr_as_phi(instr);
+               nir_foreach_phi_src(src, phi) {
+                  if (src->pred == prev_block) {
+                     vals[phi->def.index] = vals[src->src.ssa->index];
+                     break;
+                  }
+               }
+            } else if (instr->type == nir_instr_type_load_const) {
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               for (unsigned c = 0; c < lc->def.num_components; c++)
+                  vals[lc->def.index][c] = lc->value[c];
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global) {
+                  uint64_t off = vals[intr->src[0].ssa->index][0].u64;
+                  unsigned idx = (unsigned)(off / 4);
+                  for (unsigned c = 0; c < intr->def.num_components; c++)
+                     vals[intr->def.index][c].f32 =
+                        (idx + c < inputs.size()) ? inputs[idx + c] : 0.0f;
+               } else if (intr->intrinsic == nir_intrinsic_store_global) {
+                  uint64_t off = vals[intr->src[1].ssa->index][0].u64;
+                  unsigned idx = (unsigned)(off / 4);
+                  unsigned comps = intr->src[0].ssa->num_components;
+                  if (outputs.size() < idx + comps)
+                     outputs.resize(idx + comps, 0.0f);
+                  for (unsigned c = 0; c < comps; c++)
+                     outputs[idx + c] = vals[intr->src[0].ssa->index][c].f32;
+               }
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               const nir_op_info *info = &nir_op_infos[alu->op];
+               nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+               nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+               unsigned bit_size =
+                  nir_alu_type_get_type_size(info->output_type) ? 0
+                                                                : alu->def.bit_size;
+               for (unsigned i = 0; i < info->num_inputs; i++) {
+                  nir_def *def = alu->src[i].src.ssa;
+                  for (unsigned c = 0;
+                       c < nir_ssa_alu_instr_src_components(alu, i); c++)
+                     src[i][c] = vals[def->index][alu->src[i].swizzle[c]];
+                  srcs[i] = src[i];
+                  if (!bit_size &&
+                      !nir_alu_type_get_type_size(info->input_types[i]))
+                     bit_size = def->bit_size;
+               }
+               if (alu->op == nir_op_fsinc_agx3 && !std::isnan(src[0][0].f32)) {
+                  EXPECT_LE(fabsf(src[0][0].f32), 1.0f);
+               }
+               uint16_t poison = 0;
+               nir_eval_const_opcode(alu->op, vals[alu->def.index].data(),
+                                     &poison, alu->def.num_components,
+                                     bit_size ? bit_size : 32, srcs, 0);
+            }
+         }
+         prev_block = block;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool cond = vals[nif->condition.ssa->index][0].b;
+         if (cond)
+            eval_cf_list(&nif->then_list, vals, inputs, outputs, prev_block);
+         else
+            eval_cf_list(&nif->else_list, vals, inputs, outputs, prev_block);
+      }
+   }
+}
+
+static std::vector<float>
+eval_shader(nir_shader *s, const std::vector<float> &inputs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_index_ssa_defs(impl);
+   std::vector<std::array<nir_const_value, NIR_MAX_VEC_COMPONENTS>> vals(
+      impl->ssa_alloc);
+   std::vector<float> outputs;
+   nir_block *prev = NULL;
+   eval_cf_list(&impl->body, vals, inputs, outputs, prev);
+   return outputs;
+}
+
+static nir_def *
+load_in(nir_builder *b, unsigned idx)
+{
+   return nir_load_global(b, 1, 32, nir_imm_int64(b, idx * 4), .align_mul = 4);
+}
+
+static void
+store_out(nir_builder *b, unsigned idx, nir_def *val)
+{
+   nir_store_global(b, val, nir_imm_int64(b, idx * 4), .align_mul = 4);
+}
+
+static nir_builder
+make_compute_shader(const char *name)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.fp_math_ctrl = nir_fp_fast_math;
+   return b;
+}
+
+static nir_def *
+build_lanczos2_tap(nir_builder *b, nir_def *d, bool reassociated = false)
+{
+   nir_def *eps = nir_imm_float(b, uif(0x387fda40u)); /* 2^-14 */
+   nir_def *one = nir_imm_float(b, 1.0f);
+   nir_def *cond = nir_fge(b, d, eps);
+   nir_def *res_then = NULL;
+   nir_push_if(b, cond);
+   {
+      nir_def *u2 = nir_fmul_imm(b, d, (float)M_PI);
+      nir_def *s2 = nir_fmul(b, nir_fsin(b, u2), nir_frcp(b, u2));
+      nir_def *u1 = nir_fmul_imm(b, d, (float)(M_PI * 0.5));
+      if (reassociated) {
+         nir_def *t = nir_fmul(b, s2, nir_fsin(b, u1));
+         res_then = nir_fmul(b, nir_frcp(b, u1), t);
+      } else {
+         nir_def *s1 = nir_fmul(b, nir_fsin(b, u1), nir_frcp(b, u1));
+         res_then = nir_fmul(b, s2, s1);
+      }
+   }
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, res_then, one);
+}
+
+TEST(OptTrigIdentities, IntervalGuardFoldingAndNaNSafety)
+{
+   nir_builder b = make_compute_shader("interval_guards");
+   nir_def *x = load_in(&b, 0);
+
+   /* Even with preserve_nan on the fractional computation, minNum(NaN, 2) = 2
+    * stays inside [1, 2], so d0 >= 2^-14 and d3 >= 2^-14 unconditionally hold. */
+   b.fp_math_ctrl = nir_fp_preserve_nan;
+   nir_def *f = nir_fsub(&b, x, nir_ffloor(&b, x));
+   nir_def *fh = nir_f2f16(&b, f);
+   nir_def *neg_fh = nir_fneg(&b, fh);
+   nir_def *d0 = nir_f2f32(
+      &b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, -1.0f)),
+                   nir_imm_float16(&b, 2.0f)));
+   nir_def *d3 = nir_f2f32(
+      &b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, 2.0f)),
+                   nir_imm_float16(&b, 2.0f)));
+
+   /* Unknown input fabs(x) >= 0 must NOT fold because x may be NaN. */
+   b.fp_math_ctrl = nir_fp_fast_math;
+   nir_def *nan_guard = nir_fge(&b, nir_fabs(&b, x), nir_imm_float(&b, 0.0f));
+
+   nir_def *g0 = nir_fge(&b, d0, nir_imm_float(&b, uif(0x387fda40u)));
+   nir_def *g3 = nir_fge(&b, d3, nir_imm_float(&b, uif(0x387fda40u)));
+   nir_def *dummy = nir_frcp(&b, d0); /* ensure pass runs */
+   store_out(&b, 0, nir_bcsel(&b, g0, dummy, nir_imm_float(&b, 0.0f)));
+   store_out(&b, 1, nir_bcsel(&b, g3, d3, nir_imm_float(&b, 0.0f)));
+   store_out(&b, 2, nir_bcsel(&b, nan_guard, nir_imm_float(&b, 1.0f),
+                              nir_imm_float(&b, 0.0f)));
+
+   EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, true));
+   nir_opt_dce(b.shader);
+
+   /* g0 and g3 folded; nan_guard must remain. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fge), 1u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 1u);
+
+   auto out_nan = eval_shader(b.shader, {NAN});
+   EXPECT_EQ(out_nan[2], 0.0f);
+   ralloc_free(b.shader);
+}
+
+TEST(OptTrigIdentities, Lanczos4TapNativeAndNonNative)
+{
+   static void (*const native_passes[])(nir_shader *) = {
+      agx_preprocess_nir_g17p,
+      agx_preprocess_nir_m5,
+      agx_preprocess_nir_g18g,
+   };
+
+   for (auto preprocess : native_passes) {
+      nir_builder b = make_compute_shader("lanczos_native");
+      nir_def *x = load_in(&b, 0);
+      nir_def *f = nir_fsub(&b, x, nir_ffloor(&b, x));
+      nir_def *fh = nir_f2f16(&b, f);
+      nir_def *neg_fh = nir_fneg(&b, fh);
+      nir_def *two = nir_imm_float16(&b, 2.0f);
+
+      nir_def *d0 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, -1.0f)), two));
+      nir_def *d1 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, fh), two));
+      nir_def *d2 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, 1.0f)), two));
+      nir_def *d3 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, 2.0f)), two));
+
+      store_out(&b, 0, build_lanczos2_tap(&b, d0, true));
+      store_out(&b, 1, build_lanczos2_tap(&b, d1, true));
+      store_out(&b, 2, build_lanczos2_tap(&b, d2, true));
+      store_out(&b, 3, build_lanczos2_tap(&b, d3, true));
+
+      preprocess(b.shader);
+      nir_opt_dce(b.shader);
+
+      /* Outer taps (d0, d3) fold their guards away, and inner taps (d1, d2)
+       * shrink to direct fsinc_agx3 without frcp so peephole_select flattens
+       * all 4 taps completely branchless. */
+      EXPECT_EQ(count_ifs(b.shader), 0u);
+      /* 8 frcps collapse to 2 (d1 and d2 use direct Q1 fsinc_agx3; d0 and d3
+       * share 1 frcp each via power-of-2 scaling). */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 2u);
+      /* Zero 4-quadrant bittest selects remain. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bittest_select_agx3), 0u);
+
+      /* Numerical accuracy check across fractional offsets. */
+      const float samples[] = {0.0f, 0.0001f, 0.01f, 0.125f, 0.25f, 0.5f,
+                               0.75f, 0.875f, 0.99f, 0.9995f, -0.37f, 12.63f};
+      auto f16_round = [](float v) {
+         return _mesa_half_to_float(_mesa_float_to_half(v));
+      };
+      for (float sx : samples) {
+         auto out = eval_shader(b.shader, {sx});
+         double frac = (double)sx - floor((double)sx);
+         /* Match fp16 rounding of frac and fp16 additions in the shader. */
+         float fh_val = f16_round((float)frac);
+         float ds[4] = {
+            fminf(fabsf(f16_round(-1.0f - fh_val)), 2.0f),
+            fminf(fabsf(fh_val), 2.0f),
+            fminf(fabsf(f16_round(1.0f - fh_val)), 2.0f),
+            fminf(fabsf(f16_round(2.0f - fh_val)), 2.0f),
+         };
+         for (int k = 0; k < 4; k++) {
+            double d = ds[k];
+            double want =
+               d < uif(0x387fda40u)
+                  ? 1.0
+                  : (sin(M_PI * d) / (M_PI * d)) *
+                       (sin(0.5 * M_PI * d) / (0.5 * M_PI * d));
+            EXPECT_NEAR(out[k], want, 1.5e-6) << "x=" << sx << " tap=" << k;
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Pure FP32 Lanczos taps (tests boundary values like 1.0001, 1.9995 without
+    * fp16 quantization). */
+   {
+      nir_builder b = make_compute_shader("lanczos_fp32");
+      nir_def *x = load_in(&b, 0);
+      nir_def *f = nir_fsub(&b, x, nir_ffloor(&b, x));
+      nir_def *neg_f = nir_fneg(&b, f);
+      nir_def *two = nir_imm_float(&b, 2.0f);
+
+      nir_def *d0 = nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_f, -1.0f)), two);
+      nir_def *d1 = nir_fmin(&b, nir_fabs(&b, f), two);
+      nir_def *d2 = nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_f, 1.0f)), two);
+      nir_def *d3 = nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_f, 2.0f)), two);
+
+      store_out(&b, 0, build_lanczos2_tap(&b, d0, false));
+      store_out(&b, 1, build_lanczos2_tap(&b, d1, false));
+      store_out(&b, 2, build_lanczos2_tap(&b, d2, false));
+      store_out(&b, 3, build_lanczos2_tap(&b, d3, false));
+
+      agx_preprocess_nir_m5(b.shader);
+      nir_opt_dce(b.shader);
+
+      EXPECT_EQ(count_ifs(b.shader), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 2u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bittest_select_agx3), 0u);
+
+      const float samples[] = {0.0f, 1e-6f, 0.0001f, 0.01f, 0.25f, 0.5f,
+                               0.99f, 0.9995f, 0.999999f};
+      for (float sx : samples) {
+         auto out = eval_shader(b.shader, {sx});
+         float fval = sx - floorf(sx);
+         float ds[4] = {
+            fminf(fabsf(-1.0f - fval), 2.0f),
+            fminf(fabsf(fval), 2.0f),
+            fminf(fabsf(1.0f - fval), 2.0f),
+            fminf(fabsf(2.0f - fval), 2.0f),
+         };
+         for (int k = 0; k < 4; k++) {
+            double d = ds[k];
+            double want =
+               d < uif(0x387fda40u)
+                  ? 1.0
+                  : (sin(M_PI * d) / (M_PI * d)) *
+                       (sin(0.5 * M_PI * d) / (0.5 * M_PI * d));
+            EXPECT_NEAR(out[k], want, 1.5e-6) << "fp32 x=" << sx << " tap=" << k;
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Non-native (AGX1/AGX2): guards fold and 8 frcps drop to 4. */
+   {
+      nir_builder b = make_compute_shader("lanczos_agx2");
+      nir_def *x = load_in(&b, 0);
+      nir_def *f = nir_fsub(&b, x, nir_ffloor(&b, x));
+      nir_def *fh = nir_f2f16(&b, f);
+      nir_def *neg_fh = nir_fneg(&b, fh);
+      nir_def *two = nir_imm_float16(&b, 2.0f);
+
+      nir_def *d0 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, -1.0f)), two));
+      nir_def *d1 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, fh), two));
+      nir_def *d2 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, 1.0f)), two));
+      nir_def *d3 = nir_f2f32(&b, nir_fmin(&b, nir_fabs(&b, nir_fadd_imm(&b, neg_fh, 2.0f)), two));
+
+      store_out(&b, 0, build_lanczos2_tap(&b, d0, true));
+      store_out(&b, 1, build_lanczos2_tap(&b, d1, true));
+      store_out(&b, 2, build_lanczos2_tap(&b, d2, true));
+      store_out(&b, 3, build_lanczos2_tap(&b, d3, true));
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 4u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(OptTrigIdentities, DoubleAngleCosAndExactGuard)
+{
+   nir_builder b = make_compute_shader("double_angle_cos");
+   nir_def *u = load_in(&b, 0);
+   nir_def *u2 = nir_fmul_imm(&b, u, 2.0f);
+   nir_def *su = nir_fsin(&b, u);
+   nir_def *c2u = nir_fcos(&b, u2);
+
+   /* Exact sin(2*u) must not be rewritten. */
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *exact_s2u = nir_fsin(&b, u2);
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   store_out(&b, 0, nir_fadd(&b, su, c2u));
+   store_out(&b, 1, exact_s2u);
+
+   EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
+   nir_opt_dce(b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fcos), 0u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fsin), 2u);
+
+   auto out = eval_shader(b.shader, {0.7f});
+   EXPECT_NEAR(out[0], sin(0.7) + cos(1.4), 1e-6);
+   EXPECT_NEAR(out[1], sin(1.4), 1e-6);
+   ralloc_free(b.shader);
+}
+
+TEST(OptAffineFP, LinearCancellationAndRcpProduct)
+{
+   nir_builder b = make_compute_shader("ycocg_cancel");
+   nir_def *Y = load_in(&b, 0);
+   nir_def *Co = load_in(&b, 1);
+   nir_def *Cg = load_in(&b, 2);
+   nir_def *histY = load_in(&b, 3);
+   nir_def *histCg = load_in(&b, 4);
+   nir_def *denom_a = load_in(&b, 5);
+   nir_def *denom_b = load_in(&b, 6);
+
+   /* Direct YCoCg -> RGB -> YCoCg roundtrip */
+   nir_def *ymc = nir_fsub(&b, Y, Cg);
+   nir_def *r = nir_fadd(&b, ymc, Co);
+   nir_def *g = nir_fadd(&b, Y, Cg);
+   nir_def *bl = nir_fsub(&b, ymc, Co);
+
+   nir_def *half_g = nir_fmul_imm(&b, g, 0.5f);
+   nir_def *y_rt = nir_ffma(&b, nir_fadd(&b, bl, r), nir_imm_float(&b, 0.25f), half_g);
+   nir_def *cg_rt = nir_ffma(&b, r, nir_imm_float(&b, -0.25f),
+                             nir_ffma(&b, bl, nir_imm_float(&b, -0.25f), half_g));
+
+   /* Distributed scale with frcp(a*b) reuse */
+   nir_def *ra = nir_frcp(&b, denom_a);
+   nir_def *rb = nir_frcp(&b, denom_b);
+   nir_def *rab = nir_frcp(&b, nir_fmul(&b, denom_a, denom_b));
+   nir_def *y_dist = nir_ffma(&b, rab, nir_fmul_imm(&b, nir_fadd(&b, bl, r), 0.25f),
+                              nir_fmul(&b, ra, nir_fmul_imm(&b, nir_fmul(&b, g, rb), 0.5f)));
+
+   /* Distributed scale + subtract hist */
+   nir_def *y_sub =
+      nir_ffma(&b, nir_fadd(&b, bl, r), nir_fmul_imm(&b, ra, 0.25f),
+               nir_ffma(&b, ra, half_g, nir_fneg(&b, histY)));
+
+   /* Exact copy must NOT cancel. */
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *y_exact = nir_ffma(&b, nir_fadd(&b, bl, r), nir_imm_float(&b, 0.25f), half_g);
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   store_out(&b, 0, y_rt);
+   store_out(&b, 1, cg_rt);
+   store_out(&b, 2, y_dist);
+   store_out(&b, 3, y_sub);
+   store_out(&b, 4, y_exact);
+   store_out(&b, 5, histCg);
+
+   EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+   nir_opt_dce(b.shader);
+
+   /* frcp(a*b) replaced with frcp(a)*frcp(b) -> only 2 frcps remain. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 2u);
+   /* Only y_sub (1 ffma) and y_exact (1 ffma) should remain. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ffma), 2u);
+
+   auto out = eval_shader(b.shader, {0.8f, 0.2f, -0.15f, 0.3f, 0.1f, 2.0f, 4.0f});
+   EXPECT_NEAR(out[0], 0.8, 1e-6);
+   EXPECT_NEAR(out[1], -0.15, 1e-6);
+   EXPECT_NEAR(out[2], 0.8 / 8.0, 1e-6);
+   EXPECT_NEAR(out[3], 0.8 / 2.0 - 0.3, 1e-6);
+   EXPECT_NEAR(out[4], 0.8, 1e-6);
+   ralloc_free(b.shader);
+}
+
+TEST(OptAffineFP, SharedSumFmaFactoring)
+{
+   nir_builder b = make_compute_shader("shared_sum_fma");
+   nir_def *r = load_in(&b, 0);
+   nir_def *g = load_in(&b, 1);
+   nir_def *bl = load_in(&b, 2);
+
+   nir_def *half_g = nir_fmul_imm(&b, g, 0.5f);
+   nir_def *rpb = nir_fadd(&b, bl, r);
+   nir_def *y = nir_ffma(&b, nir_imm_float(&b, 0.25f), rpb, half_g);
+
+   nir_def *qr = nir_fneg(&b, nir_fmul_imm(&b, r, 0.25f));
+   nir_def *t = nir_ffma(&b, nir_imm_float(&b, 0.5f), g, qr);
+   nir_def *cg = nir_ffma(&b, nir_imm_float(&b, -0.25f), bl, t);
+
+   store_out(&b, 0, y);
+   store_out(&b, 1, cg);
+
+   EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+   nir_opt_dce(b.shader);
+
+   /* 3 ffmas + 2 fmuls collapse to 2 ffmas + 1 fmul. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ffma), 2u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fmul), 1u);
+
+   auto out = eval_shader(b.shader, {0.7f, 0.4f, 0.9f});
+   EXPECT_NEAR(out[0], 0.25 * 0.7 + 0.5 * 0.4 + 0.25 * 0.9, 1e-6);
+   EXPECT_NEAR(out[1], -0.25 * 0.7 + 0.5 * 0.4 - 0.25 * 0.9, 1e-6);
+   ralloc_free(b.shader);
+}
+
+TEST(OptAffineFP, ConjugateMinMaxFoldingAndGuards)
+{
+   nir_builder b = make_compute_shader("conjugate_minmax");
+   nir_def *a = load_in(&b, 0);
+   nir_def *d = load_in(&b, 1);
+   nir_def *c = load_in(&b, 2);
+   nir_def *s = load_in(&b, 3);
+
+   /* Direct conjugate inside fmax_agx with preserve:inf,nan (safe because
+    * inner fadd/fsub are nir_fp_fast_math). */
+   nir_def *p = nir_fadd(&b, a, d);
+   nir_def *m = nir_fsub(&b, a, d);
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *mx1 = nir_fmax_agx(&b, c, m);
+   nir_def *mx2 = nir_fmax_agx(&b, nir_imm_float(&b, 0.0f), p);
+   nir_def *mx = nir_fmax_agx(&b, mx2, mx1);
+
+   /* Scaled conjugate: max(s*(a+d), s*(a-d), c) -> max(ffma(s,a,|s*d|), c). */
+   b.fp_math_ctrl = nir_fp_fast_math;
+   nir_def *sp = nir_fmul(&b, s, nir_fadd(&b, a, d));
+   nir_def *sm = nir_fmul(&b, s, nir_fsub(&b, a, d));
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *smx = nir_fmax_agx(&b, sm, nir_fmax_agx(&b, sp, c));
+
+   /* Negative test: preserve_inf on inner fadd MUST NOT fold. */
+   b.fp_math_ctrl = nir_fp_preserve_inf;
+   nir_def *pi = nir_fadd(&b, a, d);
+   nir_def *mi = nir_fsub(&b, a, d);
+   nir_def *no_fold = nir_fmax_agx(&b, pi, mi);
+
+   store_out(&b, 0, mx);
+   store_out(&b, 1, smx);
+   store_out(&b, 2, no_fold);
+
+   EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+   nir_opt_dce(b.shader);
+
+   /* mx: 3 -> 2 fmax_agx; smx: 2 -> 1 fmax_agx; no_fold: 1 fmax_agx -> total 4. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fmax_agx), 4u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fabs), 2u);
+
+   for (float sv : {2.5f, -2.5f}) {
+      for (float dv : {0.4f, -0.4f}) {
+         auto out = eval_shader(b.shader, {1.0f, dv, 0.5f, sv});
+         double want_mx = fmax(fmax(0.0, 1.0 + dv), fmax(0.5, 1.0 - dv));
+         double want_smx = fmax(fmax(sv * (1.0 + dv), sv * (1.0 - dv)), 0.5);
+         EXPECT_NEAR(out[0], want_mx, 1e-6);
+         EXPECT_NEAR(out[1], want_smx, 1e-6);
+         EXPECT_NEAR(out[2], fmax(1.0 + dv, 1.0 - dv), 1e-6);
+      }
+   }
+   ralloc_free(b.shader);
+}
+
+TEST(OptAffineFP, HornerQuadraticAndCancellationGuard)
+{
+   nir_builder b = make_compute_shader("horner_quad");
+   nir_def *x = load_in(&b, 0);
+
+   /* Lanczos2Approx quadratic: (0.625*x - 1.5625) * (0.4*x - 1.0) - 0.5625
+    * == x * (0.25*x - 1.25) + 1.0. */
+   nir_def *p = nir_ffma(&b, x, nir_imm_float(&b, 0.625f), nir_imm_float(&b, -1.5625f));
+   nir_def *q = nir_ffma(&b, x, nir_imm_float(&b, 0.4f), nir_imm_float(&b, -1.0f));
+   nir_def *res = nir_ffma(&b, p, q, nir_imm_float(&b, -0.5625f));
+
+   /* Near-cancelling linear term: (x + 1.0) * (x - 0.999) + 0.999 MUST NOT fold. */
+   nir_def *p2 = nir_ffma(&b, x, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 1.0f));
+   nir_def *q2 = nir_ffma(&b, x, nir_imm_float(&b, 1.0f), nir_imm_float(&b, -0.999f));
+   nir_def *guarded = nir_ffma(&b, p2, q2, nir_imm_float(&b, 0.999f));
+
+   store_out(&b, 0, res);
+   store_out(&b, 1, guarded);
+
+   EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+   nir_opt_dce(b.shader);
+
+   /* First folds 3 -> 2 ffmas; second keeps all 3 ffmas -> total 5. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ffma), 5u);
+
+   for (float xv : {0.0f, 0.5f, 1.0f, 2.5f, 4.0f}) {
+      auto out = eval_shader(b.shader, {xv});
+      double want = (0.625 * xv - 1.5625) * (0.4 * xv - 1.0) - 0.5625;
+      EXPECT_NEAR(out[0], want, 1e-6) << "x=" << xv;
+   }
+   ralloc_free(b.shader);
+}
+
+TEST(OptAffineFP, SeparableExp2AndGuards)
+{
+   nir_builder b = make_compute_shader("separable_exp2");
+   nir_def *dx[3] = {load_in(&b, 0), load_in(&b, 1), load_in(&b, 2)};
+   nir_def *dy[3] = {load_in(&b, 3), load_in(&b, 4), load_in(&b, 5)};
+
+   /* 3x3 Gaussian kernel with negative scale: 9 fexp2 -> 6 fexp2. */
+   nir_def *c_neg = nir_imm_float(&b, -3.318198f);
+   unsigned out_idx = 0;
+   for (int j = 0; j < 3; j++) {
+      nir_def *dy2 = nir_fmul(&b, dy[j], dy[j]);
+      for (int i = 0; i < 3; i++) {
+         nir_def *d2 = nir_ffma(&b, dx[i], dx[i], dy2);
+         store_out(&b, out_idx++, nir_fexp2(&b, nir_fmul(&b, d2, c_neg)));
+      }
+   }
+
+   /* Negative test: positive scale MUST NOT factor (overflow risk). */
+   nir_def *c_pos = nir_imm_float(&b, 2.0f);
+   for (int j = 0; j < 2; j++) {
+      nir_def *dy2 = nir_fmul(&b, dy[j], dy[j]);
+      for (int i = 0; i < 2; i++) {
+         nir_def *d2 = nir_ffma(&b, dx[i], dx[i], dy2);
+         store_out(&b, out_idx++, nir_fexp2(&b, nir_fmul(&b, d2, c_pos)));
+      }
+   }
+
+   EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+   nir_opt_dce(b.shader);
+
+   /* 9 negative -> 6, 4 positive -> 4, total = 10. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fexp2), 10u);
+
+   std::vector<float> in = {-0.8f, 0.2f, 1.1f, -0.6f, 0.1f, 0.9f};
+   auto out = eval_shader(b.shader, in);
+   for (int j = 0; j < 3; j++) {
+      for (int i = 0; i < 3; i++) {
+         double d2 = (double)in[i] * in[i] + (double)in[3 + j] * in[3 + j];
+         double want = exp2(-3.318198 * d2);
+         EXPECT_NEAR(out[j * 3 + i], want, 1e-6);
+      }
+   }
+   ralloc_free(b.shader);
+}
+
+TEST(OptAffineFP, LocalBlockRoundTripStopsAtPriorBlock)
+{
+   nir_builder b = make_compute_shader("local_block_roundtrip");
+   nir_def *r = load_in(&b, 0);
+   nir_def *g = load_in(&b, 1);
+   nir_def *bl = load_in(&b, 2);
+   nir_def *exp_s = load_in(&b, 3);
+   nir_def *flag = load_in(&b, 4);
+
+   /* Predecessor block computes exposure-scaled YCoCg using ffma/fmul. */
+   nir_def *h_exp = nir_fmul_imm(&b, exp_s, 0.5f);
+   nir_def *q_exp = nir_fmul_imm(&b, exp_s, 0.25f);
+   nir_def *nq_exp = nir_fneg(&b, q_exp);
+   nir_def *sum_rb = nir_fadd(&b, bl, r);
+   nir_def *hg = nir_fmul(&b, h_exp, g);
+   nir_def *Y = nir_ffma(&b, q_exp, sum_rb, hg);
+   nir_def *Co = nir_fmul(&b, h_exp, nir_fsub(&b, r, bl));
+   nir_def *Cg = nir_ffma(&b, nq_exp, bl,
+                          nir_ffma(&b, h_exp, g, nir_fneg(&b, nir_fmul(&b, q_exp, r))));
+
+   /* Inner conditional block converts YCoCg -> RGB -> max(0,R,G,B) -> YCoCg. */
+   nir_def *cond = nir_feq(&b, flag, nir_imm_float(&b, 0.0f));
+   nir_def *y_out = nullptr, *cg_out = nullptr;
+   nir_push_if(&b, cond);
+   {
+      nir_def *t = nir_fadd(&b, nir_fneg(&b, Cg), Y);
+      nir_def *R2 = nir_fadd(&b, Co, t);
+      nir_def *G2 = nir_fadd(&b, Y, Cg);
+      nir_def *B2 = nir_fadd(&b, nir_fneg(&b, Co), t);
+      nir_def *m0 = nir_fmax_agx(&b, G2, B2);
+      nir_def *m1 = nir_fmax_agx(&b, nir_imm_float(&b, 0.0f), R2);
+      nir_def *mx = nir_fmax_agx(&b, m1, m0);
+      nir_def *inv = nir_frcp(&b, nir_fadd(&b, mx, nir_imm_float(&b, 1.0f)));
+      nir_def *hg2 = nir_fmul_imm(&b, G2, 0.5f);
+      nir_def *Y2 = nir_ffma(&b, nir_fadd(&b, B2, R2), nir_imm_float(&b, 0.25f), hg2);
+      nir_def *Cg2 = nir_ffma(&b, R2, nir_imm_float(&b, -0.25f),
+                              nir_ffma(&b, B2, nir_imm_float(&b, -0.25f), hg2));
+      y_out = nir_fmul(&b, inv, Y2);
+      cg_out = nir_fmul(&b, inv, Cg2);
+   }
+   nir_pop_if(&b, NULL);
+   nir_def *y_phi = nir_if_phi(&b, y_out, Y);
+   nir_def *cg_phi = nir_if_phi(&b, cg_out, Cg);
+   store_out(&b, 0, y_phi);
+   store_out(&b, 1, cg_phi);
+
+   EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+   nir_opt_dce(b.shader);
+
+   /* Predecessor Cg should share sum_rb + hg (2 ffmas total: Y and Cg),
+    * inner block's Y2/Cg2 ffmas vanish, and R2/B2 fold into fabs(Co). */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ffma), 2u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fabs), 1u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fmax_agx), 2u);
+
+   ralloc_free(b.shader);
+}
+
+TEST(OptTrigIdentities, HalfToFloatSincAGX3Compiles)
+{
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+   } targets[] = {
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C},
+   };
+
+   for (const auto &t : targets) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "f16_sinc_agx3");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      nir_def *in_ptr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *out_ptr = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *raw16 = nir_load_global(
+         &b, 1, 16,
+         nir_iadd(&b, in_ptr, nir_u2u64(&b, nir_imul_imm(&b, lane, 2))));
+      /* Feed f2f32(f16) directly into fsinc_agx3 via bounded sin(pi*d)/d:
+       * agx_optimizer_fmov must not fold f2f32 into AGX_OPCODE_SINC_AGX3. */
+      nir_def *d = nir_f2f32(&b, nir_fsat(&b, raw16));
+      nir_def *u = nir_fmul_imm(&b, d, 3.14159265358979323846f);
+      nir_def *u2 = nir_fmul_imm(&b, d, 1.57079632679489661923f);
+      nir_def *one = nir_imm_float(&b, 1.0f);
+      nir_def *cond = nir_fge_imm(&b, d, 6.103515625e-5f);
+      nir_def *w = nullptr;
+      nir_push_if(&b, cond);
+      {
+         nir_def *w1 = nir_fmul(&b, nir_fsin(&b, u), nir_frcp(&b, u));
+         nir_def *w2 = nir_fmul(&b, nir_fsin(&b, u2), nir_frcp(&b, u2));
+         w = nir_fmul(&b, w1, w2);
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *res = nir_if_phi(&b, w, one);
+      nir_intrinsic_instr *st = nir_store_global(
+         &b, res,
+         nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_imul_imm(&b, lane, 4))));
+      nir_intrinsic_set_align(st, 4, 0);
+
+      if (t.enc == AGX_ISA_ENCODING_AGX3C)
+         agx_preprocess_nir_m5(b.shader);
+      else
+         agx_preprocess_nir(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.chip = t.chip;
+      key.dev.encoding = t.enc;
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+
+      agx_shader_part part = {};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      EXPECT_TRUE(ok) << "chip=" << t.chip << " err="
+                      << (agx_last_compile_refusal() ? agx_last_compile_refusal()
+                                                     : "(none)");
+      if (ok) {
+         EXPECT_NE(part.binary, nullptr);
+      }
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

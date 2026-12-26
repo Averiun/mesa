@@ -480,11 +480,13 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             continue;
       }
 
-      /* AGX3 derivatives use a single width for the source and result.
-       * Keep the conversion before a word derivative of a half value.
+      /* AGX3 derivatives use a single width for the source and result, and
+       * AGX3 SINC takes a 32-bit float register source only (agx3_emit_funop).
+       * Keep the conversion before a word derivative or SINC of a half value.
        */
       if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
-          (ins->op == AGX_OPCODE_DFDX || ins->op == AGX_OPCODE_DFDY) &&
+          (ins->op == AGX_OPCODE_DFDX || ins->op == AGX_OPCODE_DFDY ||
+           ins->op == AGX_OPCODE_SINC_AGX3) &&
           src.size != def->src[0].size)
          continue;
 
