@@ -2613,42 +2613,16 @@ def_feeds_bounds_check(const nir_def *def, const nir_intrinsic_instr *desc,
    return false;
 }
 
-struct speculative_load_candidate {
-   nir_intrinsic_instr *load;
-   unsigned halves;
-   unsigned order;
-   float score;
-};
-
-static int
-compare_speculative_candidates(const void *a, const void *b)
-{
-   const struct speculative_load_candidate *ca = a;
-   const struct speculative_load_candidate *cb = b;
-   if (ca->score > cb->score)
-      return -1;
-   if (ca->score < cb->score)
-      return 1;
-   return ca->order < cb->order ? -1 : (ca->order > cb->order ? 1 : 0);
-}
-
-/* A load that moves takes its pointer with it, so one that then finds no slot
- * leaves the main program rebuilding that pointer from the descriptor. Allow
- * only what fits in the storage left free by everything that moves anyway,
- * admitting highest-priority loads first rather than blind NIR source order.
+/* Mark all bounds-guardable speculative buffer-descriptor loads inside control
+ * flow as ACCESS_CAN_SPECULATE so trial preamble allocation, post-preamble
+ * pressure feedback, and value sharing see them alongside non-speculative
+ * candidates even when the uniform budget is saturated.
  */
 static bool
-allow_speculative_loads(nir_shader *nir,
-                        const nir_opt_preamble_options *options,
-                        unsigned free_halves, bool soft_fault,
-                        struct set *promoted)
+promote_all_speculative_loads(nir_shader *nir, bool soft_fault,
+                              struct set *promoted)
 {
-   if (!free_halves)
-      return false;
-
-   struct util_dynarray cands;
-   util_dynarray_init(&cands, NULL);
-   unsigned order = 0;
+   bool progress = false;
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -2658,49 +2632,46 @@ allow_speculative_loads(nir_shader *nir,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-            const unsigned halves = load->def.num_components * 2u;
             unsigned start;
             nir_intrinsic_instr *desc = speculative_descriptor(load, &start);
             if (!desc ||
                 (!soft_fault && def_feeds_bounds_check(&load->def, desc, 0)) ||
-                (nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE) ||
-                halves > free_halves)
+                (nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE))
                continue;
 
-            const float cost =
-               options->instr_cost_cb(&load->instr, options->cb_data);
-            struct speculative_load_candidate cand = {
-               .load = load,
-               .halves = halves,
-               .order = order++,
-               .score = cost / (float)halves,
-            };
-            util_dynarray_append(&cands, cand);
+            nir_intrinsic_set_access(
+               load, nir_intrinsic_access(load) | ACCESS_CAN_SPECULATE);
+            _mesa_set_add(promoted, load);
+            progress = true;
          }
       }
    }
 
-   const unsigned n =
-      util_dynarray_num_elements(&cands, struct speculative_load_candidate);
-   if (n > 1) {
-      qsort(cands.data, n, sizeof(struct speculative_load_candidate),
-            compare_speculative_candidates);
-   }
-
-   bool progress = false;
-   struct speculative_load_candidate *arr = cands.data;
-   for (unsigned i = 0; i < n && free_halves > 0; ++i) {
-      if (arr[i].halves > free_halves)
-         continue;
-      free_halves -= arr[i].halves;
-      nir_intrinsic_set_access(
-         arr[i].load, nir_intrinsic_access(arr[i].load) | ACCESS_CAN_SPECULATE);
-      _mesa_set_add(promoted, arr[i].load);
-      progress = true;
-   }
-
-   util_dynarray_fini(&cands);
    return progress;
+}
+
+/* Strip ACCESS_CAN_SPECULATE from any promoted speculative load that did not
+ * win a preamble slot in the trial pass. Restoring it before the real
+ * nir_opt_preamble() exposes its descriptor base pointer as a staying main()
+ * consumer so the pointer is exported cleanly rather than rebuilt from the
+ * descriptor.
+ */
+static bool
+prune_stayed_speculative_loads(struct set *promoted,
+                               const BITSET_WORD *stayed_in_main,
+                               unsigned stayed_alloc)
+{
+   set_foreach(promoted, entry) {
+      nir_intrinsic_instr *load = (nir_intrinsic_instr *)entry->key;
+      if (load->def.index < stayed_alloc &&
+          BITSET_TEST(stayed_in_main, load->def.index)) {
+         nir_intrinsic_set_access(
+            load, nir_intrinsic_access(load) & ~ACCESS_CAN_SPECULATE);
+         _mesa_set_remove(promoted, entry);
+      }
+   }
+
+   return promoted->entries > 0;
 }
 
 static unsigned
@@ -2787,7 +2758,7 @@ analyze_preamble_trial(nir_shader *nir,
       *stayed_in_main_out = NULL;
       if (stayed_alloc_out)
          *stayed_alloc_out = 0u;
-      if (clone_to_orig && free_halves < sat_threshold) {
+      if (clone_to_orig && free_halves <= sat_threshold) {
          const unsigned words = BITSET_WORDS(orig_alloc);
          BITSET_WORD *stayed = calloc(words, sizeof(BITSET_WORD));
          if (stayed) {
@@ -2811,14 +2782,6 @@ analyze_preamble_trial(nir_shader *nir,
    free(clone_to_orig);
    ralloc_free(clone);
    return free_halves;
-}
-
-static unsigned
-free_preamble_halves(nir_shader *nir,
-                     const nir_opt_preamble_options *options,
-                     const unsigned *sizes)
-{
-   return analyze_preamble_trial(nir, options, sizes, 0u, NULL, NULL);
 }
 
 /* What stayed in the main program must not be flattened past its branch now.
@@ -5091,8 +5054,6 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
    const unsigned spec_demand =
       allow_speculative_stage ? speculative_load_demand_halves(nir, soft_fault)
                               : 0u;
-   bool have_free_halves = false;
-   unsigned cached_free_halves = 0;
    BITSET_WORD *hot_pressure_mid = NULL;
    BITSET_WORD *hot_pressure_peak = NULL;
 
@@ -5175,8 +5136,23 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       }
    }
 
+   bool speculative = false;
+   struct set *promoted_speculative = NULL;
+   /* AGX_ZERO_PAGE_ADDRESS is bound in every VM (agx_device.c), including
+    * AGX3C (G17S/M5), so bounds-guarded speculative buffer-descriptor reads
+    * in vertex, fragment, compute and mesh shaders can compete directly in
+    * preamble allocation across all generations. Promote after
+    * surviving_branches() so branch-survival analysis reflects staying loads. */
+   if (spec_demand > 0) {
+      promoted_speculative = _mesa_pointer_set_create(NULL);
+      speculative =
+         promote_all_speculative_loads(nir, soft_fault, promoted_speculative);
+   }
+
    if (agx3b || agx3c_non_g18g) {
-      const unsigned sat_threshold = 16u + spec_demand;
+      const unsigned sat_threshold = 16u;
+      const unsigned collect_threshold =
+         speculative ? UINT_MAX : sat_threshold - 1u;
       /* Re-budgeting saturated preambles around pre-scheduling NIR live peaks
        * targets fragment and compute shaders with long divergent shading
        * bodies; vertex shaders have flat transform/varying-export live sets
@@ -5185,13 +5161,13 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       const bool use_hot_pressure =
          nir->info.stage == MESA_SHADER_FRAGMENT ||
          nir->info.stage == MESA_SHADER_COMPUTE;
+      const bool need_stayed = use_hot_pressure || speculative;
       BITSET_WORD *stayed_in_main = NULL;
       unsigned stayed_alloc = 0;
-      cached_free_halves = analyze_preamble_trial(
-         nir, &options, sizes, sat_threshold,
-         use_hot_pressure ? &stayed_in_main : NULL,
-         use_hot_pressure ? &stayed_alloc : NULL);
-      have_free_halves = true;
+      unsigned cached_free_halves = analyze_preamble_trial(
+         nir, &options, sizes, collect_threshold,
+         need_stayed ? &stayed_in_main : NULL,
+         need_stayed ? &stayed_alloc : NULL);
       bool saturated = cached_free_halves < sat_threshold;
       if (saturated) {
          bool compacted = false;
@@ -5208,33 +5184,39 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
             stayed_in_main = NULL;
             stayed_alloc = 0;
             cached_free_halves = analyze_preamble_trial(
-               nir, &options, sizes, sat_threshold,
-               use_hot_pressure ? &stayed_in_main : NULL,
-               use_hot_pressure ? &stayed_alloc : NULL);
+               nir, &options, sizes, collect_threshold,
+               need_stayed ? &stayed_in_main : NULL,
+               need_stayed ? &stayed_alloc : NULL);
             saturated = cached_free_halves < sat_threshold;
          }
-         if (saturated && stayed_in_main) {
+         if (saturated && use_hot_pressure && stayed_in_main) {
             compute_hot_pressure_defs(nir, stayed_in_main, stayed_alloc,
                                       &weight_ctx, &hot_pressure_mid,
                                       &hot_pressure_peak);
+            if (speculative && (hot_pressure_mid || hot_pressure_peak)) {
+               free(stayed_in_main);
+               stayed_in_main = NULL;
+               stayed_alloc = 0;
+               analyze_preamble_trial(nir, &options, sizes, UINT_MAX,
+                                      &stayed_in_main, &stayed_alloc);
+            }
          }
       }
+      if (speculative && stayed_in_main) {
+         speculative = prune_stayed_speculative_loads(
+            promoted_speculative, stayed_in_main, stayed_alloc);
+      }
       free(stayed_in_main);
-   }
-
-   bool speculative = false;
-   struct set *promoted_speculative = NULL;
-   /* AGX_ZERO_PAGE_ADDRESS is bound in every VM (agx_device.c), including
-    * AGX3C (G17S/M5), so bounds-guarded speculative buffer-descriptor reads
-    * in vertex, fragment, compute and mesh shaders can be hoisted into the
-    * preamble across all generations. */
-   if (spec_demand > 0) {
-      promoted_speculative = _mesa_pointer_set_create(NULL);
-      const unsigned free_halves =
-         have_free_halves ? cached_free_halves
-                          : free_preamble_halves(nir, &options, sizes);
-      speculative = allow_speculative_loads(nir, &options, free_halves,
-                                            soft_fault, promoted_speculative);
+   } else if (speculative) {
+      BITSET_WORD *stayed_in_main = NULL;
+      unsigned stayed_alloc = 0;
+      analyze_preamble_trial(nir, &options, sizes, UINT_MAX, &stayed_in_main,
+                             &stayed_alloc);
+      if (stayed_in_main) {
+         speculative = prune_stayed_speculative_loads(
+            promoted_speculative, stayed_in_main, stayed_alloc);
+      }
+      free(stayed_in_main);
    }
 
    NIR_PASS(progress, nir, nir_opt_preamble, &options, sizes);
