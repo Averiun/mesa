@@ -674,9 +674,9 @@ exact_pow2_ratio(float num, float den, int max_exp, int *sign_out, int *exp_out)
 }
 
 static bool
-instr_precedes_in_block(const nir_instr *a, const nir_instr *b)
+instr_precedes_in_block(nir_instr *a, const nir_instr *b)
 {
-   for (const nir_instr *it = nir_instr_next(a); it; it = nir_instr_next(it)) {
+   for (nir_instr *it = nir_instr_next(a); it; it = nir_instr_next(it)) {
       if (it == b)
          return true;
    }
