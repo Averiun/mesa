@@ -1,3 +1,4 @@
+#include <chrono>
 /*
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
@@ -723,6 +724,41 @@ TEST_F(ConstLutSelectTest, EndToEndCompileMultiChip)
       free(out.binary);
       ralloc_free(b.shader);
    }
+}
+
+TEST_F(ConstLutSelectTest, SharedBoolDagLinearEvalTime)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shared_bool_dag");
+   nir_def *k = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_def *x = nir_ieq_imm(&b, k, 0u);
+   nir_def *y = nir_ieq_imm(&b, k, 1u);
+   for (unsigned step = 0; step < 13; step++) {
+      nir_def *a0 = nir_ior(&b, x, nir_inot(&b, y));
+      nir_def *b0 = nir_iand(&b, nir_ior(&b, x, y), nir_ieq_imm(&b, k, step + 1u));
+      x = a0;
+      y = b0;
+
+      nir_def *a1 = nir_bcsel(&b, nir_ine_imm(&b, k, 48u - step), x, y);
+      nir_def *b1 = nir_ior(&b, x, y);
+      x = a1;
+      y = b1;
+   }
+
+   nir_def *res = nir_bcsel(
+      &b, x, nir_imm_int(&b, 5),
+      nir_bcsel(&b, y, nir_imm_int(&b, 9), nir_imm_int(&b, 77)));
+   nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+
+   auto t0 = std::chrono::steady_clock::now();
+   agx_nir_opt_const_lut_select(b.shader);
+   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+
+   EXPECT_LT(elapsed_ms, 250) << "DAG eval should stay linear, not exponential";
+   nir_validate_shader(b.shader, "after SharedBoolDagLinearEvalTime");
+   ralloc_free(b.shader);
 }
 
 } /* namespace */

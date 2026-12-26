@@ -647,7 +647,8 @@ collect_lut_node(nir_scalar val, struct lut_tree *tree, unsigned depth)
 }
 
 static uint64_t
-eval_lut_node(const struct lut_tree *tree, int node_id, uint64_t x_raw)
+eval_one_node(const struct lut_tree *tree, const uint64_t *vals, int node_id,
+              uint64_t x_raw)
 {
    const struct lut_node *n = &tree->nodes[node_id];
    switch (n->kind) {
@@ -676,7 +677,8 @@ eval_lut_node(const struct lut_tree *tree, int node_id, uint64_t x_raw)
    }
 
    case LUT_NODE_UNARY: {
-      uint64_t v = eval_lut_node(tree, n->unary.child, x_raw);
+      assert(n->unary.child >= 0 && n->unary.child < node_id);
+      uint64_t v = vals[n->unary.child];
       uint64_t mask = bit_mask_u64(tree->dst_bits);
       switch (n->unary.op) {
       case nir_op_mov:
@@ -695,11 +697,14 @@ eval_lut_node(const struct lut_tree *tree, int node_id, uint64_t x_raw)
    }
 
    case LUT_NODE_BOOL_NOT:
-      return (eval_lut_node(tree, n->unary.child, x_raw) & 1u) ^ 1u;
+      assert(n->unary.child >= 0 && n->unary.child < node_id);
+      return (vals[n->unary.child] & 1u) ^ 1u;
 
    case LUT_NODE_BOOL_BINOP: {
-      uint64_t a = eval_lut_node(tree, n->binop.a, x_raw) & 1u;
-      uint64_t b = eval_lut_node(tree, n->binop.b, x_raw) & 1u;
+      assert(n->binop.a >= 0 && n->binop.a < node_id);
+      assert(n->binop.b >= 0 && n->binop.b < node_id);
+      uint64_t a = vals[n->binop.a] & 1u;
+      uint64_t b = vals[n->binop.b] & 1u;
       switch (n->binop.op) {
       case nir_op_iand: return a & b;
       case nir_op_ior:  return a | b;
@@ -710,16 +715,32 @@ eval_lut_node(const struct lut_tree *tree, int node_id, uint64_t x_raw)
    }
 
    case LUT_NODE_B2X: {
-      uint64_t c = eval_lut_node(tree, n->b2x.child, x_raw) & 1u;
+      assert(n->b2x.child >= 0 && n->b2x.child < node_id);
+      uint64_t c = vals[n->b2x.child] & 1u;
       return c ? n->b2x.true_val : 0u;
    }
 
    case LUT_NODE_SELECT: {
-      uint64_t c = eval_lut_node(tree, n->sel.cond, x_raw) & 1u;
-      return eval_lut_node(tree, c ? n->sel.then_node : n->sel.else_node, x_raw);
+      assert(n->sel.cond >= 0 && n->sel.cond < node_id);
+      assert(n->sel.then_node >= 0 && n->sel.then_node < node_id);
+      assert(n->sel.else_node >= 0 && n->sel.else_node < node_id);
+      uint64_t c = vals[n->sel.cond] & 1u;
+      return vals[c ? n->sel.then_node : n->sel.else_node];
    }
    }
    UNREACHABLE("invalid lut_node_kind");
+}
+
+static uint64_t
+eval_lut_node(const struct lut_tree *tree, int node_id, uint64_t x_raw)
+{
+   assert(node_id >= 0 && (unsigned)node_id < tree->num_nodes);
+   uint64_t vals[MAX_TREE_NODES];
+
+   for (int i = 0; i <= node_id; i++)
+      vals[i] = eval_one_node(tree, vals, i, x_raw);
+
+   return vals[node_id];
 }
 
 /* Prove `s` is an integer strictly within [0, *max_out] with *max_out < 64. */
