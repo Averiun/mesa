@@ -1913,13 +1913,16 @@ interp_vec4(nir_builder *b, nir_def *v0, nir_def *v1, nir_def *v2,
 }
 
 static nir_def *
-load_draw_index(nir_builder *b, nir_def *ib_addr, nir_def *ib_range_B,
-                nir_def *idx_size_B, nir_def *idx_pos)
+load_draw_index_ex(nir_builder *b, nir_def *ib_addr, nir_def *ib_range_B,
+                   nir_def *idx_size_B, nir_def *idx_pos,
+                   nir_def **in_bounds_out)
 {
    nir_def *off_B = nir_imul(b, idx_pos, idx_size_B);
    nir_def *end_B = nir_iadd(b, off_B, idx_size_B);
    nir_def *in_bounds = nir_iand(b, nir_uge(b, end_B, off_B),
                                  nir_uge(b, ib_range_B, end_B));
+   if (in_bounds_out)
+      *in_bounds_out = in_bounds;
 
    nir_def *addr = nir_iadd(b, ib_addr, nir_u2u64(b, off_B));
    nir_def *is_u8 = nir_ieq_imm(b, idx_size_B, 1);
@@ -1956,6 +1959,13 @@ load_draw_index(nir_builder *b, nir_def *ib_addr, nir_def *ib_range_B,
    nir_pop_if(b, NULL);
 
    return nir_load_var(b, res);
+}
+
+static nir_def *
+load_draw_index(nir_builder *b, nir_def *ib_addr, nir_def *ib_range_B,
+                nir_def *idx_size_B, nir_def *idx_pos)
+{
+   return load_draw_index_ex(b, ib_addr, ib_range_B, idx_size_B, idx_pos, NULL);
 }
 
 static nir_def *
@@ -2296,16 +2306,22 @@ fs2cs_block_var_components(enum hk_fs2cs_block_fmt fmt)
    case HK_FS2CS_BLOCK_S8NORM_1:
    case HK_FS2CS_BLOCK_SRGBA8_1:
    case HK_FS2CS_BLOCK_I8_1:
+   case HK_FS2CS_BLOCK_U8NORM_2:
+   case HK_FS2CS_BLOCK_S8NORM_2:
+   case HK_FS2CS_BLOCK_SRGBA8_2:
+   case HK_FS2CS_BLOCK_I8_2:
+   case HK_FS2CS_BLOCK_U8NORM_4:
+   case HK_FS2CS_BLOCK_S8NORM_4:
+   case HK_FS2CS_BLOCK_SRGBA8_4:
+   case HK_FS2CS_BLOCK_I8_4:
+   case HK_FS2CS_BLOCK_RGB10A2:
+   case HK_FS2CS_BLOCK_RG11B10F:
    case HK_FS2CS_BLOCK_F16_1:
    case HK_FS2CS_BLOCK_F16_2:
    case HK_FS2CS_BLOCK_I16_1:
    case HK_FS2CS_BLOCK_I16_2:
    case HK_FS2CS_BLOCK_I32_1:
       return 1;
-   case HK_FS2CS_BLOCK_U8NORM_2:
-   case HK_FS2CS_BLOCK_S8NORM_2:
-   case HK_FS2CS_BLOCK_SRGBA8_2:
-   case HK_FS2CS_BLOCK_I8_2:
    case HK_FS2CS_BLOCK_F16_4:
    case HK_FS2CS_BLOCK_I16_4:
    case HK_FS2CS_BLOCK_I32_2:
@@ -2384,20 +2400,52 @@ emit_fs2cs_block_pack_val(nir_builder *b, enum hk_fs2cs_block_fmt fmt,
 {
    const bool f16_rtz = float_rtz == HK_FS2CS_FLOAT_RTZ_F16;
    switch (fmt) {
-   case HK_FS2CS_BLOCK_RG11B10F:
-      return float_rtz == HK_FS2CS_FLOAT_RTZ_R11G11B10F
-                ? emit_fs2cs_float_rtz(b, v, float_rtz)
-                : v;
+   case HK_FS2CS_BLOCK_U8NORM_4:
+      return nir_pack_format_agx(b, v,
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
+   case HK_FS2CS_BLOCK_S8NORM_4:
+      return nir_pack_format_agx(b, v,
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_S8NORM);
+   case HK_FS2CS_BLOCK_SRGBA8_4:
+      return nir_pack_format_agx(b, v,
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_SRGBA8);
+   case HK_FS2CS_BLOCK_U8NORM_2:
+      return nir_pack_format_agx(b, nir_trim_vector(b, v, 2),
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
+   case HK_FS2CS_BLOCK_S8NORM_2:
+      return nir_pack_format_agx(b, nir_trim_vector(b, v, 2),
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_S8NORM);
+   case HK_FS2CS_BLOCK_SRGBA8_2:
+      return nir_pack_format_agx(b, nir_trim_vector(b, v, 2),
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_SRGBA8);
+   case HK_FS2CS_BLOCK_I8_4: {
+      nir_def *b0 = nir_iand_imm(b, nir_channel(b, v, 0), 0xff);
+      nir_def *b1 = nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, v, 1), 0xff), 8);
+      nir_def *b2 = nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, v, 2), 0xff), 16);
+      nir_def *b3 = nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, v, 3), 0xff), 24);
+      return nir_ior(b, nir_ior(b, b0, b1), nir_ior(b, b2, b3));
+   }
+   case HK_FS2CS_BLOCK_I8_2: {
+      nir_def *b0 = nir_iand_imm(b, nir_channel(b, v, 0), 0xff);
+      nir_def *b1 = nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, v, 1), 0xff), 8);
+      return nir_ior(b, b0, b1);
+   }
+   case HK_FS2CS_BLOCK_RGB10A2:
+      return nir_pack_format_agx(b, v,
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_RGB10A2);
+   case HK_FS2CS_BLOCK_RG11B10F: {
+      nir_def *r11 = float_rtz == HK_FS2CS_FLOAT_RTZ_R11G11B10F
+                        ? emit_fs2cs_float_rtz(b, v, float_rtz)
+                        : v;
+      return nir_pack_format_agx(b, nir_trim_vector(b, r11, 3),
+                                 .format = (enum pipe_format)AIL_ISA_FORMAT_RG11B10F);
+   }
    case HK_FS2CS_BLOCK_U8NORM_1:
    case HK_FS2CS_BLOCK_S8NORM_1:
    case HK_FS2CS_BLOCK_SRGBA8_1:
    case HK_FS2CS_BLOCK_I8_1:
    case HK_FS2CS_BLOCK_I32_1:
       return nir_channel(b, v, 0);
-   case HK_FS2CS_BLOCK_U8NORM_2:
-   case HK_FS2CS_BLOCK_S8NORM_2:
-   case HK_FS2CS_BLOCK_SRGBA8_2:
-   case HK_FS2CS_BLOCK_I8_2:
    case HK_FS2CS_BLOCK_I32_2:
       return nir_trim_vector(b, v, 2);
    case HK_FS2CS_BLOCK_F16_1:
@@ -2441,44 +2489,6 @@ emit_fs2cs_block_pixel_store(nir_builder *b, enum hk_fs2cs_block_fmt fmt,
    assert(base_off <= UINT8_MAX && (base_off & 3u) == 0);
    nir_def *sample1 = nir_imm_intN_t(b, 1, 16);
    switch (fmt) {
-   case HK_FS2CS_BLOCK_U8NORM_4:
-      nir_store_local_pixel_agx(b, val, sample1, coord16, .base = base_off,
-                                .write_mask = 0xf,
-                                .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
-                                .explicit_coord = true);
-      break;
-   case HK_FS2CS_BLOCK_S8NORM_4:
-      nir_store_local_pixel_agx(b, val, sample1, coord16, .base = base_off,
-                                .write_mask = 0xf,
-                                .format = (enum pipe_format)AIL_ISA_FORMAT_S8NORM,
-                                .explicit_coord = true);
-      break;
-   case HK_FS2CS_BLOCK_SRGBA8_4:
-      nir_store_local_pixel_agx(b, val, sample1, coord16, .base = base_off,
-                                .write_mask = 0xf,
-                                .format = (enum pipe_format)AIL_ISA_FORMAT_SRGBA8,
-                                .explicit_coord = true);
-      break;
-   case HK_FS2CS_BLOCK_U8NORM_2:
-   case HK_FS2CS_BLOCK_S8NORM_2:
-   case HK_FS2CS_BLOCK_SRGBA8_2: {
-      /* AGX3B explicit-coordinate W8 tile stores support chan_mask 1 or 15
-       * (agx3_tile_store_explicit()). Pad RG into the 4-byte pixel slot; the
-       * 2-channel EOT PBE reads bytes [0..1] and ignores bytes [2..3]. */
-      nir_def *z = nir_imm_float(b, 0.0f);
-      nir_def *v4 =
-         nir_vec4(b, nir_channel(b, val, 0), nir_channel(b, val, 1), z, z);
-      const enum pipe_format isa_fmt =
-         fmt == HK_FS2CS_BLOCK_U8NORM_2
-            ? (enum pipe_format)AIL_ISA_FORMAT_U8NORM
-         : fmt == HK_FS2CS_BLOCK_S8NORM_2
-            ? (enum pipe_format)AIL_ISA_FORMAT_S8NORM
-            : (enum pipe_format)AIL_ISA_FORMAT_SRGBA8;
-      nir_store_local_pixel_agx(b, v4, sample1, coord16, .base = base_off,
-                                .write_mask = 0xf, .format = isa_fmt,
-                                .explicit_coord = true);
-      break;
-   }
    case HK_FS2CS_BLOCK_U8NORM_1:
       nir_store_local_pixel_agx(b, val, sample1, coord16, .base = base_off,
                                 .write_mask = 0x1,
@@ -2497,41 +2507,22 @@ emit_fs2cs_block_pixel_store(nir_builder *b, enum hk_fs2cs_block_fmt fmt,
                                 .format = (enum pipe_format)AIL_ISA_FORMAT_SRGBA8,
                                 .explicit_coord = true);
       break;
-   case HK_FS2CS_BLOCK_I8_4:
-      nir_store_local_pixel_agx(b, nir_u2u16(b, val), sample1, coord16,
-                                .base = base_off, .write_mask = 0xf,
-                                .format = (enum pipe_format)AIL_ISA_FORMAT_I8,
-                                .explicit_coord = true);
-      break;
-   case HK_FS2CS_BLOCK_I8_2: {
-      nir_def *z = nir_imm_intN_t(b, 0, 16);
-      nir_def *v16 = nir_u2u16(b, val);
-      nir_def *v4 =
-         nir_vec4(b, nir_channel(b, v16, 0), nir_channel(b, v16, 1), z, z);
-      nir_store_local_pixel_agx(b, v4, sample1, coord16, .base = base_off,
-                                .write_mask = 0xf,
-                                .format = (enum pipe_format)AIL_ISA_FORMAT_I8,
-                                .explicit_coord = true);
-      break;
-   }
    case HK_FS2CS_BLOCK_I8_1:
       nir_store_local_pixel_agx(b, nir_u2u16(b, val), sample1, coord16,
                                 .base = base_off, .write_mask = 0x1,
                                 .format = (enum pipe_format)AIL_ISA_FORMAT_I8,
                                 .explicit_coord = true);
       break;
+   case HK_FS2CS_BLOCK_U8NORM_4:
+   case HK_FS2CS_BLOCK_S8NORM_4:
+   case HK_FS2CS_BLOCK_SRGBA8_4:
+   case HK_FS2CS_BLOCK_U8NORM_2:
+   case HK_FS2CS_BLOCK_S8NORM_2:
+   case HK_FS2CS_BLOCK_SRGBA8_2:
+   case HK_FS2CS_BLOCK_I8_4:
+   case HK_FS2CS_BLOCK_I8_2:
    case HK_FS2CS_BLOCK_RGB10A2:
-      nir_store_local_pixel_agx(b, val, sample1, coord16, .base = base_off,
-                                .write_mask = 0xf,
-                                .format = (enum pipe_format)AIL_ISA_FORMAT_RGB10A2,
-                                .explicit_coord = true);
-      break;
    case HK_FS2CS_BLOCK_RG11B10F:
-      nir_store_local_pixel_agx(b, nir_trim_vector(b, val, 3), sample1, coord16,
-                                .base = base_off, .write_mask = 0x7,
-                                .format = (enum pipe_format)AIL_ISA_FORMAT_RG11B10F,
-                                .explicit_coord = true);
-      break;
    case HK_FS2CS_BLOCK_F16_1:
    case HK_FS2CS_BLOCK_F16_2:
    case HK_FS2CS_BLOCK_I16_1:
@@ -2752,6 +2743,7 @@ emit_fs2cs_block_loop_rt_stores(
    nir_builder *b, const struct hk_fs2cs_key *key, nir_def *px, nir_def *py,
    nir_def *in_mip, nir_def *in_ra, nir_def *in_clear, nir_def *covered,
    nir_def *load_clear_mask, nir_def *clear_colors[HK_FS2CS_MAX_RTS],
+   nir_def *clear_packed[HK_FS2CS_MAX_RTS],
    nir_def *fs_colors[HK_FS2CS_MAX_RTS], nir_def *blend_constants,
    nir_def *q, nir_variable *blk_out_q[HK_FS2CS_BLOCK_STORE_MAX_RTS][4],
    const unsigned blk_wmask[HK_FS2CS_BLOCK_STORE_MAX_RTS], bool fast_covered)
@@ -2759,11 +2751,24 @@ emit_fs2cs_block_loop_rt_stores(
    for (unsigned rt = 0; rt < key->rt_count; ++rt) {
       const enum hk_fs2cs_block_fmt rbf = hk_fs2cs_key_rt_block_fmt(key, rt);
       if (rbf != HK_FS2CS_BLOCK_NONE) {
-         nir_def *val_q = emit_fs2cs_block_rt_val(
-            b, rt, key, px, py, in_mip, in_clear, covered, load_clear_mask,
-            clear_colors[rt], fs_colors[rt], blend_constants);
-         nir_def *packed_q = emit_fs2cs_block_pack_val(
-            b, rbf, val_q, (enum hk_fs2cs_float_rtz)key->rts[rt].float_rtz);
+         const struct hk_fs2cs_rt_key *rk = &key->rts[rt];
+         nir_def *packed_q;
+         if (clear_packed && clear_packed[rt]) {
+            if (rk->write_mask == 0) {
+               packed_q = clear_packed[rt];
+            } else {
+               nir_def *fs_packed = emit_fs2cs_block_pack_val(
+                  b, rbf, fs_colors[rt],
+                  (enum hk_fs2cs_float_rtz)rk->float_rtz);
+               packed_q = nir_bcsel(b, covered, fs_packed, clear_packed[rt]);
+            }
+         } else {
+            nir_def *val_q = emit_fs2cs_block_rt_val(
+               b, rt, key, px, py, in_mip, in_clear, covered, load_clear_mask,
+               clear_colors[rt], fs_colors[rt], blend_constants);
+            packed_q = emit_fs2cs_block_pack_val(
+               b, rbf, val_q, (enum hk_fs2cs_float_rtz)rk->float_rtz);
+         }
          for (unsigned k = 0; k < 4; ++k) {
             nir_def *sel = nir_bcsel(b, nir_ieq_imm(b, q, k), packed_q,
                                      nir_load_var(b, blk_out_q[rt][k]));
@@ -2914,7 +2919,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    uint8_t blk_tile_off[HK_FS2CS_BLOCK_STORE_MAX_RTS] = {0};
    uint8_t blk_stride_B = 0;
    if ((!multi_tri && num_verts != 3 && num_verts != 4 && num_verts != 6) ||
-       key->rt_count < 1 || key->rt_count > HK_FS2CS_MAX_RTS)
+       key->rt_count < 1 || key->rt_count > HK_FS2CS_MAX_RTS ||
+       (key->primitive_restart && !key->indexed))
       return NULL;
    if (block_store && !hk_fs2cs_block_layout(key, blk_tile_off, &blk_stride_B))
       return NULL;
@@ -3108,8 +3114,17 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    nir_def *first_instance = LOAD_P_U32(first_instance);
    nir_def *flags = LOAD_P_U32(flags);
    nir_def *load_clear_mask = LOAD_P_U32(load_clear_mask);
-   nir_def *num_tris = multi_tri ? LOAD_P_U32(num_tris) : NULL;
-   nir_def *prims_per_inst = multi_tri ? LOAD_P_U32(prims_per_inst) : NULL;
+   nir_def *num_tris =
+      (multi_tri && !key->primitive_restart) ? LOAD_P_U32(num_tris) : NULL;
+   nir_def *prims_per_inst =
+      (multi_tri && !key->primitive_restart) ? LOAD_P_U32(prims_per_inst)
+                                             : NULL;
+   nir_def *index_count =
+      (multi_tri && key->primitive_restart) ? LOAD_P_U32(index_count) : NULL;
+   nir_def *restart_index =
+      key->primitive_restart ? LOAD_P_U32(restart_index) : NULL;
+   nir_def *instance_count =
+      (multi_tri && key->primitive_restart) ? LOAD_P_U32(instance_count) : NULL;
 
    nir_def *cull_front =
       nir_ine_imm(&b, nir_iand_imm(&b, flags, HK_FS2CS_FLAG_CULL_FRONT), 0);
@@ -3360,57 +3375,152 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          mt_stencil_val = nir_load_var(&b, sv);
       }
 
-      nir_variable *tri_vary_var[3][VARYING_SLOT_MAX] = {{NULL}};
-      u_foreach_bit64(slot, needed_outputs) {
-         for (unsigned c = 0; c < 3; ++c) {
-            tri_vary_var[c][slot] = nir_local_variable_create(
-               b.impl, glsl_uvec4_type(), "fs2cs_mt_vary");
-            nir_store_var(&b, tri_vary_var[c][slot],
-                          slot == VARYING_SLOT_POS
-                             ? nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f)
-                             : nir_imm_ivec4(&b, 0, 0, 0, 0),
-                          0xf);
-         }
-      }
-
-      nir_variable *tri_var =
-         nir_local_variable_create(b.impl, glsl_uint_type(), "fs2cs_mt_tri");
+      nir_variable *tri_var = NULL;
+      nir_variable *pr_state_var = NULL, *s0_var = NULL, *s1_var = NULL;
       nir_variable *local_tri_var = nir_local_variable_create(
          b.impl, glsl_uint_type(), "fs2cs_mt_local_tri");
       nir_variable *inst_var =
          nir_local_variable_create(b.impl, glsl_uint_type(), "fs2cs_mt_inst");
-      nir_store_var(&b, tri_var, nir_imm_int(&b, 0), 1);
       nir_store_var(&b, local_tri_var, nir_imm_int(&b, 0), 1);
       nir_store_var(&b, inst_var, nir_imm_int(&b, 0), 1);
+      if (key->primitive_restart) {
+         /* Pack (idx_cur << 2) | have, where have is 0=empty, 1=one vertex,
+          * 2=two vertices (even strip), 3=two vertices (odd strip). */
+         pr_state_var = nir_local_variable_create(b.impl, glsl_uint_type(),
+                                                  "fs2cs_mt_pr_state");
+         s0_var = nir_local_variable_create(b.impl, glsl_uint_type(),
+                                            "fs2cs_mt_s0");
+         s1_var = nir_local_variable_create(b.impl, glsl_uint_type(),
+                                            "fs2cs_mt_s1");
+         nir_store_var(&b, pr_state_var, nir_imm_int(&b, 0), 1);
+         nir_store_var(&b, s0_var, nir_imm_int(&b, 0), 1);
+         nir_store_var(&b, s1_var, nir_imm_int(&b, 0), 1);
+      } else {
+         tri_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "fs2cs_mt_tri");
+         nir_store_var(&b, tri_var, nir_imm_int(&b, 0), 1);
+      }
 
       nir_loop *tri_loop = nir_push_loop(&b);
       tri_loop->control = nir_loop_control_dont_unroll;
       {
-         nir_def *tri = nir_load_var(&b, tri_var);
-         nir_push_if(&b, nir_uge(&b, tri, num_tris));
-         nir_jump(&b, nir_jump_break);
-         nir_pop_if(&b, NULL);
-
-         nir_def *local_tri = nir_load_var(&b, local_tri_var);
-         nir_def *inst = nir_load_var(&b, inst_var);
-
-         nir_def *k0, *k1, *k2;
+         nir_def *tri = NULL;
+         nir_def *local_tri = NULL;
+         nir_def *inst = NULL;
+         nir_def *k0 = NULL, *k1 = NULL, *k2 = NULL;
          nir_def *odd_strip = nir_imm_false(&b);
-         if (key->topology == HK_FS2CS_TOPO_TRI_FAN) {
-            k0 = nir_imm_int(&b, 0);
-            k1 = nir_iadd_imm(&b, local_tri, 1);
-            k2 = nir_iadd_imm(&b, local_tri, 2);
-         } else if (key->topology == HK_FS2CS_TOPO_TRI_STRIP) {
-            odd_strip = nir_ine_imm(&b, nir_iand_imm(&b, local_tri, 1), 0);
-            nir_def *lt1 = nir_iadd_imm(&b, local_tri, 1);
-            k0 = nir_bcsel(&b, odd_strip, lt1, local_tri);
-            k1 = nir_bcsel(&b, odd_strip, local_tri, lt1);
-            k2 = nir_iadd_imm(&b, local_tri, 2);
-         } else { /* HK_FS2CS_TOPO_TRI_LIST */
-            nir_def *base = nir_imul_imm(&b, local_tri, 3);
-            k0 = base;
-            k1 = nir_iadd_imm(&b, base, 1);
-            k2 = nir_iadd_imm(&b, base, 2);
+
+         if (key->primitive_restart) {
+            inst = nir_load_var(&b, inst_var);
+            nir_push_if(&b, nir_uge(&b, inst, instance_count));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *state = nir_load_var(&b, pr_state_var);
+            nir_def *idx_cur = nir_ushr_imm(&b, state, 2);
+            nir_def *have = nir_iand_imm(&b, state, 3);
+            nir_push_if(&b, nir_uge(&b, idx_cur, index_count));
+            {
+               nir_store_var(&b, inst_var, nir_iadd_imm(&b, inst, 1), 1);
+               nir_store_var(&b, pr_state_var, nir_imm_int(&b, 0), 1);
+               nir_store_var(&b, local_tri_var, nir_imm_int(&b, 0), 1);
+            }
+            nir_push_else(&b, NULL);
+            nir_def *in_bounds = NULL;
+            nir_def *raw = load_draw_index_ex(
+               &b, ib_addr, ib_range, ib_size,
+               nir_iadd(&b, first_vertex, idx_cur), &in_bounds);
+            nir_def *is_restart =
+               nir_iand(&b, in_bounds, nir_ieq(&b, raw, restart_index));
+            nir_def *have0 = nir_ieq_imm(&b, have, 0);
+            nir_def *have1 = nir_ieq_imm(&b, have, 1);
+            nir_def *have2p = nir_uge_imm(&b, have, 2);
+            nir_def *emit_tri = nir_iand(&b, nir_inot(&b, is_restart), have2p);
+
+            nir_def *s0 = nir_load_var(&b, s0_var);
+            nir_def *s1 = nir_load_var(&b, s1_var);
+            nir_def *post_have;
+            nir_def *post_s0;
+            nir_def *post_s1;
+            if (key->topology == HK_FS2CS_TOPO_TRI_LIST) {
+               post_have = nir_imm_int(&b, 0);
+               post_s0 = s0;
+               post_s1 = s1;
+            } else if (key->topology == HK_FS2CS_TOPO_TRI_STRIP) {
+               post_have = nir_ixor(&b, have, nir_imm_int(&b, 1));
+               post_s0 = s1;
+               post_s1 = raw;
+            } else { /* HK_FS2CS_TOPO_TRI_FAN */
+               post_have = nir_imm_int(&b, 2);
+               post_s0 = s0;
+               post_s1 = raw;
+            }
+
+            nir_def *next_have = nir_bcsel(
+               &b, is_restart, nir_imm_int(&b, 0),
+               nir_bcsel(&b, have0, nir_imm_int(&b, 1),
+                         nir_bcsel(&b, have1, nir_imm_int(&b, 2), post_have)));
+            nir_def *next_s0 = nir_bcsel(
+               &b, is_restart, s0,
+               nir_bcsel(&b, have0, raw, nir_bcsel(&b, have1, s0, post_s0)));
+            nir_def *next_s1 = nir_bcsel(
+               &b, is_restart, s1,
+               nir_bcsel(&b, have0, s1, nir_bcsel(&b, have1, raw, post_s1)));
+            nir_store_var(
+               &b, pr_state_var,
+               nir_ior(&b, nir_ishl_imm(&b, nir_iadd_imm(&b, idx_cur, 1), 2),
+                       next_have),
+               1);
+            nir_store_var(&b, s0_var, next_s0, 1);
+            nir_store_var(&b, s1_var, next_s1, 1);
+
+            nir_push_if(&b, emit_tri);
+            local_tri = nir_load_var(&b, local_tri_var);
+            nir_store_var(&b, local_tri_var, nir_iadd_imm(&b, local_tri, 1), 1);
+            odd_strip = key->topology == HK_FS2CS_TOPO_TRI_STRIP
+                           ? nir_ieq_imm(&b, have, 3)
+                           : nir_imm_false(&b);
+            k0 = nir_bcsel(&b, odd_strip, s1, s0);
+            k1 = nir_bcsel(&b, odd_strip, s0, s1);
+            k2 = raw;
+         } else {
+            tri = nir_load_var(&b, tri_var);
+            nir_push_if(&b, nir_uge(&b, tri, num_tris));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            local_tri = nir_load_var(&b, local_tri_var);
+            inst = nir_load_var(&b, inst_var);
+
+            if (key->topology == HK_FS2CS_TOPO_TRI_FAN) {
+               k0 = nir_imm_int(&b, 0);
+               k1 = nir_iadd_imm(&b, local_tri, 1);
+               k2 = nir_iadd_imm(&b, local_tri, 2);
+            } else if (key->topology == HK_FS2CS_TOPO_TRI_STRIP) {
+               odd_strip = nir_ine_imm(&b, nir_iand_imm(&b, local_tri, 1), 0);
+               nir_def *lt1 = nir_iadd_imm(&b, local_tri, 1);
+               k0 = nir_bcsel(&b, odd_strip, lt1, local_tri);
+               k1 = nir_bcsel(&b, odd_strip, local_tri, lt1);
+               k2 = nir_iadd_imm(&b, local_tri, 2);
+            } else { /* HK_FS2CS_TOPO_TRI_LIST */
+               nir_def *base = nir_imul_imm(&b, local_tri, 3);
+               k0 = base;
+               k1 = nir_iadd_imm(&b, base, 1);
+               k2 = nir_iadd_imm(&b, base, 2);
+            }
+         }
+
+         nir_variable *tri_vary_var[3][VARYING_SLOT_MAX] = {{NULL}};
+         u_foreach_bit64(slot, needed_outputs) {
+            for (unsigned c = 0; c < 3; ++c) {
+               tri_vary_var[c][slot] = nir_local_variable_create(
+                  b.impl, glsl_uvec4_type(), "fs2cs_mt_vary");
+               nir_store_var(&b, tri_vary_var[c][slot],
+                             slot == VARYING_SLOT_POS
+                                ? nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f)
+                                : nir_imm_ivec4(&b, 0, 0, 0, 0),
+                             0xf);
+            }
          }
 
          nir_store_var(&b, cs_vs_iid, inst, 1);
@@ -3430,7 +3540,10 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                &b, nir_ieq_imm(&b, v, 0), k0,
                nir_bcsel(&b, nir_ieq_imm(&b, v, 1), k1, k2));
             nir_def *vid_zb, *vid;
-            if (key->indexed) {
+            if (key->primitive_restart) {
+               vid_zb = kv;
+               vid = nir_iadd(&b, kv, vertex_offset);
+            } else if (key->indexed) {
                nir_def *raw_idx = load_draw_index(
                   &b, ib_addr, ib_range, ib_size,
                   nir_iadd(&b, first_vertex, kv));
@@ -3593,13 +3706,19 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          }
          nir_pop_if(&b, NULL);
 
-         nir_def *next_lt = nir_iadd_imm(&b, local_tri, 1);
-         nir_def *wrap = nir_uge(&b, next_lt, prims_per_inst);
-         nir_store_var(&b, local_tri_var,
-                       nir_bcsel(&b, wrap, nir_imm_int(&b, 0), next_lt), 1);
-         nir_store_var(&b, inst_var,
-                       nir_bcsel(&b, wrap, nir_iadd_imm(&b, inst, 1), inst), 1);
-         nir_store_var(&b, tri_var, nir_iadd_imm(&b, tri, 1), 1);
+         if (key->primitive_restart) {
+            nir_pop_if(&b, NULL); /* emit_tri */
+            nir_pop_if(&b, NULL); /* idx_cur >= index_count */
+         } else {
+            nir_def *next_lt = nir_iadd_imm(&b, local_tri, 1);
+            nir_def *wrap = nir_uge(&b, next_lt, prims_per_inst);
+            nir_store_var(&b, local_tri_var,
+                          nir_bcsel(&b, wrap, nir_imm_int(&b, 0), next_lt), 1);
+            nir_store_var(&b, inst_var,
+                          nir_bcsel(&b, wrap, nir_iadd_imm(&b, inst, 1), inst),
+                          1);
+            nir_store_var(&b, tri_var, nir_iadd_imm(&b, tri, 1), 1);
+         }
       }
       nir_pop_loop(&b, tri_loop);
 
@@ -3641,28 +3760,27 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
     * Everything here is dispatch-uniform and hoists cleanly to CProg. */
    nir_def *vs_pos[6] = {NULL};
    nir_def *vs_vary[6][VARYING_SLOT_MAX] = {{NULL}};
+   nir_def *vs_restart[6] = {NULL};
 
    for (unsigned k = 0; k < num_verts; ++k) {
       nir_def *vid_zb, *vid;
+      nir_def *is_restart = nir_imm_false(&b);
       if (key->indexed) {
-         nir_def *raw_idx = load_draw_index(&b, ib_addr, ib_range, ib_size,
-                                            nir_iadd_imm(&b, first_vertex, k));
+         nir_def *in_bounds = NULL;
+         nir_def *raw_idx = load_draw_index_ex(
+            &b, ib_addr, ib_range, ib_size, nir_iadd_imm(&b, first_vertex, k),
+            &in_bounds);
+         if (key->primitive_restart) {
+            is_restart =
+               nir_iand(&b, in_bounds, nir_ieq(&b, raw_idx, restart_index));
+         }
          vid_zb = raw_idx;
          vid = nir_iadd(&b, raw_idx, vertex_offset);
       } else {
          vid_zb = nir_imm_int(&b, k);
          vid = nir_iadd_imm(&b, first_vertex, k);
       }
-
-      nir_store_var(&b, cs_vs_vid, vid, 1);
-      nir_store_var(&b, cs_vs_vid_zb, vid_zb, 1);
-
-      struct hash_table *remap = _mesa_pointer_hash_table_create(cs);
-      _mesa_hash_table_insert(remap, vs_ctx.sys_vid, cs_vs_vid);
-      _mesa_hash_table_insert(remap, vs_ctx.sys_vid_zb, cs_vs_vid_zb);
-      _mesa_hash_table_insert(remap, vs_ctx.sys_base_v, cs_vs_base_v);
-      _mesa_hash_table_insert(remap, vs_ctx.sys_base_i, cs_vs_base_i);
-      _mesa_hash_table_insert(remap, vs_ctx.sys_iid, cs_vs_iid);
+      vs_restart[k] = is_restart;
 
       nir_variable *cs_outs[VARYING_SLOT_MAX] = {NULL};
       u_foreach_bit64(slot, needed_outputs) {
@@ -3673,11 +3791,31 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                           ? nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f)
                           : nir_imm_ivec4(&b, 0, 0, 0, 0),
                        0xf);
-         _mesa_hash_table_insert(remap, vs_ctx.out_vars[slot], cs_outs[slot]);
       }
 
-      nir_inline_function_impl(&b, vs_impl, NULL, remap);
-      _mesa_hash_table_destroy(remap, NULL);
+      if (key->primitive_restart)
+         nir_push_if(&b, nir_inot(&b, is_restart));
+      {
+         nir_store_var(&b, cs_vs_vid, vid, 1);
+         nir_store_var(&b, cs_vs_vid_zb, vid_zb, 1);
+
+         struct hash_table *remap = _mesa_pointer_hash_table_create(cs);
+         _mesa_hash_table_insert(remap, vs_ctx.sys_vid, cs_vs_vid);
+         _mesa_hash_table_insert(remap, vs_ctx.sys_vid_zb, cs_vs_vid_zb);
+         _mesa_hash_table_insert(remap, vs_ctx.sys_base_v, cs_vs_base_v);
+         _mesa_hash_table_insert(remap, vs_ctx.sys_base_i, cs_vs_base_i);
+         _mesa_hash_table_insert(remap, vs_ctx.sys_iid, cs_vs_iid);
+
+         u_foreach_bit64(slot, needed_outputs) {
+            _mesa_hash_table_insert(remap, vs_ctx.out_vars[slot],
+                                    cs_outs[slot]);
+         }
+
+         nir_inline_function_impl(&b, vs_impl, NULL, remap);
+         _mesa_hash_table_destroy(remap, NULL);
+      }
+      if (key->primitive_restart)
+         nir_pop_if(&b, NULL);
 
       vs_pos[k] = nir_load_var(&b, cs_outs[VARYING_SLOT_POS]);
       u_foreach_bit64(slot, needed_outputs) {
@@ -3728,11 +3866,97 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       }
    }
 
+   nir_def *t0_pos[3] = {vs_pos[t0_v[0]], vs_pos[t0_v[1]], vs_pos[t0_v[2]]};
+   nir_def *t0_vary[3][VARYING_SLOT_MAX] = {{NULL}};
+   nir_def *t0_flat_pf[VARYING_SLOT_MAX] = {NULL};
+   nir_def *t0_flat_pl[VARYING_SLOT_MAX] = {NULL};
+   nir_def *t0_ok = nir_imm_true(&b);
+   nir_def *t1_ok = nir_imm_true(&b);
+
+   if (key->primitive_restart) {
+      if (num_verts == 3) {
+         t0_ok = nir_inot(
+            &b, nir_ior(&b, vs_restart[0],
+                        nir_ior(&b, vs_restart[1], vs_restart[2])));
+         u_foreach_bit64(slot, needed_outputs) {
+            for (unsigned c = 0; c < 3; ++c)
+               t0_vary[c][slot] = vs_vary[t0_v[c]][slot];
+            t0_flat_pf[slot] = vs_vary[t0_pf][slot];
+            t0_flat_pl[slot] = vs_vary[t0_pl][slot];
+         }
+      } else if (num_verts == 4) {
+         nir_def *r0 = vs_restart[0];
+         nir_def *r1 = vs_restart[1];
+         nir_def *r2 = vs_restart[2];
+         nir_def *r3 = vs_restart[3];
+         nir_def *nr12 = nir_inot(&b, nir_ior(&b, r1, r2));
+         t0_ok = nir_iand(&b, nr12,
+                          nir_ior(&b, nir_inot(&b, r0), nir_inot(&b, r3)));
+         t1_ok = nir_iand(&b, nr12,
+                          nir_iand(&b, nir_inot(&b, r0), nir_inot(&b, r3)));
+         for (unsigned c = 0; c < 3; ++c)
+            t0_pos[c] = nir_bcsel(&b, r0, vs_pos[c + 1], vs_pos[c]);
+         u_foreach_bit64(slot, needed_outputs) {
+            for (unsigned c = 0; c < 3; ++c) {
+               t0_vary[c][slot] =
+                  nir_bcsel(&b, r0, vs_vary[c + 1][slot], vs_vary[c][slot]);
+            }
+            t0_flat_pf[slot] = t0_vary[t0_pf][slot];
+            t0_flat_pl[slot] = t0_vary[t0_pl][slot];
+         }
+      } else { /* num_verts == 6 (TRIANGLE_LIST) */
+         nir_def *r0 = vs_restart[0];
+         nir_def *r1 = vs_restart[1];
+         nir_def *r2 = vs_restart[2];
+         nir_def *r3 = vs_restart[3];
+         nir_def *r4 = vs_restart[4];
+         nir_def *r5 = vs_restart[5];
+         nir_def *nr0 = nir_inot(&b, r0);
+         nir_def *nr1 = nir_inot(&b, r1);
+         nir_def *nr2 = nir_inot(&b, r2);
+         nir_def *nr3 = nir_inot(&b, r3);
+         nir_def *nr4 = nir_inot(&b, r4);
+         nir_def *nr5 = nir_inot(&b, r5);
+         nir_def *b0 = nir_iand(&b, nr0, nir_iand(&b, nr1, nr2));
+         nir_def *b1 = nir_iand(&b, r0, nir_iand(&b, nr1, nir_iand(&b, nr2, nr3)));
+         nir_def *b2 = nir_iand(&b, r1, nir_iand(&b, nr2, nir_iand(&b, nr3, nr4)));
+         nir_def *b3 = nir_iand(&b, r2, nir_iand(&b, nr3, nir_iand(&b, nr4, nr5)));
+         t0_ok = nir_ior(&b, nir_ior(&b, b0, b1), nir_ior(&b, b2, b3));
+         t1_ok = nir_iand(&b, b0, nir_iand(&b, nr3, nir_iand(&b, nr4, nr5)));
+         for (unsigned c = 0; c < 3; ++c) {
+            nir_def *sel23 = nir_bcsel(&b, b3, vs_pos[c + 3], vs_pos[c]);
+            nir_def *sel123 = nir_bcsel(&b, b2, vs_pos[c + 2], sel23);
+            t0_pos[c] = nir_bcsel(&b, b1, vs_pos[c + 1], sel123);
+         }
+         u_foreach_bit64(slot, needed_outputs) {
+            for (unsigned c = 0; c < 3; ++c) {
+               nir_def *sel23 =
+                  nir_bcsel(&b, b3, vs_vary[c + 3][slot], vs_vary[c][slot]);
+               nir_def *sel123 =
+                  nir_bcsel(&b, b2, vs_vary[c + 2][slot], sel23);
+               t0_vary[c][slot] =
+                  nir_bcsel(&b, b1, vs_vary[c + 1][slot], sel123);
+            }
+            t0_flat_pf[slot] = t0_vary[0][slot];
+            t0_flat_pl[slot] = t0_vary[2][slot];
+         }
+      }
+   } else {
+      u_foreach_bit64(slot, needed_outputs) {
+         for (unsigned c = 0; c < 3; ++c)
+            t0_vary[c][slot] = vs_vary[t0_v[c]][slot];
+         t0_flat_pf[slot] = vs_vary[t0_pf][slot];
+         t0_flat_pl[slot] = vs_vary[t0_pl][slot];
+      }
+   }
+
    /* Dispatch-uniform triangle setup & 4-corner full-cover test (hoists to CProg). */
    struct fs2cs_tri_setup t0s = emit_tri_setup(
-      &b, vs_pos[t0_v[0]], vs_pos[t0_v[1]], vs_pos[t0_v[2]], vp_scale_x,
+      &b, t0_pos[0], t0_pos[1], t0_pos[2], vp_scale_x,
       vp_scale_y, vp_trans_x, vp_trans_y, cull_front, cull_back, front_ccw,
       z_neg1_to_1, round_vertices);
+   if (key->primitive_restart)
+      t0s.culled = nir_ior(&b, t0s.culled, nir_inot(&b, t0_ok));
 
    struct fs2cs_tri_setup t1s = {0};
    if (has_tri1) {
@@ -3740,6 +3964,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          &b, vs_pos[t1_v[0]], vs_pos[t1_v[1]], vs_pos[t1_v[2]], vp_scale_x,
          vp_scale_y, vp_trans_x, vp_trans_y, cull_front, cull_back, front_ccw,
          z_neg1_to_1, round_vertices);
+      if (key->primitive_restart)
+         t1s.culled = nir_ior(&b, t1s.culled, nir_inot(&b, t1_ok));
    }
 
    nir_def *cx0 = nir_fadd_imm(&b, nir_i2f32(&b, disp_x0), 0.5f);
@@ -3783,8 +4009,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       for (unsigned ch = 0; ch < 4; ++ch)
          plane_match_ch[i][ch] = nir_imm_true(&b);
       if (interp == HK_FS2CS_INTERP_FLAT) {
-         t0_flat[i] = nir_bcsel(&b, provoking_last, vs_vary[t0_pl][slot],
-                                vs_vary[t0_pf][slot]);
+         t0_flat[i] = nir_bcsel(&b, provoking_last, t0_flat_pl[slot],
+                                t0_flat_pf[slot]);
          if (has_tri1) {
             t1_flat[i] = nir_bcsel(&b, provoking_last, vs_vary[t1_pl][slot],
                                    vs_vary[t1_pf][slot]);
@@ -3795,8 +4021,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
             }
          }
       } else {
-         emit_affine_plane_vec4(&b, &t0s, vs_vary[t0_v[0]][slot],
-                                vs_vary[t0_v[1]][slot], vs_vary[t0_v[2]][slot],
+         emit_affine_plane_vec4(&b, &t0s, t0_vary[0][slot],
+                                t0_vary[1][slot], t0_vary[2][slot],
                                 t0_dx[i], t0_dy[i], t0_cc[i]);
          if (has_tri1) {
             nir_def *t1_dx[4], *t1_dy[4], *t1_cc[4];
@@ -3907,8 +4133,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       nir_def *quad_ok = nir_imm_false(&b);
       for (unsigned i = 0; i < 3; ++i) {
          const unsigned t0a = (i + 1) % 3, t0b = (i + 2) % 3;
-         nir_def *p0a = vs_pos[t0_v[t0a]];
-         nir_def *p0b = vs_pos[t0_v[t0b]];
+         nir_def *p0a = t0_pos[t0a];
+         nir_def *p0b = t0_pos[t0b];
          nir_def *t0_ext = nir_iand(&b, t0_cov_all[t0a], t0_cov_all[t0b]);
          for (unsigned j = 0; j < 3; ++j) {
             const unsigned t1a = (j + 1) % 3, t1b = (j + 2) % 3;
@@ -3962,6 +4188,27 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       if (rk->write_mask != 0 && (rk->blend_enable || rk->write_mask != 0xf)) {
          any_rt_blend_or_mask = true;
          break;
+      }
+   }
+
+   nir_def *clear_packed[HK_FS2CS_MAX_RTS] = {NULL};
+   if (block_store && !(has_tri1 && any_rt_blend_or_mask)) {
+      for (unsigned rt = 0; rt < key->rt_count; ++rt) {
+         const enum hk_fs2cs_block_fmt rbf = hk_fs2cs_key_rt_block_fmt(key, rt);
+         const struct hk_fs2cs_rt_key *rk = &key->rts[rt];
+         const bool rt_dst_read =
+            key->rt_count == 1
+               ? (key->needs_dst_read != 0)
+               : (rk->block_dst_read != 0 ||
+                  (key->needs_dst_read && rk->write_mask != 0 &&
+                   (rk->blend_enable || rk->write_mask != 0xf)));
+         if (rbf != HK_FS2CS_BLOCK_NONE && !rt_dst_read &&
+             (rk->write_mask == 0 ||
+              (!rk->blend_enable && rk->write_mask == 0xf))) {
+            clear_packed[rt] = emit_fs2cs_block_pack_val(
+               &b, rbf, clear_colors[rt],
+               (enum hk_fs2cs_float_rtz)rk->float_rtz);
+         }
       }
    }
 
@@ -4117,7 +4364,7 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          nir_def *q = nir_load_var(&b, fast_q_var);
          emit_fs2cs_block_loop_rt_stores(
             &b, key, px_fast, py_fast, in_mip_q, in_ra_q, in_clear_fast,
-            eff_covered, load_clear_mask, clear_colors, fs_colors,
+            eff_covered, load_clear_mask, clear_colors, clear_packed, fs_colors,
             blend_constants, q, blk_out_q, blk_wmask, !key->stencil_test);
          nir_store_var(&b, fast_q_var, nir_iadd_imm(&b, q, 1), 1);
          nir_pop_loop(&b, fast_loop);
@@ -4150,15 +4397,17 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          nir_store_var(&b, slow_q_var, nir_imm_int(&b, 0), 1);
          slow_loop = nir_push_loop(&b);
          /* Keep the fallback !full_cover quadrant loop rolled on single-triangle
-          * draws (and on two-triangle draws when roll_block_fast_loop or
-          * painter's-order RMW is set) when compute CProg preambles are
-          * available so NIR does not duplicate the general homogeneous
-          * rasterizer 4x into cold code alongside the full_cover fast path.
-          * Chips without compute CProg preambles and lightweight overwrite
-          * two-triangle draws keep the slow loop unrolled so setup equations
-          * are not carried across a loop backedge in GPRs past
+          * draws (and on two-triangle draws when roll_block_fast_loop,
+          * painter's-order RMW, or implicit FS derivatives are present) when
+          * compute CProg preambles are available so NIR does not duplicate the
+          * general homogeneous rasterizer and FS 4x (8x with per-triangle
+          * derivatives) into cold code alongside the full_cover fast path.
+          * Chips without compute CProg preambles and lightweight non-deriv
+          * overwrite two-triangle draws keep the slow loop unrolled so setup
+          * equations are not carried across a loop backedge in GPRs past
           * HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS. */
-         if ((!has_tri1 || any_rt_blend_or_mask || key->roll_block_fast_loop) &&
+         if ((!has_tri1 || any_rt_blend_or_mask || fs_has_derivs ||
+              key->roll_block_fast_loop) &&
              !key->no_compute_cprog)
             slow_loop->control = nir_loop_control_dont_unroll;
          nir_def *q = nir_load_var(&b, slow_q_var);
@@ -4407,11 +4656,11 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                   if (interp == HK_FS2CS_INTERP_FLAT) {
                      val = nir_bcsel(&b, is_t0, t0_flat[i], t1_flat[i]);
                   } else {
-                     nir_def *v0 = nir_bcsel(&b, is_t0, vs_vary[t0_v[0]][slot],
+                     nir_def *v0 = nir_bcsel(&b, is_t0, t0_vary[0][slot],
                                              vs_vary[t1_v[0]][slot]);
-                     nir_def *v1 = nir_bcsel(&b, is_t0, vs_vary[t0_v[1]][slot],
+                     nir_def *v1 = nir_bcsel(&b, is_t0, t0_vary[1][slot],
                                              vs_vary[t1_v[1]][slot]);
-                     nir_def *v2 = nir_bcsel(&b, is_t0, vs_vary[t0_v[2]][slot],
+                     nir_def *v2 = nir_bcsel(&b, is_t0, t0_vary[2][slot],
                                              vs_vary[t1_v[2]][slot]);
                      if (interp == HK_FS2CS_INTERP_LINEAR) {
                         val = interp_vec4(&b, v0, v1, v2, tr.ll[0], tr.ll[1],
@@ -4628,15 +4877,17 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                   if (interp == HK_FS2CS_INTERP_FLAT) {
                      val = tri == 0 ? t0_flat[i] : t1_flat[i];
                   } else {
+                     nir_def *v0 =
+                        tri == 0 ? t0_vary[0][slot] : vs_vary[tv[0]][slot];
+                     nir_def *v1 =
+                        tri == 0 ? t0_vary[1][slot] : vs_vary[tv[1]][slot];
+                     nir_def *v2 =
+                        tri == 0 ? t0_vary[2][slot] : vs_vary[tv[2]][slot];
                      if (interp == HK_FS2CS_INTERP_LINEAR) {
-                        val = interp_vec4(&b, vs_vary[tv[0]][slot],
-                                          vs_vary[tv[1]][slot],
-                                          vs_vary[tv[2]][slot], tr->ll[0],
+                        val = interp_vec4(&b, v0, v1, v2, tr->ll[0],
                                           tr->ll[1], tr->ll[2]);
                      } else {
-                        val = interp_vec4(&b, vs_vary[tv[0]][slot],
-                                          vs_vary[tv[1]][slot],
-                                          vs_vary[tv[2]][slot], tr->lp[0],
+                        val = interp_vec4(&b, v0, v1, v2, tr->lp[0],
                                           tr->lp[1], tr->lp[2]);
                      }
                      nir_def *val_aff = eval_affine_plane_vec4(
@@ -4731,15 +4982,13 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                if (interp == HK_FS2CS_INTERP_FLAT) {
                   val0 = t0_flat[i];
                } else if (interp == HK_FS2CS_INTERP_LINEAR) {
-                  val0 = interp_vec4(&b, vs_vary[t0_v[0]][slot],
-                                     vs_vary[t0_v[1]][slot],
-                                     vs_vary[t0_v[2]][slot], t0.ll[0],
-                                     t0.ll[1], t0.ll[2]);
+                  val0 = interp_vec4(&b, t0_vary[0][slot], t0_vary[1][slot],
+                                     t0_vary[2][slot], t0.ll[0], t0.ll[1],
+                                     t0.ll[2]);
                } else {
-                  val0 = interp_vec4(&b, vs_vary[t0_v[0]][slot],
-                                     vs_vary[t0_v[1]][slot],
-                                     vs_vary[t0_v[2]][slot], t0.lp[0],
-                                     t0.lp[1], t0.lp[2]);
+                  val0 = interp_vec4(&b, t0_vary[0][slot], t0_vary[1][slot],
+                                     t0_vary[2][slot], t0.lp[0], t0.lp[1],
+                                     t0.lp[2]);
                }
 
                nir_def *val = val0;
@@ -4802,8 +5051,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          nir_def *q = nir_load_var(&b, slow_q_var);
          emit_fs2cs_block_loop_rt_stores(
             &b, key, px, py, in_mip_q, in_ra, in_clear, covered,
-            load_clear_mask, clear_colors, fs_colors, blend_constants, q,
-            blk_out_q, blk_wmask, false);
+            load_clear_mask, clear_colors, clear_packed, fs_colors,
+            blend_constants, q, blk_out_q, blk_wmask, false);
          nir_store_var(&b, slow_q_var, nir_iadd_imm(&b, q, 1), 1);
          nir_pop_loop(&b, slow_loop);
       } else {

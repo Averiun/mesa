@@ -13157,14 +13157,21 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          cs->cr.process_empty_tiles = tile_resolve;
       }
 
-      cmd->in_begin_rendering_clear = true;
-      hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
-                             clear_att, 1, &clear_rect);
-      cmd->in_begin_rendering_clear = false;
-      /* The draw gives geometry to every tile that needs a clear, so no tile
-       * misses what the background program and the depth hardware clear. */
-      render->tile_clears = 0;
-      render->unstored_clears = 0;
+      if (clear_count == 1 && color_clear_count == 1 &&
+          incomplete_render_area && !clear_spills && !clear_wide_multisample &&
+          hk_fs2cs_try_defer_begin_clear(cmd, &clear_att[0], &clear_rect)) {
+         render->tile_clears = 0;
+         render->unstored_clears = 0;
+      } else {
+         cmd->in_begin_rendering_clear = true;
+         hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
+                                clear_att, 1, &clear_rect);
+         cmd->in_begin_rendering_clear = false;
+         /* The draw gives geometry to every tile that needs a clear, so no tile
+          * misses what the background program and the depth hardware clear. */
+         render->tile_clears = 0;
+         render->unstored_clears = 0;
+      }
    } else {
       /* If a tile is empty, we do not want to process it, as the redundant
        * roundtrip of memory-->tilebuffer-->memory wastes a tremendous amount of
@@ -13241,14 +13248,70 @@ hk_cmd_note_alias_fd_image_view(struct hk_cmd_buffer *cmd, VkImageView _iview)
    }
 }
 
+struct hk_carried_fs2cs_clear {
+   bool valid;
+   const struct hk_image_view *iview;
+   VkClearAttachment att;
+   VkClearRect rect;
+   int32_t x0, y0, x1, y1;
+};
+
+static inline void
+hk_finish_carried_fs2cs_clear(struct hk_cmd_buffer *cmd,
+                              const struct hk_carried_fs2cs_clear *carried)
+{
+   if (likely(!carried->valid) || vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (render->color_att_count != 1 ||
+       render->color_att[0].iview != carried->iview ||
+       render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      return;
+
+   struct hk_cs *vdm_cs = cmd->current_cs.gfx;
+   if (vdm_cs && vdm_cs == cmd->sync.pass_vdm && vdm_cs->stats.cmds == 0 &&
+       vdm_cs->g17p_pass_begins && !vdm_cs->m5_continued_pass &&
+       !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
+       render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+       !cmd->state.fs2cs.pending && !cmd->state.fs2cs.pending_clear) {
+      cmd->state.fs2cs.pending_clear = true;
+      cmd->state.fs2cs.pending_clear_from_begin_rendering = false;
+      cmd->state.fs2cs.pending_clear_att = carried->att;
+      cmd->state.fs2cs.pending_clear_rect = carried->rect;
+      cmd->state.fs2cs.pending_clear_x0 = carried->x0;
+      cmd->state.fs2cs.pending_clear_y0 = carried->y0;
+      cmd->state.fs2cs.pending_clear_x1 = carried->x1;
+      cmd->state.fs2cs.pending_clear_y1 = carried->y1;
+      return;
+   }
+
+   hk_cmd_clear_attachments_emit(cmd, 1, &carried->att, 1, &carried->rect);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_carried_fs2cs_clear carried_clear = {0};
    if (!cmd->state.coalescing_clear_vdm) {
       if (unlikely(cmd->state.fs2cs.end_held))
          hk_fs2cs_release_end_slow(cmd, pRenderingInfo, false);
+      if (unlikely(cmd->state.fs2cs.carried_clear)) {
+         carried_clear = (struct hk_carried_fs2cs_clear){
+            .valid = true,
+            .iview = cmd->state.fs2cs.carried_clear_iview,
+            .att = cmd->state.fs2cs.carried_clear_att,
+            .rect = cmd->state.fs2cs.carried_clear_rect,
+            .x0 = cmd->state.fs2cs.carried_clear_x0,
+            .y0 = cmd->state.fs2cs.carried_clear_y0,
+            .x1 = cmd->state.fs2cs.carried_clear_x1,
+            .y1 = cmd->state.fs2cs.carried_clear_y1,
+         };
+         cmd->state.fs2cs.carried_clear = false;
+         cmd->state.fs2cs.carried_clear_iview = NULL;
+      }
       hk_copy_pending_drain_keep_markers(cmd);
       if (unlikely(cmd->marker_pending.count))
          hk_marker_pending_before_pass(cmd, pRenderingInfo);
@@ -13303,6 +13366,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          hk_zclear_begin_rendering(cmd, pRenderingInfo);
       }
       hk_begin_rendering(commandBuffer, pRenderingInfo);
+      hk_finish_carried_fs2cs_clear(cmd, &carried_clear);
       hk_arm_carried_z_store(cmd, &carried_z);
       if (cmd->state.pending_dual_store.copy_pass_active &&
           (!cmd->current_cs.gfx || cmd->current_cs.gfx == prev_ds.cs ||
@@ -13341,6 +13405,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          hk_render_pack_begin(cmd, pRenderingInfo);
          hk_cclear_begin_rendering(cmd, pRenderingInfo);
          hk_zclear_begin_rendering(cmd, pRenderingInfo);
+         hk_finish_carried_fs2cs_clear(cmd, &carried_clear);
          hk_arm_carried_z_store(cmd, &carried_z);
          cmd->cclear.pending_count = 0;
          cmd->zclear.pending = (struct hk_zclear_pass){0};
@@ -13395,6 +13460,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
    hk_arm_carried_non_att_deferred_clears(cmd, carried_non_att,
                                           carry_alias_gen);
+   hk_finish_carried_fs2cs_clear(cmd, &carried_clear);
    hk_arm_carried_z_store(cmd, &carried_z);
    if (cmd->state.pending_dual_store.copy_pass_active &&
        (flushed_fill || lazy_fill_count || !cmd->current_cs.gfx ||
@@ -13460,7 +13526,9 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (unlikely(cmd->state.fs2cs.pending) && hk_fs2cs_hold_end(cmd))
+   if (!cmd->state.coalescing_clear_vdm &&
+       unlikely(cmd->state.fs2cs.pending || cmd->state.fs2cs.pending_clear) &&
+       hk_fs2cs_hold_end(cmd))
       return;
 
    hk_end_rendering(cmd);
@@ -13818,8 +13886,11 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
 
    /* Mark Gen9 lazy-decompressed storage+RT colour attachments dirty when
     * stored via compressed EOT (including meta renders and direct resolves).
-    * Spilled attachments were decompressed in place and stored via eMRT. */
-   hk_g17p_storage_mark_render_dirty(cmd, render, false);
+    * Spilled attachments were decompressed in place and stored via eMRT.
+    * Skip when an empty clear-only pass retired into carried_clear for the
+    * immediately following pass (nothing was written here). */
+   if (cs || !cmd->state.fs2cs.carried_clear)
+      hk_g17p_storage_mark_render_dirty(cmd, render, false);
 
    const bool had_aux_cdm =
       cmd->current_cs.pre_gfx != NULL || cmd->current_cs.post_gfx != NULL;

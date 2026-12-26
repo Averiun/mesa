@@ -2087,6 +2087,9 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.fs2cs.pending = false;
    cmd->state.fs2cs.pending_clear = false;
+   cmd->state.fs2cs.pending_clear_from_begin_rendering = false;
+   cmd->state.fs2cs.carried_clear = false;
+   cmd->state.fs2cs.carried_clear_iview = NULL;
    cmd->state.fs2cs.draw_count = 0;
    cmd->state.fs2cs.multidraw_eligible = false;
    cmd->state.fs2cs.last_draw_captured = false;

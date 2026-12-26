@@ -694,6 +694,10 @@ struct hk_shader {
     * hk_fs2cs_block_store_cs_ok(), so try_defer_draw() refuses repeat passes
     * before snapshotting state or replaying to VDM. */
    uint64_t fs2cs_block_reject_sig[2];
+   /* Lock-free cache of block-store pass signatures whose unrolled CS failed
+    * hk_fs2cs_block_store_cs_ok() and recovered with roll_block_fast_loop = 1,
+    * so repeat passes compile or look up the rolled variant directly. */
+   uint64_t fs2cs_block_roll_sig[2];
 };
 
 /* Hash the CPU copy before upload can replace it with a BO mapping. Keep
