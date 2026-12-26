@@ -22546,15 +22546,20 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * visibility for same-core and post-barrier consumers. */
                d.coherent = true;
             }
-            if (is_store && ctx->stage == MESA_SHADER_FRAGMENT &&
+            if (is_store &&
+                (ctx->stage == MESA_SHADER_FRAGMENT ||
+                 mesa_shader_stage_is_compute(ctx->stage)) &&
                 enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
                 ctx->key->dev.needs_g13x_coherency == U_TRISTATE_YES) {
-               /* On a multi-die AGX3C GPU (M5 Ultra), a plain fragment-shader
-                * device store can be lost to a following compute pass after a
-                * full memory barrier, consistent with the store remaining
-                * cached past the end of the render with no flush known to
-                * reach it. Hardware vertex stores were measured and did not
-                * fail, so promote fragment stores only. */
+               /* On a multi-die AGX3C GPU (M5 Ultra), plain non-coherent
+                * device stores from fragment or compute shaders can remain
+                * cached on one die and be lost to cross-die consumers (even
+                * across in-shader device fences / atomic arrival handoffs in
+                * BVH build/refit compute kernels, or across barriers to later
+                * passes). Promoting stdev to coherent (f75=1) encodes in place
+                * at the same instruction size and matches AGX3B compute stores.
+                * Hardware vertex stores were measured and did not fail, so
+                * keep vertex stores unchanged. */
                d.coherent = true;
             }
             if (g17p_vertex_load_policy && !is_store) {
