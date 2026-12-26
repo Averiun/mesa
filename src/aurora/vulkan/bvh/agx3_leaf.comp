@@ -546,8 +546,10 @@ main()
 #else
          uint cs = DEREF(job).child_slot;
 #endif
-         if (top_level)
+         if (top_level) {
+            agx3_as_widen_grid(base, node_hi, exponent);
             agx3_as_widen_child(base, exponent, my_lo, my_hi);
+         }
          my_root = root_word(lane, count, kind, type0, cs, args.slot_bias,
                              base, exponent, my_lo, my_hi, ok);
       }
