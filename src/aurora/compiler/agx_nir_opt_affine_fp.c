@@ -1255,8 +1255,10 @@ opt_conjugate_minmax(nir_function_impl *impl)
                   b.fp_math_ctrl = nir_fp_fast_math;
                   nir_def *abs_b = nir_fabs(&b, nir_mov_scalar(&b, b_s));
                   nir_def *va = nir_mov_scalar(&b, a);
-                  leaves[i] = want_max ? nir_fadd(&b, va, abs_b)
-                                       : nir_fsub(&b, va, abs_b);
+                  /* Emit fadd + fneg rather than fsub: fsub lowering has
+                   * already run before agx_optimize_nir(). */
+                  leaves[i] =
+                     nir_fadd(&b, va, want_max ? abs_b : nir_fneg(&b, abs_b));
                   leaves[j] = NULL;
                   folded_any = true;
                   break;

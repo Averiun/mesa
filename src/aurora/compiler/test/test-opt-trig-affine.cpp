@@ -1124,3 +1124,193 @@ TEST(OptAffineFP, ConjugateMinMaxWideTreeDoesNotDropLeaves)
    EXPECT_NEAR(out[0], 42.0, 1e-6);
    ralloc_free(b.shader);
 }
+
+TEST(OptAffineFP, ConjugateMinMaxMinAndFullCompileAllChips)
+{
+   /* Direct & scaled fmin conjugate folding must emit lowered fadd + fneg,
+    * never unlowered nir_op_fsub (agx_nir_opt_affine_fp runs after lower_fsub). */
+   {
+      nir_builder b = make_compute_shader("conjugate_min_no_fsub");
+      nir_def *a = load_in(&b, 0);
+      nir_def *d = load_in(&b, 1);
+      nir_def *s = load_in(&b, 2);
+
+      nir_def *p = nir_fadd(&b, a, d);
+      nir_def *m = nir_fadd(&b, a, nir_fneg(&b, d));
+      nir_def *mn_direct = nir_fmin(&b, p, m);
+
+      nir_def *p2 = nir_fadd(&b, a, d);
+      nir_def *m2 = nir_fadd(&b, a, nir_fneg(&b, d));
+      b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_def *mn_agx = nir_fmin_agx(&b, p2, m2);
+
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *sp = nir_fmul(&b, s, nir_fadd(&b, a, d));
+      nir_def *sm = nir_fmul(&b, s, nir_fadd(&b, a, nir_fneg(&b, d)));
+      nir_def *mn_scaled = nir_fmin(&b, sp, sm);
+
+      store_out(&b, 0, mn_direct);
+      store_out(&b, 1, mn_agx);
+      store_out(&b, 2, mn_scaled);
+
+      EXPECT_TRUE(agx_nir_opt_affine_fp(b.shader));
+      nir_validate_shader(b.shader, "after conjugate_min_no_fsub");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after conjugate_min_no_fsub dce");
+
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fsub), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fmin), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fmin_agx), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fabs), 3u);
+
+      for (float av : {-1.5f, 2.25f}) {
+         for (float dv : {-0.75f, 0.75f}) {
+            for (float sv : {-2.0f, 3.0f}) {
+               auto out = eval_shader(b.shader, {av, dv, sv});
+               double want_dir = fmin((double)av + dv, (double)av - dv);
+               double want_scl =
+                  fmin((double)sv * ((double)av + dv),
+                       (double)sv * ((double)av - dv));
+               EXPECT_NEAR(out[0], want_dir, 1e-6);
+               EXPECT_NEAR(out[1], want_dir, 1e-6);
+               EXPECT_NEAR(out[2], want_scl, 1e-6);
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Exact end-to-end reproducer: `o.d[g] = min(a + b, a - b)` compiled
+    * standalone (so a+b and a-b stay single-use across preprocess CSE) through
+    * preprocess + backend on all chips. */
+   compile_for_all_chips(
+      "conjugate_min_direct_e2e",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         nir_def *a = load_f32_at(b, in_ptr, lane, 0);
+         nir_def *d = load_f32_at(b, in_ptr, lane, 1);
+
+         nir_def *mn_dir = nir_fmin(b, nir_fadd(b, a, d), nir_fsub(b, a, d));
+         store_f32_at(b, out_ptr, lane, 0, mn_dir);
+      });
+
+   /* Standalone max and scaled min/max conjugate variants on all chips. */
+   compile_for_all_chips(
+      "conjugate_max_and_scaled_e2e",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         nir_def *a0 = load_f32_at(b, in_ptr, lane, 0);
+         nir_def *d0 = load_f32_at(b, in_ptr, lane, 1);
+         nir_def *a1 = load_f32_at(b, in_ptr, lane, 2);
+         nir_def *d1 = load_f32_at(b, in_ptr, lane, 3);
+         nir_def *s1 = load_f32_at(b, in_ptr, lane, 4);
+         nir_def *a2 = load_f32_at(b, in_ptr, lane, 5);
+         nir_def *d2 = load_f32_at(b, in_ptr, lane, 6);
+         nir_def *s2 = load_f32_at(b, in_ptr, lane, 7);
+
+         nir_def *mx_dir = nir_fmax(b, nir_fadd(b, a0, d0), nir_fsub(b, a0, d0));
+         nir_def *mn_scl = nir_fmin(b, nir_fmul(b, s1, nir_fadd(b, a1, d1)),
+                                    nir_fmul(b, s1, nir_fsub(b, a1, d1)));
+         nir_def *mx_scl = nir_fmax(b, nir_fmul(b, s2, nir_fadd(b, a2, d2)),
+                                    nir_fmul(b, s2, nir_fsub(b, a2, d2)));
+
+         store_f32_at(b, out_ptr, lane, 0, mx_dir);
+         store_f32_at(b, out_ptr, lane, 1, mn_scl);
+         store_f32_at(b, out_ptr, lane, 2, mx_scl);
+      });
+}
+
+TEST(OptAffineFP, FullCompileAllAffineAndTrigPatternsAllChips)
+{
+   /* Linear cancellation (0, 1, 2 surviving terms), shared-sum FMA factoring,
+    * and Horner quadratic folding compiled end-to-end on all chips. */
+   compile_for_all_chips(
+      "affine_linear_fma_horner_e2e",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         nir_def *a = load_f32_at(b, in_ptr, lane, 0);
+         nir_def *d = load_f32_at(b, in_ptr, lane, 1);
+         nir_def *c = load_f32_at(b, in_ptr, lane, 2);
+         nir_def *s = load_f32_at(b, in_ptr, lane, 3);
+         nir_def *x = load_f32_at(b, in_ptr, lane, 4);
+
+         /* Linear cancellation with surviving negated term: (a - d) - a -> -d */
+         nir_def *lin1 = nir_fsub(b, nir_fsub(b, a, d), a);
+         /* Linear cancellation with 2 surviving terms:
+          * (2*a + 3*d) + (c - 2*a) -> 3*d + c */
+         nir_def *lin2 =
+            nir_fadd(b, nir_fadd(b, nir_fmul_imm(b, a, 2.0f), nir_fmul_imm(b, d, 3.0f)),
+                     nir_fsub(b, c, nir_fmul_imm(b, a, 2.0f)));
+
+         /* Shared-sum FMA factoring: s*d + (s*a + c) with (a + d) live */
+         nir_def *ad = nir_fadd(b, a, d);
+         nir_def *fma_shared =
+            nir_ffma(b, s, d, nir_ffma(b, s, a, c));
+
+         /* Horner quadratic folding: (0.625*x - 1.5625)*(0.4*x - 1.0) - 0.5625 */
+         nir_def *hp = nir_ffma(b, x, nir_imm_float(b, 0.625f),
+                                nir_imm_float(b, -1.5625f));
+         nir_def *hq = nir_ffma(b, x, nir_imm_float(b, 0.4f),
+                                nir_imm_float(b, -1.0f));
+         nir_def *horner = nir_ffma(b, hp, hq, nir_imm_float(b, -0.5625f));
+
+         store_f32_at(b, out_ptr, lane, 0, lin1);
+         store_f32_at(b, out_ptr, lane, 1, lin2);
+         store_f32_at(b, out_ptr, lane, 2, ad);
+         store_f32_at(b, out_ptr, lane, 3, fma_shared);
+         store_f32_at(b, out_ptr, lane, 4, horner);
+      });
+
+   /* Separable 2D outer-sum fexp2 compiled end-to-end on all chips. */
+   compile_for_all_chips(
+      "affine_separable_exp2_e2e",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         nir_def *dx[3] = {
+            load_f32_at(b, in_ptr, lane, 0),
+            load_f32_at(b, in_ptr, lane, 1),
+            load_f32_at(b, in_ptr, lane, 2),
+         };
+         nir_def *dy[3] = {
+            load_f32_at(b, in_ptr, lane, 3),
+            load_f32_at(b, in_ptr, lane, 4),
+            load_f32_at(b, in_ptr, lane, 5),
+         };
+         nir_def *c_neg = nir_imm_float(b, -2.5f);
+         nir_def *acc = nir_imm_float(b, 0.0f);
+         for (int j = 0; j < 3; j++) {
+            nir_def *dy2 = nir_fmul(b, dy[j], dy[j]);
+            for (int i = 0; i < 3; i++) {
+               nir_def *d2 = nir_ffma(b, dx[i], dx[i], dy2);
+               acc = nir_fadd(b, acc, nir_fexp2(b, nir_fmul(b, d2, c_neg)));
+            }
+         }
+         store_f32_at(b, out_ptr, lane, 0, acc);
+      });
+
+   /* Trig identities + bounded native sinc (Q1/Q2/Q4, sinc(u)=sin(u)/u,
+    * f32/FTZ fcanonicalize, and f16 paths) compiled end-to-end on all chips. */
+   compile_for_all_chips(
+      "trig_identities_bounded_sinc_e2e",
+      [](nir_builder *b, nir_def *in_ptr, nir_def *out_ptr, nir_def *lane) {
+         b->shader->info.float_controls_execution_mode |=
+            FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+         nir_def *raw = load_f32_at(b, in_ptr, lane, 0);
+         nir_def *u = nir_fsat(b, raw); /* [0, 1] <= pi/2 */
+         nir_def *q2 = nir_fadd_imm(b, u, 1.6f); /* [1.6, 2.6] in [pi/2, pi] */
+         nir_def *centered =
+            nir_ffma(b, u, nir_imm_float(b, 2.0f), nir_imm_float(b, -1.0f));
+
+         nir_def *sinc_q1 = nir_fdiv(b, nir_fsin(b, u), u);
+         nir_def *sin_q1 = nir_fsin(b, centered);
+         nir_def *sin_q2 = nir_fsin(b, q2);
+         nir_def *cos_pi = nir_fcos(b, centered);
+
+         /* Also exercise f16 bounded sin/cos narrowing/widening path. */
+         nir_def *u16 = nir_f2f16(b, u);
+         nir_def *sin16 = nir_f2f32(b, nir_fsin(b, u16));
+         nir_def *cos16 = nir_f2f32(b, nir_fcos(b, u16));
+
+         store_f32_at(b, out_ptr, lane, 0, sinc_q1);
+         store_f32_at(b, out_ptr, lane, 1, sin_q1);
+         store_f32_at(b, out_ptr, lane, 2, sin_q2);
+         store_f32_at(b, out_ptr, lane, 3, cos_pi);
+         store_f32_at(b, out_ptr, lane, 4, nir_fadd(b, sin16, cos16));
+      });
+}
