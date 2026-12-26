@@ -24341,7 +24341,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const bool vs_split = nir->info.stage == MESA_SHADER_VERTEX &&
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       compute_split_remat && occupancy_remat_cap;
    const bool early_vertex_outputs =
       pack_gate && pack_gate->early_vertex_outputs;
@@ -33916,7 +33916,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                     out->nr_gprs > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS) ||
                    (nir->info.stage == MESA_SHADER_COMPUTE &&
                     out->nr_gprs >
-                       (!g18g_main && key->optional_spills &&
+                       (key->optional_spills &&
                               !(out->sampled_cap_dense && !agx_nir_has_loop(nir) &&
                                 out->nr_gprs > 112)
                            ? 104u
@@ -34194,6 +34194,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.stats.texture_operations <= out->stats.texture_operations) {
             unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
+               const bool structural_spill_pass =
+                  pi == NIR_PRESSURE_PHI_LOADS ||
+                  pi == NIR_PRESSURE_PACK_DISJOINT_PHIS;
+               const unsigned base_spills = agx_spill_ops(&out->stats);
+               const unsigned cand_spills = agx_spill_ops(&info.stats);
+
                /* Allow trading stack accesses for non-loop scoreboard waits
                 * when no loop wait carrier is added. */
                if (!agx_nir_has_loop(cand_nir) ||
@@ -34202,13 +34208,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                                        agx_spill_saving_wait_slack(out, &info));
 
                const bool spill_better =
-                  (pi == NIR_PRESSURE_PHI_LOADS ||
-                   pi == NIR_PRESSURE_PACK_DISJOINT_PHIS)
+                  structural_spill_pass
                      ? agx_nir_pressure_spill_better(out, &info)
                      : agx_m5_sampled_sched_better(out, &info);
+               /* agx_nir_pressure_spill_better() already enforces a
+                * loop-weighted wait budget for >= 16-op stack reductions;
+                * do not reject those behind the zero-loop-carrier gate. */
+               const bool weighted_waits_ok =
+                  structural_spill_pass &&
+                  cand_spills + 16u <= base_spills &&
+                  agx_weighted_waits(&info) <=
+                     agx_weighted_waits(out) + (base_spills - cand_spills) / 8u;
                take =
                   (spill_better &&
-                   info.stats.carriers <= out->stats.carriers + carrier_slack &&
+                   (weighted_waits_ok ||
+                    info.stats.carriers <=
+                       out->stats.carriers + carrier_slack) &&
                    (pi != NIR_PRESSURE_SINK_LOOPS ||
                     agx_frag_sink_retry_better(out, &info))) ||
                   agx_same_spills_but_shorter(out, &info);
@@ -34600,10 +34615,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * dense shaders whose step-0 retry cleared sampled_cap_dense) use the
        * 24-half step window with no new pressure-first trial, gated on strict
        * non-regression of loads, texture ops, pure-load stream overlaps, and
-       * scoreboard waits. Keep G18G excluded from loose remat because G18G
-       * never sets sampled_cap_dense and its remat trials can trade loop load
-       * hoisting / extra wait carriers for an occupancy tier (e.g. deferred
-       * lighting).
+       * scoreboard waits across both AGX3C and AGX3D.
        * Ray traversal and texture-sampling compute shaders on AGX3B keep the
        * 24-half step window. */
       const bool agx3_ssbo_remat =
@@ -34614,7 +34626,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_compute && !agx3b_main && !out->uses_ray_traversal &&
          out->sampled_cap_dense;
       const bool m5_loose_tex_remat =
-         m5_compute && !agx3b_main && !g18g_main && key->optional_spills &&
+         m5_compute && !agx3b_main && key->optional_spills &&
          !out->uses_ray_traversal && !out->sampled_cap_dense && !spilling &&
          !agx_effective_scratch_B(out) && out->stats.texture_operations > 0;
       unsigned remat_cap = 0;
@@ -37025,14 +37037,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        * without crowding the low file with load bases. */
       unsigned push_count = info->push_count;
       const bool place_store_bases_low =
-         key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d;
-      /* Branch flags compare in place from the low file on both AGX3
-       * encodings (AGX3C !emit_agx3d across all stages); select flags on
-       * AGX3B. */
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+      /* Branch flags compare in place from the low file across all AGX3
+       * encodings (AGX3B, AGX3C, AGX3D); select flags on AGX3B. */
       const bool place_branch_flags_low =
-         is_agx3b ||
-         (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          (!key->dev.emit_agx3d || nir->info.stage == MESA_SHADER_COMPUTE));
+         is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
       const unsigned max_preamble_allocated =
          (is_agx3 && nir->info.stage == MESA_SHADER_FRAGMENT)
             ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
@@ -37045,8 +37054,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                place_store_bases_low, place_branch_flags_low, is_agx3b,
                is_agx3b || place_store_bases_low);
       info->push_count = push_count;
-      if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !key->dev.emit_agx3d) {
+      if (is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_shrink_high_zero_hi_preamble_exports,
                   key->reserved_preamble,

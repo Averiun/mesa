@@ -11630,15 +11630,11 @@ TEST(NativeForms, AGX3CCompilePlacesPreambleStoreBasesLow)
       }
       ASSERT_GE(load_base_slot, 0);
       ASSERT_GE(store_base_slot, 0);
-      if (!emit_agx3d) {
-         /* AGX3C reads aligned 64-bit device_load bases across u0..u508
-          * directly, so only store_agx / atomic bases need low slots. */
-         EXPECT_EQ(store_base_slot, 8);
-         EXPECT_GT(load_base_slot, AGX3_SMP_HANDLE_MAX_HALF);
-      } else {
-         EXPECT_GT(store_base_slot, AGX3_SMP_HANDLE_MAX_HALF);
-         EXPECT_GT(load_base_slot, AGX3_SMP_HANDLE_MAX_HALF);
-      }
+      /* AGX3C and AGX3D (G18G) both read aligned 64-bit device_load bases
+       * across u0..u508 directly while device stores and atomics require
+       * u0..u252, so both place only store/atomic bases low. */
+      EXPECT_EQ(store_base_slot, 8);
+      EXPECT_GT(load_base_slot, AGX3_SMP_HANDLE_MAX_HALF);
 
       free(part.binary);
       ralloc_free(b.shader);

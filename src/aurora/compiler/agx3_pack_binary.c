@@ -2372,7 +2372,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
          split_coords_ok &= agx3_tex_plain_reg(coord) &&
                             coord.size == AGX_SIZE_32 &&
                             agx_channels(coord) == 1 && !(coord.value & 1) &&
-                            coord.value <= 126;
+                            coord.value <= ((c < 2 || three_d) ? 254 : 126);
          for (unsigned s = 1; s < 6 && split_coords_ok; ++s) {
             const agx_index other = I->src[s];
             if (agx3_tex_plain_reg(other) &&
@@ -2407,7 +2407,8 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                           agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
                           util_bitcount(I->mask) >= 1 &&
                           util_bitcount(I->mask) <= 3)) ||
-                       I->dest[0].value >= 128 ||
+                       I->dest[0].value >=
+                          (enc == AGX_ISA_ENCODING_AGX3C ? 256 : 128) ||
                        (I->dest[0].size == AGX_SIZE_32 &&
                         (I->dest[0].value & 1)),
                     "result register shape");
@@ -2595,12 +2596,16 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
          const bool ci_cache =
             enc == AGX_ISA_ENCODING_AGX3C ? !ci_discard
                                           : (split ? ci.cache : I->src[0].cache);
-         if (!agx3_tex_stage_copy_hints(enc, staged_half,
-                                  ci.value,
-                                  staging_slot, i == 0 ? staging_wait : 0,
-                                  ci_cache, ci_discard,
-                                  copy, &copy_len) ||
-             !agx3_append(emission, copy, copy_len)) {
+         const bool staged_coord = (split && enc == AGX_ISA_ENCODING_AGX3C)
+            ? agx3_tex_stage_copy_scalar_m5(
+                 staged_half, ci.value, staging_slot,
+                 i == 0 ? staging_wait : 0, ci_cache, ci_discard,
+                 copy, &copy_len)
+            : agx3_tex_stage_copy_hints(
+                 enc, staged_half, ci.value, staging_slot,
+                 i == 0 ? staging_wait : 0, ci_cache, ci_discard,
+                 copy, &copy_len);
+         if (!staged_coord || !agx3_append(emission, copy, copy_len)) {
             if (why)
                *why = "staging a coordinate";
             return false;
@@ -4605,7 +4610,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          split_coords_ok &= agx3_tex_plain_reg(coord) &&
                             coord.size == AGX_SIZE_32 &&
                             agx_channels(coord) == 1 && !(coord.value & 1) &&
-                            coord.value <= 126;
+                            coord.value <= ((c < 2 || three_d) ? 254 : 126);
          for (unsigned s = 1; s < 6 && split_coords_ok; ++s) {
             const agx_index other = I->src[s];
             if (agx3_tex_plain_reg(other) &&
@@ -4625,7 +4630,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                         agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
                         util_bitcount(I->mask) >= 1 &&
                         util_bitcount(I->mask) <= 3)) ||
-                     I->dest[0].value >= 128 ||
+                     I->dest[0].value >=
+                        (enc == AGX_ISA_ENCODING_AGX3C ? 256 : 128) ||
                      (I->dest[0].size == AGX_SIZE_32 &&
                       (I->dest[0].value & 1)),
                   "destination shape");
@@ -5052,6 +5058,10 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          const bool ok_c0 = (split && agx3_stage_direct_src_ok(c0))
             ? agx3_stage_direct_src(enc, x_dest, c0, stage_slot, wait_mask,
                                     bytes, &len)
+            : (split && enc == AGX_ISA_ENCODING_AGX3C)
+            ? agx3_tex_stage_copy_scalar_m5(x_dest, c0.value, stage_slot,
+                                            wait_mask, c0_cache, c0_discard,
+                                            bytes, &len)
             : agx3_tex_stage_copy_hints(enc, x_dest, c0.value, stage_slot,
                                         wait_mask, c0_cache, c0_discard, bytes,
                                         &len);
@@ -5063,6 +5073,10 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          const bool ok_c1 = (split && agx3_stage_direct_src_ok(c1))
             ? agx3_stage_direct_src(enc, y_dest, c1, stage_slot, wait_mask,
                                     bytes, &len)
+            : (split && enc == AGX_ISA_ENCODING_AGX3C)
+            ? agx3_tex_stage_copy_scalar_m5(y_dest, c1.value, stage_slot,
+                                            wait_mask, c1_cache, c1_discard,
+                                            bytes, &len)
             : agx3_tex_stage_copy_hints(enc, y_dest, c1.value, stage_slot,
                                         wait_mask, c1_cache, c1_discard, bytes,
                                         &len);
@@ -5093,6 +5107,10 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       const bool ok_c2 = (split && agx3_stage_direct_src_ok(c2))
          ? agx3_stage_direct_src(enc, z_dest, c2, stage_slot, wait_mask, bytes,
                                  &len)
+         : (split && enc == AGX_ISA_ENCODING_AGX3C)
+         ? agx3_tex_stage_copy_scalar_m5(z_dest, c2.value, stage_slot,
+                                         wait_mask, c2_cache, c2_discard,
+                                         bytes, &len)
          : agx3_tex_stage_copy_hints(enc, z_dest, c2.value, stage_slot,
                                      wait_mask, c2_cache, c2_discard, bytes,
                                      &len);
