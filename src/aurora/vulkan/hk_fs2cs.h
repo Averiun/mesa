@@ -158,7 +158,7 @@ struct hk_fs2cs_params {
    uint32_t load_clear_mask;
    uint32_t num_tris;
    uint32_t prims_per_inst;
-   uint32_t _pad_p;
+   uint32_t index_count;
 
    uint64_t index_buffer_addr;
    uint32_t index_buffer_range_B;
@@ -171,6 +171,8 @@ struct hk_fs2cs_params {
     * bits [23:16] = (reference & compare_mask) & 0xff */
    uint32_t stencil_front;
    uint32_t stencil_back;
+   uint32_t restart_index;
+   uint32_t instance_count;
 };
 
 static inline uint32_t
@@ -268,7 +270,8 @@ struct hk_fs2cs_key {
    uint8_t roll_block_fast_loop : 1; /* 1 to keep AGX3B block-store quadrant loops rolled */
    uint8_t stencil_test : 1;         /* 1 when read-only S8_UINT stencil test active */
    uint8_t subrect_clear : 1;        /* 1 when clear_x0..y1 bounds a deferred CmdClearAttachments */
-   uint8_t _pad_blk : 4;
+   uint8_t primitive_restart : 1;    /* 1 when indexed draw enables primitive restart */
+   uint8_t _pad_blk : 3;
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -305,7 +308,8 @@ hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
                             key->no_compute_cprog != 0,
                             key->roll_block_fast_loop != 0,
                             key->stencil_test != 0,
-                            key->subrect_clear != 0);
+                            key->subrect_clear != 0,
+                            key->primitive_restart != 0);
    p += HK_FS2CS_PREFUSION_HEADER_BYTES;
 
    if (key->attribs_read != 0) {
@@ -416,14 +420,25 @@ struct hk_fs2cs_pending {
    bool last_draw_captured;
    struct hk_fs2cs_multidraw *multidraw;
    /* Deferred subrect single-RT colour vkCmdClearAttachments() issued at the
-    * start of a fresh pass before any draw. Fused into Draw 0 via
+    * start of a fresh pass before any draw (or an incomplete-renderArea
+    * LOAD_OP_CLEAR deferred from hk_begin_rendering()). Fused into Draw 0 via
     * params.clear_x0..y1 + load_clear_mask if the pass executes through FS2CS,
     * or emitted via hk_cmd_clear_attachments_emit() on fallback/flush. */
    bool pending_clear;
+   bool pending_clear_from_begin_rendering;
    VkClearAttachment pending_clear_att;
    VkClearRect pending_clear_rect;
    int32_t pending_clear_x0, pending_clear_y0;
    int32_t pending_clear_x1, pending_clear_y1;
+   /* Deferred clear carried across an empty clear-only pass boundary into the
+    * immediately following LOAD_OP_LOAD pass on the exact same single color
+    * attachment (consumed in hk_CmdBeginRendering()). */
+   bool carried_clear;
+   const struct hk_image_view *carried_clear_iview;
+   VkClearAttachment carried_clear_att;
+   VkClearRect carried_clear_rect;
+   int32_t carried_clear_x0, carried_clear_y0;
+   int32_t carried_clear_x1, carried_clear_y1;
 };
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
@@ -804,6 +819,9 @@ bool hk_fs2cs_try_defer_clear(struct hk_cmd_buffer *cmd,
                               uint32_t filtered_count,
                               const VkClearAttachment *filtered,
                               uint32_t rect_count, const VkClearRect *rects);
+bool hk_fs2cs_try_defer_begin_clear(struct hk_cmd_buffer *cmd,
+                                    const VkClearAttachment *att,
+                                    const VkClearRect *rect);
 bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t count, uint32_t instance_count,
                              uint32_t first, int32_t vertex_offset,

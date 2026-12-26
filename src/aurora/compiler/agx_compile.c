@@ -2388,6 +2388,42 @@ agx_emit_unpack_format(agx_builder *b, agx_index dest,
                                      nir_def_components_read(&instr->def));
 }
 
+static void
+agx_emit_pack_format(agx_builder *b, agx_index dest,
+                     nir_intrinsic_instr *instr)
+{
+   const unsigned nr_comps = instr->src[0].ssa->num_components;
+   const enum agx_format format =
+      agx_format_for_pipe(nir_intrinsic_format(instr));
+
+   assert(agx_isa_is_agx3(b->shader->key->dev.encoding));
+   assert(dest.size == AGX_SIZE_32);
+   assert(nr_comps >= 1 && nr_comps <= 4);
+
+   agx_index channels[4] = {agx_null()};
+   for (unsigned i = 0; i < nr_comps; ++i)
+      channels[i] = agx_extract_nir_src(b, instr->src[0], i);
+
+   const unsigned srgb_lanes = format == AGX_FORMAT_SRGBA8 ? 0x7 : 0;
+   agx_index packed[4] = {agx_null()};
+   unsigned nr_packed = agx_pack_normalized_agx3(
+      b, channels, nr_comps, format, srgb_lanes, packed);
+   assert(nr_packed == 1 || nr_packed == 2);
+
+   if (nr_packed == 1) {
+      if (packed[0].size == AGX_SIZE_32) {
+         agx_mov_to(b, dest, packed[0]);
+      } else {
+         assert(packed[0].size == AGX_SIZE_16);
+         agx_index idx[2] = {packed[0], agx_mov_imm(b, 16, 0)};
+         agx_emit_collect_to(b, dest, 2, idx);
+      }
+   } else {
+      assert(packed[0].size == AGX_SIZE_16 && packed[1].size == AGX_SIZE_16);
+      agx_emit_collect_to(b, dest, 2, packed);
+   }
+}
+
 static bool
 nir_is_coherent(nir_intrinsic_instr *instr)
 {
@@ -4379,6 +4415,10 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_unpack_format_agx:
       agx_emit_unpack_format(b, dst, instr);
+      return NULL;
+
+   case nir_intrinsic_pack_format_agx:
+      agx_emit_pack_format(b, dst, instr);
       return NULL;
 
    case nir_intrinsic_load_sample_groups_agx: {
