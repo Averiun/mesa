@@ -23527,94 +23527,34 @@ agx3c_uvsw_staging_halves(const std::vector<uint8_t> &code)
 }
 
 /* G18G vertex outputs are staged from AGX3_G18G_READ_STAGING_LIMIT (80), in
- * the staging file the texture reads use. A G18G sample's staging block sits
- * at 8 * (slot - 1) and reaches its coordinate register plus 4, so a
- * textureLod issued behind several loads in flight reaches past 80, and
- * agx3_pack_binary() refuses the shader. agx3_pack_program() then packs it
- * once more with every output's UVSW staging at or above ALIGN(footprint, 8),
- * provided the outputs still end within AGX3_STAGED_WRITE_LIMIT. When the
- * natural round-robin slot would push the read footprint past 112 (leaving no
- * room for the 16-half output region), slot assignment caps max_slot so the
- * sample reuses a lower slot and fits cleanly; spans over 112 even on slot 1
- * stay refused. */
+ * the staging file the texture reads use. A rotated G18G 2D explicit-level
+ * sample (agx3_g17g_staged_block) stages X/Y into [8 * (slot - 1), 8 * (slot
+ * - 1) + 4) regardless of its source coordinate register, so even high source
+ * coordinates (including >= 128 via wide COPY) behind 6–7 in-flight loads keep
+ * read staging <= 60 (< 80) and pack on the first attempt with outputs from
+ * half 80. An explicit agx3_g18g_output_staging_floor still moves outputs
+ * above that floor within AGX3_STAGED_WRITE_LIMIT. */
 TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3C;
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
-   /* Reads below 80: one attempt, the outputs from 80. */
-   {
-      agx_builder *b = g18g_vs_sample_then_outputs(builder(enc), 2, 44);
-      struct util_dynarray bin;
-      util_dynarray_init(&bin, mem_ctx);
-      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
-         << agx3_last_pack_refusal();
-      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, 0u);
-      const std::vector<uint8_t> code((uint8_t *)bin.data,
-                                      (uint8_t *)bin.data + bin.size);
-      const auto halves = agx3c_uvsw_staging_halves(code);
-      EXPECT_EQ(halves.size(), 6u);
-      for (unsigned h : halves)
-         EXPECT_GE(h, AGX3_G18G_READ_STAGING_LIMIT);
-   }
-
-   /* Footprints in (80, 112]: natural round-robin slot stays unchanged, first
-    * attempt refuses, and agx3_pack_program() retries with outputs above. */
-   static const struct {
-      unsigned loads, coord;
-   } retry_cases[] = {{6, 32}, {6, 44}, {6, 60}, {7, 52}};
-   for (const auto &c : retry_cases) {
-      SCOPED_TRACE(testing::Message()
-                   << c.loads << " loads, coordinate " << c.coord);
-      const unsigned footprint = 8 * c.loads + c.coord + 4;
-      const unsigned floor = ALIGN_POT(footprint, 8);
-
-      /* One attempt alone refuses, and says how far the reads reach. */
-      agx_builder *once =
-         g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord);
-      struct util_dynarray bin;
-      util_dynarray_init(&bin, mem_ctx);
-      EXPECT_FALSE(agx3_pack_binary(once->shader, &bin));
-      EXPECT_EQ(once->shader->agx3_g18g_read_staging_end, footprint);
-      EXPECT_NE(strstr(agx3_last_pack_refusal(), "past the output staging"),
-                nullptr)
-         << agx3_last_pack_refusal();
-
-      agx_builder *b =
-         g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord);
-      util_dynarray_init(&bin, mem_ctx);
-      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
-         << agx3_last_pack_refusal();
-      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, floor);
-      const std::vector<uint8_t> code((uint8_t *)bin.data,
-                                      (uint8_t *)bin.data + bin.size);
-      const auto halves = agx3c_uvsw_staging_halves(code);
-      EXPECT_EQ(halves.size(), 4u + c.loads);
-      for (unsigned h : halves) {
-         EXPECT_GE(h, floor);
-         EXPECT_LE(h, 126u);
-         EXPECT_LE(h + 2, b->shader->agx3_staging_halfs);
-      }
-      EXPECT_LE(b->shader->agx3_staging_halfs, AGX3_STAGED_WRITE_LIMIT);
-   }
-
-   /* Footprints whose natural slot 8 would exceed 112 (116 and 120): capping
-    * max_slot keeps the sample on a low slot (slot 1 here), so reads stay
-    * within [0, 80) and outputs pack from 80 on the first attempt, including
-    * with a second register-level sample following it. */
    static const struct {
       unsigned loads, coord;
       bool relay;
-   } capped_cases[] = {{7, 56, false}, {7, 60, false}, {7, 60, true}};
-   for (const auto &c : capped_cases) {
+   } cases[] = {
+      {2, 44, false}, {6, 32, false}, {6, 60, false},
+      {7, 52, false}, {7, 60, true},  {7, 140, false},
+   };
+   for (const auto &c : cases) {
       SCOPED_TRACE(testing::Message()
-                   << "capped " << c.loads << " loads, coordinate " << c.coord
+                   << c.loads << " loads, coordinate " << c.coord
                    << (c.relay ? ", relay" : ""));
       agx_builder *b =
          g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord, c.relay);
       struct util_dynarray bin;
       util_dynarray_init(&bin, mem_ctx);
-      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
          << agx3_last_pack_refusal();
       EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, 0u);
       const std::vector<uint8_t> code((uint8_t *)bin.data,
@@ -23627,54 +23567,58 @@ TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
          EXPECT_LE(h + 2, b->shader->agx3_staging_halfs);
       }
       EXPECT_LE(b->shader->agx3_staging_halfs, AGX3_STAGED_WRITE_LIMIT);
+
+      const char *why = nullptr;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+   }
+
+   /* Explicit output staging floor moves UVSW halves above the requested floor. */
+   {
+      agx_builder *b = g18g_vs_sample_then_outputs(builder(enc), 6, 44, false);
+      b->shader->agx3_g18g_output_staging_floor = 96;
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      const std::vector<uint8_t> code((uint8_t *)bin.data,
+                                      (uint8_t *)bin.data + bin.size);
+      const auto halves = agx3c_uvsw_staging_halves(code);
+      EXPECT_EQ(halves.size(), 10u);
+      for (unsigned h : halves) {
+         EXPECT_GE(h, 96u);
+         EXPECT_LE(h, 126u);
+      }
+      EXPECT_LE(b->shader->agx3_staging_halfs, AGX3_STAGED_WRITE_LIMIT);
    }
 }
 
-/* The refused first attempt of agx3_pack_program() leaves nothing behind. A
- * sample with a register level on a slot past 1 goes through the G17G LOD
- * relay, which raises max_reg for its scratch word in every attempt. The
- * retry must pack what one attempt at its floor packs, register bound
- * included, not put a second relay word above the first (max_reg 79 instead
- * of 77 here before agx3_pack_program() restored it). */
+/* Packing a G18G vertex shader with a register-level relay sample at an
+ * explicit output floor matches agx3_pack_program()'s register bound without
+ * leaking a second relay scratch word. */
 TEST_F(AGX3PackBinary, G18GVertexOutputRetryKeepsTheRegisterBound)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3C;
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    for (unsigned coord : {32u, 44u}) {
       SCOPED_TRACE(testing::Message() << "coordinate " << coord);
-      agx_builder *once =
+      agx_builder *b =
          g18g_vs_sample_then_outputs(builder(enc), 6, coord, true);
       struct util_dynarray bin;
       util_dynarray_init(&bin, mem_ctx);
-      ASSERT_FALSE(agx3_pack_binary(once->shader, &bin));
-      const unsigned floor =
-         ALIGN_POT(once->shader->agx3_g18g_read_staging_end, 8);
-      ASSERT_NE(floor, 0u) << agx3_last_pack_refusal();
-      /* The relay ran in the refused attempt */
-      ASSERT_GT(once->shader->max_reg, 0u);
-
-      agx_builder *b =
-         g18g_vs_sample_then_outputs(builder(enc), 6, coord, true);
-      util_dynarray_init(&bin, mem_ctx);
       ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
          << agx3_last_pack_refusal();
-      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, floor);
+      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, 0u);
 
       agx_builder *direct =
          g18g_vs_sample_then_outputs(builder(enc), 6, coord, true);
-      direct->shader->agx3_g18g_output_staging_floor = floor;
+      direct->shader->agx3_g18g_output_staging_floor = 96;
       struct util_dynarray direct_bin;
       util_dynarray_init(&direct_bin, mem_ctx);
       ASSERT_TRUE(agx3_pack_binary(direct->shader, &direct_bin))
          << agx3_last_pack_refusal();
       EXPECT_EQ(b->shader->max_reg, direct->shader->max_reg);
-      EXPECT_EQ(b->shader->agx3_staging_halfs,
-                direct->shader->agx3_staging_halfs);
-      EXPECT_EQ(
-         std::vector<uint8_t>((uint8_t *)bin.data,
-                              (uint8_t *)bin.data + bin.size),
-         std::vector<uint8_t>((uint8_t *)direct_bin.data,
-                              (uint8_t *)direct_bin.data + direct_bin.size));
    }
 }
 
@@ -28916,11 +28860,11 @@ TEST_F(AGX3PackBinary, FragmentSampleInLoopKeepsQuadOpen)
 }
 
 /* On G18G compute/fragment shaders with both texture reads and image writes,
- * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). When texture-read
- * staging reaches past half 80 (e.g. a texelFetch on slot 1 with coord_base
- * or multiple in-flight reads reaching half 96), agx3_pack_program() must
- * retry with the image-write floor raised above the read staging extent as
- * long as the 16-half write bank fits within AGX3_STAGED_WRITE_LIMIT (128). */
+ * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). Rotated 2D
+ * explicit-level samples stage X/Y into [8 * (slot - 1), 8 * (slot - 1) + 4)
+ * independently of source register number, so 6 concurrent reads across slots
+ * 1..6 (including source coordinates >= 128) stay within halves 0..44 and
+ * pack on the first pass with the 16-half write bank at halves 80..96. */
 TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
@@ -28928,15 +28872,8 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_stop = true;
 
-   /* Issue 6 independent compute 2D explicit-level samples (slots 1..6) with
-    * distinct coordinate registers reaching half 48 (sample_span = 52)
-    * alongside a 2D storage image write so slot 6 reaches half 92
-    * (> AGX3_G18G_READ_STAGING_LIMIT = 80). The first pass must refuse and
-    * report the read staging extent; agx3_pack_program() must retry with the
-    * write floor raised above it and succeed within AGX3_STAGED_WRITE_LIMIT
-    * (128). */
    for (unsigned i = 0; i < 6; ++i) {
-      agx_index coord = agx_register(28 + 4 * i, AGX_SIZE_32);
+      agx_index coord = agx_register(128 + 4 * i, AGX_SIZE_32);
       coord.channels_m1 = 1;
       coord.cache = true;
       agx_index dst = agx_register(64 + 8 * i, AGX_SIZE_32);
@@ -28960,15 +28897,14 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
 
    struct util_dynarray bin;
    util_dynarray_init(&bin, mem_ctx);
-   EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
-   EXPECT_GT(b->shader->agx3_g18g_read_staging_end, 80u);
-   EXPECT_EQ(b->shader->agx3_g18g_output_staging_span, 16u);
-
-   util_dynarray_clear(&bin);
-   ASSERT_TRUE(agx3_pack_program(b->shader, &bin)) << agx3_last_pack_refusal();
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
    EXPECT_GT(bin.size, 0u);
-   EXPECT_GE(b->shader->agx3_staging_halfs, 92u + 16u);
-   EXPECT_LE(b->shader->agx3_staging_halfs, 128u);
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 96u);
+
+   const char *why = nullptr;
+   unsigned fail_off = 0;
+   ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+      << (why ? why : "transcode failed") << " at " << fail_off;
 }
 
 /* On G18G compute shaders with image_write, a high-coordinate 2D explicit-level
@@ -34071,5 +34007,205 @@ TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineAcrossDiamond)
    {
       agx_builder *b = build_diamond(false, false);
       EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
+/* Roundtrip verification (pack + agx3_transcode_agx3d + agx3d_instr_length /
+ * agx3_decode walk) for G18G fragment/compute parity lifts:
+ *  1. Partial sample/fetch result masks (1..15) across 2D, 2D_ARRAY, 3D, CUBE.
+ *  2. 16-bit comparand 32-bit FCMPSEL (fseli32), incl. imm/imm select arms.
+ *  3. Unpaired 64-bit uniform texture/sampler descriptor with register partner.
+ *  4. High-bank (>= 128) unsplit and split 2D/3D sample coordinates.
+ *  5. Per-sample cube CEM scratch (src[6], including base 0) on CUBE &
+ *     CUBE_ARRAY. */
+TEST_F(AGX3PackBinary, G18GFsParityRoundtripLiftedConstraints)
+{
+   auto verify_agx3d_roundtrip = [&](agx_builder *b,
+                                     const char *label) -> std::vector<uint8_t> {
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      EXPECT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << label << ": " << agx3_last_pack_refusal();
+      if (!bin.size)
+         return {};
+      const char *why = nullptr;
+      unsigned fail_off = 0;
+      EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << label << ": transcode failed: " << (why ? why : "?") << " at "
+         << fail_off;
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      for (size_t at = 0; at < bin.size;) {
+         const signed len =
+            agx3d_instr_length(code + at, bin.size - at, nullptr);
+         EXPECT_GT(len, 0) << label << ": undecodable AGX3D at " << at;
+         if (len <= 0)
+            break;
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         EXPECT_GE(agx3_decode(&agx3d_table, code + at, len, AGX3_MN_NONE, f),
+                   0)
+            << label << ": agx3_decode failed at " << at;
+         at += len;
+      }
+      return std::vector<uint8_t>(code, code + bin.size);
+   };
+
+   /* 1. Partial masks (0x1, 0x3, 0x5, 0x7, 0xd) across 2D, 2D_ARRAY, 3D
+    *    samples and 2D fetches (both f32 and f16), with high-bank (>= 128)
+    *    unsplit 2D/3D coordinates. */
+   for (uint8_t mask : {0x1u, 0x3u, 0x5u, 0x7u, 0xdu}) {
+      for (enum agx_size sz : {AGX_SIZE_32, AGX_SIZE_16}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         key.no_stop = true;
+
+         const unsigned chans =
+            sz == AGX_SIZE_32 ? util_bitcount(mask) : 4u;
+         agx_index dst = agx_register(16, sz);
+         dst.channels_m1 = chans - 1;
+
+         agx_index uv = agx_register(140, AGX_SIZE_32);
+         uv.channels_m1 = 1;
+         agx_instr *s2d = agx_texture_sample_to(
+            b, dst, uv, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD,
+            mask, false, false, false, AGX_GATHER_NONE, false);
+         s2d->mask = mask;
+
+         agx_index uvl = agx_register(40, AGX_SIZE_32);
+         uvl.channels_m1 = 2;
+         agx_instr *sarr = agx_texture_sample_to(
+            b, dst, uvl, agx_immediate(0), agx_immediate(0), agx_immediate(1),
+            agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+            AGX_LOD_MODE_AUTO_LOD, mask, false, false, false, AGX_GATHER_NONE,
+            false);
+         sarr->mask = mask;
+
+         agx_index uvw = agx_register(160, AGX_SIZE_32);
+         uvw.channels_m1 = 2;
+         agx_instr *s3d = agx_texture_sample_to(
+            b, dst, uvw, agx_immediate(0), agx_immediate(0), agx_immediate(2),
+            agx_immediate(0), agx_null(), AGX_DIM_3D, AGX_LOD_MODE_AUTO_LOD,
+            mask, false, false, false, AGX_GATHER_NONE, false);
+         s3d->mask = mask;
+
+         agx_index icoord = agx_register(8, AGX_SIZE_32);
+         icoord.channels_m1 = 1;
+         agx_instr *f2d = agx_texture_load_to(
+            b, dst, icoord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(3), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, mask, false, false);
+         f2d->mask = mask;
+
+         agx_stop(b);
+         verify_agx3d_roundtrip(b, "partial-mask-samples-fetches");
+      }
+   }
+
+   /* 2. 16-bit comparand 32-bit FCMPSEL (fseli32) with reg/reg, reg/uniform,
+    *    and imm/imm select arms. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_stop = true;
+
+      agx_fcmpsel_to(b, agx_register(20, AGX_SIZE_32),
+                     agx_register(10, AGX_SIZE_16),
+                     agx_register(11, AGX_SIZE_16),
+                     agx_register(22, AGX_SIZE_32),
+                     agx_register(24, AGX_SIZE_32), AGX_FCOND_LT);
+      agx_fcmpsel_to(b, agx_register(26, AGX_SIZE_32),
+                     agx_register(15, AGX_SIZE_16),
+                     agx_immediate(0),
+                     agx_immediate(1),
+                     agx_immediate(0), AGX_FCOND_GT);
+      agx_fcmpsel_to(b, agx_register(28, AGX_SIZE_32),
+                     agx_register(15, AGX_SIZE_16),
+                     agx_uniform(20, AGX_SIZE_16),
+                     agx_register(22, AGX_SIZE_32),
+                     agx_register(24, AGX_SIZE_32), AGX_FCOND_EQ);
+      agx_stop(b);
+      verify_agx3d_roundtrip(b, "g18g-fseli32-cmp16");
+   }
+
+   /* 3. Unpaired 64-bit uniform texture/sampler descriptor with register
+    *    partner, plus split plain-2D AUTO_LOD with high-bank (>= 128) coords. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_stop = true;
+
+      agx_index dst = agx_register(40, AGX_SIZE_32);
+      dst.channels_m1 = 1;
+      agx_instr *sp = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      sp->dest[0] = dst;
+      sp->src[0] = agx_register(180, AGX_SIZE_32);
+      sp->src[1] = agx_immediate(0);
+      sp->src[2] = agx_immediate(0);
+      sp->src[3] = agx_uniform(16, AGX_SIZE_64);
+      sp->src[4] = agx_register(12, AGX_SIZE_64);
+      sp->src[5] = agx_null();
+      sp->src[6] = agx_register(202, AGX_SIZE_32);
+      sp->src[7] = agx_null();
+      sp->dim = AGX_DIM_2D;
+      sp->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+      sp->mask = 0x3;
+      sp->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, sp);
+      agx_stop(b);
+      verify_agx3d_roundtrip(b, "g18g-unpaired-uni-split-high-2d");
+   }
+
+   /* 4. Per-sample cube CEM scratch (nr_srcs == 7, including src[6] = r0) on
+    *    G18G CUBE (partial mask 0x7) and CUBE_ARRAY (reg LOD). */
+   for (unsigned scratch_base : {0u, 32u}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_stop = true;
+
+      agx_index dst = agx_register(64, AGX_SIZE_32);
+      dst.channels_m1 = 2;
+      agx_index c3 = agx_register(16, AGX_SIZE_32);
+      c3.channels_m1 = 2;
+      agx_index own = agx_register(scratch_base, AGX_SIZE_32);
+      own.channels_m1 = 3;
+
+      agx_instr *sc = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 7);
+      sc->dest[0] = dst;
+      sc->src[0] = c3;
+      sc->src[1] = agx_immediate(0);
+      sc->src[2] = agx_immediate(0);
+      sc->src[3] = agx_immediate(0);
+      sc->src[4] = agx_immediate(0);
+      sc->src[5] = agx_null();
+      sc->src[6] = own;
+      sc->dim = AGX_DIM_CUBE;
+      sc->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+      sc->mask = 0x7;
+      agx_builder_insert(&b->cursor, sc);
+
+      agx_index dst4 = agx_register(72, AGX_SIZE_32);
+      dst4.channels_m1 = 3;
+      agx_index c4 = agx_register(48, AGX_SIZE_32);
+      c4.channels_m1 = 3;
+      agx_instr *sca = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 7);
+      sca->dest[0] = dst4;
+      sca->src[0] = c4;
+      sca->src[1] = agx_register(24, AGX_SIZE_16);
+      sca->src[2] = agx_immediate(0);
+      sca->src[3] = agx_immediate(1);
+      sca->src[4] = agx_immediate(0);
+      sca->src[5] = agx_null();
+      sca->src[6] = own;
+      sca->dim = AGX_DIM_CUBE_ARRAY;
+      sca->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      sca->mask = 0xf;
+      agx_builder_insert(&b->cursor, sca);
+
+      agx_stop(b);
+      verify_agx3d_roundtrip(b, "g18g-cube-own-scratch");
    }
 }

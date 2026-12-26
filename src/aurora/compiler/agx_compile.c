@@ -3707,16 +3707,12 @@ agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked,
    return mask;
 }
 
-/* G18G texel fetches and image reads are witnessed with one channel or all
- * four (the result-mask gate in agx3_emit_texture_fetch_g17g). They clobber
- * four registers whatever the mask (agx_validate.c), so a partial read writes
- * all four instead and the unread channels are simply dead. */
+/* G18G texel fetches and image reads support all 15 nonempty 4-bit write
+ * masks (f75=1..15) natively in agx3d, matching AGX3B and non-G18G AGX3C. */
 static bool
 agx_fetch_masked(agx_builder *b, nir_def *def, bool masked)
 {
-   return masked &&
-          !(agx_is_agx3d(&b->shader->key->dev) &&
-            nir_def_components_read(def) != 1);
+   return masked;
 }
 
 static agx_instr *
@@ -3870,10 +3866,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
       agx_isa_is_agx3(b->shader->key->dev.encoding) &&
       (access & ACCESS_CAN_REORDER) && (access & ACCESS_RESTRICT) &&
       !nir_is_coherent(intr);
-   const bool widen_g18g_rgba =
-      agx_is_agx3d(&b->shader->key->dev) && !sparse && !masked &&
-      intr->def.num_components < 4;
-   I->mask = agx_expand_tex_to(b, &intr->def, tmp, masked, widen_g18g_rgba);
+   I->mask = agx_expand_tex_to(b, &intr->def, tmp, masked, false);
 
    b->shader->out->uses_txf = true;
    b->shader->out->sampler_state_count =
@@ -9585,35 +9578,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
 
-      /* G18G's full-result register/zero FSEL requires full comparators.
-       * Constant folding can leave an exactly representable half constant
-       * in either compare slot. Widen those operands before allocation;
-       * selected values retain their integer bit-pattern semantics. Keep
-       * the separately grounded all-immediate boolean forms unchanged. */
-      if (agx_is_agx3d(&ctx->key->dev) &&
-          I->op == AGX_OPCODE_FCMPSEL && I->nr_dests == 1 && I->nr_srcs == 4 &&
-          I->dest[0].size == AGX_SIZE_32 && !I->saturate) {
-         bool register_zero_select = true;
-         bool selected_register = false;
-         for (unsigned s = 2; s < 4; ++s) {
-            const agx_index src = I->src[s];
-            const bool reg = src.type != AGX_INDEX_IMMEDIATE &&
-                             src.size == AGX_SIZE_32 && !src.memory;
-            const bool zero = src.type == AGX_INDEX_IMMEDIATE && !src.value;
-            register_zero_select &= (reg || zero) && !src.abs && !src.neg;
-            selected_register |= reg;
-         }
-         if (register_zero_select && selected_register) {
-            for (unsigned c = 0; c < 2; ++c) {
-               if (I->src[c].type == AGX_INDEX_IMMEDIATE ||
-                   I->src[c].size != AGX_SIZE_16 || I->src[c].memory)
-                  continue;
-               agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-               agx_fmov_to(&b, wide, I->src[c]);
-               I->src[c] = wide;
-            }
-         }
-      }
+   /* G18G's full-result FCMPSEL routes 16-bit comparands natively through
+    * agx3_m5_fcmpsel_gpu1_desc() (fseli32); only modified or saturated
+    * comparands are materialized below. */
 
       /* AGX3C's tied min/max consumes full register operands in both
        * positions. Keep constants tied after compact-constant folding.
@@ -9930,10 +9897,10 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
 
-      /* The G18G (G17G-family) full-register select compares f32 operands.
-       * Retain a mediump comparator's value by widening it before that
-       * comparison; leave the selected values and ordered comparison
-       * condition intact. */
+      /* G18G's full-register select (fseli32) accepts plain f16 and f32
+       * comparands natively, but has no abs/neg comparator modifiers and does
+       * not carry saturate with mixed comparators. Materialize modified or
+       * saturated comparators while leaving plain f16 comparators intact. */
       if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 && I->nr_dests == 1 &&
           I->dest[0].size == AGX_SIZE_32 &&
@@ -9941,8 +9908,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 (I->src[s].size != AGX_SIZE_16 && I->src[s].size != AGX_SIZE_32) ||
-                (I->src[s].size == AGX_SIZE_32 &&
-                 !I->src[s].abs && !I->src[s].neg))
+                (!I->saturate && !I->src[s].abs && !I->src[s].neg))
                continue;
             I->src[s] = agx3_materialize_f32_source(&b, I->src[s]);
          }
@@ -12537,32 +12503,14 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (is_txf)
       masked = agx_fetch_masked(b, &instr->def, masked);
 
-   bool widen_g18g_rgba = false;
-   if (is_txf) {
-      widen_g18g_rgba =
-         agx_is_agx3d(&b->shader->key->dev) && !instr->is_sparse && !masked &&
-         instr->def.num_components < 4;
-   } else if (agx_is_agx3d(&b->shader->key->dev) && !instr->is_shadow &&
-              instr->op != nir_texop_lod && !instr->is_sparse) {
-      /* G18G colour texture samples are witnessed with one channel (mask 1)
-       * or all four (mask 15, required for cubes). Widen other partial masks
-       * to RGBA and keep four-channel destinations for widened samples. */
-      const bool cube = instr->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
-      const nir_component_mask_t read =
-         masked ? nir_def_components_read(&instr->def)
-                : (nir_component_mask_t)BITFIELD_MASK(instr->def.num_components);
-      if (cube || (read != 1 && read != 0xf))
-         widen_g18g_rgba = true;
-   }
-
-   /* On AGX3B and AGX3C (including G18G when not widened to RGBA), a masked
-    * 32-bit texture sample or fetch writes its requested components
-    * contiguously at the destination without clobbering the following
-    * registers, so reserve only those components instead of four. */
+   /* On AGX3B and AGX3C (including G18G), a masked 32-bit texture sample or
+    * fetch writes its requested components contiguously at the destination
+    * without clobbering the following registers, so reserve only those
+    * components instead of four. */
    const unsigned sampled_channels =
       util_bitcount(nir_def_components_read(&instr->def));
    const bool compact_sample =
-      masked && !widen_g18g_rgba &&
+      masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
@@ -12590,7 +12538,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
          MAX2(b->shader->out->sampler_state_count, 1);
    }
 
-   I->mask = agx_expand_tex_to(b, &instr->def, tmp, masked, widen_g18g_rgba);
+   I->mask = agx_expand_tex_to(b, &instr->def, tmp, masked, false);
 }
 
 static void

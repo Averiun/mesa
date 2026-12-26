@@ -943,17 +943,19 @@ g18g_split_coords_candidate(const agx_instr *I)
    if (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D)
       return true;
 
-   /* Plain immediate-descriptor 2D implicit/const-bias/const-level samples
-    * may address or bound their staging block from src[0].value directly;
-    * keep their contiguous coordinate vector. Every other 2D sample stages
-    * each coordinate independently into its own staging block. */
+   /* Plain immediate-descriptor 2D constant-bias samples address their
+    * staging block from src[0].value directly; keep their contiguous
+    * coordinate vector. Every other 2D sample (including implicit-LOD and
+    * explicit-level samples via g18g_binding / g17g_block) stages each
+    * coordinate independently into its own staging block. */
+   const bool imm_desc = I->src[3].type == AGX_INDEX_IMMEDIATE &&
+                         I->src[4].type == AGX_INDEX_IMMEDIATE;
    return I->dim == AGX_DIM_2D &&
-          (I->src[3].type != AGX_INDEX_IMMEDIATE ||
-           I->src[4].type != AGX_INDEX_IMMEDIATE || I->shadow ||
-           I->gather != AGX_GATHER_NONE ||
+          (!imm_desc || I->shadow || I->gather != AGX_GATHER_NONE ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+           I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
            I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
-           ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-             I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+           (I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
             I->src[1].type != AGX_INDEX_IMMEDIATE));
 }
 
@@ -1392,7 +1394,7 @@ agx3_fold_m5_zero_layers(agx_context *ctx)
 bool
 agx3_reserve_cube_scratch(agx_context *ctx)
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->key->dev.emit_agx3d)
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
 
    bool progress = false;

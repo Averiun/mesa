@@ -348,8 +348,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
    const bool g18g_binding = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       !(d->three_d && (d->array || d->cube || d->shadow)) &&
       (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) &&
-      (d->shadow ? d->mask == 1 : d->cube ? d->mask == 15
-                                          : (d->mask == 1 || d->mask == 15)) &&
+      (d->shadow ? d->mask == 1 : mask_witnessed(d->mask)) &&
       (!d->offset || (!d->cube && !d->offset_register && !d->offset_staged)) &&
       !d->query_lod && !d->min_lod && !d->sparse &&
       d->gather == AGX3_TEX_GATHER_NONE &&
@@ -366,7 +365,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
    const bool g18g_cube_vector = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       d->cube && !d->three_d && !d->array && !d->shadow &&
       (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) &&
-      d->mask == 15 && (d->coord == 0 || d->coord == 4) &&
+      mask_witnessed(d->mask) && (d->coord == 0 || d->coord == 4) &&
       !d->offset && !d->offset_register && !d->offset_staged &&
       !d->query_lod && !d->min_lod && !d->sparse &&
       d->gather == AGX3_TEX_GATHER_NONE &&

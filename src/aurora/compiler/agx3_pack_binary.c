@@ -2118,10 +2118,12 @@ agx3_tex_coord_discard(const agx_instr *I, unsigned c, unsigned count)
    return true;
 }
 
+static bool agx3_cube_own_scratch(const agx_instr *I);
+
 static unsigned
 agx3_fetch_nr_srcs(const agx_instr *I)
 {
-   return I->agx3_split_coords ? 8 : 6;
+   return I->agx3_split_coords ? 8 : agx3_cube_own_scratch(I) ? 7 : 6;
 }
 
 /* Consecutive raw 2D reads can consume the same immutable coordinate pair.
@@ -2460,7 +2462,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
    M5_FETCH_OUTSIDE(I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_ARRAY &&
                        !ms_2d && !ms_array && !three_d,
                     "texture dimension");
-   M5_FETCH_OUTSIDE(enc == AGX_ISA_ENCODING_AGX3B
+   M5_FETCH_OUTSIDE((enc == AGX_ISA_ENCODING_AGX3B || g18g)
                        ? (!I->mask || (I->mask & ~15u))
                        : (I->mask != 1 && I->mask != 15),
                     "result mask");
@@ -2473,7 +2475,10 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
     * already been checked above, separately from ordinary texel fetches. */
    M5_FETCH_OUTSIDE(m5_indexed &&
                         (!stage_coordinates ||
-                         (I->mask != 15 && !g18g_indexed_scalar) ||
+                         (I->mask != 15 && !g18g_indexed_scalar &&
+                          !(g18g &&
+                            (g18g_ms || bindless_image || native_indexed_fetch) &&
+                            I->mask && !(I->mask & ~15u))) ||
                         I->dest[0].size != AGX_SIZE_32 ||
                         (g18g_ms
                            ? (I->op != AGX_OPCODE_TEXTURE_LOAD &&
@@ -4136,7 +4141,7 @@ agx3_g17g_cube_gather(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY) &&
-          I->gather != AGX_GATHER_NONE && I->nr_srcs == 6 &&
+          I->gather != AGX_GATHER_NONE && I->nr_srcs == agx3_fetch_nr_srcs(I) &&
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
@@ -4252,8 +4257,7 @@ agx3_g18g_binding_sample(const agx_instr *I)
               I->src[1].size == AGX_SIZE_16 &&
               agx_channels(I->src[1]) == 1)))) &&
            (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
-           (I->shadow ? I->mask == 1 : cube ? I->mask == 15
-                                             : (I->mask == 1 || I->mask == 15)) &&
+           (I->shadow ? I->mask == 1 : (I->mask != 0 && !(I->mask & ~15u))) &&
            (!I->offset || (!cube && I->offset_xyz > 0)) &&
            !I->sparse && !I->query_lod &&
           I->gather == AGX_GATHER_NONE && !I->agx3_tex_coords_staged &&
@@ -4280,7 +4284,7 @@ agx3_g18g_colour_sample(const agx_instr *I)
            (agx3_tex_plain_reg(I->src[1]) &&
             I->src[1].size == AGX_SIZE_16 && agx_channels(I->src[1]) == 1)) &&
           ((I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
-           (I->mask == 1 || I->mask == 15)) &&
+           (I->mask != 0 && !(I->mask & ~15u))) &&
           !I->shadow && !I->offset && !I->sparse && !I->query_lod &&
           I->gather == AGX_GATHER_NONE && !I->agx3_tex_coords_staged &&
           !agx_texture_resource(I);
@@ -4294,12 +4298,13 @@ static unsigned
 agx3_g18g_vertex_staged_sample_span(const agx_instr *I)
 {
    if (I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+       I->agx3_split_coords ||
        !agx3_g17g_staged_block(I, true) ||
        agx_texture_resource(I) != 0 ||
        I->agx3_tex_coords_staged ||
        I->query_lod || I->shadow || (I->offset && I->offset_xyz == 0) ||
        I->gather != AGX_GATHER_NONE ||
-       I->lod_mode != AGX_LOD_MODE_LOD_MIN ||
+       I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
        I->src[1].type != AGX_INDEX_IMMEDIATE ||
        I->src[0].type != AGX_INDEX_REGISTER ||
        agx3_g18g_colour_sample(I) || agx3_g18g_binding_sample(I))
@@ -4509,7 +4514,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       I->src[4].type == AGX_INDEX_IMMEDIATE;
    const bool gpu1_cube = (gpu1_gather && cube) || (enc == AGX_ISA_ENCODING_AGX3C &&
       cube && shadow && !three_d && !gather && !query_lod && !min_lod &&
-      I->nr_srcs == 6 &&
+      I->nr_srcs == source_count &&
       I->src[3].type == AGX_INDEX_IMMEDIATE &&
       I->src[4].type == AGX_INDEX_IMMEDIATE);
    const bool gpu1_array_register_lod =
@@ -4573,11 +4578,22 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       !(I->src[5].value & 1) && I->src[5].value + (shadow ? 2 : 0) <= 126;
    /* AGX3B coordinates are copied to the fixed staging bank before SMP. COPY
     * and CEM each name a seven-bit source half-register, so the entire vector
-    * must end below half 128. AGX3C retains its independently recovered direct
-    * coordinate bound. */
-   const unsigned max_coord = enc == AGX_ISA_ENCODING_AGX3B
-                                 ? 128 - (2 * agx_channels(I->src[0]))
-                                 : 60;
+    * must end below half 128. On G18G, only unsplit samples whose SMP f19
+    * reads src[0].value directly keep the 64-half / 4-half-aligned bound; all
+    * other unsplit 2D/3D samples stage via wide COPY (full 256-half file), and
+    * unsplit 2D_ARRAY/CUBE samples stage via 7-bit PACK_SMPIR/CEM (< 128). */
+   const bool direct_coord_bank =
+      enc == AGX_ISA_ENCODING_AGX3C && !native_coord_slot &&
+      !g18g_binding && !gpu1_query_lod && !explicit_lod && !register_bias &&
+      !array && !three_d && !cube && !gradient_lod && !shadow &&
+      !agx3_g17g_staged_block(I, g18g) &&
+      !(gpu1_gather && (register_offset || array || cube));
+   const unsigned max_coord =
+      enc == AGX_ISA_ENCODING_AGX3B
+         ? 128 - (2 * agx_channels(I->src[0]))
+      : (g18g && !direct_coord_bank)
+         ? ((array || cube) ? 128u : 256u) - (2u * agx_channels(I->src[0]))
+         : 60u;
    /* A sample outside the grounded profile is worth naming the reason, the
     * way the Gallium draw profile does: this is a thirty-term conjunction
     * and bisecting it by inspection is how an afternoon disappears. */
@@ -4641,7 +4657,11 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                   "coordinate is not a plain 32-bit register");
    M5_SMP_OUTSIDE(!split && agx_channels(I->src[0]) != coord_count,
                   "coordinate channel count");
-   M5_SMP_OUTSIDE(!split && ((I->src[0].value & 3) || I->src[0].value > max_coord),
+   M5_SMP_OUTSIDE(!split &&
+                     (((enc == AGX_ISA_ENCODING_AGX3B || !g18g || direct_coord_bank)
+                          ? (I->src[0].value & 3)
+                          : (I->src[0].value & 1)) ||
+                      I->src[0].value > max_coord),
                   "coordinate register out of the staging bound");
    M5_SMP_OUTSIDE(!valid_lod, "level-of-detail shape");
    M5_SMP_OUTSIDE(!agx3_tex_imm(I->src[2], 0), "source 2 is not immediate 0");
@@ -4775,7 +4795,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       if (coord_first < 2 || (coord_first < 16 && coord_last > 14))
          return agx3_tex_decline(I, __LINE__);
    } else if (cube &&
-              (cem_scratch == NULL || cem_scratch[0] == 0 ||
+              (cem_scratch == NULL ||
+               (!agx3_cube_own_scratch(I) && cem_scratch[0] == 0) ||
                (cem_scratch[0] & 1) || cem_scratch[2] > 190)) {
       return agx3_tex_decline(I, __LINE__);
    }
@@ -5058,7 +5079,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          const bool ok_c0 = (split && agx3_stage_direct_src_ok(c0))
             ? agx3_stage_direct_src(enc, x_dest, c0, stage_slot, wait_mask,
                                     bytes, &len)
-            : (split && enc == AGX_ISA_ENCODING_AGX3C)
+            : ((split || (g18g && c0.value >= 128)) &&
+               enc == AGX_ISA_ENCODING_AGX3C)
             ? agx3_tex_stage_copy_scalar_m5(x_dest, c0.value, stage_slot,
                                             wait_mask, c0_cache, c0_discard,
                                             bytes, &len)
@@ -5073,7 +5095,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          const bool ok_c1 = (split && agx3_stage_direct_src_ok(c1))
             ? agx3_stage_direct_src(enc, y_dest, c1, stage_slot, wait_mask,
                                     bytes, &len)
-            : (split && enc == AGX_ISA_ENCODING_AGX3C)
+            : ((split || (g18g && c1.value >= 128)) &&
+               enc == AGX_ISA_ENCODING_AGX3C)
             ? agx3_tex_stage_copy_scalar_m5(y_dest, c1.value, stage_slot,
                                             wait_mask, c1_cache, c1_discard,
                                             bytes, &len)
@@ -5107,7 +5130,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       const bool ok_c2 = (split && agx3_stage_direct_src_ok(c2))
          ? agx3_stage_direct_src(enc, z_dest, c2, stage_slot, wait_mask, bytes,
                                  &len)
-         : (split && enc == AGX_ISA_ENCODING_AGX3C)
+         : ((split || (g18g && c2.value >= 128)) &&
+            enc == AGX_ISA_ENCODING_AGX3C)
          ? agx3_tex_stage_copy_scalar_m5(z_dest, c2.value, stage_slot,
                                          wait_mask, c2_cache, c2_discard,
                                          bytes, &len)
@@ -5151,19 +5175,21 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
        * general register first; the publication then names that register
        * rather than the IR's raw layer half, which is the operand Apple's
        * own depthcube_array fragment publishes. */
+      const uint16_t cube_array_scratch =
+         agx3_cube_own_scratch(I) ? cem_scratch[1] : array_scratch;
       const bool normalize_layer =
          enc == AGX_ISA_ENCODING_AGX3C &&
          (shadow || gpu1_gather || g18g_colour_level) && cube_array &&
-         array_scratch && (!g18g || cube_paired_lod);
+         cube_array_scratch && (!g18g || cube_paired_lod);
       if (normalize_layer) {
          if (!agx3_tex_normalize_cube_array_layer(
-                enc, array_scratch, I->src[0].value + 6, I->src[0].cache,
+                enc, cube_array_scratch, I->src[0].value + 6, I->src[0].cache,
                 I->src[0].discard, bytes, &len) ||
              !agx3_append(emission, bytes, len))
             return agx3_tex_decline(I, __LINE__);
       }
       const uint16_t cube_array_layer =
-         normalize_layer ? array_scratch : I->src[0].value + 6;
+         normalize_layer ? cube_array_scratch : I->src[0].value + 6;
       const bool layer_cache = normalize_layer ? false : I->src[0].cache;
       const bool layer_discard = normalize_layer ? true : I->src[0].discard;
       bool (* const stage_z_lod)(enum agx_isa_encoding, bool, uint16_t,
@@ -5467,6 +5493,8 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                          bool own_staging_slot, bool reuse_xy, bool reuse_grad,
                          bool keep_xy, uint8_t inline_staged_mask)
 {
+   uint16_t own_cem_scratch[3];
+   cem_scratch = agx3_cube_scratch(I, cem_scratch, own_cem_scratch);
    /* G18G (agx3d) keeps j873's G17G-family sampler, whose forms its agx3d
     * re-encode is grounded on. */
    if (enc == AGX_ISA_ENCODING_AGX3C && g18g)
@@ -5481,8 +5509,6 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
    const bool split = I->agx3_split_coords;
    const unsigned source_count = scalar_cube || split ? 8
                                  : agx3_cube_own_scratch(I) ? 7 : 6;
-   uint16_t own_cem_scratch[3];
-   cem_scratch = agx3_cube_scratch(I, cem_scratch, own_cem_scratch);
    const bool explicit_lod = I->lod_mode == AGX_LOD_MODE_LOD_MIN;
    const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
    const bool gradient_min = I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
@@ -13982,16 +14008,22 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
             return false;
       }
    }
-   /* Preserve existing non-uniform register-only 16-bit and G18G compare-select
-    * forms untouched; route uniform-bearing (16-bit and 32-bit) and 32-bit
-    * minifloat-select (fself32) selects through the shared GPU1 form. */
+   /* Preserve existing non-uniform register-only 16-bit and 32-bit-comparand
+    * G18G compare-select forms untouched; route uniform-bearing selects, G18G
+    * 16-bit-comparand 32-bit selects, and 32-bit minifloat-select (fself32)
+    * selects through the shared GPU1 form. */
+   const bool cmp_16 =
+      (I->src[0].type != AGX_INDEX_IMMEDIATE && I->src[0].size == AGX_SIZE_16) ||
+      (I->src[1].type != AGX_INDEX_IMMEDIATE && I->src[1].size == AGX_SIZE_16);
    if (dest_16 && (!any_uniform || I->fcmpsel_minifloat_select))
       return false;
-   if (ctx->key->dev.emit_agx3d && !any_uniform && !I->fcmpsel_minifloat_select)
+   if (ctx->key->dev.emit_agx3d && !any_uniform && !cmp_16 &&
+       !I->fcmpsel_minifloat_select)
       return false;
    if (!dest_16 &&
        I->src[2].type == AGX_INDEX_IMMEDIATE &&
-       I->src[3].type == AGX_INDEX_IMMEDIATE)
+       I->src[3].type == AGX_INDEX_IMMEDIATE &&
+       !(ctx->key->dev.emit_agx3d && cmp_16 && !I->fcmpsel_minifloat_select))
       return false;
 
    const bool tied = agx3_fcmpsel_tied_minmax(I);
@@ -21240,6 +21272,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                        ? 8
                     : staged_compare ? 6
                     : (!ctx->key->dev.emit_agx3d || I->agx3_split_coords ||
+                       agx3_g17g_staged_block(I, true) ||
                        agx3_g17g_basic_gather(I) || g18g_indirect_gather ||
                        g18g_colour_level_sample || g18g_query_lod_sample) ? 4
                                                    : I->src[0].value + 4);
