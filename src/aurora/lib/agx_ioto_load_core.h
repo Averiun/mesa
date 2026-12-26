@@ -74,6 +74,7 @@ struct agx_ioto_inflight_load {
 struct agx_ioto_load_cache_entry {
    uint64_t address;
    uint16_t base_half;
+   uint8_t base_group;
 };
 
 /* One absolute address materialized by an LDIMM low/high pair.  Consumers
@@ -196,6 +197,9 @@ struct agx_ioto_load_absolute {
    uint16_t cprog_dest_half;
    uint8_t cprog_input_mask;
    uint16_t cprog_input_tps_half;
+   /* Lockstep address-sharing group (0 = default ungrouped cache domain;
+    * non-zero values only share cached base registers within the same group). */
+   uint8_t base_group;
 };
 
 struct agx_ioto_load_allocation {

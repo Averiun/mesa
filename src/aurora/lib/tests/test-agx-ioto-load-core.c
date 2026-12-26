@@ -547,6 +547,87 @@ test_cache_hit_tight_gpr_packing(void)
 }
 
 static bool
+test_base_group_isolation(void)
+{
+   struct emit_context ctx = {0};
+   struct agx_ioto_load_emit_ops emit = ops(&ctx);
+   static const enum agx_chip chips[] = {AGX_CHIP_G15G, AGX_CHIP_G17G};
+   for (size_t c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct fixture f;
+      struct agx_ioto_load_allocation a;
+      CHECK(fixture_init(&f, chips[c], 0, false, false));
+
+      /* Nearby addresses in different base_groups must materialize separate
+       * base registers, whereas a later load in the same base_group reuses
+       * its group's cached base with a positive byte_offset. */
+      struct agx_ioto_load_absolute l0 = {
+         .native_slot = 0,
+         .count_dwords = 2,
+         .address = UINT64_C(0x2000400000),
+         .lane_mask = 0xf,
+         .base_group = 1,
+      };
+      struct agx_ioto_load_absolute l1 = {
+         .native_slot = 4,
+         .count_dwords = 2,
+         .address = UINT64_C(0x2000400040),
+         .lane_mask = 0xf,
+         .base_group = 2,
+      };
+      struct agx_ioto_load_absolute l2 = {
+         .native_slot = 8,
+         .count_dwords = 2,
+         .address = UINT64_C(0x2000400080),
+         .lane_mask = 0xf,
+         .base_group = 1,
+      };
+      struct agx_ioto_load_absolute l3 = {
+         .native_slot = 12,
+         .count_dwords = 2,
+         .address = UINT64_C(0x20004000c0),
+         .lane_mask = 0xf,
+         .base_group = 2,
+      };
+      CHECK(agx_ioto_load_absolute(&f.core, &l0, &emit, workspace(&f), &a));
+      CHECK(agx_ioto_load_absolute(&f.core, &l1, &emit, workspace(&f), &a));
+      CHECK(agx_ioto_load_absolute(&f.core, &l2, &emit, workspace(&f), &a));
+      CHECK(agx_ioto_load_absolute(&f.core, &l3, &emit, workspace(&f), &a));
+      CHECK(f.core.load_count == 4 && f.core.cache_count == 2);
+      CHECK(f.core.loads[0].base.half != f.core.loads[1].base.half);
+      CHECK(f.core.loads[0].byte_offset == 0 &&
+            f.core.loads[1].byte_offset == 0);
+      CHECK(f.core.loads[2].base.half == f.core.loads[0].base.half &&
+            f.core.loads[2].byte_offset == 0x80);
+      CHECK(f.core.loads[3].base.half == f.core.loads[1].base.half &&
+            f.core.loads[3].byte_offset == 0x80);
+
+      /* Non-zero base_group must never alias a group-0 fixed_base, neither
+       * before nor after a round rollover. */
+      const uint8_t limit = chips[c] == AGX_CHIP_G15G ? 97 : 127;
+      CHECK(fixture_init(&f, chips[c], (uint8_t)(limit - 6), false, false));
+      CHECK(agx_ioto_load_core_set_fixed_base(&f.core, UINT64_C(0x2000400000),
+                                              0));
+      struct agx_ioto_load_absolute l_nz = {
+         .native_slot = 0,
+         .count_dwords = 2,
+         .address = UINT64_C(0x2000400010),
+         .lane_mask = 0xf,
+         .base_group = 3,
+      };
+      CHECK(agx_ioto_load_absolute(&f.core, &l_nz, &emit, workspace(&f), &a));
+      CHECK(f.core.loads[0].base.half != 0 &&
+            f.core.loads[0].byte_offset == 0 && a.reserved_dwords == 4);
+      /* Force rollover: second load in base_group=3 must still materialize
+       * its own base instead of hitting fixed_base. */
+      l_nz.address = UINT64_C(0x2000400020);
+      CHECK(agx_ioto_load_absolute(&f.core, &l_nz, &emit, workspace(&f), &a));
+      CHECK(f.core.completed_rounds == 1 && f.core.loads[0].base.half != 0 &&
+            f.core.loads[0].byte_offset == 0 && a.reserved_dwords == 4);
+   }
+   return true;
+}
+
+static bool
 test_cohort_parity(void)
 {
    uint8_t reference[8];
@@ -584,7 +665,7 @@ main(void)
        !test_cache_and_rollback() || !test_comparator() ||
        !test_two_phase_and_nops() || !test_finish_rollback() ||
        !test_rollover() || !test_cache_hit_tight_gpr_packing() ||
-       !test_cohort_parity())
+       !test_base_group_isolation() || !test_cohort_parity())
       return 1;
 
    printf("agx_ioto_load_core: %u checks passed\n", checks);

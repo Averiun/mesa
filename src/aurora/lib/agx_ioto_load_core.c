@@ -585,12 +585,15 @@ fail:
 }
 
 static size_t
-cache_lower_bound(const struct agx_ioto_load_core *core, uint64_t address)
+cache_lower_bound(const struct agx_ioto_load_core *core, uint8_t base_group,
+                  uint64_t address)
 {
    size_t lo = 0, hi = core->cache_count;
    while (lo < hi) {
       const size_t mid = lo + (hi - lo) / 2;
-      if (core->cache[mid].address < address)
+      const struct agx_ioto_load_cache_entry *entry = &core->cache[mid];
+      if (entry->base_group < base_group ||
+          (entry->base_group == base_group && entry->address < address))
          lo = mid + 1;
       else
          hi = mid;
@@ -599,11 +602,14 @@ cache_lower_bound(const struct agx_ioto_load_core *core, uint64_t address)
 }
 
 static bool
-cache_lookup(const struct agx_ioto_load_core *core, uint64_t address,
-             size_t *insert, uint16_t *base_half, int16_t *delta)
+cache_lookup(const struct agx_ioto_load_core *core, uint8_t base_group,
+             uint64_t address, size_t *insert, uint16_t *base_half,
+             int16_t *delta)
 {
-   *insert = cache_lower_bound(core, address);
-   if (*insert < core->cache_count && core->cache[*insert].address == address) {
+   *insert = cache_lower_bound(core, base_group, address);
+   if (*insert < core->cache_count &&
+       core->cache[*insert].base_group == base_group &&
+       core->cache[*insert].address == address) {
       *base_half = core->cache[*insert].base_half;
       *delta = 0;
       return true;
@@ -612,6 +618,8 @@ cache_lookup(const struct agx_ioto_load_core *core, uint64_t address,
       return false;
 
    const struct agx_ioto_load_cache_entry *previous = &core->cache[*insert - 1];
+   if (previous->base_group != base_group)
+      return false;
    const uint64_t difference = address - previous->address;
    if (difference > INT16_MAX)
       return false;
@@ -678,8 +686,8 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
    size_t cache_insert = 0;
    uint16_t base_half = 0;
    int16_t delta = 0;
-   bool cache_hit =
-      cache_lookup(core, load->address, &cache_insert, &base_half, &delta);
+   bool cache_hit = cache_lookup(core, load->base_group, load->address,
+                                 &cache_insert, &base_half, &delta);
    uint8_t requested_dwords =
       cache_hit ? load->count_dwords : (uint8_t)(load->count_dwords + 2u);
 
@@ -697,7 +705,7 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
        * Ordinary round-owned bases are destroyed in finishRound(true), so a
        * post-rollover load misses unless it hits the launcher-owned fixed base.
        */
-      if (core->fixed_base_valid &&
+      if (core->fixed_base_valid && load->base_group == 0 &&
           load->address >= core->fixed_base_address &&
           load->address - core->fixed_base_address <= INT16_MAX) {
          base_half = core->fixed_base_half;
@@ -794,12 +802,14 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
       /* A complete round clears ordinary entries.  A launcher-owned fixed
        * base is immediately re-seeded and remains the first sorted entry. */
       if (needs_round)
-         cache_insert = cache_lower_bound(core, load->address);
+         cache_insert =
+            cache_lower_bound(core, load->base_group, load->address);
 
       memmove(&core->cache[cache_insert + 1], &core->cache[cache_insert],
               (core->cache_count - cache_insert) * sizeof(core->cache[0]));
       core->cache[cache_insert].address = load->address;
       core->cache[cache_insert].base_half = base_temp_half;
+      core->cache[cache_insert].base_group = load->base_group;
       ++core->cache_count;
       base_half = base_temp_half;
       delta = 0;
