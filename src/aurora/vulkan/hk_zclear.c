@@ -416,11 +416,8 @@ hk_zclear_note_clear_aspect(struct hk_cmd_buffer *cmd,
    if ((aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && image->plane_count > 0) {
       const enum pipe_format fmt = image->planes[0].layout.format;
       if (fmt == PIPE_FORMAT_Z16_UNORM) {
-         const float d[4] = {value->depth, 0.0f, 0.0f, 0.0f};
-         uint32_t packed[4] = {0};
-         util_format_pack_rgba(PIPE_FORMAT_R16_UNORM, packed, d, 1);
-         hk_zclear_note_clear(cmd, image, 0, first, count, packed[0] & 0xffffu,
-                              exposed);
+         hk_zclear_note_clear(cmd, image, 0, first, count,
+                              hk_pack_z16_unorm(value->depth), exposed);
       } else if (fmt == PIPE_FORMAT_Z32_FLOAT) {
          hk_zclear_note_clear(cmd, image, 0, first, count, fui(value->depth),
                               exposed);

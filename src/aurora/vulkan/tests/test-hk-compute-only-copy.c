@@ -5,6 +5,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -4921,6 +4922,7 @@ test_clear_image_rect_subrect(void)
       assert(ail_is_level_logically_compressed(&z32.planes[0].layout, 1));
 
       const uint32_t clear_half[4] = {fui(0.5f), 0, 0, 0};
+      const uint32_t clear_03[4] = {fui(0.3f), 0, 0, 0};
       const VkRect2D mip1_rect = {{0, 0}, {64, 64}};
       reset_counters();
       init_cmd(cmd, pool, dev);
@@ -4932,11 +4934,107 @@ test_clear_image_rect_subrect(void)
       assert(fast_clear_dispatches[0].grid.count[1] == 4);
       assert(fast_clear_dispatches[0].args.a == fui(0.5f));
       assert(cmd->zclear.layer_count == 0);
+
+      /* Z32_FLOAT 0.3f preserves exact IEEE-754 float bits (0x3e99999a). */
+      assert(hk_clear_image_rect(cmd, &z32, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 0,
+                                 &mip1_rect, clear_03));
+      assert(fast_clear_dispatch_count == 2);
+      assert(fast_clear_dispatches[1].args.a == UINT32_C(0x3e99999a));
+      assert(fast_clear_dispatches[1].args.b == UINT32_C(0x3e99999a));
+      assert(fast_clear_dispatches[1].args.c == UINT32_C(0x3e99999a));
+      assert(fast_clear_dispatches[1].args.d == UINT32_C(0x3e99999a));
       vk_object_base_finish(&cmd->vk.base);
    }
 
-   /* 5. Rejections: stencil aspect, MSAA, uncompressed depth, and HAL300
-    * stale-metadata chips (G17G / G17S / G18G). */
+   /* 4b. Z16_UNORM exact double-precision float->unorm16 rounding: verifies
+    * 0.3f packs to 0x4ccd (19661, matching Apple GPU rasterization & Vulkan
+    * fixed-point conversion) rather than float32 double-rounded 0x4ccc, across
+    * hk_pack_z16_unorm(), hk_clear_image_rect(), hk_clear_image(), and
+    * hk_zclear_note_clear_aspect(). */
+   {
+      const struct {
+         float depth;
+         uint16_t expected;
+      } z16_cases[] = {
+         { 0.0f,  0x0000u },
+         { 0.1f,  0x199au },
+         { 0.2f,  0x3333u },
+         { 0.25f, 0x4000u },
+         { 0.3f,  0x4ccdu },
+         { 0.4f,  0x6666u },
+         { 0.5f,  0x8000u },
+         { 0.6f,  0x9999u },
+         { 0.7f,  0xb332u },
+         { 0.75f, 0xbfffu },
+         { 0.8f,  0xccccu },
+         { 0.9f,  0xe665u },
+         { 1.0f,  0xffffu },
+         { -0.0f, 0x0000u },
+         { -0.1f, 0x0000u },
+         { 1.5f,  0xffffu },
+         { NAN,   0x0000u },
+      };
+      const VkRect2D full_rect = {{0, 0}, {8192, 8192}};
+      for (unsigned i = 0; i < ARRAY_SIZE(z16_cases); ++i) {
+         const uint16_t packed = hk_pack_z16_unorm(z16_cases[i].depth);
+         assert(packed == z16_cases[i].expected);
+
+         const uint32_t words[4] = {fui(z16_cases[i].depth), 0, 0, 0};
+         const uint32_t splat =
+            (uint32_t)z16_cases[i].expected |
+            ((uint32_t)z16_cases[i].expected << 16);
+         reset_counters();
+         init_cmd(cmd, pool, dev);
+         cmd->zclear.enabled = true;
+         assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+                                    0, &full_rect, words));
+         assert(fast_clear_dispatch_count == 1);
+         assert(fast_clear_dispatches[0].args.a == splat);
+         assert(fast_clear_dispatches[0].args.b == splat);
+         assert(fast_clear_dispatches[0].args.c == splat);
+         assert(fast_clear_dispatches[0].args.d == splat);
+         assert(cmd->zclear.layer_count == 1);
+         assert(cmd->zclear.layers[0].value == z16_cases[i].expected);
+         vk_object_base_finish(&cmd->vk.base);
+      }
+
+      /* Full-image vkCmdClearDepthStencilImage path (hk_clear_image) and
+       * hk_zclear_note_clear_aspect() also pack 0.3f -> 0x4ccd. */
+      const uint32_t clear_03[4] = {fui(0.3f), 0, 0, 0};
+      const VkImageSubresourceRange full_range = {
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .baseMipLevel = 0,
+         .levelCount = 1,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      cmd->zclear.enabled = true;
+      hk_clear_image(cmd, &atlas, PIPE_FORMAT_NONE, clear_03, &full_range,
+                     true);
+      assert(fast_clear_dispatch_count == 1);
+      assert(fast_clear_dispatches[0].args.a == UINT32_C(0x4ccd4ccd));
+      assert(fast_clear_dispatches[0].args.b == UINT32_C(0x4ccd4ccd));
+      assert(fast_clear_dispatches[0].args.c == UINT32_C(0x4ccd4ccd));
+      assert(fast_clear_dispatches[0].args.d == UINT32_C(0x4ccd4ccd));
+      assert(cmd->zclear.layer_count == 1);
+      assert(cmd->zclear.layers[0].value == 0x4ccdu);
+      vk_object_base_finish(&cmd->vk.base);
+
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      cmd->zclear.enabled = true;
+      const VkClearDepthStencilValue ds_03 = {.depth = 0.3f, .stencil = 0};
+      hk_zclear_note_clear_aspect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &ds_03, false);
+      assert(cmd->zclear.layer_count == 1);
+      assert(cmd->zclear.layers[0].value == 0x4ccdu);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 5. Rejections: stencil aspect, MSAA, uncompressed depth, and chips where
+    * raw metadata writes leave stale texture metadata. */
    {
       reset_counters();
       init_cmd(cmd, pool, dev);
@@ -4970,13 +5068,13 @@ test_clear_image_rect_subrect(void)
                                   &quadrants[0], clear_one));
       assert(fast_clear_dispatch_count == 0);
 
-      const enum agx_chip hal300_chips[] = {
+      const enum agx_chip stale_meta_chips[] = {
          AGX_CHIP_G17G,
          AGX_CHIP_G17S,
          AGX_CHIP_G18G,
       };
-      for (unsigned i = 0; i < ARRAY_SIZE(hal300_chips); ++i) {
-         dev->dev.chip = hal300_chips[i];
+      for (unsigned i = 0; i < ARRAY_SIZE(stale_meta_chips); ++i) {
+         dev->dev.chip = stale_meta_chips[i];
          assert(!hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
                                      0, &quadrants[0], clear_one));
          assert(fast_clear_dispatch_count == 0);

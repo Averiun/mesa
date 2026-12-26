@@ -5936,6 +5936,19 @@ check_subrect_depth_clear(enum agx_chip chip)
    }
    struct hk_api_shader *raw_id_vs = fullscreen_vs(dev);
    struct hk_api_shader *opaque_fs = color_fs(dev, OPAQUE);
+   /* Precompile dev->null_fs matching hk_CreateDevice(), plus a separate empty
+    * application FS to verify non-null app shaders are still rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "empty FS");
+      dev->null_fs = compile(dev, &b);
+   }
+   struct hk_api_shader *empty_app_fs = NULL;
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "empty app FS");
+      empty_app_fs = compile(dev, &b);
+   }
    struct hk_api_shader *vbo_vs = NULL;
    {
       nir_builder b = nir_builder_init_simple_shader(
@@ -6046,7 +6059,7 @@ check_subrect_depth_clear(enum agx_chip chip)
    dyn->ds.depth.write_enable = true;
    dyn->ds.depth.compare_op = VK_COMPARE_OP_ALWAYS;
 
-   const bool hal300 = agx_chip_raw_metadata_writes_stale(chip);
+   const bool stale_meta = agx_chip_raw_metadata_writes_stale(chip);
    const struct agx_draw tri3 = {.b = agx_3d(3, 1, 1)};
    const VkRect2D quadrants[4] = {
       {{0, 0}, {4096, 4096}},
@@ -6055,18 +6068,23 @@ check_subrect_depth_clear(enum agx_chip chip)
       {{4096, 4096}, {4096, 4096}},
    };
 
-   /* 1. All 4 quadrants: Layer 1 activates on non-HAL300 (M4/G16G) and falls
-    * back cleanly to Layer 2 on HAL300 (G17G/G18G). */
+   /* 1. All 4 quadrants via real Vulkan null-FS binding (hk_cmd_bind_graphics_shader
+    * substitutes dev->null_fs when binding stageCount=1 depth-only pipelines):
+    * Layer 1 activates on chips where raw metadata writes stay coherent and
+    * falls back cleanly to Layer 2 on stale-metadata chips. */
    gfx->shaders[MESA_SHADER_VERTEX] = const_z_vs;
-   gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, NULL);
+   CHECK(gfx->shaders[MESA_SHADER_FRAGMENT] == dev->null_fs);
+   CHECK(hk_bound_fs(cmd) != NULL);
    for (unsigned q = 0; q < ARRAY_SIZE(quadrants); ++q) {
+      const float expected_z = q == 1 ? 0.3f : 1.0f;
       dyn->vp.viewports[0] = (VkViewport){
          .x = (float)quadrants[q].offset.x,
          .y = (float)quadrants[q].offset.y,
          .width = (float)quadrants[q].extent.width,
          .height = (float)quadrants[q].extent.height,
          .minDepth = 0.0f,
-         .maxDepth = 1.0f,
+         .maxDepth = expected_z,
       };
       dyn->vp.scissors[0] = quadrants[q];
       struct hk_cs stream = {.type = HK_CS_VDM, .g17p_pass_begins = true};
@@ -6074,7 +6092,7 @@ check_subrect_depth_clear(enum agx_chip chip)
       render->first_draw_seen = false;
       hk_g17p_note_stream_draw(cmd, &stream, tri3);
       CHECK(render->depth_covered && render->depth_covered_subrect);
-      if (hal300) {
+      if (stale_meta) {
          CHECK(!render->depth_fast_clear.valid);
       } else {
          CHECK(render->depth_fast_clear.valid);
@@ -6082,7 +6100,7 @@ check_subrect_depth_clear(enum agx_chip chip)
          CHECK(render->depth_fast_clear.rect.offset.y == quadrants[q].offset.y);
          CHECK(render->depth_fast_clear.rect.extent.width == 4096);
          CHECK(render->depth_fast_clear.rect.extent.height == 4096);
-         CHECK(render->depth_fast_clear.depth == 1.0f);
+         CHECK(render->depth_fast_clear.depth == expected_z);
       }
 
       /* 2nd draw in the same stream invalidates both Layer 1 and Layer 2. */
@@ -6090,6 +6108,25 @@ check_subrect_depth_clear(enum agx_chip chip)
       hk_g17p_note_stream_draw(cmd, &stream, tri3);
       CHECK(!render->depth_fast_clear.valid);
       CHECK(!render->depth_covered && !render->depth_covered_subrect);
+   }
+
+   /* Unbound NULL fragment shader (no dev->null_fs substitution) still qualifies
+    * identically to dev->null_fs. */
+   {
+      gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+      dyn->vp.viewports[0] = (VkViewport){
+         .x = 0.0f, .y = 0.0f, .width = 4096.0f, .height = 4096.0f,
+         .minDepth = 0.0f, .maxDepth = 1.0f,
+      };
+      dyn->vp.scissors[0] = quadrants[0];
+      struct hk_cs stream = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &stream;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      CHECK(render->depth_fast_clear.valid == !stale_meta);
+      hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, NULL);
+      CHECK(gfx->shaders[MESA_SHADER_FRAGMENT] == dev->null_fs);
    }
 
    /* 2. Continuation stream (cs != zls_first_cs) also invalidates sub-rect
@@ -6106,13 +6143,14 @@ check_subrect_depth_clear(enum agx_chip chip)
       render->first_draw_seen = false;
       hk_g17p_note_stream_draw(cmd, &first, tri3);
       CHECK(render->depth_covered_subrect);
-      CHECK(render->depth_fast_clear.valid == !hal300);
+      CHECK(render->depth_fast_clear.valid == !stale_meta);
       hk_g17p_note_stream_draw(cmd, &next, tri3);
       CHECK(!render->depth_fast_clear.valid);
       CHECK(!render->depth_covered && !render->depth_covered_subrect);
    }
 
-   /* 3. Layer 1 fallback to Layer 2 on varying-Z, FS != NULL, depth_bias, and
+   /* 3. Layer 1 fallback to Layer 2 on varying-Z, any non-null application FS
+    * (color-writing, empty app FS, or fbl_fs override), depth_bias, and
     * uncompressed depth. */
    {
       struct hk_cs stream = {.type = HK_CS_VDM, .g17p_pass_begins = true};
@@ -6124,19 +6162,53 @@ check_subrect_depth_clear(enum agx_chip chip)
       dyn->vp.scissors[0] = quadrants[2];
 
       gfx->shaders[MESA_SHADER_VERTEX] = varying_z_vs;
-      gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+      hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, NULL);
       render->first_draw_seen = false;
       hk_g17p_note_stream_draw(cmd, &stream, tri3);
       CHECK(!render->depth_fast_clear.valid);
       CHECK(render->depth_covered && render->depth_covered_subrect);
 
       gfx->shaders[MESA_SHADER_VERTEX] = const_z_vs;
-      gfx->shaders[MESA_SHADER_FRAGMENT] = opaque_fs;
+      hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, opaque_fs);
       render->first_draw_seen = false;
       hk_g17p_note_stream_draw(cmd, &stream, tri3);
       CHECK(!render->depth_fast_clear.valid);
       CHECK(render->depth_covered && render->depth_covered_subrect);
-      gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+
+      /* An application-supplied empty FS (distinct from dev->null_fs) must
+       * still be rejected by Layer 1. */
+      hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, empty_app_fs);
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+
+      /* fbl_fs override rejects Layer 1 even when shaders[FS] == dev->null_fs. */
+      hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, NULL);
+      gfx->fbl_fs = empty_app_fs;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      gfx->fbl_fs = NULL;
+
+      /* Defensive check on dev->null_fs variant properties: a depth override
+       * or memory write on the bound FS variant rejects Layer 1. */
+      struct hk_shader *null_fs_var = hk_bound_fs(cmd);
+      CHECK(null_fs_var != NULL);
+      null_fs_var->info.fs.epilog_key.write_z = 1;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      null_fs_var->info.fs.epilog_key.write_z = 0;
+
+      null_fs_var->info.fs.writes_memory = true;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      null_fs_var->info.fs.writes_memory = false;
 
       dyn->rs.depth_bias.enable = true;
       render->first_draw_seen = false;
@@ -6173,12 +6245,12 @@ check_subrect_depth_clear(enum agx_chip chip)
       gfx->occlusion.active_count = 0;
       render->first_draw_seen = false;
       hk_g17p_note_stream_draw(cmd, &stream, tri3);
-      CHECK(render->depth_fast_clear.valid == !hal300);
+      CHECK(render->depth_fast_clear.valid == !stale_meta);
       CHECK(render->depth_covered && render->depth_covered_subrect);
    }
 
    /* 4. Alignment distinctions: 16x16-only sub-rect qualifies for Layer 1 on
-    * non-HAL300 but NOT 32x32 Layer 2; 8px unaligned fails both. */
+    * coherent-metadata chips but NOT 32x32 Layer 2; 8px unaligned fails both. */
    {
       struct hk_cs stream = {.type = HK_CS_VDM, .g17p_pass_begins = true};
       render->zls_first_cs = &stream;
@@ -6190,7 +6262,7 @@ check_subrect_depth_clear(enum agx_chip chip)
       render->first_draw_seen = false;
       hk_g17p_note_stream_draw(cmd, &stream, tri3);
       CHECK(!render->depth_covered && !render->depth_covered_subrect);
-      CHECK(render->depth_fast_clear.valid == !hal300);
+      CHECK(render->depth_fast_clear.valid == !stale_meta);
 
       dyn->vp.viewports[0].x = 8.0f;
       dyn->vp.scissors[0].offset.x = 8;
@@ -6314,6 +6386,9 @@ check_subrect_depth_clear(enum agx_chip chip)
    }
 
    hk_api_shader_destroy(&dev->vk, &vbo_vs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &empty_app_fs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, &dev->vk.alloc);
+   dev->null_fs = NULL;
    hk_api_shader_destroy(&dev->vk, &opaque_fs->vk, &dev->vk.alloc);
    hk_api_shader_destroy(&dev->vk, &raw_id_vs->vk, &dev->vk.alloc);
    hk_api_shader_destroy(&dev->vk, &varying_z_vs->vk, &dev->vk.alloc);

@@ -570,6 +570,31 @@ bool hk_ax03_barrier_acquires(const struct hk_cmd_buffer *cmd,
                               const VkImageMemoryBarrier2 *bar);
 void hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image);
 
+/* Pack a Vulkan depth clear value into D16_UNORM using exact double-precision
+ * scaling to avoid single-precision double-rounding.
+ *
+ * For example, (float)0.3f = 0.300000011920928955078125; its exact product
+ * with 65535 is 19660.500781238..., which rounds to 19661 (0x4ccd) on Apple
+ * GPU rasterizers and under Vulkan fixed-point conversion. Single-precision
+ * (0.3f * 65535.0f) rounds the intermediate product down to 19660.5f, which
+ * round-to-nearest-even then ties down to 19660 (0x4ccc).
+ *
+ * Every binary32 float in [0, 1] has at most 24 significand bits and 65535 has
+ * 16 bits (40 <= 53 double significand bits), so (double)depth * 65535.0 is
+ * exact. Because 65535 is odd, the only exact half-integer in (0, 1) is
+ * depth == 0.5f (32767.5 -> 32768 = 0x8000), so truncating + 0.5 matches exact
+ * rational round-to-nearest-even across every binary32 float in [0, 1].
+ */
+static inline uint16_t
+hk_pack_z16_unorm(float depth)
+{
+   if (!(depth > 0.0f))
+      return 0;
+   if (depth >= 1.0f)
+      return 0xffffu;
+   return (uint16_t)((double)depth * 65535.0 + 0.5);
+}
+
 void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);

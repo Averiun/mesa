@@ -167,12 +167,19 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
          uint32_t c[4] = {0};
          if (!compressed_only) {
-            util_format_pack_rgba(format, c, source, 1);
+            if (layout->format == PIPE_FORMAT_Z16_UNORM &&
+                format == PIPE_FORMAT_R16_UNORM) {
+               const uint16_t z16 = hk_pack_z16_unorm(uif(source[0]));
+               const uint32_t splat = (uint32_t)z16 | ((uint32_t)z16 << 16);
+               c[0] = c[1] = c[2] = c[3] = splat;
+            } else {
+               util_format_pack_rgba(format, c, source, 1);
 
-            /* Splat out to 128-bit */
-            uint8_t *bytes = (uint8_t *)c;
-            for (unsigned i = 1; i < 16; ++i) {
-               bytes[i] = bytes[i % blocksize_B];
+               /* Splat out to 128-bit */
+               uint8_t *bytes = (uint8_t *)c;
+               for (unsigned i = 1; i < 16; ++i) {
+                  bytes[i] = bytes[i % blocksize_B];
+               }
             }
          }
          /* The packed depth or stencil word, which is also the background
@@ -418,13 +425,17 @@ hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
    assert(util_is_power_of_two_nonzero(blocksize_B) && blocksize_B <= 16);
 
    uint32_t c[4] = {0};
-   util_format_pack_rgba(format, c, clear_value, 1);
-   uint8_t *bytes = (uint8_t *)c;
-   for (unsigned i = 1; i < 16; ++i)
-      bytes[i] = bytes[i % blocksize_B];
-
-   const uint32_t depth_word =
-      format == PIPE_FORMAT_R16_UNORM ? (c[0] & 0xffff) : c[0];
+   uint32_t depth_word;
+   if (layout->format == PIPE_FORMAT_Z16_UNORM) {
+      const uint16_t z16 = hk_pack_z16_unorm(uif(clear_value[0]));
+      depth_word = z16;
+      const uint32_t splat = (uint32_t)z16 | ((uint32_t)z16 << 16);
+      c[0] = c[1] = c[2] = c[3] = splat;
+   } else {
+      assert(layout->format == PIPE_FORMAT_Z32_FLOAT);
+      depth_word = clear_value[0];
+      c[0] = c[1] = c[2] = c[3] = depth_word;
+   }
    const uint64_t address =
       image->planes[0].addr + ail_get_layer_level_B(layout, layer, level);
    const uint64_t meta_addr =

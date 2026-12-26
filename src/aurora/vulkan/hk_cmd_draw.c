@@ -6080,6 +6080,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                       gfx->shaders[MESA_SHADER_MESH], "stages");
 
    const struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   const struct hk_api_shader *fs_obj = hk_bound_fs_obj(gfx);
    const struct hk_shader *fs = hk_bound_fs(cmd);
    HK_COVER_REJECT_IF(!vs, "shader");
    if (fs) {
@@ -6322,11 +6323,22 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
    const bool depth_covered = depth_covered_full || depth_subrect;
 
-   /* Layer 1: a single-draw constant-Z depth-only clear pass with no FS on a
+   /* Layer 1: a single-draw constant-Z depth-only clear pass with no
+    * application FS (NULL or the driver-substituted dev->null_fs) on a
     * compressed 2D 1x Z16/Z32F target can be replaced at EndRendering by a
     * metadata-only libagx_fast_clear() CDM dispatch over the exact
     * meta_tile-aligned rectangle. */
-   if (!buffered && !fs && has_subrect && draw.b.count[1] == 1 &&
+   const bool no_app_fs =
+      !fs_obj ||
+      (dev->null_fs != NULL && fs_obj == dev->null_fs && fs != NULL &&
+       !fs->b.info.color_rts_written &&
+       !fs->info.fs.epilog_key.loc_written &&
+       !fs->info.fs.epilog_key.write_z &&
+       !fs->info.fs.epilog_key.write_s &&
+       !fs->info.fs.may_kill && !fs->info.fs.writes_memory &&
+       !fs->info.writes_external_memory && !fs->info.writes_images &&
+       !fs->b.info.writes_sample_mask && !fs->b.info.reads_tib);
+   if (!buffered && no_app_fs && has_subrect && draw.b.count[1] == 1 &&
        !vs->info.writes_external_memory && !vs->info.writes_images &&
        !gfx->xfb_enabled && !dyn->rs.depth_bias.enable &&
        gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE &&
@@ -12738,7 +12750,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                              : 1.0f;
 
       if (z_layout->format == PIPE_FORMAT_Z16_UNORM) {
-         render->cr.isp_bgobjdepth = _mesa_float_to_unorm(clear_depth, 16);
+         render->cr.isp_bgobjdepth = hk_pack_z16_unorm(clear_depth);
       } else {
          render->cr.isp_bgobjdepth = fui(clear_depth);
       }
