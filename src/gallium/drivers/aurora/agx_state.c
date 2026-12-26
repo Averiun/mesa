@@ -3383,7 +3383,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
                      unsigned cf_base, unsigned nr_samples,
                      const struct agx_fs_epilog_key *epilog,
                      BITSET_WORD *attrib_components_read,
-                     bool g18_native_mixed);
+                     bool g18_native_mixed, uint8_t main_pixel_held);
 
 static struct agx_compiled_shader *
 agx_compile_nir(struct agx_device *dev, nir_shader *nir,
@@ -3395,7 +3395,7 @@ agx_compile_nir(struct agx_device *dev, nir_shader *nir,
 {
    return agx_compile_nir_tile(dev, nir, debug, stage, internal_kernel,
                                terminal, secondary, cf_base, nr_samples,
-                               epilog, attrib_components_read, false);
+                               epilog, attrib_components_read, false, 0);
 }
 
 /* Set key->g17p_tile_partitions to the colour tile partitions a fragment
@@ -3503,7 +3503,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
                      unsigned cf_base, unsigned nr_samples,
                      const struct agx_fs_epilog_key *epilog,
                      BITSET_WORD *attrib_components_read,
-                     bool g18_native_mixed)
+                     bool g18_native_mixed, uint8_t main_pixel_held)
 {
    struct agx_compiled_shader *compiled = CALLOC_STRUCT(agx_compiled_shader);
    compiled->stage = stage;
@@ -3537,6 +3537,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       .no_stop = !terminal,
       .secondary = secondary,
       .fs.generated_blend = epilog != NULL,
+      .fs.main_pixel_held = secondary ? main_pixel_held : 0,
       .g17p_emrt = epilog && epilog->native_spills,
        /* G17P binds the linked executable through a native Ioto program with
         * no executable preshader contract. Keep all stages monolithic,
@@ -7157,12 +7158,15 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    /* The epilog exactly as the split link builds and compiles it
     * (asahi_fast_link(), agx_build_meta_shader_internal(),
     * agx_compile_nir_tile()). */
+   struct agx_fs_epilog_key inline_ekey = *ekey;
+   inline_ekey.main_pixel_held = 0;
    nir_builder eb = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "AGX inline blend epilog");
    ralloc_steal(mem, eb.shader);
-   build_g17p_fs_epilog(&eb, ekey);
+   build_g17p_fs_epilog(&eb, &inline_ekey);
    const unsigned samples = agx_prepare_meta_nir(
-      dev, eb.shader, build_g17p_fs_epilog, ekey, false, ekey->nr_samples);
+      dev, eb.shader, build_g17p_fs_epilog, &inline_ekey, false,
+      inline_ekey.nr_samples);
    NIR_PASS(_, eb.shader, agx_nir_lower_interpolation,
             agx_chip_uses_indexed_sampler_path(dev->chip));
 
@@ -8143,7 +8147,10 @@ agx_update_fs(struct agx_batch *batch)
       .epilog.fs.link = ctx->fs->epilog_key,
       .epilog.fs.force_small_tile = dev->debug & AGX_DBG_SMALLTILE,
       .epilog.fs.main_pixel_held =
-         agx_chip_g17_m5(dev->chip) ? ctx->fs->b.info.agx3_pixel_held : 0,
+         agx_chip_agx3_path(dev->chip) &&
+         ctx->fs->b.info.agx3_colour_link.interlock
+            ? (ctx->fs->b.info.agx3_pixel_held & 0xd)
+            : (agx_chip_g17_m5(dev->chip) ? ctx->fs->b.info.agx3_pixel_held : 0),
       .epilog.fs.rt0_resident =
          agx_chip_g17_m5(dev->chip) && batch->key.nr_cbufs > 1 &&
          !batch->g17g_mrt_resident,
@@ -8309,10 +8316,21 @@ agx_update_fs(struct agx_batch *batch)
    link_key.prolog.fs.run_zs_tests =
       early_prolog_zs || (!nontrivial_force_early &&
                           !ctx->fs->b.info.writes_sample_mask &&
+                          !(ctx->fs->b.info.agx3_colour_link.interlock &&
+                            (ctx->fs->b.info.agx3_pixel_held & 1)) &&
                           !epilog_discards && prolog_discards);
 
    link_key.epilog.fs.link.already_ran_zs |=
       nontrivial_force_early || early_prolog_zs;
+
+   if (agx_chip_agx3_path(dev->chip) &&
+       (link_key.epilog.fs.main_pixel_held & 0xd) == 0xc &&
+       ctx->fs->b.info.agx3_colour_link.interlock_wait_emitted &&
+       !link_key.epilog.fs.link.already_ran_zs &&
+       !link_key.prolog.fs.run_zs_tests &&
+       (epilog_discards || link_key.epilog.fs.link.write_z ||
+        link_key.epilog.fs.link.write_s))
+      link_key.epilog.fs.main_pixel_held |= 0x1;
 
    if (link_key.prolog.fs.cull_distance_size)
       link_key.prolog.fs.cf_base = ctx->fs->b.info.varyings.fs.nr_cf;
@@ -8656,6 +8674,11 @@ agx_build_meta_shader_internal(struct agx_context *ctx,
       epilog && b.shader->info.stage == MESA_SHADER_FRAGMENT &&
       data_size == sizeof(struct agx_fs_epilog_key) &&
       ((const struct agx_fs_epilog_key *)data)->g18_native_mixed;
+   const uint8_t main_pixel_held =
+      epilog && b.shader->info.stage == MESA_SHADER_FRAGMENT &&
+      data_size == sizeof(struct agx_fs_epilog_key)
+         ? ((const struct agx_fs_epilog_key *)data)->main_pixel_held
+         : 0;
 
    /* The compiler orders a fragment epilog's tile loads and stores by the
     * framebuffer's tile partitions, which it takes from the epilog key
@@ -8682,7 +8705,7 @@ agx_build_meta_shader_internal(struct agx_context *ctx,
                    b.shader->info.stage == MESA_SHADER_FRAGMENT &&
                    b.shader->info.fs.uses_sample_shading),
       prolog || epilog, cf_base, compile_samples, fs_epilog, NULL,
-      g18_native_mixed);
+      g18_native_mixed, main_pixel_held);
 
    ralloc_free(b.shader);
 
