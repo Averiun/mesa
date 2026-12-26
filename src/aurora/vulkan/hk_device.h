@@ -567,6 +567,9 @@ struct hk_device {
       uint32_t use_epoch;
       uint32_t hot_new_pending;
       uint32_t hot_recover_pending;
+      uint32_t promoted_recover_active;
+      uint32_t recover_waiters;
+      bool promoted_recover_kicked;
    } reopt;
 
    struct hk_descriptor_table occlusion_queries;
