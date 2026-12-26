@@ -581,52 +581,108 @@ TEST(RAUniformPhi, G18GImageLoadCoordsUse128HalfBank)
    ralloc_free(mem);
 }
 
-/* G18G TEXTURE_SAMPLE direct coordinates must still stay within the 64-half
- * bank (base <= 60) even when live values fill more than 64 halves. */
+/* On G18G, only unsplit direct-coordinate samples (immediate-descriptor 2D
+ * constant-bias) must stay within the 64-half direct bank (base <= 60, 4-half
+ * aligned) under > 64 live halves. Unsplit 2D_ARRAY stays < 128 (7-bit
+ * PACK_SMPIR layer), while unsplit 2D LOD_MIN stages via wide COPY across the
+ * full 256-half file. */
 TEST(RAUniformPhi, G18GTextureSampleCoordsStayBelow64)
 {
-   void *mem = ralloc_context(NULL);
-   agx_builder *b = agx_test_builder(mem);
-   agx_shader_key key = {};
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-   b->shader->key = &key;
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   b->shader->nir = rzalloc(mem, nir_shader);
-   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   /* 1. Direct-coord immediate-descriptor 2D AUTO_LOD_BIAS stays <= 64. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
 
-   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
-   agx_index live[40];
-   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
-      live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
+      agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index live[40];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
 
-   agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
-   agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
-   agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
-   agx_instr *col = agx_collect_to(b, coord, 2);
-   col->src[0] = x;
-   col->src[1] = y;
-   agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_instr *S = agx_texture_sample_to(
-      b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
-      agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
-      false, false, false, AGX_GATHER_NONE, false);
-   S->mask = 15;
-   agx_unit_test(b, dst);
-   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
-      agx_unit_test(b, live[i]);
+      agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
+      agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = x;
+      col->src[1] = y;
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, coord, agx_immediate(0x3c00), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD_BIAS, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+      S->mask = 15;
+      agx_unit_test(b, dst);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
 
-   agx_ra(b->shader);
-   ASSERT_FALSE(b->shader->ra_failed);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
 
-   unsigned samples = 0;
-   agx_foreach_instr_global(b->shader, I) {
-      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         EXPECT_LE(I->src[0].value + 4u, 64u);
-         samples++;
+      unsigned samples = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            EXPECT_LE(I->src[0].value + 4u, 64u);
+            EXPECT_EQ(I->src[0].value & 3u, 0u);
+            samples++;
+         }
       }
+      EXPECT_EQ(samples, 1u);
+      ralloc_free(mem);
    }
-   EXPECT_EQ(samples, 1u);
-   ralloc_free(mem);
+
+   /* 2. Staged 2D LOD_MIN is not pinned <= 64 and stays within the 256-half
+    *    file without spilling even when > 64 halves are live across it. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+      agx_index live[40];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
+
+      agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
+      agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = x;
+      col->src[1] = y;
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
+         false, false, false, AGX_GATHER_NONE, false);
+      S->mask = 15;
+      agx_unit_test(b, dst);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+
+      unsigned samples = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            EXPECT_LE(I->src[0].value + 4u, 256u);
+            EXPECT_EQ(I->src[0].value & 1u, 0u);
+            samples++;
+         }
+      }
+      EXPECT_EQ(samples, 1u);
+      ralloc_free(mem);
+   }
 }
 
 /* End-to-end AGX3B RA + agx_lower_pseudo + agx3_pack_binary under > 128 live

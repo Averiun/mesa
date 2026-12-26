@@ -1818,9 +1818,9 @@ TEST(AGX3UniformALU, TextureUniformOperandPairs)
 
 TEST(AGX3UniformALU, M5TextureUniformMixedOperands)
 {
-   /* Non-G18G AGX3C fragment/compute SMP can keep a low-file 64-bit uniform
-    * texture or sampler handle alongside either a GPR or uniform partner, but
-    * never alongside an immediate. G18G keeps uniform handles paired. */
+   /* AGX3C (including G18G) fragment/compute SMP can keep a low-file 64-bit
+    * uniform texture or sampler handle alongside either a GPR or uniform
+    * partner, but never alongside an immediate. */
    enum other { OTHER_UNIFORM, OTHER_IMMEDIATE, OTHER_REGISTER };
    for (bool g18g : {false, true}) {
       for (bool uniform_sampler : {false, true}) {
@@ -1850,7 +1850,7 @@ TEST(AGX3UniformALU, M5TextureUniformMixedOperands)
             agx_optimizer_forward(b->shader);
             agx_lower_uniform_sources(b->shader);
             const bool keep_u = other == OTHER_UNIFORM ||
-                                (!g18g && other == OTHER_REGISTER);
+                                other == OTHER_REGISTER;
             const unsigned u_src = uniform_sampler ? 4 : 3;
             const unsigned p_src = uniform_sampler ? 3 : 4;
             EXPECT_EQ(I->src[u_src].type == AGX_INDEX_UNIFORM, keep_u)

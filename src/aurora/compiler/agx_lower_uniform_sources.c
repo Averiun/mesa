@@ -679,11 +679,7 @@ agx3c_foldable_lod_sample(const agx_instr *I, enum mesa_shader_stage stage,
       return false;
    if (I->offset && I->offset_xyz == 0)
       return false;
-   if (g18g &&
-       !(I->mask == 1 || I->mask == 15 ||
-         (I->dim == AGX_DIM_2D &&
-          I->src[3].type == AGX_INDEX_IMMEDIATE &&
-          I->src[4].type == AGX_INDEX_IMMEDIATE)))
+   if (g18g && (!I->mask || (I->mask & ~15u)))
       return false;
    if (stage == MESA_SHADER_COMPUTE)
       return I->lod_mode == AGX_LOD_MODE_LOD_MIN;
@@ -2004,7 +2000,7 @@ agx3c_widen_fcmpsel(agx_context *ctx, agx_instr *I, agx_index *widened,
                     const bool *need_wide, unsigned nr_widened)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble || !defs ||
+       ctx->is_preamble || !defs ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || I->nr_dests != 1 ||
        I->saturate || I->fcmpsel_minifloat_select ||
        agx_fcmpsel_is_tied_minmax(I) ||
@@ -2309,7 +2305,7 @@ agx_lower_uniform_sources(agx_context *ctx)
    }
    const bool m5_widen_fsel =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !ctx->key->dev.emit_agx3d && !ctx->is_preamble && nr_widened > 0;
+      !ctx->is_preamble && nr_widened > 0;
    agx_instr *stack_defs[1024];
    uint32_t stack_uses[1024];
    bool stack_need_wide[1024];
@@ -2547,10 +2543,9 @@ agx_lower_uniform_sources(agx_context *ctx)
          I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
          agx3_tex_uniform_pair_unsupported(ctx, I, I->src[3], I->src[4]);
 
-      /* Non-G18G AGX3C fragment and compute SMP can read either the texture
-       * or the sampler handle independently from an aligned low-file 64-bit
-       * uniform (u0..u252) alongside a GPR or uniform partner. G18G keeps
-       * uniform handles paired. */
+      /* AGX3C (including G18G) fragment and compute SMP can read either the
+       * texture or the sampler handle independently from an aligned low-file
+       * 64-bit uniform (u0..u252) alongside a GPR or uniform partner. */
       bool keep_m5_tex_uniform[2] = {false, false};
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
           (ctx->stage == MESA_SHADER_FRAGMENT ||
@@ -2563,14 +2558,10 @@ agx_lower_uniform_sources(agx_context *ctx)
                     !(x.value & 3) && x.value <= 252 && !x.abs && !x.neg &&
                     !x.memory;
          }
-         if (ctx->key->dev.emit_agx3d) {
-            keep_m5_tex_uniform[0] = keep_m5_tex_uniform[1] = ok[0] && ok[1];
-         } else {
-            for (unsigned j = 0; j < 2; ++j) {
-               const agx_index partner = I->src[4 - j];
-               keep_m5_tex_uniform[j] =
-                  ok[j] && partner.type != AGX_INDEX_IMMEDIATE;
-            }
+         for (unsigned j = 0; j < 2; ++j) {
+            const agx_index partner = I->src[4 - j];
+            keep_m5_tex_uniform[j] =
+               ok[j] && partner.type != AGX_INDEX_IMMEDIATE;
          }
       }
 

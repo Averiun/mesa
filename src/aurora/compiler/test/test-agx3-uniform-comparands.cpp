@@ -2262,8 +2262,8 @@ TEST_F(AGX3UniformComparands, M5WidenHalfFloatSelectChain)
       EXPECT_EQ(only(b->shader, AGX_OPCODE_ICMPSEL), nullptr);
    }
 
-   /* 5) Out-of-range MOV_IMM16 (0x8000 / 0x100) and AGX3B / G18G / preamble
-    *    must not widen. */
+   /* 5) Out-of-range MOV_IMM16 (0x8000 / 0x100) and AGX3B / preamble must not
+    *    widen, while G18G widens like AGX3C. */
    for (unsigned mode = 0; mode < 4; ++mode) {
       enum agx_isa_encoding enc =
          mode == 1 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
@@ -2286,7 +2286,8 @@ TEST_F(AGX3UniformComparands, M5WidenHalfFloatSelectChain)
       agx_lower_uniform_sources(b->shader);
       agx_instr *fsel = only(b->shader, AGX_OPCODE_FCMPSEL);
       ASSERT_NE(fsel, nullptr);
-      EXPECT_EQ(fsel->dest[0].size, AGX_SIZE_16) << "mode=" << mode;
+      EXPECT_EQ(fsel->dest[0].size, mode == 2 ? AGX_SIZE_32 : AGX_SIZE_16)
+         << "mode=" << mode;
       key.dev.emit_agx3d = false;
    }
 }

@@ -2237,19 +2237,8 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             const bool u_ok = u.type == AGX_INDEX_UNIFORM &&
                               u.size == AGX_SIZE_64 && !(u.value & 3) &&
                               u.value <= 252 && !u.abs && !u.neg;
-            if (!u_ok)
+            if (!u_ok || other->type == AGX_INDEX_IMMEDIATE)
                continue;
-            if (ctx->key->dev.emit_agx3d) {
-               const bool other_ok = other->type == AGX_INDEX_UNIFORM &&
-                                     other->size == AGX_SIZE_64 &&
-                                     !(other->value & 3) &&
-                                     other->value <= 252 && !other->abs &&
-                                     !other->neg;
-               if (!other_ok)
-                  continue;
-            } else if (other->type == AGX_INDEX_IMMEDIATE) {
-               continue;
-            }
          }
       }
 

@@ -6453,11 +6453,12 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* AGX3D unsplit TEXTURE_SAMPLE has a 64-half direct-coordinate bound
-       * (max base half 60); mark its coordinate SSA web separately so a low
-       * TEX destination cannot relocate still-live sample coordinates above
-       * half 60. Split x/y and 3D z coordinates stage via wide scalar COPY
-       * across the full 256-half file, while split 2D_ARRAY layers (PACK_SMPIR)
+      /* On AGX3D, only unsplit immediate-descriptor 2D constant-bias (and
+       * unsupported min_lod) samples address their staging bank directly from
+       * src[0].value (max base half 60); mark only those in
+       * g18g_sample_coord_gpr. All other unsplit 2D/3D samples stage through
+       * wide scalar COPY across the full 256-half file, while unsplit
+       * 2D_ARRAY/CUBE/CUBE_ARRAY vectors, split 2D_ARRAY layers (PACK_SMPIR),
        * and unsplit TEXTURE_LOAD/IMAGE_LOAD vectors stay in texture_gpr (< 128). */
       if (agx_is_agx3d(&ctx->key->dev)) {
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
@@ -6466,8 +6467,35 @@ agx_ra(agx_context *ctx)
                    I->src[7].type == AGX_INDEX_NORMAL)
                   BITSET_SET(texture_gpr, I->src[7].value);
             } else if (I->src[0].type == AGX_INDEX_NORMAL) {
-               BITSET_SET(g18g_sample_coord_gpr, I->src[0].value);
-               BITSET_SET(texture_gpr, I->src[0].value);
+               const bool imm_desc = I->src[3].type == AGX_INDEX_IMMEDIATE &&
+                                     I->src[4].type == AGX_INDEX_IMMEDIATE;
+               const bool g18g_direct_coord =
+                  I->dim == AGX_DIM_2D && !I->shadow && !I->query_lod &&
+                  I->gather == AGX_GATHER_NONE &&
+                  I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+                  I->lod_mode != AGX_LOD_MODE_LOD_GRAD &&
+                  I->lod_mode != AGX_LOD_MODE_LOD_GRAD_MIN &&
+                  !(I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+                    I->src[1].type != AGX_INDEX_IMMEDIATE) &&
+                  !(I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                    I->src[1].value == 0 &&
+                    ctx->stage == MESA_SHADER_FRAGMENT && !I->sparse &&
+                    !I->agx3_tex_coords_staged && !agx_texture_resource(I) &&
+                    (!I->offset || I->offset_xyz > 0)) &&
+                  !(I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                    ctx->stage == MESA_SHADER_FRAGMENT && !I->sparse &&
+                    !I->agx3_tex_coords_staged && !agx_texture_resource(I) &&
+                    (!I->offset || I->offset_xyz > 0) && !imm_desc);
+               if (g18g_direct_coord) {
+                  BITSET_SET(g18g_sample_coord_gpr, I->src[0].value);
+                  BITSET_SET(texture_gpr, I->src[0].value);
+               } else if (I->dim == AGX_DIM_2D_ARRAY ||
+                          I->dim == AGX_DIM_CUBE ||
+                          I->dim == AGX_DIM_CUBE_ARRAY) {
+                  BITSET_SET(texture_gpr, I->src[0].value);
+               }
             }
          } else if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
                     I->op == AGX_OPCODE_IMAGE_LOAD) {
@@ -6539,8 +6567,10 @@ agx_ra(agx_context *ctx)
                   I->op == AGX_OPCODE_IMAGE_LOAD)) {
          /* Split M5 fetch and sample coordinates stage x and y through the
           * wide scalar COPY, which reads the whole register file; a sample
-          * index or layer keeps PACK_SMPIR's seven-bit source. */
-         if (I->src[0].type == AGX_INDEX_NORMAL && !I->agx3_split_coords)
+          * index or layer keeps PACK_SMPIR's seven-bit source. G18G handles
+          * src[0] and split src[7] bounds precisely above. */
+         if (!agx_is_agx3d(&ctx->key->dev) &&
+             I->src[0].type == AGX_INDEX_NORMAL && !I->agx3_split_coords)
             BITSET_SET(texture_gpr, I->src[0].value);
          if (I->agx3_cube_scalar_coords) {
             for (unsigned s = 6; s < 8; ++s) {
@@ -6548,7 +6578,9 @@ agx_ra(agx_context *ctx)
                   BITSET_SET(texture_gpr, I->src[s].value);
             }
          }
-         if (I->agx3_split_coords && I->src[7].type == AGX_INDEX_NORMAL)
+         if (I->agx3_split_coords &&
+             (!agx_is_agx3d(&ctx->key->dev) || I->dim != AGX_DIM_3D) &&
+             I->src[7].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[7].value);
 
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
