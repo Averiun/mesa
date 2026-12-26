@@ -77,8 +77,13 @@ struct hk_buffer {
     * HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
    bool sparse_alias_tracked;
    /** Lazy read-only shadow state for single-VA SPARSE_RESIDENCY_BIT buffers
-    * on soft-fault chips with dynamic host-alias tracking. */
+    * on soft-fault chips with dynamic host-alias tracking. When
+    * ro_shadow_scoped is true, shader/descriptor/VBO/meta reads remain on the
+    * primary VA, only fixed-function VDM readers use the RO shadow, per-page
+    * sparse VA-alias tracking remains active, and dev->ro_shadow_live (not
+    * dev->alias_live) tracks the live shadow. */
    bool ro_shadow_active;
+   bool ro_shadow_scoped;
    bool ro_shadow_lock_init;
    simple_mtx_t ro_shadow_lock;
    struct hk_sparse_va_table sparse_va_table;
@@ -241,6 +246,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer, vk.base, VkBuffer,
 
 uint64_t hk_buffer_address_sparse_ro(const struct hk_buffer *buffer,
                                      uint64_t offset);
+uint64_t hk_buffer_address_sparse_vdm_ro(const struct hk_buffer *buffer,
+                                         uint64_t offset);
 
 /* Called for every vertex, index and descriptor buffer binding. Only sparse
  * resident buffers (buffer->va != NULL) read through the read-only shadow
@@ -281,6 +288,19 @@ hk_buffer_address_ro(const struct hk_buffer *buffer, uint64_t offset)
    return hk_buffer_address(buffer, offset, true);
 }
 
+/* Address for fixed-function VDM hardware (index buffers, indirect draw/count
+ * buffers) and non-primary indirect dispatch fallbacks, which cannot rely on
+ * GPU shader soft faults for unbound sparse residency pages and must read the
+ * zero-page RO shadow once materialized. */
+static inline uint64_t
+hk_buffer_address_vdm_ro(const struct hk_buffer *buffer, uint64_t offset)
+{
+   if (buffer->va)
+      return hk_buffer_address_sparse_vdm_ro(buffer, offset);
+
+   return vk_buffer_address(&buffer->vk, offset);
+}
+
 static inline struct hk_addr_range
 hk_buffer_addr_range(const struct hk_buffer *buffer, uint64_t offset,
                      uint64_t range, bool read_only)
@@ -294,6 +314,19 @@ hk_buffer_addr_range(const struct hk_buffer *buffer, uint64_t offset,
 
    return (struct hk_addr_range){
       .addr = hk_buffer_address(buffer, offset, read_only),
+      .range = vk_buffer_range(&buffer->vk, offset, range),
+   };
+}
+
+static inline struct hk_addr_range
+hk_buffer_addr_range_vdm_ro(const struct hk_buffer *buffer, uint64_t offset,
+                            uint64_t range)
+{
+   if (buffer == NULL || range == 0)
+      return (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS, .range = 0};
+
+   return (struct hk_addr_range){
+      .addr = hk_buffer_address_vdm_ro(buffer, offset),
       .range = vk_buffer_range(&buffer->vk, offset, range),
    };
 }
@@ -360,10 +393,42 @@ hk_buffer_single_va_sparse(const struct hk_device *dev,
           !__atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE);
 }
 
+/* True when shader/descriptor/VBO/meta reads of this sparse buffer stay on the
+ * primary VA (soft-fault zero-reads on unbound pages), including after a
+ * scoped lazy RO shadow is materialized for fixed-function VDM readers. */
+static inline bool
+hk_buffer_primary_ro_sparse(const struct hk_device *dev,
+                            const struct hk_buffer *buffer)
+{
+   if (!hk_sparse_buffer_unmapped(&dev->dev) || buffer->va == NULL ||
+       !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+       (buffer->vk.create_flags &
+        (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
+         VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)))
+      return false;
+
+   if (!(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT))
+      return true;
+
+   return dev->host_alias.dynamic &&
+          (!__atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&buffer->ro_shadow_scoped, __ATOMIC_ACQUIRE));
+}
+
+/* True when a VDM/indirect RO read of this buffer addresses its +sparse_ro_offset
+ * shadow mapping rather than the primary VA. */
+static inline bool
+hk_buffer_reads_ro_shadow(const struct hk_device *dev,
+                          const struct hk_buffer *buffer)
+{
+   return buffer && buffer->va && !hk_buffer_single_va_sparse(dev, buffer);
+}
+
 VkResult hk_buffer_ensure_ro_shadow(struct hk_device *dev,
                                     struct hk_buffer *buffer);
 VkResult hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
-                                           struct hk_buffer *buffer);
+                                           struct hk_buffer *buffer,
+                                           bool *ro_shadow_began);
 
 static inline VkResult
 hk_buffer_require_ro_shadow(struct hk_device *dev, struct hk_buffer *buffer)
@@ -474,6 +539,39 @@ hk_address_command_range(struct hk_device *dev,
 
    return (struct hk_addr_range){
       .addr = hk_address_command_addr(dev, range->address, flags, read_only),
+      .range = range->size,
+   };
+}
+
+static inline uint64_t
+hk_address_command_addr_vdm_ro(struct hk_device *dev, uint64_t address,
+                               VkAddressCommandFlagsKHR flags,
+                               bool *reads_ro_shadow_out)
+{
+   hk_device_memory_note_qcopy_gpu_bound_addr(dev, address);
+   uint64_t offset_B = 0;
+   const struct hk_buffer *buffer =
+      hk_address_command_buffer(dev, address, flags, &offset_B);
+   if (reads_ro_shadow_out)
+      *reads_ro_shadow_out = hk_buffer_reads_ro_shadow(dev, buffer);
+   return buffer ? hk_buffer_address_vdm_ro(buffer, offset_B) : address;
+}
+
+static inline struct hk_addr_range
+hk_address_command_range_vdm_ro(struct hk_device *dev,
+                                const VkDeviceAddressRangeKHR *range,
+                                VkAddressCommandFlagsKHR flags,
+                                bool *reads_ro_shadow_out)
+{
+   if (!range->address || range->size == 0) {
+      if (reads_ro_shadow_out)
+         *reads_ro_shadow_out = false;
+      return (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS, .range = 0};
+   }
+
+   return (struct hk_addr_range){
+      .addr = hk_address_command_addr_vdm_ro(dev, range->address, flags,
+                                             reads_ro_shadow_out),
       .range = range->size,
    };
 }

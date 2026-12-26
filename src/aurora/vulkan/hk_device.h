@@ -218,6 +218,10 @@ struct hk_device {
     * and host imports that may alias. hk_cdm_alias_scope() asks for memory
     * scope while it is not 0. */
    uint32_t alias_live;
+   /* With host_alias.dynamic: live sparse-residency buffers whose lazy
+    * read-only shadow mapping is scoped strictly to fixed-function VDM
+    * readers (index / indirect args) without raising alias_live. Atomic. */
+   uint32_t ro_shadow_live;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -1113,6 +1117,28 @@ unsigned hk_device_patch_alias_sites(struct hk_device *dev);
  * (linear_img_deferred_ro_tex), leaving pure-SSBO recordings untouched. */
 unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
 
+/* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (e.g. SetEvent2 and
+ * G18G stream ends) of live executable command buffers when the first scoped
+ * sparse-residency RO shadow is materialized, leaving mid-stream compute
+ * barriers untouched. */
+unsigned hk_device_patch_ro_shadow_sites(struct hk_device *dev);
+void hk_device_ro_shadow_began(struct hk_device *dev);
+
+static inline bool
+hk_device_ro_shadow_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->ro_shadow_live) == 1;
+}
+
+static inline void
+hk_device_ro_shadow_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->ro_shadow_live);
+}
+
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,
@@ -1215,6 +1241,9 @@ VkResult hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
 void hk_submit_patch_linear_image_sites(struct hk_device *dev,
                                         struct vk_command_buffer *const *cmds,
                                         unsigned count);
+void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
+                                     struct vk_command_buffer *const *cmds,
+                                     unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)

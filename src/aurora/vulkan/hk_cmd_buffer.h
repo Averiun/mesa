@@ -1908,6 +1908,9 @@ struct hk_index_buffer_state {
     * suffix of a dedicated non-host-visible buffer whose two trailing padding
     * bytes at [addr + range, addr + range + 2) are mapped and permanently zero. */
    bool odd_u16_tail_zero;
+   /* True when buffer.addr addresses a sparse buffer's +sparse_ro_offset
+    * shadow VA rather than its primary VA (scoped RO-shadow mode). */
+   bool reads_ro_shadow;
 };
 
 /* Dirty tracking bits for state not tracked by vk_dynamic_graphics_state or
@@ -3772,6 +3775,12 @@ struct hk_cs {
    /* G18G: a terminated M5 dispatch owns this stream; no record may follow
     * it, and the submission carries the stream's compute resources. */
    bool g18_dispatch_sealed;
+   /* True when any launch in this CDM stream (pre-graphics indirect/robust-IB
+    * helper, GS/tess helper, or non-primary DispatchIndirect) reads a sparse
+    * buffer through its +sparse_ro_offset shadow VA. Merging a prior CDM
+    * writer into this stream requires a memory-scoped flush between them, and
+    * submit packing does not fold this stream into a multi-CB packet. */
+   bool reads_ro_shadow;
    /* Mandatory CDM stream boundary from a HOST-access barrier or
     * FULLCDMBARRIER; do not merge a following CDM stream into this one at
     * EndCommandBuffer or pack across it at submit time. */
@@ -5629,6 +5638,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_api_dst_access |= b->anatomy_api_dst_access;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
+   a->reads_ro_shadow |= b->reads_ro_shadow;
    a->robust_index_only &= b->robust_index_only;
    a->sync.robust_index_pre_gfx &= b->sync.robust_index_pre_gfx;
    a->sync.indirect_vdm_pre_gfx &= b->sync.indirect_vdm_pre_gfx;
@@ -6513,6 +6523,10 @@ struct hk_cmd_buffer {
       bool imm_write_recording;
       /* Adding to the pre-graphics stream's pending robust-index repairs. */
       bool robust_index_recording;
+      /* Active while recording a draw or indirect helper whose pre-graphics
+       * CDM launches may read a sparse buffer through its +sparse_ro_offset
+       * shadow VA (index buffer or indirect/count buffer). */
+      bool pre_gfx_reads_ro_shadow;
       /* Adding to the pre-graphics stream's GPU indirect-VDM build. */
       bool indirect_vdm_recording;
       /* Adding overlapping VK_EXT_device_generated_commands preparation
@@ -7031,11 +7045,15 @@ struct hk_cmd_buffer {
    /* With hk_device::host_alias.dynamic: the application dependencies
     * recorded without memory scope (struct hk_alias_site), written once an
     * import may alias (hk_cdm_alias_scope()). alias_patched (atomic) once
-    * they are; alias_registered (atomic) while alias_link is in
+    * they are; ro_shadow_patched (atomic) once HK_ALIAS_SITE_RO_SHADOW sites
+    * are written; alias_registered (atomic) while alias_link is in
     * hk_device::host_alias.cmd_buffers. */
    struct util_dynarray alias_sites;
    uint32_t alias_patched;
+   uint32_t ro_shadow_patched;
    uint32_t alias_registered;
+   /* True if alias_sites holds at least one HK_ALIAS_SITE_RO_SHADOW site. */
+   bool has_ro_shadow_sites;
    /* True if this command buffer deferred a pure-SSBO visibility flush across
     * an optimal image dispatch or buffer-only barrier assuming
     * dev->live_linear_image_buffer_aliases == 0. */
@@ -7141,10 +7159,21 @@ hk_compute_pair_arena_reclaim_last(struct hk_cmd_buffer *cmd,
  * site stays a barrier record for the life of the recording: an application
  * dispatch after it no longer drops it, and a merge that folds a leading
  * barrier over it writes a barrier. */
+enum hk_alias_site_flag {
+   /* Boundary that can separate a CDM primary-VA write from a later VDM or
+    * indirect read through a scoped sparse RO-shadow VA (SetEvent2 and G18G
+    * CDM stream ends). Patched independently when dev->ro_shadow_live > 0
+    * without forcing memory scope onto mid-stream compute barriers. */
+   HK_ALIAS_SITE_RO_SHADOW = BITFIELD_BIT(0),
+};
+
 struct hk_alias_site {
    uint32_t *word;
    uint32_t value;
+   uint32_t flags;
 };
+static_assert(sizeof(struct hk_alias_site) == 16,
+              "struct hk_alias_site fits in 16 bytes");
 
 /* Moves the patch sites of cmd in [from, from_end), copied to `to` without
  * their first `skip` bytes, which were folded into the record just before
@@ -7313,6 +7342,10 @@ bool hk_cmd_alias_scope(struct hk_cmd_buffer *cmd);
  * the stream's last record as a patch site, or, without such a record,
  * flushes with memory scope now. */
 void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                  uint32_t flags);
+void hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                 uint32_t *word, uint32_t flags);
 
 /* An attachment dependency that emits nothing in the open compute stream
  * until something that can depend on it follows (hk_cs::pending_att_flush),
@@ -9355,6 +9388,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    }
    if (compute && cmd->state.as_build_recording)
       (*ptr)->as_build = true;
+   if (compute && ptr == &cmd->current_cs.pre_gfx &&
+       cmd->state.pre_gfx_reads_ro_shadow)
+      (*ptr)->reads_ro_shadow = true;
    /* Transfer entry points also reuse an open CDM stream, so note each use,
     * not just stream creation (hk_sync_note_xfer_write()). Update
     * xfer_img_bloom on every chip so TRANSFER image barriers never drop

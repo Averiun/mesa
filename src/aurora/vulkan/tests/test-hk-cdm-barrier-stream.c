@@ -15268,6 +15268,111 @@ test_agx3_buffer_only_with_images_and_all_gfx_weak(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* Scoped lazy RO-shadow isolation:
+ * - Merging a CDM stream whose successor sets reads_ro_shadow emits a
+ *   memory-scoped flush between them on G17S even with alias_live == 0, and
+ *   refuses the merge on G18G.
+ * - hk_cdm_note_alias_site_flags(HK_ALIAS_SITE_RO_SHADOW) tags selective sites
+ *   that hk_submit_patch_ro_shadow_sites() upgrades without touching ordinary
+ *   mid-stream compute barrier sites.
+ * - hk_render_stores_barrier() tracks ro_shadow_live independently. */
+static void
+test_ro_shadow_merge_and_selective_sites(void)
+{
+   struct fixture f;
+   uint8_t buf_a[0x1000], buf_b[0x1000];
+
+   /* 1. G17S merge: cs->reads_ro_shadow forces memory-scoped flush between
+    *    last and cs even when alias_live == 0 and dep_on_last == false. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   list_inithead(&f.cmd.control_streams);
+   struct hk_cs *s1 = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+   struct hk_cs *s2 = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   const uint32_t mem_word = memory_flush_record(&f);
+   s1->strong_flush_end = s1->current;
+   s1->memory_flush_end = NULL;
+   s2->reads_ro_shadow = true;
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 1);
+   struct hk_cs *merged =
+      list_first_entry(&f.cmd.control_streams, struct hk_cs, node);
+   assert(merged->reads_ro_shadow);
+   assert(agx3_cmdstream_load_le32((uint8_t *)merged->start + 64 -
+                                   AGX3_CDM_BARRIER_SIZE) == mem_word);
+   destroy_all_control_streams(&f.cmd);
+   alias_copy_fixture_fini(&f);
+
+   /* 2. G18G merge: cs->reads_ro_shadow blocks inline merge so the producer
+    *    stream closes separately with its own stream-end flush. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G18G, 18, 2, 0);
+   list_inithead(&f.cmd.control_streams);
+   alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+   struct hk_cs *g18_s2 = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   g18_s2->reads_ro_shadow = true;
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 2);
+   destroy_all_control_streams(&f.cmd);
+   alias_copy_fixture_fini(&f);
+
+   /* 3. Selective patching via hk_cdm_note_alias_site_flags() and
+    *    hk_submit_patch_ro_shadow_sites(): only HK_ALIAS_SITE_RO_SHADOW sites
+    *    are upgraded when ro_shadow_live > 0; ordinary mid-stream sites stay
+    *    weak until alias_live > 0. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   emit_native_launch(&f);
+   uint32_t *mid_word = (uint32_t *)f.cs.current - 1;
+   hk_cdm_note_alias_site(&f.cmd, &f.cs);
+   emit_native_launch(&f);
+   uint32_t *ro_word = (uint32_t *)f.cs.current - 1;
+   hk_cdm_note_alias_site_flags(&f.cmd, &f.cs, HK_ALIAS_SITE_RO_SHADOW);
+   assert(f.cmd.has_ro_shadow_sites);
+   assert(f.cs.alias_sites == 2);
+   /* Re-tagging the top word with HK_ALIAS_SITE_RO_SHADOW deduplicates. */
+   hk_cdm_note_alias_site_flags(&f.cmd, &f.cs, HK_ALIAS_SITE_RO_SHADOW);
+   assert(f.cs.alias_sites == 2);
+
+   struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+   hk_submit_patch_ro_shadow_sites(&f.dev, cmds, 1);
+   assert(*ro_word == f.dev.host_alias.flush_word);
+   assert(*mid_word == WEAK_RECORD);
+   assert(p_atomic_read(&f.cmd.ro_shadow_patched) == 1);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 0);
+
+   /* Later device-wide alias escalation still upgrades the mid-stream site. */
+   hk_submit_patch_alias_sites(&f.dev, cmds, 1);
+   assert(*mid_word == f.dev.host_alias.flush_word);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 1);
+
+   /* 4. hk_render_stores_barrier() tracks ro_shadow_live independently. */
+   const VkMemoryBarrier2 rs_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo rs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &rs_bar,
+   };
+   f.cmd.sync.in_pass = true;
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores == HK_RENDER_STORES_PENDING);
+
+   p_atomic_set(&f.dev.ro_shadow_live, 1);
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_AVAILABLE));
+
+   p_atomic_set(&f.dev.ro_shadow_live, 0);
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores == HK_RENDER_STORES_PENDING);
+   alias_copy_fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -15354,6 +15459,7 @@ main(void)
    test_agx2_copy_pending_and_hoist();
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
+   test_ro_shadow_merge_and_selective_sites();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

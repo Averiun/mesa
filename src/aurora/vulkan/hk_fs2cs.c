@@ -2648,6 +2648,11 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
 
    bool ok = false;
 
+   if (indexed && idx_state->reads_ro_shadow) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
+      goto out;
+   }
+
    if (!hk_fs2cs_resolve_bound_shaders(cmd, &p->vs_api, &p->fs_api, &p->vs,
                                        &p->fs)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
