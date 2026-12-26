@@ -85,31 +85,44 @@ agx3_copy_encode_reg32(enum agx_isa_encoding encoding, uint16_t dest_half,
                        bool src_discard, uint16_t wait_mask,
                        uint8_t out[AGX3_COPY_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL || encoding != AGX_ISA_ENCODING_AGX3B ||
+   const bool agx3c = encoding == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = agx3c ? 8 : 6;
+   if (out == NULL || len == NULL ||
+       (encoding != AGX_ISA_ENCODING_AGX3B && !agx3c) ||
        dest_half >= 256 || src_half >= 256 || ((dest_half | src_half) & 1) ||
-       wait_mask >= (1u << 6) || (src_cache && src_discard))
+       wait_mask >= (1u << slots) || (src_cache && src_discard))
       return false;
 
-   const struct agx3_field_kv baseline[] = {
+   const struct agx3_field_kv baseline_b[] = {
       KV(9, 2),
       KV(10, 2),
       KV(23, 2),
       KV(24, 2),
    };
-   struct agx3_field_kv overrides[11] = {
+   const struct agx3_field_kv baseline_c[] = {
+      KV(9, 2),
+      KV(10, 2),
+      KV(23, 2),
+      KV(24, 2),
+      KV(28, 3),
+      KV(29, 35),
+   };
+   struct agx3_field_kv overrides[13] = {
       KV(2, dest_half),  KV(16, src_half),    KV(11, dest_cache),
       KV(25, src_cache), KV(27, src_discard),
    };
    unsigned n = 5;
-   for (unsigned i = 0; i < 6; ++i) {
+   for (unsigned i = 0; i < slots; ++i) {
       if (wait_mask & (1u << i))
          overrides[n++] = (struct agx3_field_kv)KV(30 + i, 1);
    }
    for (int ep = dest_half >= AGX3_COPY_REG16_DEST_HALVES ? 1 : 0; ep <= 1;
         ++ep) {
-      if (agx3_bind_compose(encoding, AGX3_MN_copy, ep, baseline,
-                            AGX3_COPY_ARRAY_SIZE(baseline), overrides, n,
-                            out, len))
+      if (agx3_bind_compose(encoding, AGX3_MN_copy, ep,
+                            agx3c ? baseline_c : baseline_b,
+                            agx3c ? AGX3_COPY_ARRAY_SIZE(baseline_c)
+                                  : AGX3_COPY_ARRAY_SIZE(baseline_b),
+                            overrides, n, out, len))
          return true;
    }
    return false;

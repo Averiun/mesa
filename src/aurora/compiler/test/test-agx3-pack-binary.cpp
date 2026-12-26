@@ -6629,29 +6629,45 @@ TEST_F(AGX3PackBinary, G17GSaturatingAddsUseNativeSignednessAndSaturate)
    }
 }
 
-TEST_F(AGX3PackBinary, G17GRegisterMoveUsesImmediateAdd)
+TEST_F(AGX3PackBinary, G17GRegisterMoveUsesNativeCopy)
 {
-   const auto enc = AGX_ISA_ENCODING_AGX3C;
-   agx_builder *b = builder(enc);
-   agx_index src = agx_register(0, AGX_SIZE_32);
-   src.discard = true;
-   agx_bitop_to(b, agx_register(4, AGX_SIZE_32), src, agx_immediate(0),
-                AGX3_SEL_TT_MOV);
-   agx_stop(b);
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d ? "AGX3D" : "AGX3C");
+      const auto enc = AGX_ISA_ENCODING_AGX3C;
+      for (unsigned dest : {4u, 126u, 128u, 254u}) {
+         agx_builder *b = builder(enc);
+         key.dev.emit_agx3d = emit_agx3d;
+         agx_index src = agx_register(0, AGX_SIZE_32);
+         src.discard = true;
+         agx_bitop_to(b, agx_register(dest, AGX_SIZE_32), src, agx_immediate(0),
+                      AGX3_SEL_TT_MOV);
+         agx_stop(b);
 
-   struct agx3_iadd_desc d = {};
-   d.dest = 4;
-   d.immediate = 0;
-   d.src = 0;
-   d.src_kill = true;
-   uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
-   std::vector<uint8_t> want;
-   ASSERT_TRUE(agx3_iadd_encode(enc, &d, bytes, &len));
-   append(want, bytes, len);
-   struct agx3_encoded_end end;
-   ASSERT_TRUE(agx3_pack_end(enc, &end));
-   append(want, end.bytes, end.length);
-   EXPECT_EQ(pack(b), want);
+         uint8_t bytes[AGX3_COPY_MAX_LENGTH], len = 0;
+         std::vector<uint8_t> want;
+         ASSERT_TRUE(agx3_copy_encode_reg32(enc, dest, 0, false, false, true, 0,
+                                            bytes, &len));
+         EXPECT_EQ(len, dest < 128 ? 4u : 8u);
+         append(want, bytes, len);
+         struct agx3_encoded_end end;
+         ASSERT_TRUE(agx3_pack_end(enc, &end));
+         append(want, end.bytes, end.length);
+         const auto packed = pack(b);
+         EXPECT_EQ(packed, want);
+         if (emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << "dest=" << dest << " why=" << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+   }
+   key.dev.emit_agx3d = false;
 }
 
 TEST_F(AGX3PackBinary, G17GFindTopOneUsesNativeFt1)
@@ -31469,9 +31485,9 @@ TEST_F(AGX3PackBinary, LodGradForwardsKilledGprCopies)
       const auto fwd_bitop = build_and_pack(true, false, false);
       const auto fwd_mov = build_and_pack(true, true, false);
 
-      /* All 4 redundant 32-bit GPR copies must be elided (4 B each on AGX3B,
-       * 12 B each on AGX3C). */
-      const unsigned copy_bytes = enc == AGX_ISA_ENCODING_AGX3C ? 12u : 4u;
+      /* All 4 redundant 32-bit GPR copies must be elided (4 B each on both
+       * AGX3B and AGX3C). */
+      const unsigned copy_bytes = 4u;
       EXPECT_EQ(fwd_bitop.size() + 4u * copy_bytes, keep.size());
       EXPECT_EQ(fwd_mov.size() + 4u * copy_bytes, keep.size());
 
