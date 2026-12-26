@@ -6548,7 +6548,7 @@ hk_xfer_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    for (unsigned i = 0; i < n; ++i) {
       struct hk_cs *w = flush[i];
       if (hk_cdm_visibility_flush_needed(dev, w, alias_scope)) {
-         hk_ensure_cs_has_space(cmd, w, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, w);
          hk_cdm_visibility_flush(dev, w, alias_scope);
       }
       if (!alias_scope)
@@ -11747,7 +11747,7 @@ hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool need_mem =
       hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd);
    if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, need_mem);
    }
    if (!need_mem && prev_cls == HK_PRE_GFX_OVERLAP_DECOMP)
@@ -37201,7 +37201,7 @@ hk_dispatch_task_kernel(struct hk_cmd_buffer *cmd, struct hk_shader *task,
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    if (!ccs->g18_dispatch_sealed &&
        hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, ccs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, ccs);
       hk_cdm_visibility_flush(dev, ccs, alias_scope);
    }
    if (!alias_scope)
@@ -37742,7 +37742,7 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
       const bool alias_scope = hk_cmd_alias_scope(cmd);
       if (!ccs->g18_dispatch_sealed &&
           hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
-         hk_ensure_cs_has_space(cmd, ccs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, ccs);
          hk_cdm_visibility_flush(dev, ccs, alias_scope);
       }
       if (!alias_scope)

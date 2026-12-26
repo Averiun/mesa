@@ -1043,7 +1043,8 @@ bool
 hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
                                           uint32_t flags)
 {
-   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0)
+   if (!dep || dep->pNext != NULL ||
+       (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
@@ -1090,7 +1091,31 @@ hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
                                           b->dstStageMask, b->dstAccessMask,
                                           flags, &has_xfer_src))
          return false;
+      if ((flags & HK_COHERENT_XFER_OPTIMAL_IMG_STREAM) &&
+          (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+           b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+           b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+           b->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+           ((b->srcStageMask & xfer_stages) != 0 &&
+            (b->srcAccessMask & (VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                 VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0)))
+         return false;
+      const bool allow_att_old_layout =
+         (flags & HK_COHERENT_XFER_ALLOW_ATT_WRITE) != 0 &&
+         (b->oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+          b->oldLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+          b->oldLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+          b->oldLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+          b->oldLayout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+          b->oldLayout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+          b->oldLayout == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL ||
+          b->oldLayout ==
+             VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+          b->oldLayout ==
+             VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
+          b->oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
       if (b->oldLayout != b->newLayout &&
+          !allow_att_old_layout &&
           b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
           b->oldLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
           b->oldLayout != VK_IMAGE_LAYOUT_GENERAL &&
