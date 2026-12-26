@@ -24193,7 +24193,8 @@ agx_schedule_before_hoist(agx_context *ctx)
    const bool dense_sample_trial =
       ctx->m5_dense_sample_cap > 0 &&
       (ctx->stage == MESA_SHADER_COMPUTE ||
-       ctx->stage == MESA_SHADER_FRAGMENT) &&
+       ctx->stage == MESA_SHADER_FRAGMENT ||
+       ctx->stage == MESA_SHADER_VERTEX) &&
       agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble;
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        !ctx->key->fast_compile &&
