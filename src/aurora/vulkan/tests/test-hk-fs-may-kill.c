@@ -4988,6 +4988,523 @@ check_hal300_force_early_sample_shaded(enum agx_chip chip, unsigned samples,
    free(instance);
 }
 
+/* Forced-early fragment shaders with memory writes must keep the entry
+ * sample_mask update (writes_sample_mask=true, !early_z_testing) so TBDR HSR
+ * cannot drop earlier writes behind a closer later opaque draw. Under
+ * alpha-to-coverage (including with partial pSampleMask), the epilog keeps
+ * already_ran_zs=true and TRANSLUCENT_PUNCH_THROUGH on both AGX2 and AGX3. */
+static void
+check_early_writes_memory_keeps_sample_mask(enum agx_chip chip,
+                                            uint64_t features)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.features = features;
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   struct hk_descriptor_set_layout *set = calloc(
+      1, sizeof(*set) + sizeof(struct hk_descriptor_set_binding_layout));
+   CHECK(set);
+   set->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+   set->descriptor_generation = generation;
+   set->binding_count = 1;
+   set->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .array_size = 1,
+      .offset = 0,
+      .stride = sizeof(struct hk_storage_buffer_address),
+   };
+   set->non_variable_descriptor_buffer_size = set->binding[0].stride;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "early wmem keeps sample mask");
+   b.shader->info.internal = false;
+   b.shader->info.fs.early_fragment_tests = true;
+
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 2, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer);
+   nir_def *ssbo = nir_load_vulkan_descriptor(
+      &b, 2, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_deref_instr *ssbo_deref =
+      nir_build_deref_cast(&b, ssbo, nir_var_mem_ssbo, glsl_uint_type(), 4);
+   nir_store_deref(&b, ssbo_deref, nir_imm_int(&b, 1), 0x1);
+   b.shader->info.num_ssbos = 1;
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_imm_vec4(&b, 1.0f, 0.0f, 0.0f, 0.0f), 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_multisample_state ms = {
+      .rasterization_samples = 1,
+      .sample_mask = 0x1,
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms};
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK);
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+   struct vk_descriptor_set_layout *layouts[] = {&set->vk};
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 1,
+      .set_layouts = layouts,
+   };
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &api) == VK_SUCCESS);
+   free(set);
+
+   CHECK(hk_fs_build_sample_variant(dev, api, 4) == VK_SUCCESS);
+   struct hk_shader *fs1 = hk_fs_variant(api, 1);
+   struct hk_shader *fs4 = hk_fs_variant(api, 4);
+   CHECK(fs1 && fs4);
+   CHECK(fs1->b.info.early_fragment_tests && fs1->b.info.writes_sample_mask);
+   CHECK(fs4->b.info.early_fragment_tests && fs4->b.info.writes_sample_mask);
+
+   const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const bool agx3 = agx_chip_agx3_path(chip);
+
+   /* 1x plain & A2C */
+   {
+      const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+         dev, &fmt, sizeof(fmt), 1, 1, false, false, 0x1);
+      struct vk_dynamic_graphics_state dyn;
+      vk_dynamic_graphics_state_init(&dyn);
+      dyn.ms.rasterization_samples = 1;
+      dyn.ms.sample_mask = 0x1;
+      dyn.cb.attachment_count = 1;
+      dyn.cb.color_write_enables = 0x1;
+      dyn.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+      const struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .tib = &tib,
+         .color_formats = &fmt,
+         .color_formats_stride = sizeof(fmt),
+         .color_att_count = 1,
+         .active_color_mask = 0x1,
+         .depth_attachment = true,
+      };
+
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs1, &in, &key, true));
+      CHECK(!key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *plain = hk_get_fast_linked(dev, fs1, &key);
+      CHECK(plain && plain->b.bo != NULL);
+      agx_unpack(NULL, &plain->b.fragment_props, USC_FRAGMENT_PROPERTIES, fp);
+      agx_unpack(NULL, &plain->b.fragment_control, FRAGMENT_CONTROL, fc);
+      CHECK(!fp.early_z_testing);
+      CHECK(fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH);
+
+      dyn.ms.alpha_to_coverage_enable = true;
+      CHECK(hk_fs_link_key_build(dev, fs1, &in, &key, true));
+      CHECK(!key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *a2c = hk_get_fast_linked(dev, fs1, &key);
+      CHECK(a2c && a2c->b.bo != NULL);
+      agx_unpack(NULL, &a2c->b.fragment_props, USC_FRAGMENT_PROPERTIES, a2c_fp);
+      agx_unpack(NULL, &a2c->b.fragment_control, FRAGMENT_CONTROL, a2c_fc);
+      CHECK(!a2c_fp.early_z_testing);
+      CHECK(a2c_fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+   }
+
+   /* 4x plain, partial pSampleMask=0x5, and A2C + pSampleMask=0x5 */
+   {
+      const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+         dev, &fmt, sizeof(fmt), 1, 4, false, false, 0x1);
+      struct vk_dynamic_graphics_state dyn;
+      vk_dynamic_graphics_state_init(&dyn);
+      dyn.ms.rasterization_samples = 4;
+      dyn.ms.sample_mask = 0xf;
+      dyn.cb.attachment_count = 1;
+      dyn.cb.color_write_enables = 0x1;
+      dyn.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+      const struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .tib = &tib,
+         .color_formats = &fmt,
+         .color_formats_stride = sizeof(fmt),
+         .color_att_count = 1,
+         .active_color_mask = 0x1,
+         .depth_attachment = true,
+      };
+
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs4, &in, &key, true));
+      CHECK(!key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *full = hk_get_fast_linked(dev, fs4, &key);
+      CHECK(full && full->b.bo != NULL);
+      agx_unpack(NULL, &full->b.fragment_props, USC_FRAGMENT_PROPERTIES, fp);
+      agx_unpack(NULL, &full->b.fragment_control, FRAGMENT_CONTROL, fc);
+      CHECK(!fp.early_z_testing);
+      CHECK(fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH);
+
+      dyn.ms.sample_mask = 0x5;
+      dyn.ms.alpha_to_coverage_enable = true;
+      CHECK(hk_fs_link_key_build(dev, fs4, &in, &key, true));
+      CHECK(!key.epilog.defer_api_sample_mask);
+      CHECK(!key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      CHECK(key.prolog.api_sample_mask == (agx3 ? 0xff : 0x5));
+      struct hk_linked_shader *pa2c = hk_get_fast_linked(dev, fs4, &key);
+      CHECK(pa2c && pa2c->b.bo != NULL);
+      agx_unpack(NULL, &pa2c->b.fragment_props, USC_FRAGMENT_PROPERTIES, pfp);
+      agx_unpack(NULL, &pa2c->b.fragment_control, FRAGMENT_CONTROL, pfc);
+      CHECK(!pfp.early_z_testing);
+      CHECK(pfc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+   }
+
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
+/* Forced-early shaders without memory writes, discard, or Z/S exports use
+ * hardware ISP early-Z on plain draws, and run Z/S tests once in the prolog
+ * (with already_ran_zs=true on the epilog and no epilog deferral of
+ * pSampleMask) whenever A2C, discard rectangles, or partial pSampleMask
+ * disables hardware early-Z. */
+static void
+check_early_plain_prolog_zs(enum agx_chip chip)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "plain early prolog zs");
+   b.shader->info.internal = false;
+   b.shader->info.fs.early_fragment_tests = true;
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_imm_vec4(&b, 1.0f, 0.25f, 0.0f, 0.5f), 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_multisample_state ms = {
+      .rasterization_samples = 1,
+      .sample_mask = 0x1,
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms};
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK);
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &api) == VK_SUCCESS);
+
+   struct hk_shader *fs = hk_fs_variant(api, 1);
+   CHECK(fs && fs->b.info.early_fragment_tests && !fs->b.info.writes_sample_mask);
+
+   const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+
+   /* 1x plain, A2C, and discard rectangles */
+   {
+      const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+         dev, &fmt, sizeof(fmt), 1, 1, false, false, 0x1);
+      struct vk_dynamic_graphics_state dyn;
+      vk_dynamic_graphics_state_init(&dyn);
+      dyn.ms.rasterization_samples = 1;
+      dyn.ms.sample_mask = 0x1;
+      dyn.cb.attachment_count = 1;
+      dyn.cb.color_write_enables = 0x1;
+      dyn.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+      const struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .tib = &tib,
+         .color_formats = &fmt,
+         .color_formats_stride = sizeof(fmt),
+         .color_att_count = 1,
+         .active_color_mask = 0x1,
+         .depth_attachment = true,
+      };
+
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      CHECK(!key.prolog.run_zs_tests);
+      CHECK(!key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *plain = hk_get_fast_linked(dev, fs, &key);
+      CHECK(plain && plain->b.bo != NULL);
+      agx_unpack(NULL, &plain->b.fragment_props, USC_FRAGMENT_PROPERTIES, fp);
+      agx_unpack(NULL, &plain->b.fragment_control, FRAGMENT_CONTROL, fc);
+      CHECK(fp.early_z_testing);
+      CHECK(fc.pass_type == AGX_PASS_TYPE_OPAQUE);
+
+      dyn.ms.alpha_to_coverage_enable = true;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      CHECK(key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *a2c = hk_get_fast_linked(dev, fs, &key);
+      CHECK(a2c && a2c->b.bo != NULL);
+      agx_unpack(NULL, &a2c->b.fragment_props, USC_FRAGMENT_PROPERTIES, a2c_fp);
+      agx_unpack(NULL, &a2c->b.fragment_control, FRAGMENT_CONTROL, a2c_fc);
+      CHECK(!a2c_fp.early_z_testing);
+      CHECK(a2c_fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+
+      dyn.ms.alpha_to_coverage_enable = false;
+      struct hk_fs_link_inputs dr_in = in;
+      dr_in.discard_rects = 1;
+      CHECK(hk_fs_link_key_build(dev, fs, &dr_in, &key, true));
+      CHECK(key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *dr = hk_get_fast_linked(dev, fs, &key);
+      CHECK(dr && dr->b.bo != NULL);
+      agx_unpack(NULL, &dr->b.fragment_props, USC_FRAGMENT_PROPERTIES, dr_fp);
+      CHECK(!dr_fp.early_z_testing);
+   }
+
+   /* 4x partial pSampleMask and partial pSampleMask + A2C */
+   {
+      const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+         dev, &fmt, sizeof(fmt), 1, 4, false, false, 0x1);
+      struct vk_dynamic_graphics_state dyn;
+      vk_dynamic_graphics_state_init(&dyn);
+      dyn.ms.rasterization_samples = 4;
+      dyn.ms.sample_mask = 0x5;
+      dyn.cb.attachment_count = 1;
+      dyn.cb.color_write_enables = 0x1;
+      dyn.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+      const struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .tib = &tib,
+         .color_formats = &fmt,
+         .color_formats_stride = sizeof(fmt),
+         .color_att_count = 1,
+         .active_color_mask = 0x1,
+         .depth_attachment = true,
+      };
+
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      CHECK(!key.epilog.defer_api_sample_mask);
+      CHECK(key.prolog.api_sample_mask == 0x5);
+      CHECK(key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *ms_partial = hk_get_fast_linked(dev, fs, &key);
+      CHECK(ms_partial && ms_partial->b.bo != NULL);
+      agx_unpack(NULL, &ms_partial->b.fragment_props, USC_FRAGMENT_PROPERTIES,
+                 pfp);
+      CHECK(!pfp.early_z_testing);
+
+      dyn.ms.alpha_to_coverage_enable = true;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      CHECK(!key.epilog.defer_api_sample_mask);
+      CHECK(key.prolog.api_sample_mask == 0x5);
+      CHECK(key.prolog.run_zs_tests);
+      CHECK(key.epilog.link.already_ran_zs);
+      struct hk_linked_shader *ms_pa2c = hk_get_fast_linked(dev, fs, &key);
+      CHECK(ms_pa2c && ms_pa2c->b.bo != NULL);
+      agx_unpack(NULL, &ms_pa2c->b.fragment_control, FRAGMENT_CONTROL, pafc);
+      CHECK(pafc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+   }
+
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
+/* Native AGX3B late-Z shaders with memory writes (!early_fragment_tests) must
+ * keep deferring partial pSampleMask to the epilog so a prolog partial-kill
+ * MOVMSK does not run ahead of the epilog's late store_zs_agx (which broke
+ * samplemask_no_early_fragment_tests_depth_samples_{2,4} and M3 4x draws). */
+static void
+check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
+{
+   static const struct {
+      unsigned samples;
+      uint16_t mask;
+      bool write_depth;
+   } cases[] = {
+      {2, 0x1, false},
+      {2, 0x1, true},
+      {4, 0x5, false},
+      {4, 0x5, true},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
+      struct hk_instance *instance = calloc(1, sizeof(*instance));
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      CHECK(instance && pdev && dev);
+      list_inithead(&instance->vk.debug_utils.callbacks);
+      list_inithead(&instance->vk.debug_utils.instance_callbacks);
+      mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+      pdev->vk.instance = &instance->vk;
+      pdev->dev.chip = chip;
+      pdev->dev.shader_base = UINT64_C(0x100000000);
+      pdev->dev.params.num_clusters_total = 1;
+      pdev->dev.params.num_cores_per_cluster = 10;
+      dev->vk.base.device = &dev->vk;
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->dev = pdev->dev;
+      CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+      const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+      struct hk_descriptor_set_layout *set = calloc(
+         1, sizeof(*set) + sizeof(struct hk_descriptor_set_binding_layout));
+      CHECK(set);
+      set->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+      set->descriptor_generation = generation;
+      set->binding_count = 1;
+      set->binding[0] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .array_size = 1,
+         .offset = 0,
+         .stride = sizeof(struct hk_storage_buffer_address),
+      };
+      set->non_variable_descriptor_buffer_size = set->binding[0].stride;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "late wmem defer api mask");
+      b.shader->info.internal = false;
+      b.shader->info.fs.early_fragment_tests = false;
+
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 2, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *ssbo = nir_load_vulkan_descriptor(
+         &b, 2, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *ssbo_deref =
+         nir_build_deref_cast(&b, ssbo, nir_var_mem_ssbo, glsl_uint_type(), 4);
+      nir_store_deref(&b, ssbo_deref, nir_imm_int(&b, 1), 0x1);
+      b.shader->info.num_ssbos = 1;
+
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "color");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&b, out, nir_imm_vec4(&b, 1.0f, 0.0f, 0.0f, 1.0f), 0xf);
+      if (cases[ci].write_depth) {
+         nir_variable *depth_out = nir_variable_create(
+            b.shader, nir_var_shader_out, glsl_float_type(), "depth");
+         depth_out->data.location = FRAG_RESULT_DEPTH;
+         nir_store_var(&b, depth_out, nir_imm_float(&b, 0.5f), 0x1);
+      }
+      nir_shader_gather_info(b.shader, b.impl);
+
+      struct vk_multisample_state ms = {
+         .rasterization_samples = cases[ci].samples,
+         .sample_mask = cases[ci].mask,
+      };
+      struct vk_graphics_pipeline_state state = {.ms = &ms};
+      struct vk_descriptor_set_layout *layouts[] = {&set->vk};
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = b.shader,
+         .robustness = &vk_robustness_disabled,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      };
+      struct hk_api_shader *api = NULL;
+      CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                              &dev->vk.alloc, &api) == VK_SUCCESS);
+      free(set);
+
+      struct hk_shader *fs = hk_fs_variant(api, cases[ci].samples);
+      CHECK(fs && fs->info.fs.writes_memory && !fs->b.info.early_fragment_tests);
+
+      const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+         dev, &fmt, sizeof(fmt), 1, cases[ci].samples, false, false, 0x1);
+      struct vk_dynamic_graphics_state dyn;
+      vk_dynamic_graphics_state_init(&dyn);
+      dyn.ms.rasterization_samples = cases[ci].samples;
+      dyn.ms.sample_mask = cases[ci].mask;
+      dyn.cb.attachment_count = 1;
+      dyn.cb.color_write_enables = 0x1;
+      dyn.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+      const struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .tib = &tib,
+         .color_formats = &fmt,
+         .color_formats_stride = sizeof(fmt),
+         .color_att_count = 1,
+         .active_color_mask = 0x1,
+         .depth_attachment = true,
+      };
+
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      CHECK(key.epilog.defer_api_sample_mask);
+      CHECK(key.epilog.api_sample_mask == cases[ci].mask);
+      CHECK(key.prolog.api_sample_mask == 0xff);
+      CHECK(!key.prolog.run_zs_tests);
+      struct hk_linked_shader *linked = hk_get_fast_linked(dev, fs, &key);
+      CHECK(linked && linked->b.bo != NULL);
+
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+      hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+      while (bo_count)
+         free(bos[--bo_count].bo._map);
+      free(dev);
+      free(pdev);
+      mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+      free(instance);
+   }
+}
+
 int
 main(void)
 {
@@ -5015,6 +5532,25 @@ main(void)
    check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 8, 5, true);
    check_hal300_force_early_sample_shaded(AGX_CHIP_G18G, 2, 1, false);
    check_hal300_force_early_sample_shaded(AGX_CHIP_G18G, 4, 1, false);
+   check_early_writes_memory_keeps_sample_mask(AGX_CHIP_G14G, 0);
+   check_early_writes_memory_keeps_sample_mask(AGX_CHIP_G15G, 0);
+   check_early_writes_memory_keeps_sample_mask(AGX_CHIP_G15S, 0);
+   check_early_writes_memory_keeps_sample_mask(
+      AGX_CHIP_G15S, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH);
+   check_early_writes_memory_keeps_sample_mask(AGX_CHIP_G16G, 0);
+   check_early_writes_memory_keeps_sample_mask(AGX_CHIP_G17P, 0);
+   check_early_writes_memory_keeps_sample_mask(AGX_CHIP_G17G, 0);
+   check_early_writes_memory_keeps_sample_mask(AGX_CHIP_G18G, 0);
+   check_early_plain_prolog_zs(AGX_CHIP_G14G);
+   check_early_plain_prolog_zs(AGX_CHIP_G15S);
+   check_early_plain_prolog_zs(AGX_CHIP_G16G);
+   check_early_plain_prolog_zs(AGX_CHIP_G17P);
+   check_early_plain_prolog_zs(AGX_CHIP_G17G);
+   check_early_plain_prolog_zs(AGX_CHIP_G18G);
+   check_late_writes_memory_defers_api_sample_mask(AGX_CHIP_G15G);
+   check_late_writes_memory_defers_api_sample_mask(AGX_CHIP_G15S);
+   check_late_writes_memory_defers_api_sample_mask(AGX_CHIP_G16G);
+   check_late_writes_memory_defers_api_sample_mask(AGX_CHIP_G17P);
    check_chip(AGX_CHIP_G13G, 1);
    check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);
