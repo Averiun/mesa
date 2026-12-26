@@ -59,8 +59,14 @@ struct agx_texture_lower_options {
    /* Mask an ordinary (non-sparse-opcode) texel-buffer read of a sparse
     * residency buffer to zero when its page is unbound.  The descriptor names
     * the primary mapping, so nothing else delivers
-    * sparseResidencyNonResidentStrict for these reads. */
+    * sparseResidencyNonResidentStrict for these reads when unbound pages map
+    * the shared scratch page instead of staying unmapped under soft faults. */
    bool sparse_buffer_residency;
+
+   /* Guard storage texel buffer stores and atomics against unbound sparse
+    * pages when unbound pages are unmapped under soft faults, so dropped
+    * writes cannot allocate dirty cache lines visible to subsequent reads. */
+   bool sparse_buffer_residency_stores;
 
    /* Omit the raw-memory fallback for > 2^28-element integer texel buffers. */
    bool no_long_buffer;
@@ -1057,6 +1063,27 @@ load_buffer_residency_word(nir_builder *b, nir_def *desc)
                                32);
 }
 
+/* Whether a write or atomic to `element` of a storage texel buffer targets a
+ * resident page. Ordinary buffers (sparse map == 0) branch over the bitmap
+ * lookup via a uniform dont_flatten guard and return true. */
+static nir_def *
+buffer_texel_write_resident(nir_builder *b, nir_def *desc, nir_def *element,
+                            const struct agx_texture_lower_options *options)
+{
+   nir_def *sparse = load_buffer_residency_word(b, desc);
+   nir_def *has_map =
+      nir_uge_imm(b, sparse, 1u << AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT);
+   nir_def *always = nir_imm_true(b);
+   nir_if *nif = nir_push_if(b, has_map);
+   nif->control = nir_selection_control_dont_flatten;
+
+   nir_def *bound =
+      buffer_texel_resident(b, desc, sparse, has_map, element, options);
+
+   nir_pop_if(b, nif);
+   return nir_if_phi(b, bound, always);
+}
+
 /* Replace a texel by a value computed from a copy of it. */
 static void
 replace_buffer_texel(nir_def *texel, nir_def *copy, nir_def *replacement)
@@ -1585,8 +1612,13 @@ lower_buffer_image_raw(nir_shader *s,
 
          const uint32_t format_long_kind =
             format == PIPE_FORMAT_NONE ? 0 : agx_texel_buffer_long_kind(format);
+         /* A > 2^28-element view (RAW_LONG_*) may be backed by a sparse
+          * residency buffer, so sparse image loads must fall through to
+          * lower_buffer_image() to query the software residency bitmap rather
+          * than reporting AGX_RESIDENT here. Non-long RAW_{R32,RG32,RGBA32}
+          * views are guaranteed non-sparse (hk_texel_raw_mode()). */
          const bool may_be_long =
-            !options->no_long_buffer &&
+            !sparse && !options->no_long_buffer &&
             agx_texel_buffer_access_may_be_long(data_type, data_bits, format);
          const bool is_float = image_buffer_is_float(intr, store);
          /* 32-bit float formatless accesses and typed R32/RG32/RGBA32_UINT
@@ -1678,15 +1710,25 @@ lower_buffer_image_raw(nir_shader *s,
                format_long_kind ? nir_imm_int(&b, format_long_kind) : raw_word;
             if (store) {
                nir_if *ib = known_in_bounds ? NULL : nir_push_if(&b, raw_valid);
+               nir_if *res_if =
+                  options->sparse_buffer_residency_stores
+                     ? nir_push_if(&b, buffer_texel_write_resident(
+                                          &b, desc, view_coord, options))
+                     : NULL;
                nir_block *cur_block = nir_cursor_current_block(b.cursor);
                nir_instr *prev_instr = nir_block_last_instr(cur_block);
                libagx_buffer_raw_store(
                   &b, raw_base, view_coord, long_kind,
                   nir_pad_vector_imm_int(&b, nir_u2u32(&b, intr->src[3].ssa), 0,
                                          4));
+               if (res_if)
+                  nir_pop_if(&b, res_if);
                if (ib) {
                   nir_pop_if(&b, ib);
                   record_cf_calls(&ib->cf_node,
+                                  fence_info ? fence_info->mem_writes : NULL);
+               } else if (res_if) {
+                  record_cf_calls(&res_if->cf_node,
                                   fence_info ? fence_info->mem_writes : NULL);
                } else {
                   record_new_block_calls(
@@ -1741,10 +1783,17 @@ lower_buffer_image_raw(nir_shader *s,
                   ~(ACCESS_BUFFER_AGX | ACCESS_CAN_SPECULATE |
                     ACCESS_CAN_REORDER);
                nir_if *ib = known_in_bounds ? NULL : nir_push_if(&b, raw_valid);
+               nir_if *res_if =
+                  (long_in_fast_raw && options->sparse_buffer_residency_stores)
+                     ? nir_push_if(&b, buffer_texel_write_resident(
+                                          &b, desc, view_coord, options))
+                     : NULL;
                emit_fast_raw_storage_buffer_store(
                   &b, raw_base, view_coord, fast_kind, fixed_raw_kind,
                   intr->src[3].ssa, store_access,
                   fence_info ? fence_info->mem_writes : NULL);
+               if (res_if)
+                  nir_pop_if(&b, res_if);
                if (ib)
                   nir_pop_if(&b, ib);
             } else {
@@ -2042,7 +2091,7 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
     * and ALU). */
    const bool uniform_clamped_raw =
       allow_fast_raw && !known_in_bounds && !is_long && !tex->is_sparse &&
-      !sparse && fixed_format == AGX_BUFFER_FORMAT_UNKNOWN &&
+      fixed_format == AGX_BUFFER_FORMAT_UNKNOWN &&
       !(options && options->g18g);
    nir_def *raw_cond = uniform_clamped_raw
                           ? nir_iand(b, is_memory, nir_ine_imm(b, size, 0))
@@ -2170,7 +2219,8 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
       b->cursor = nir_after_phis(phi_instr->instr.block);
       nir_def *copy = nir_mov(b, phi);
       nir_def *masked = mask_unbound_buffer_texel(
-         b, desc, sparse, view_coord, NULL, copy, NULL, options);
+         b, desc, sparse, view_coord, uniform_clamped_raw ? oob : NULL, copy,
+         NULL, options);
       replace_buffer_texel(phi, copy, masked);
       phi = masked;
    }
@@ -3986,6 +4036,14 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *valid = libagx_pbe_atomic_valid_gen9(
       b, desc_address, nir_imm_int(b, blocksize_B),
       nir_imm_bool(b, options->gen10));
+   if (dim == GLSL_SAMPLER_DIM_BUF && options->buffer_metadata &&
+       options->sparse_buffer_residency_stores) {
+      nir_def *tex_desc = storage_field_from_pbe(
+         b, desc_address, options->descriptor_generation, 0);
+      nir_def *coord = nir_channel(b, intr->src[1].ssa, 0);
+      valid = nir_iand(b, valid,
+                       buffer_texel_write_resident(b, tex_desc, coord, options));
+   }
    const bool result_used = !list_is_empty(&intr->def.uses);
    nir_def *zero = result_used ? nir_imm_zero(b, num_comps, bit_size) : NULL;
 
@@ -4050,6 +4108,14 @@ lower_bindless_image_atomic64_load_store(nir_builder *b,
       nir_def *valid = libagx_pbe_atomic_valid_gen9(
          b, desc_address, nir_imm_int(b, util_format_get_blocksize(format)),
          nir_imm_bool(b, options->gen10));
+      if (is_store && dim == GLSL_SAMPLER_DIM_BUF && options->buffer_metadata &&
+          options->sparse_buffer_residency_stores) {
+         nir_def *tex_desc = storage_field_from_pbe(
+            b, desc_address, options->descriptor_generation, 0);
+         nir_def *coord = nir_channel(b, intr->src[1].ssa, 0);
+         valid = nir_iand(
+            b, valid, buffer_texel_write_resident(b, tex_desc, coord, options));
+      }
       nir_push_if(b, valid);
    }
 
@@ -4216,6 +4282,7 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
       (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
    nir_def *oob = NULL;
    nir_def *sparse_desc = NULL, *sparse_word = NULL, *sparse_oob = NULL;
+   nir_def *store_resident = NULL;
    nir_def *raw_word = NULL, *raw_kind = NULL, *raw_base = NULL;
    nir_def *raw_valid = NULL;
 
@@ -4238,7 +4305,12 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
          : NULL;
    const bool handled_raw = raw_entry != NULL;
    nir_def *precomputed_size = handled_raw ? raw_entry->data : NULL;
-   if (!handled_raw && buffer_metadata && rw &&
+   /* lower_buffer_image_raw() intentionally leaves RAW_LONG_* handling out of
+    * its fast path for bindless_image_sparse_load so long sparse views run
+    * through lower_buffer_image() and query the residency bitmap. */
+   const bool sparse_load_needs_long =
+      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+   if ((!handled_raw || sparse_load_needs_long) && buffer_metadata && rw &&
        !(options && options->no_long_buffer) &&
        agx_texel_buffer_access_may_be_long(data_type, data_bits, format)) {
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
@@ -4273,13 +4345,19 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
                                           options, false);
 
          /* imageLoad() reads the primary mapping, so an unbound page yields the
-          * scratch page: mask it in software.  The hardware residency component
-          * of a sparse load is no better here -- a texel buffer's descriptor is
-          * a plain linear 2D texture, never AGX_IMAGE_MODE_SPARSE, so the unit
-          * has nothing to report residency from.  Out-of-bounds loads return a
-          * defined zero texel through hardware robustness and count as
-          * resident, matching lower_sparse_buffer_texture(). */
-         if (buffer_metadata && options->sparse_buffer_residency) {
+          * scratch page unless unbound pages stay unmapped under soft faults:
+          * mask ordinary loads when sparse_buffer_residency is set. The
+          * hardware residency component of a sparse load is never populated
+          * for a texel buffer (its descriptor is a plain linear 2D texture,
+          * never AGX_IMAGE_MODE_SPARSE), so sparse loads always consult the
+          * residency bitmap regardless of sparse_buffer_residency.
+          * Out-of-bounds loads return a defined zero texel through hardware
+          * robustness and count as resident, matching
+          * lower_sparse_buffer_texture(). */
+         const bool is_sparse_load =
+            intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+         if (buffer_metadata &&
+             (options->sparse_buffer_residency || is_sparse_load)) {
             sparse_desc = desc;
             sparse_word = load_buffer_residency_word(b, desc);
             sparse_oob = oob;
@@ -4308,6 +4386,10 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
 
          coord = apply_buffer_tail_offset(b, desc, tex_desc, coord,
                                           buffer_metadata, options, true);
+         if (buffer_metadata && options->sparse_buffer_residency_stores) {
+            store_resident =
+               buffer_texel_write_resident(b, tex_desc, view_coord, options);
+         }
       }
    }
 
@@ -4338,7 +4420,8 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
                : nir_uge_imm(b, raw_word, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8));
       nir_def *raw = NULL;
       if (store) {
-         nir_push_if(b, raw_valid);
+         nir_push_if(b, store_resident ? nir_iand(b, raw_valid, store_resident)
+                                       : raw_valid);
          libagx_buffer_raw_store(b, raw_base, view_coord, raw_kind,
                                  nir_pad_vector_imm_int(
                                     b, nir_u2u32(b, intr->src[3].ssa), 0, 4));
@@ -4364,8 +4447,11 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
          raw = nir_vec(b, comps, intr->def.num_components);
       }
       nir_push_else(b, raw_if);
+      nir_if *res_if = store_resident ? nir_push_if(b, store_resident) : NULL;
       nir_instr_remove(&intr->instr);
       nir_builder_instr_insert(b, &intr->instr);
+      if (res_if)
+         nir_pop_if(b, res_if);
       nir_block *else_block = nir_cursor_current_block(b->cursor);
       nir_pop_if(b, raw_if);
 
@@ -4378,6 +4464,11 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
             nir_phi_get_src_from_block(nir_def_as_phi(loaded), else_block);
          nir_src_rewrite(&else_src->src, &intr->def);
       }
+   } else if (store_resident) {
+      nir_if *res_if = nir_push_if(b, store_resident);
+      nir_instr_remove(&intr->instr);
+      nir_builder_instr_insert(b, &intr->instr);
+      nir_pop_if(b, res_if);
    }
 
    if (sparse_word) {
@@ -5731,7 +5822,10 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    const bool hw_txf_bounds = generation & AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
    const bool level_zero_extent = generation & AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT;
    const bool no_long_buffer = generation & AGX_NIR_TEXTURE_NO_LONG_BUFFER;
-   generation &= ~(AGX_NIR_TEXTURE_NO_LONG_BUFFER |
+   const bool sparse_buffer_residency_stores =
+      generation & AGX_NIR_TEXTURE_SPARSE_BUFFER_STORES;
+   generation &= ~(AGX_NIR_TEXTURE_SPARSE_BUFFER_STORES |
+                   AGX_NIR_TEXTURE_NO_LONG_BUFFER |
                    AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT |
                    AGX_NIR_TEXTURE_HW_TXF_BOUNDS |
                    AGX_NIR_TEXTURE_GENERATION_G18G |
@@ -5753,6 +5847,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
       .hw_txf_bounds = hw_txf_bounds,
       .sparse_ro_offset = sparse_ro_offset,
       .sparse_buffer_residency = sparse_buffer_residency,
+      .sparse_buffer_residency_stores = sparse_buffer_residency_stores,
       .no_long_buffer = no_long_buffer,
    };
 

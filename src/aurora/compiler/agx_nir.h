@@ -347,6 +347,12 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * let Borealis switch to a long-texel twin if one is described later. Gallium
  * never creates such a view. */
 #define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
+/* Unbound pages of sparse residency buffers are left unmapped under hardware
+ * soft faults, so ordinary texel-buffer reads soft-fault to zero without
+ * software masking (sparse_buffer_residency = false), while storage texel
+ * buffer stores and atomics still guard unmapped pages so dropped writes
+ * cannot linger in cache for subsequent reads. */
+#define AGX_NIR_TEXTURE_SPARSE_BUFFER_STORES (1u << 13)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
 /* robust_texel_fetch: texel fetches must be bounded to the view, in software
  * unless AGX_NIR_TEXTURE_HW_TXF_BOUNDS says the hardware does it. */
