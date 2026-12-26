@@ -5365,7 +5365,8 @@ check_early_plain_prolog_zs(enum agx_chip chip)
 /* Native AGX3B late-Z shaders with memory writes (!early_fragment_tests) must
  * keep deferring partial pSampleMask to the epilog so a prolog partial-kill
  * MOVMSK does not run ahead of the epilog's late store_zs_agx (which broke
- * samplemask_no_early_fragment_tests_depth_samples_{2,4} and M3 4x draws). */
+ * samplemask_no_early_fragment_tests_depth_samples_{2,4} and M3 4x draws).
+ * An empty mask must instead prevent the main part's memory writes. */
 static void
 check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
 {
@@ -5374,8 +5375,15 @@ check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
       uint16_t mask;
       bool write_depth;
    } cases[] = {
+      {1, 0, false},
+      {1, 0, true},
+      {2, 0, false},
+      {2, 0, true},
       {2, 0x1, false},
       {2, 0x1, true},
+      {4, 0, false},
+      {4, 0, true},
+      {4, 0xfff0, false}, /* Only bits outside the raster sample count. */
       {4, 0x5, false},
       {4, 0x5, true},
    };
@@ -5487,9 +5495,11 @@ check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
 
       struct hk_fast_link_key_fs key;
       CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
-      CHECK(key.epilog.defer_api_sample_mask);
-      CHECK(key.epilog.api_sample_mask == cases[ci].mask);
-      CHECK(key.prolog.api_sample_mask == 0xff);
+      const unsigned mask = cases[ci].mask & BITFIELD_MASK(cases[ci].samples);
+      const bool empty = mask == 0;
+      CHECK(key.epilog.defer_api_sample_mask == !empty);
+      CHECK(key.epilog.api_sample_mask == mask);
+      CHECK(key.prolog.api_sample_mask == (empty ? 0 : 0xff));
       CHECK(!key.prolog.run_zs_tests);
       struct hk_linked_shader *linked = hk_get_fast_linked(dev, fs, &key);
       CHECK(linked && linked->b.bo != NULL);

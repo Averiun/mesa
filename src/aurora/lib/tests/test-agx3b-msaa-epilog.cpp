@@ -2680,6 +2680,46 @@ compile_sample_discard_epilog(nir_shader *s, const agx_fs_epilog_key &fs,
    return agx_compile_shader_nir(s, &key, part);
 }
 
+/* Pixel-rate late depth with a shader mask, alpha coverage and an optional
+ * API mask (#4742). Only the depth words should trigger tests. */
+TEST_F(G17PMSAAEpilog, LateDepthWithAlphaCoverage)
+{
+   for (unsigned samples : {2u, 4u}) {
+      for (bool partial : {false, true}) {
+         SCOPED_TRACE(::testing::Message() << "samples=" << samples
+                                          << " partial=" << partial);
+         const sample_discard_shape shape = {
+            AGX_CHIP_G15G, samples, true, false, true, 1};
+         agx_fs_epilog_key fs = sample_discard_epilog_key(shape, {}, false);
+         fs.link.loc_written = fs.link.size_32 = 1;
+         fs.link.colour_comps = 0xf;
+         fs.link.write_z = true;
+         fs.link.sample_mask_after_force_early = true;
+         fs.blend.alpha_to_coverage = true;
+         fs.defer_api_sample_mask = partial;
+         fs.api_sample_mask = (partial ? 0x5 : 0xf) & BITFIELD_MASK(samples);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "late depth and coverage");
+         agx_nir_fs_epilog_g17p(&b, &fs);
+         agx_preprocess_nir(b.shader);
+         agx_nir_lower_g17p_tile_samples(b.shader, samples);
+         nir_validate_shader(b.shader, "late depth and coverage");
+
+         agx_shader_part part = {};
+         const bool ok = compile_sample_discard_epilog(b.shader, fs, shape, &part);
+         EXPECT_TRUE(ok) << agx_last_compile_refusal();
+         if (ok) {
+            EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_movmsk), 0u);
+            EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_depthf),
+                      util_bitcount(fs.api_sample_mask));
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 /* The main part hands its discards to the epilog and updates no coverage. */
 static void
 check_sample_discard_main(const sample_discard_shape &shape,

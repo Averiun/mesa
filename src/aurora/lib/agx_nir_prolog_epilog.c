@@ -1550,8 +1550,17 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    const bool m5_zs_mask = key->m5_coverage && zs_carries_write_samples &&
                            !key->link.sample_shading;
 
-   if ((manual_msaa_mask || m5_zs_mask) && key->blend.alpha_to_coverage &&
-       !key->a2c_in_main) {
+   /* A pixel-rate AGX3B memory writer passes its mask and depth to the
+    * epilog. A partial alpha kill tests the surviving samples before the
+    * depth write tests them again, so LESS loses them. Intersect alpha with
+    * the exported mask for both depth and colour. The deferred epilog will
+    * be unrolled per sample and handles its own coverage updates. */
+   const bool agx3b_zs_mask = agx3b_sample_mask && zs_carries_write_samples &&
+                              !key->link.sample_shading &&
+                              !key->defer_monolithic_msaa;
+
+   if ((manual_msaa_mask || m5_zs_mask || agx3b_zs_mask) &&
+       key->blend.alpha_to_coverage && !key->a2c_in_main) {
       nir_block *start = nir_start_block(b->impl);
       nir_instr *first_store = NULL;
       nir_foreach_instr(instr, start) {

@@ -25098,15 +25098,25 @@ hk_fs_epilog_discards(const struct hk_shader *fs,
  * sample mask goes to the epilog instead of the prolog. */
 static bool
 hk_fs_defers_api_sample_mask(const struct hk_device *dev,
-                             const struct hk_shader *fs, bool has_sample_mask,
+                             const struct hk_shader *fs,
+                             const struct vk_dynamic_graphics_state *dyn,
                              bool nontrivial_force_early,
                              bool prolog_discards_anyway)
 {
-   return has_sample_mask && !nontrivial_force_early &&
-          !(fs && fs->b.info.early_fragment_tests) &&
-          (agx_chip_native_agx3(dev->dev.chip) ||
-           (agx_chip_hal300_path(dev->dev.chip) &&
-            !fs->b.info.writes_sample_mask && !prolog_discards_anyway));
+   const unsigned all = BITFIELD_MASK(dyn->ms.rasterization_samples);
+   const unsigned mask = dyn->ms.sample_mask & all;
+   if (mask == all || nontrivial_force_early ||
+       (fs && fs->b.info.early_fragment_tests))
+      return false;
+
+   /* A partial kill in the AGX3B prolog tests the survivors too soon.
+    * An empty API mask has no survivors and must suppress shader memory
+    * writes, so apply it before the main part in that case. */
+   if (agx_chip_native_agx3(dev->dev.chip))
+      return mask != 0 || !fs || !fs->info.fs.writes_memory;
+
+   return agx_chip_hal300_path(dev->dev.chip) &&
+          !fs->b.info.writes_sample_mask && !prolog_discards_anyway;
 }
 
 /* Everything outside a fragment shader that its fast-link key depends on. */
@@ -25806,7 +25816,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    const bool prolog_cuts = viewport_cuts && !epilog_cuts;
 
    bool defer_api_sample_mask = hk_fs_defers_api_sample_mask(
-      dev, fs, has_sample_mask, nontrivial_force_early,
+      dev, fs, dyn, nontrivial_force_early,
       in->cull_distance_size || in->line_stipple || in->discard_rects ||
          prolog_cuts);
 
@@ -27839,7 +27849,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const unsigned early_reject_discard_rects =
             hk_active_discard_rects(cmd);
          const bool early_reject_defer_api_mask = hk_fs_defers_api_sample_mask(
-            dev, fs, early_reject_has_api_mask, nontrivial_force_early,
+            dev, fs, dyn, nontrivial_force_early,
             hw_vs->info.cull_distance_array_size || early_reject_line_stipple ||
                early_reject_discard_rects);
          const bool early_reject_prolog_discards =
