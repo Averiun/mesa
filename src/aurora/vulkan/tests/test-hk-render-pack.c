@@ -5528,6 +5528,11 @@ test_robust_index_pre_cs_coalesce(void)
       T("patched alias_sites with alias_scope admits pre_cs coalescing",
         hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
                                                 sizeof(term), true));
+      pre[0].reads_ro_shadow = true;
+      T("reads_ro_shadow rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), true));
+      pre[0].reads_ro_shadow = false;
    }
 
    /* 3b. Two groups in one buffer: each has its own flush in front, and the

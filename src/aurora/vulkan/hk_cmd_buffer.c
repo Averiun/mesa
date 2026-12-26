@@ -345,7 +345,41 @@ hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd)
    if (util_has_cache_ops())
       util_post_flush_fence();
    p_atomic_set(&cmd->alias_patched, 1);
+   p_atomic_set(&cmd->ro_shadow_patched, 1);
    if (p_atomic_read(&cmd->pack_gen))
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+}
+
+/* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (SetEvent2 and G18G CDM
+ * stream ends), leaving mid-stream compute barriers untouched and keeping cmd
+ * registered so a later device-wide alias transition still upgrades them. */
+static void
+hk_cmd_buffer_patch_ro_shadow_sites(struct hk_cmd_buffer *cmd)
+{
+   if (p_atomic_read(&cmd->alias_patched) ||
+       p_atomic_read(&cmd->ro_shadow_patched) ||
+       !cmd->has_ro_shadow_sites || !cmd->alias_sites.size)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   bool wrote = false;
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
+      if (!(site->flags & HK_ALIAS_SITE_RO_SHADOW))
+         continue;
+      __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
+      if (cached)
+         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
+      wrote = true;
+   }
+
+   if (wrote) {
+      __sync_synchronize();
+      if (util_has_cache_ops())
+         util_post_flush_fence();
+   }
+   p_atomic_set(&cmd->ro_shadow_patched, 1);
+   if (wrote && p_atomic_read(&cmd->pack_gen))
       p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
 }
 
@@ -409,6 +443,8 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
                       (cmd->linear_img_deferred_ro_tex &&
                        p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0);
    if (!scope) {
+      if (cmd->has_ro_shadow_sites && p_atomic_read(&dev->ro_shadow_live) != 0)
+         hk_cmd_buffer_patch_ro_shadow_sites(cmd);
       list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
       p_atomic_set(&cmd->alias_registered, 1);
    }
@@ -434,6 +470,8 @@ hk_cmd_buffer_reset_alias_sites(struct hk_cmd_buffer *cmd)
 
    util_dynarray_clear(&cmd->alias_sites);
    p_atomic_set(&cmd->alias_patched, 0);
+   p_atomic_set(&cmd->ro_shadow_patched, 0);
+   cmd->has_ro_shadow_sites = false;
    cmd->linear_img_deferred_ro_tex = false;
 }
 
@@ -485,6 +523,37 @@ hk_device_patch_linear_image_sites(struct hk_device *dev)
    }
    simple_mtx_unlock(&dev->host_alias.cmd_lock);
    return patched;
+}
+
+unsigned
+hk_device_patch_ro_shadow_sites(struct hk_device *dev)
+{
+   unsigned patched = 0;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   if (!list_is_empty(&dev->host_alias.cmd_buffers)) {
+      u_rwlock_wrlock(&dev->host_alias.patch_lock);
+      list_for_each_entry(struct hk_cmd_buffer, cmd,
+                          &dev->host_alias.cmd_buffers, alias_link) {
+         if (!cmd->has_ro_shadow_sites ||
+             p_atomic_read(&cmd->alias_patched) ||
+             p_atomic_read(&cmd->ro_shadow_patched))
+            continue;
+         hk_cmd_buffer_patch_ro_shadow_sites(cmd);
+         patched++;
+      }
+      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+   }
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+   return patched;
+}
+
+void
+hk_device_ro_shadow_began(struct hk_device *dev)
+{
+   const unsigned patched = hk_device_patch_ro_shadow_sites(dev);
+   if (dev->host_alias.trace) {
+      fprintf(stderr, "M5_HOST_ALIAS ro-shadow-began patched=%u\n", patched);
+   }
 }
 
 void
@@ -542,6 +611,30 @@ hk_submit_patch_linear_image_sites(struct hk_device *dev,
       struct hk_cmd_buffer *cmd = (void *)cmds[i];
       if (cmd->linear_img_deferred_ro_tex)
          hk_cmd_buffer_patch_alias_sites(cmd);
+   }
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
+void
+hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
+                                struct vk_command_buffer *const *cmds,
+                                unsigned count)
+{
+   bool unpatched = false;
+   for (unsigned i = 0; i < count && !unpatched; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      unpatched = cmd->has_ro_shadow_sites && cmd->alias_sites.size &&
+                  !p_atomic_read(&cmd->alias_patched) &&
+                  !p_atomic_read(&cmd->ro_shadow_patched);
+   }
+   if (!unpatched)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = (void *)cmds[i];
+      if (cmd->has_ro_shadow_sites)
+         hk_cmd_buffer_patch_ro_shadow_sites(cmd);
    }
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
@@ -2981,6 +3074,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
          (last && last->stats.cmds <= HK_AGX3D_BATCH_LAUNCHES &&
           cs->stats.cmds <= HK_AGX3D_BATCH_LAUNCHES - last->stats.cmds &&
           !last->stream_linked && !cs->stream_linked &&
+          !cs->reads_ro_shadow &&
           hk_cs_space_fits((uint8_t *)last->end - (uint8_t *)last->current,
                            (uint8_t *)cs->current - (uint8_t *)cs->start,
                            AGX_CDM_STREAM_LINK_LENGTH));
@@ -3029,10 +3123,12 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
          const bool indirect_geom_merge =
             agx_chip_indirect_geometry_flush(dev->dev.chip) &&
             cs->has_indirect_groups;
-         if (!g18 && (dep_on_last || indirect_geom_merge) &&
+         const bool ro_shadow_merge = cs->reads_ro_shadow;
+         if (!g18 && (dep_on_last || indirect_geom_merge || ro_shadow_merge) &&
              last->stats.cmds > 0 && cs->stats.cmds > 0) {
             const bool alias_scope = hk_cmd_alias_scope(cmd);
-            const bool flush_mem = alias_scope || indirect_geom_merge;
+            const bool flush_mem =
+               alias_scope || indirect_geom_merge || ro_shadow_merge;
             if (hk_cdm_visibility_flush_needed(dev, last, flush_mem)) {
                const size_t barrier_len =
                   agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -3413,6 +3509,8 @@ hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    return hk_cmd_alias_scope(cmd) ||
+          (dev->host_alias.dynamic &&
+           p_atomic_read(&dev->ro_shadow_live) != 0) ||
           (!dev->host_alias.dynamic &&
            p_atomic_read(&dev->va_alias_resources) != 0);
 }
@@ -3651,7 +3749,10 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * On any AGX3 chip the streams end that way if an event tells the
           * host to read what they wrote. The flush in front of the event
           * covers only the command it is in (hk_event_write()). */
-         if (((dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip)) ||
+         if (((dev->host_alias.dynamic &&
+               (agx_chip_g17_m5(dev->dev.chip) ||
+                (agx_chip_is_agx3d(dev->dev.chip) &&
+                 p_atomic_read(&dev->ro_shadow_live) != 0))) ||
               cmd->state.host_event ||
               (hk_cdm_host_flush_needed(dev) &&
                p_atomic_read_relaxed(&dev->has_timestamp_query_pool) &&
@@ -3668,7 +3769,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
                     !hk_cdm_visible_completion(dev) &&
                     cs->current == cs->strong_flush_end &&
                     cs->current != cs->memory_flush_end) {
-            hk_cdm_note_alias_site(cmd, cs);
+            hk_cdm_note_alias_site_flags(cmd, cs, HK_ALIAS_SITE_RO_SHADOW);
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
@@ -15279,7 +15380,9 @@ hk_g18_emit_indirect_launch(
       .local_size = {1, 1, 1},
       .dimensions = 3,
    };
-   const bool flush_mem = hk_cmd_alias_scope(cmd);
+   const bool flush_mem =
+      hk_cmd_alias_scope(cmd) ||
+      (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
    if (!agx3_g17g_native_compute_dispatch_append_ex(launch, &dummy_3d, 5,
                                                     flush_mem, &tmpl_sink) ||
@@ -15332,8 +15435,14 @@ hk_g18_emit_indirect_launch(
 
    struct agx_ptr tmpl_mem = hk_pool_alloc(cmd, sizeof(tmpl), 16);
    const uint64_t tmpl_gpu = tmpl_mem.gpu;
-   if (tmpl_mem.cpu)
+   if (tmpl_mem.cpu) {
       memcpy(tmpl_mem.cpu, tmpl, sizeof(tmpl));
+      if (!flush_mem && dev->host_alias.dynamic) {
+         hk_cdm_note_alias_site_word(
+            cmd, NULL, (uint32_t *)((uint8_t *)tmpl_mem.cpu + 40),
+            HK_ALIAS_SITE_RO_SHADOW);
+      }
+   }
    const uint64_t noop_gpu =
       hk_pool_upload(cmd, noop_tmpl, sizeof(noop_tmpl), 16);
    if (!tmpl_mem.cpu || !tmpl_gpu || !noop_gpu) {
@@ -15384,6 +15493,8 @@ hk_g18_emit_indirect_launch(
    exec_cs->current = (uint8_t *)exec_cs->current + sizeof(tmpl);
    exec_cs->stats.cmds = 1;
    exec_cs->g18_dispatch_sealed = true;
+   if (target == &cmd->current_cs.pre_gfx && cmd->state.pre_gfx_reads_ro_shadow)
+      exec_cs->reads_ro_shadow = true;
 
    struct drm_asahi_g18_compute_resources exec_res = *target_res;
    exec_res.registers_16 = MAX2(exec_res.registers_16, noop_res.registers_16);
@@ -15535,6 +15646,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       const bool will_seal = cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES;
       const bool flush_mem =
          hk_cmd_alias_scope(cmd) ||
+         (will_seal && dev->host_alias.dynamic &&
+          p_atomic_read(&dev->ro_shadow_live) != 0) ||
          (will_seal && cs->pending_gfx_visibility_alias) ||
          (will_seal && hk_cdm_visible_completion(dev) &&
           ((overlap && cs == cmd->current_cs.pre_gfx &&
@@ -15583,6 +15696,11 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       }
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &prog_res);
       if (will_seal) {
+         if (!flush_mem && dev->host_alias.dynamic) {
+            hk_cdm_note_alias_site_word(
+               cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
+               HK_ALIAS_SITE_RO_SHADOW);
+         }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
          if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
              sink.capacity - sink.length < sizeof(terminate)) {

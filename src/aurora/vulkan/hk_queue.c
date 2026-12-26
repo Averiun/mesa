@@ -2650,19 +2650,21 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
       simple_mtx_lock(&buffer->ro_shadow_lock);
 
    bool deferred_alias_drop = false;
+   bool ro_shadow_began = false;
    bool tracked = buffer->sparse_alias_tracked;
    if (tracked) {
       if (!hk_sparse_alias_bind_buffer(device, buffer, bind,
                                        &deferred_alias_drop)) {
          if (lock_ro && !__atomic_load_n(&buffer->ro_shadow_active,
                                          __ATOMIC_RELAXED)) {
-            VkResult prom = hk_buffer_ensure_ro_shadow_locked(device, buffer);
+            VkResult prom = hk_buffer_ensure_ro_shadow_locked(
+               device, buffer, &ro_shadow_began);
             if (prom != VK_SUCCESS) {
                simple_mtx_unlock(&buffer->ro_shadow_lock);
                return prom;
             }
-            tracked = false;
          }
+         tracked = false;
       }
    }
 
@@ -2695,6 +2697,8 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 
    if (lock_ro)
       simple_mtx_unlock(&buffer->ro_shadow_lock);
+   if (ro_shadow_began)
+      hk_device_ro_shadow_began(device);
    return result;
 }
 
@@ -19208,12 +19212,17 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * host_alias.patch_lock shared (queue_submit()). */
    if (unlikely(dev->host_alias.dynamic) &&
        unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ALIAS_SITES)) {
-      if (p_atomic_read(&dev->alias_live))
+      if (p_atomic_read(&dev->alias_live)) {
          hk_submit_patch_alias_sites(dev, submit->command_buffers,
                                      submit->command_buffer_count);
-      else if (unlikely(p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0))
-         hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
+      } else {
+         if (unlikely(p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0))
+            hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
+                                               submit->command_buffer_count);
+         if (unlikely(p_atomic_read(&dev->ro_shadow_live) != 0))
+            hk_submit_patch_ro_shadow_sites(dev, submit->command_buffers,
                                             submit->command_buffer_count);
+      }
    }
 
    /* Command buffers recorded before a custom-border sampler or minLod > base

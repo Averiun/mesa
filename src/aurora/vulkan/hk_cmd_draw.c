@@ -32701,13 +32701,15 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_before_state_change(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
-   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   hk_buffer_note_qcopy_gpu_bound(dev, buffer);
    if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer)))
       return;
 
    const struct hk_addr_range addr_range =
-      hk_buffer_addr_range(buffer, offset, size, true);
+      hk_buffer_addr_range_vdm_ro(buffer, offset, size);
+   const bool reads_ro_shadow = hk_buffer_reads_ro_shadow(dev, buffer);
    const enum agx_index_size agx_size =
       agx_translate_index_size(vk_index_type_to_bytes(indexType));
    const bool odd_u16_tail_zero =
@@ -32723,6 +32725,7 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
        cur->buffer.range == addr_range.range &&
        cur->size == agx_size &&
        cur->odd_u16_tail_zero == odd_u16_tail_zero &&
+       cur->reads_ro_shadow == reads_ro_shadow &&
        cmd->vk.dynamic_graphics_state.ia.primitive_restart_index ==
           vk_index_to_restart(indexType))
       return;
@@ -32734,6 +32737,7 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       .buffer = addr_range,
       .size = agx_size,
       .odd_u16_tail_zero = odd_u16_tail_zero,
+      .reads_ro_shadow = reads_ro_shadow,
    };
 }
 
@@ -36222,8 +36226,9 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 }
 
 static __attribute__((hot)) void
-hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
-             struct hk_robust_index_batch *batch, bool pre_predicated)
+hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
+                  struct agx_draw draw_, struct hk_robust_index_batch *batch,
+                  bool pre_predicated)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -36776,6 +36781,17 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          hk_agx3_arm_direct_draw_fast(cmd, cs, draw, needs_idx_robust, geom,
                                       tess, adj);
    }
+}
+
+static __attribute__((hot)) void
+hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+             struct hk_robust_index_batch *batch, bool pre_predicated)
+{
+   const bool prev_pre_gfx_ro = cmd->state.pre_gfx_reads_ro_shadow;
+   if (draw_.indexed && cmd->state.gfx.index.reads_ro_shadow)
+      cmd->state.pre_gfx_reads_ro_shadow = true;
+   hk_draw_impl_body(cmd, draw_id, draw_, batch, pre_predicated);
+   cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
 }
 
 static __attribute__((hot)) void
@@ -40249,7 +40265,8 @@ hk_batch_conditional_indirect(struct hk_cmd_buffer *cmd, uint64_t *base,
 static void
 hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
                        uint32_t first_draw, uint32_t drawCount,
-                       uint32_t stride, bool try_gpu_coalesce)
+                       uint32_t stride, bool try_gpu_coalesce,
+                       bool reads_ro_shadow)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
@@ -40273,6 +40290,9 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
 
    const bool prev_hoist_req = cmd->state.gfx.g17p_hoist_preamble_requested;
    const uint64_t prev_hoist_va = cmd->state.gfx.g17p_hoisted_preamble_va;
+   const bool prev_pre_gfx_ro = cmd->state.pre_gfx_reads_ro_shadow;
+   if (reads_ro_shadow)
+      cmd->state.pre_gfx_reads_ro_shadow = true;
    if (drawCount >= HK_PREAMBLE_HOIST_MIN_DRAWS)
       cmd->state.gfx.g17p_hoist_preamble_requested = true;
 
@@ -40289,6 +40309,7 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
          cmd, base, 0, drawCount, stride, false,
          !conditional && !hk_indirect_builds_programs_on_gpu(cmd, drawCount));
       if (first_draw == drawCount) {
+         cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
          cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
          cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
          return;
@@ -40300,6 +40321,7 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    const bool pre_predicated = hk_batch_conditional_indirect(
       cmd, &base, first_draw, drawCount, &stride, false);
    if (vk_command_buffer_has_error(&cmd->vk)) {
+      cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
       cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
       cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
       return;
@@ -40336,6 +40358,7 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
       }
    }
 
+   cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
    cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
    cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
 }
@@ -40346,13 +40369,16 @@ hk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
-   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   hk_buffer_note_qcopy_gpu_bound(dev, buffer);
    if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer)))
       return;
 
-   hk_draw_indirect_inner(commandBuffer, hk_buffer_address_ro(buffer, offset),
-                          0, drawCount, stride, true);
+   hk_draw_indirect_inner(commandBuffer,
+                          hk_buffer_address_vdm_ro(buffer, offset), 0,
+                          drawCount, stride, true,
+                          hk_buffer_reads_ro_shadow(dev, buffer));
 }
 
 /* The first record derives/flushes state through the general path. Later
@@ -40467,7 +40493,8 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
 static void
 hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
                                uint32_t first_draw, uint32_t drawCount,
-                               uint32_t stride, bool try_gpu_coalesce)
+                               uint32_t stride, bool try_gpu_coalesce,
+                               bool reads_ro_shadow)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
@@ -40492,11 +40519,15 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
 
    const bool prev_hoist_req = cmd->state.gfx.g17p_hoist_preamble_requested;
    const uint64_t prev_hoist_va = cmd->state.gfx.g17p_hoisted_preamble_va;
+   const bool prev_pre_gfx_ro = cmd->state.pre_gfx_reads_ro_shadow;
+   if (reads_ro_shadow || cmd->state.gfx.index.reads_ro_shadow)
+      cmd->state.pre_gfx_reads_ro_shadow = true;
    if (drawCount >= HK_PREAMBLE_HOIST_MIN_DRAWS)
       cmd->state.gfx.g17p_hoist_preamble_requested = true;
 
    if (first_draw == 0 &&
        hk_g17p_draw_robust_multi(cmd, buffer, drawCount, stride)) {
+      cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
       cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
       cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
       return;
@@ -40515,6 +40546,7 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
          cmd, buffer, 0, drawCount, stride, true,
          !conditional && !hk_indirect_builds_programs_on_gpu(cmd, drawCount));
       if (first_draw == drawCount) {
+         cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
          cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
          cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
          return;
@@ -40526,6 +40558,7 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
    const bool pre_predicated = hk_batch_conditional_indirect(
       cmd, &buffer, first_draw, drawCount, &stride, true);
    if (vk_command_buffer_has_error(&cmd->vk)) {
+      cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
       cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
       cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
       return;
@@ -40568,6 +40601,7 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
       }
    }
 
+   cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
    cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
    cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
 }
@@ -40579,14 +40613,15 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
-   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   hk_buffer_note_qcopy_gpu_bound(dev, buffer);
    if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer)))
       return;
 
    hk_draw_indexed_indirect_inner(
-      commandBuffer, hk_buffer_address_ro(buffer, offset), 0, drawCount, stride,
-      true);
+      commandBuffer, hk_buffer_address_vdm_ro(buffer, offset), 0, drawCount,
+      stride, true, hk_buffer_reads_ro_shadow(dev, buffer));
 }
 
 static bool
@@ -41416,7 +41451,8 @@ out:
 static void
 hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
                        uint64_t in_size_B, uint64_t count_addr,
-                       uint32_t maxDrawCount, uint32_t stride, bool indexed)
+                       uint32_t maxDrawCount, uint32_t stride, bool indexed,
+                       bool reads_ro_shadow)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
@@ -41443,6 +41479,9 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool saved_hoist = gfx->g17p_hoist_preamble_requested;
    const uint64_t saved_preamble = gfx->g17p_hoisted_preamble_va;
+   const bool prev_pre_gfx_ro = cmd->state.pre_gfx_reads_ro_shadow;
+   if (reads_ro_shadow || (indexed && gfx->index.reads_ro_shadow))
+      cmd->state.pre_gfx_reads_ro_shadow = true;
    if (agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip) &&
        maxDrawCount >= HK_PREAMBLE_HOIST_MIN_DRAWS)
       gfx->g17p_hoist_preamble_requested = true;
@@ -41450,6 +41489,7 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    const uint32_t built = hk_agx3_draw_indirect_gpu(
       cmd, in, count_addr, maxDrawCount, stride, indexed, false);
    if (built == maxDrawCount) {
+      cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
       gfx->g17p_hoist_preamble_requested = saved_hoist;
       gfx->g17p_hoisted_preamble_va = saved_preamble;
       return;
@@ -41467,8 +41507,10 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
                                           maxDrawCount, stride, indexed);
    gfx->g17p_hoist_preamble_requested = saved_hoist;
    gfx->g17p_hoisted_preamble_va = saved_preamble;
-   if (truncated)
+   if (truncated) {
+      cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
       return;
+   }
 
    uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
 
@@ -41481,12 +41523,14 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    hk_zclear_internal_end(cmd);
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
+   cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
+
    if (indexed) {
       hk_draw_indexed_indirect_inner(commandBuffer, patched, built,
-                                     maxDrawCount, out_stride, false);
+                                     maxDrawCount, out_stride, false, false);
    } else {
       hk_draw_indirect_inner(commandBuffer, patched, built, maxDrawCount,
-                             out_stride, false);
+                             out_stride, false, false);
    }
 }
 
@@ -41499,19 +41543,22 @@ hk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
-   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
-   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), count_buffer);
+   hk_buffer_note_qcopy_gpu_bound(dev, buffer);
+   hk_buffer_note_qcopy_gpu_bound(dev, count_buffer);
    if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer) ||
                 !hk_cmd_ensure_buffer_ro_shadow(cmd, count_buffer)))
       return;
 
    hk_draw_indirect_count(
-      commandBuffer, hk_buffer_address_ro(buffer, offset),
+      commandBuffer, hk_buffer_address_vdm_ro(buffer, offset),
       offset < buffer->vk.size ? buffer->vk.size - offset : 0,
-      hk_buffer_address_ro(count_buffer, countBufferOffset), maxDrawCount,
-      stride, false);
+      hk_buffer_address_vdm_ro(count_buffer, countBufferOffset), maxDrawCount,
+      stride, false,
+      hk_buffer_reads_ro_shadow(dev, buffer) ||
+         hk_buffer_reads_ro_shadow(dev, count_buffer));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -41523,19 +41570,22 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
-   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
-   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), count_buffer);
+   hk_buffer_note_qcopy_gpu_bound(dev, buffer);
+   hk_buffer_note_qcopy_gpu_bound(dev, count_buffer);
    if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer) ||
                 !hk_cmd_ensure_buffer_ro_shadow(cmd, count_buffer)))
       return;
 
    hk_draw_indirect_count(
-      commandBuffer, hk_buffer_address_ro(buffer, offset),
+      commandBuffer, hk_buffer_address_vdm_ro(buffer, offset),
       offset < buffer->vk.size ? buffer->vk.size - offset : 0,
-      hk_buffer_address_ro(count_buffer, countBufferOffset), maxDrawCount,
-      stride, true);
+      hk_buffer_address_vdm_ro(count_buffer, countBufferOffset), maxDrawCount,
+      stride, true,
+      hk_buffer_reads_ro_shadow(dev, buffer) ||
+         hk_buffer_reads_ro_shadow(dev, count_buffer));
 }
 
 /* Generated draws read their arguments and the sequence count ahead of the
@@ -41720,12 +41770,13 @@ hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
    VkCommandBuffer handle = hk_cmd_buffer_to_handle(cmd);
    if (count) {
       hk_draw_indirect_count(handle, args, args_size_B, count, max_count,
-                             stride_B, indexed);
+                             stride_B, indexed, false);
    } else if (indexed) {
       hk_draw_indexed_indirect_inner(handle, args, 0, max_count, stride_B,
-                                     true);
+                                     true, false);
    } else {
-      hk_draw_indirect_inner(handle, args, 0, max_count, stride_B, true);
+      hk_draw_indirect_inner(handle, args, 0, max_count, stride_B, true,
+                             false);
    }
    return true;
 }
@@ -42668,7 +42719,7 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    hk_draw_indirect_inner(commandBuffer, draw, 0, 1,
-                          sizeof(VkDrawIndirectCommand), false);
+                          sizeof(VkDrawIndirectCommand), false, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -42905,11 +42956,14 @@ hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
    vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
 
    hk_cmd_mark_gfx_used(cmd);
+   bool reads_ro_shadow = false;
+   const struct hk_addr_range range = hk_address_command_range_vdm_ro(
+      dev, &pInfo->addressRange, pInfo->addressFlags, &reads_ro_shadow);
    cmd->state.gfx.index = (struct hk_index_buffer_state){
-      .buffer = hk_address_command_range(dev, &pInfo->addressRange,
-                                         pInfo->addressFlags, true),
+      .buffer = range,
       .size =
          agx_translate_index_size(vk_index_type_to_bytes(pInfo->indexType)),
+      .reads_ro_shadow = reads_ro_shadow,
    };
 }
 
@@ -42951,11 +43005,11 @@ hk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
                                               pInfo->addressFlags)))
       return;
 
-   hk_draw_indirect_inner(
-      commandBuffer,
-      hk_address_command_addr(dev, pInfo->addressRange.address,
-                              pInfo->addressFlags, true),
-      0, pInfo->drawCount, pInfo->addressRange.stride, true);
+   bool reads_ro_shadow = false;
+   const uint64_t addr = hk_address_command_addr_vdm_ro(
+      dev, pInfo->addressRange.address, pInfo->addressFlags, &reads_ro_shadow);
+   hk_draw_indirect_inner(commandBuffer, addr, 0, pInfo->drawCount,
+                          pInfo->addressRange.stride, true, reads_ro_shadow);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -42968,11 +43022,12 @@ hk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
                                               pInfo->addressFlags)))
       return;
 
-   hk_draw_indexed_indirect_inner(
-      commandBuffer,
-      hk_address_command_addr(dev, pInfo->addressRange.address,
-                              pInfo->addressFlags, true),
-      0, pInfo->drawCount, pInfo->addressRange.stride, true);
+   bool reads_ro_shadow = false;
+   const uint64_t addr = hk_address_command_addr_vdm_ro(
+      dev, pInfo->addressRange.address, pInfo->addressFlags, &reads_ro_shadow);
+   hk_draw_indexed_indirect_inner(commandBuffer, addr, 0, pInfo->drawCount,
+                                  pInfo->addressRange.stride, true,
+                                  reads_ro_shadow);
 }
 
 static void
@@ -42988,14 +43043,16 @@ hk_draw_indirect_count2(VkCommandBuffer commandBuffer,
                                               pInfo->countAddressFlags)))
       return;
 
-   hk_draw_indirect_count(
-      commandBuffer,
-      hk_address_command_addr(dev, pInfo->addressRange.address,
-                              pInfo->addressFlags, true),
-      pInfo->addressRange.size,
-      hk_address_command_addr(dev, pInfo->countAddressRange.address,
-                              pInfo->countAddressFlags, true),
-      pInfo->maxDrawCount, pInfo->addressRange.stride, indexed);
+   bool draw_ro_shadow = false, count_ro_shadow = false;
+   const uint64_t draw_addr = hk_address_command_addr_vdm_ro(
+      dev, pInfo->addressRange.address, pInfo->addressFlags, &draw_ro_shadow);
+   const uint64_t count_addr = hk_address_command_addr_vdm_ro(
+      dev, pInfo->countAddressRange.address, pInfo->countAddressFlags,
+      &count_ro_shadow);
+   hk_draw_indirect_count(commandBuffer, draw_addr, pInfo->addressRange.size,
+                          count_addr, pInfo->maxDrawCount,
+                          pInfo->addressRange.stride, indexed,
+                          draw_ro_shadow || count_ro_shadow);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -43085,7 +43142,7 @@ hk_CmdDrawIndirectByteCount2EXT(
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    hk_draw_indirect_inner(commandBuffer, draw, 0, 1,
-                          sizeof(VkDrawIndirectCommand), false);
+                          sizeof(VkDrawIndirectCommand), false, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL

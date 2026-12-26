@@ -884,10 +884,13 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
+      if (buffer->ro_shadow_scoped)
+         hk_device_ro_shadow_put(dev);
       if (buffer->sparse_alias_tracked) {
          hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
          p_atomic_dec(&dev->sparse_alias.active_objects);
       } else {
+         assert(!buffer->ro_shadow_scoped);
          hk_device_va_alias_put(dev);
       }
    }
@@ -1357,8 +1360,12 @@ hk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
 
 VkResult
 hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
-                                  struct hk_buffer *buffer)
+                                  struct hk_buffer *buffer,
+                                  bool *ro_shadow_began)
 {
+   if (ro_shadow_began)
+      *ro_shadow_began = false;
+
    if (!buffer || !buffer->va ||
        !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) ||
        __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_RELAXED))
@@ -1429,15 +1436,32 @@ hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
    }
 
    buffer->sparse_scratch_B = scratch_B;
-   /* Raise HK_ALIAS_CAUSE_SPARSE before tearing down per-page tracking so
-    * alias_live never transiently drops to 0 while the new RO shadow is live. */
-   hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
-   __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
+   const bool scoped = dev->host_alias.dynamic &&
+                       buffer->sparse_alias_tracked &&
+                       hk_sparse_buffer_unmapped(&dev->dev) &&
+                       !p_atomic_read(&dev->sparse_alias.overflowed);
+   if (scoped) {
+      /* Scope the lazy RO shadow strictly to fixed-function VDM readers
+       * (index / indirect args) and keep per-page sparse VA-alias tracking
+       * active so dev->alias_live stays 0 until a real multi-VA binding
+       * occurs. Publish ro_shadow_scoped before ro_shadow_active so
+       * concurrent shader/descriptor readers stay on the primary VA. */
+      __atomic_store_n(&buffer->ro_shadow_scoped, true, __ATOMIC_RELEASE);
+      if (hk_device_ro_shadow_add(dev) && ro_shadow_began)
+         *ro_shadow_began = true;
+      __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
+   } else {
+      /* Raise HK_ALIAS_CAUSE_SPARSE before tearing down per-page tracking so
+       * alias_live never transiently drops to 0 while the new RO shadow is
+       * live. */
+      hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
+      __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
 
-   if (buffer->sparse_alias_tracked) {
-      hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
-      p_atomic_dec(&dev->sparse_alias.active_objects);
-      buffer->sparse_alias_tracked = false;
+      if (buffer->sparse_alias_tracked) {
+         hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
+         p_atomic_dec(&dev->sparse_alias.active_objects);
+         buffer->sparse_alias_tracked = false;
+      }
    }
 
    return VK_SUCCESS;
@@ -1450,9 +1474,13 @@ hk_buffer_ensure_ro_shadow(struct hk_device *dev, struct hk_buffer *buffer)
        __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE))
       return VK_SUCCESS;
 
+   bool ro_shadow_began = false;
    simple_mtx_lock(&buffer->ro_shadow_lock);
-   VkResult result = hk_buffer_ensure_ro_shadow_locked(dev, buffer);
+   VkResult result =
+      hk_buffer_ensure_ro_shadow_locked(dev, buffer, &ro_shadow_began);
    simple_mtx_unlock(&buffer->ro_shadow_lock);
+   if (ro_shadow_began)
+      hk_device_ro_shadow_began(dev);
    return result;
 }
 
@@ -1461,8 +1489,23 @@ hk_buffer_address_sparse_ro(const struct hk_buffer *buffer, uint64_t offset)
 {
    struct hk_device *dev = (struct hk_device *)buffer->vk.base.device;
 
-   /* Single-VA sparse buffers read through the primary VA; dual-VA buffers
-    * read through the read-only zero-page shadow mapping. */
+   /* Single-VA sparse buffers and scoped-RO-shadow buffers keep shader,
+    * descriptor, VBO, and meta reads on the primary VA (soft-fault zero-reads
+    * on unbound pages). */
+   assert(buffer->va != NULL);
+   if (hk_buffer_primary_ro_sparse(dev, buffer))
+      return vk_buffer_address(&buffer->vk, offset);
+   return agx_rw_addr_to_ro(&dev->dev, vk_buffer_address(&buffer->vk, offset));
+}
+
+uint64_t
+hk_buffer_address_sparse_vdm_ro(const struct hk_buffer *buffer, uint64_t offset)
+{
+   struct hk_device *dev = (struct hk_device *)buffer->vk.base.device;
+
+   /* Fixed-function VDM hardware (index / indirect buffers) reads through the
+    * zero-page RO shadow once materialized; binding-only single-VA buffers
+    * stay on the primary VA. */
    assert(buffer->va != NULL);
    if (hk_buffer_single_va_sparse(dev, buffer))
       return vk_buffer_address(&buffer->vk, offset);

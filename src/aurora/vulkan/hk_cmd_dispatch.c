@@ -1333,7 +1333,43 @@ hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
 }
 
 void
-hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            uint32_t *word, uint32_t flags)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->host_alias.dynamic || !word ||
+       ((uintptr_t)word & (sizeof(*word) - 1)))
+      return;
+
+   if (cmd->alias_sites.size) {
+      struct hk_alias_site *top =
+         util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
+      if (top->word == word) {
+         top->flags |= flags;
+         if (flags & HK_ALIAS_SITE_RO_SHADOW)
+            cmd->has_ro_shadow_sites = true;
+         return;
+      }
+   }
+
+   struct hk_alias_site *site =
+      util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, 1);
+   if (site) {
+      *site = (struct hk_alias_site){
+         .word = word,
+         .value = dev->host_alias.flush_word,
+         .flags = flags,
+      };
+      if (cs)
+         cs->alias_sites++;
+      if (flags & HK_ALIAS_SITE_RO_SHADOW)
+         cmd->has_ro_shadow_sites = true;
+   }
+}
+
+void
+hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint32_t flags)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!dev->host_alias.dynamic || cs->stats.cmds == 0)
@@ -1350,10 +1386,16 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
    if ((strong || cs->current == cs->weak_barrier_end) &&
        !((uintptr_t)word & (sizeof(*word) - 1))) {
-      if (cmd->alias_sites.size &&
-          util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site)
-                ->word == word)
-         return;
+      if (cmd->alias_sites.size) {
+         struct hk_alias_site *top =
+            util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
+         if (top->word == word) {
+            top->flags |= flags;
+            if (flags & HK_ALIAS_SITE_RO_SHADOW)
+               cmd->has_ro_shadow_sites = true;
+            return;
+         }
+      }
 
       struct hk_alias_site *site =
          util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, 1);
@@ -1361,8 +1403,11 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          *site = (struct hk_alias_site){
             .word = word,
             .value = dev->host_alias.flush_word,
+            .flags = flags,
          };
          cs->alias_sites++;
+         if (flags & HK_ALIAS_SITE_RO_SHADOW)
+            cmd->has_ro_shadow_sites = true;
          /* A following launch must not drop the record (application
           * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
@@ -1377,8 +1422,26 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * if the trace is empty. Then the strong barrier before the link is the
     * last record. Patch it and the templates. */
    if (cs->current == cs->link_weak_end) {
-      if (cs->current == cs->alias_pin)
+      if (cs->current == cs->alias_pin) {
+         if (flags & HK_ALIAS_SITE_RO_SHADOW) {
+            const uint32_t count = cs->link_template_count + 1;
+            const size_t total = util_dynarray_num_elements(
+               &cmd->alias_sites, struct hk_alias_site);
+            struct hk_alias_site *sites = cmd->alias_sites.data;
+            const size_t stride =
+               AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / sizeof(uint32_t);
+            for (size_t i = total > count ? total - count : 0; i < total; ++i) {
+               if (sites[i].word == cs->link_tail ||
+                   (sites[i].word >= cs->link_template_tails &&
+                    sites[i].word <
+                       cs->link_template_tails +
+                          (size_t)cs->link_template_count * stride))
+                  sites[i].flags |= flags;
+            }
+            cmd->has_ro_shadow_sites = true;
+         }
          return;
+      }
 
       const uint32_t count = cs->link_template_count + 1;
       struct hk_alias_site *site =
@@ -1392,9 +1455,12 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                                       (AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE /
                                        sizeof(uint32_t)),
                .value = dev->host_alias.flush_word,
+               .flags = flags,
             };
          }
          cs->alias_sites += count;
+         if (flags & HK_ALIAS_SITE_RO_SHADOW)
+            cmd->has_ro_shadow_sites = true;
          cs->alias_pin = cs->current;
          return;
       }
@@ -1403,6 +1469,12 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* No record to write later: give the dependency memory scope now. */
    hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
    hk_cdm_visibility_flush(dev, cs, true);
+}
+
+void
+hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   hk_cdm_note_alias_site_flags(cmd, cs, 0);
 }
 
 void
@@ -7543,10 +7615,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
       cs->strong_flush_end = NULL;
    }
+   const bool will_seal =
+      g18 && (cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES || rt_replay);
    const bool flush_mem =
       g18 && (hk_cmd_alias_scope(cmd) ||
-              ((cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES || rt_replay) &&
-               cs->pending_gfx_visibility_alias));
+              (will_seal &&
+               (cs->pending_gfx_visibility_alias ||
+                (dev->host_alias.dynamic &&
+                 p_atomic_read(&dev->ro_shadow_live) != 0))));
    const bool appended = g18_indirect
       ? (ind_local
             ? agx3_g17g_native_indirect_compute_launch_append_ex(
@@ -7631,6 +7707,11 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * single-launch stream so vkQueueSubmit() can materialize a fresh stack
        * and launch without sharing across concurrent submissions. */
       if (cs->stats.cmds + 1 >= batch_limit || rt_replay) {
+         if (!flush_mem && dev->host_alias.dynamic && !rt_replay) {
+            hk_cdm_note_alias_site_word(
+               cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
+               HK_ALIAS_SITE_RO_SHADOW);
+         }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
          if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
              sink.capacity - sink.length < sizeof(terminate)) {
@@ -7806,8 +7887,11 @@ hk_g18_materialize_rt_stack_launch(
       .data = stream_cpu,
       .capacity = stream_cap,
    };
+   const bool flush_mem =
+      hk_cdm_alias_scope(dev) ||
+      (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
    if (!agx3_g17g_native_compute_dispatch_append_ex(
-          &launch, &replay->direct, 5, hk_cdm_alias_scope(dev), &sink))
+          &launch, &replay->direct, 5, flush_mem, &sink))
       return false;
 
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -12182,7 +12266,8 @@ static uint64_t
 hk_dispatch_indirect_buffer_addr(struct hk_cmd_buffer *cmd,
                                  struct hk_device *dev,
                                  const struct hk_buffer *buffer,
-                                 VkDeviceSize offset, uint64_t *sparse_map_addr)
+                                 VkDeviceSize offset, uint64_t *sparse_map_addr,
+                                 bool *reads_ro_shadow_out)
 {
    /* Arguments are normally read through the sparse read-only shadow, so that
     * a sparse resident buffer honours sparseResidencyNonResidentStrict: an
@@ -12231,6 +12316,7 @@ hk_dispatch_indirect_buffer_addr(struct hk_cmd_buffer *cmd,
       if (unlikely(res != VK_SUCCESS)) {
          vk_command_buffer_set_error(&cmd->vk, res);
          *sparse_map_addr = 0;
+         *reads_ro_shadow_out = false;
          return AGX_ZERO_PAGE_ADDRESS;
       }
    }
@@ -12238,7 +12324,27 @@ hk_dispatch_indirect_buffer_addr(struct hk_cmd_buffer *cmd,
    *sparse_map_addr = (use_primary && buffer->sparse_map)
                          ? hk_buffer_sparse_map_addr(buffer)
                          : 0;
-   return hk_buffer_address(buffer, offset, !use_primary);
+   *reads_ro_shadow_out = !use_primary && hk_buffer_reads_ro_shadow(dev, buffer);
+   return use_primary ? hk_buffer_address(buffer, offset, false)
+                      : hk_buffer_address_vdm_ro(buffer, offset);
+}
+
+static void
+hk_dispatch_indirect_prepare_ro_shadow(struct hk_cmd_buffer *cmd,
+                                       struct hk_device *dev)
+{
+   struct hk_cs *cs = cmd->current_cs.cs;
+   if (!cs || cs->stats.cmds == 0)
+      return;
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      /* Start the RO-shadow indirect dispatch in a fresh CDM stream so the
+       * preceding stream ends with FLUSH_MEMORY (dev->ro_shadow_live > 0). */
+      hk_cmd_buffer_end_compute(cmd);
+   } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, cs, true);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -12254,11 +12360,16 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_buffer_note_qcopy_gpu_bound(dev, buffer);
 
    uint64_t sparse_map_addr;
+   bool reads_ro_shadow = false;
    const uint64_t addr = hk_dispatch_indirect_buffer_addr(
-      cmd, dev, buffer, offset, &sparse_map_addr);
+      cmd, dev, buffer, offset, &sparse_map_addr, &reads_ro_shadow);
    if (unlikely(cmd->vk.record_result != VK_SUCCESS))
       return;
+   if (unlikely(reads_ro_shadow))
+      hk_dispatch_indirect_prepare_ro_shadow(cmd, dev);
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
+   if (unlikely(reads_ro_shadow) && cmd->current_cs.cs)
+      cmd->current_cs.cs->reads_ro_shadow = true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -12274,14 +12385,20 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    /* Arguments in a sparse buffer are read as its buffer command reads them;
     * any other address is bound memory, read directly. */
    uint64_t offset = 0, sparse_map_addr = 0;
+   bool reads_ro_shadow = false;
    const struct hk_buffer *buffer = hk_address_command_buffer(
       dev, pInfo->addressRange.address, pInfo->addressFlags, &offset);
-   const uint64_t addr = buffer ? hk_dispatch_indirect_buffer_addr(
-                                     cmd, dev, buffer, offset, &sparse_map_addr)
-                                : pInfo->addressRange.address;
+   const uint64_t addr =
+      buffer ? hk_dispatch_indirect_buffer_addr(
+                  cmd, dev, buffer, offset, &sparse_map_addr, &reads_ro_shadow)
+             : pInfo->addressRange.address;
    if (unlikely(cmd->vk.record_result != VK_SUCCESS))
       return;
+   if (unlikely(reads_ro_shadow))
+      hk_dispatch_indirect_prepare_ro_shadow(cmd, dev);
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
+   if (unlikely(reads_ro_shadow) && cmd->current_cs.cs)
+      cmd->current_cs.cs->reads_ro_shadow = true;
 }
 
 static inline void
