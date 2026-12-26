@@ -195,6 +195,26 @@ agx_ioto_load_allocator_reserve(struct agx_ioto_load_core *core,
    return AGX_IOTO_LOAD_ALLOC_OK;
 }
 
+static enum agx_ioto_load_alloc_result
+allocator_reserve_exact(struct agx_ioto_load_core *core, uint8_t dwords,
+                        struct agx_ioto_load_allocation *allocation)
+{
+   memset(allocation, 0, sizeof(*allocation));
+   if (dwords == 0 || core->encoding == AGX_IOTO_LOAD_ENCODING_UNSUPPORTED)
+      return AGX_IOTO_LOAD_ALLOC_INVALID;
+
+   const uint8_t limit = allocator_limit(core);
+   if ((unsigned)core->initial_gpr_dwords + dwords >= limit)
+      return AGX_IOTO_LOAD_ALLOC_INVALID;
+   if ((unsigned)core->current_gpr_dwords + dwords >= limit)
+      return AGX_IOTO_LOAD_ALLOC_NEEDS_ROUND;
+
+   allocation->temp_half = (uint16_t)(2u * core->current_gpr_dwords);
+   allocation->reserved_dwords = dwords;
+   core->current_gpr_dwords = (uint8_t)(core->current_gpr_dwords + dwords);
+   return AGX_IOTO_LOAD_ALLOC_OK;
+}
+
 static unsigned
 register_class(uint32_t type)
 {
@@ -637,77 +657,71 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
       return false;
 
    /*
-    * Reserve the 64-bit base register AND the loaded data separately.
+    * Reserve the 64-bit base register (only on an address-cache miss) AND the
+    * loaded data separately.
     *
-    * An absolute load needs two disjoint register regions: two halves' worth
-    * of 32-bit LDIMM slots holding the address (`temp_half`, `temp_half + 2`),
-    * and `count_dwords` dwords receiving the LDDEV result.  This function used
-    * to hand `allocation->temp_half` to BOTH -- `queued->base.half` and
-    * `queued->data.half` were literally the same register -- so the LDDEV
-    * wrote its result over the address it had just been given.  For the
-    * Honeykrisp root-descriptor load that is r0:r1 holding 0x2ffff6c540 and a
-    * four-dword LDDEV landing on halves 0..7, i.e. the base is destroyed by
-    * the very load that reads it, and the loaded value is itself a pointer the
-    * shader then dereferences.
+    * On a cache miss an absolute load needs two disjoint register regions: two
+    * dwords of 32-bit LDIMM slots holding the 64-bit address (`temp_half`,
+    * `temp_half + 2`), and `count_dwords` dwords receiving the LDDEV result two
+    * dwords above it (`temp_half + 4`). Keeping them disjoint guarantees the
+    * LDDEV never overwrites its own address base.
     *
-    * Reserving `count_dwords + 2` and putting the base at the bottom of the
-    * reservation with the data two dwords above it makes the two disjoint.
-    * This is correct whether or not the hardware happened to tolerate the
-    * overlay (a read-then-write LDDEV would), so it is safe either way, and it
-    * matches every witness: neither the G17P add3 preamble (data at halves
-    * 0x24/0x2c/0x30) nor the G17S minimal witness (0x14/0x16/0x18) ever lands
-    * loaded data on its address registers.
+    * On a cache hit the base register is already live in an earlier GPR slot
+    * (or the caller-owned fixed-base prefix), so only `count_dwords` dwords are
+    * needed for the loaded data. Avoiding a dead 2-dword base reservation on
+    * hits matches Apple's tight 1-dword G17S packing (0x14/0x16/0x18) and
+    * substantially reduces wait rounds on multi-span uniform programs.
     */
    if (load->count_dwords > UINT8_MAX - 2)
       return false;
-   const uint8_t requested_dwords = (uint8_t)(load->count_dwords + 2u);
+
+   size_t cache_insert = 0;
+   uint16_t base_half = 0;
+   int16_t delta = 0;
+   bool cache_hit =
+      cache_lookup(core, load->address, &cache_insert, &base_half, &delta);
+   uint8_t requested_dwords =
+      cache_hit ? load->count_dwords : (uint8_t)(load->count_dwords + 2u);
 
    /* Predict the allocation without mutating caller-owned state. */
    struct agx_ioto_load_core predicted_core = *core;
-   enum agx_ioto_load_alloc_result result = agx_ioto_load_allocator_reserve(
-      &predicted_core, requested_dwords, load->cprog_dest_half,
-      load->lane_mask, allocation);
+   struct agx_ioto_load_allocation staged_alloc;
+   enum agx_ioto_load_alloc_result result =
+      allocator_reserve_exact(&predicted_core, requested_dwords, &staged_alloc);
    if (result == AGX_IOTO_LOAD_ALLOC_INVALID)
       return false;
 
    const bool needs_round = result == AGX_IOTO_LOAD_ALLOC_NEEDS_ROUND;
    if (needs_round) {
+      /*
+       * Ordinary round-owned bases are destroyed in finishRound(true), so a
+       * post-rollover load misses unless it hits the launcher-owned fixed base.
+       */
+      if (core->fixed_base_valid &&
+          load->address >= core->fixed_base_address &&
+          load->address - core->fixed_base_address <= INT16_MAX) {
+         base_half = core->fixed_base_half;
+         delta = (int16_t)(load->address - core->fixed_base_address);
+         cache_hit = true;
+      } else {
+         cache_hit = false;
+      }
+
+      requested_dwords =
+         cache_hit ? load->count_dwords : (uint8_t)(load->count_dwords + 2u);
       predicted_core.current_gpr_dwords = core->initial_gpr_dwords;
-      result = agx_ioto_load_allocator_reserve(
-         &predicted_core, requested_dwords, load->cprog_dest_half,
-         load->lane_mask, allocation);
+      result = allocator_reserve_exact(&predicted_core, requested_dwords,
+                                       &staged_alloc);
       if (result != AGX_IOTO_LOAD_ALLOC_OK)
          return false;
    }
 
-   /* Base at the bottom of the reservation, data two dwords (four halves)
-    * above it. */
-   const uint16_t base_temp_half = allocation->temp_half;
-   if (base_temp_half > UINT16_MAX - 4)
+   const uint16_t base_temp_half = staged_alloc.temp_half;
+   if (!cache_hit && base_temp_half > UINT16_MAX - 4)
       return false;
-   const uint16_t data_temp_half = (uint16_t)(base_temp_half + 4u);
+   const uint16_t data_temp_half =
+      cache_hit ? staged_alloc.temp_half : (uint16_t)(base_temp_half + 4u);
 
-   /*
-    * Apple performs rollover before consulting the address map and destroys
-    * that map in finishRound(true).  A post-rollover request is therefore an
-    * unconditional cache miss.
-    */
-   size_t cache_insert = 0;
-   uint16_t base_half = 0;
-   int16_t delta = 0;
-   bool cache_hit = false;
-   if (!needs_round) {
-      cache_hit = cache_lookup(core, load->address, &cache_insert,
-                               &base_half, &delta);
-   } else if (core->fixed_base_valid &&
-              load->address >= core->fixed_base_address &&
-              load->address - core->fixed_base_address <= INT16_MAX) {
-      /* Ordinary round-owned bases are invalid after finishRound(true), but
-       * the launcher-owned prefix is deliberately reserved and re-seeded. */
-      base_half = core->fixed_base_half;
-      delta = (int16_t)(load->address - core->fixed_base_address);
-      cache_hit = true;
-   }
    if (!cache_hit &&
        (core->cache_capacity == 0 ||
         (!needs_round && core->cache_count == core->cache_capacity)))
@@ -807,6 +821,7 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
    queued->cprog_input_mask = load->cprog_input_mask;
    queued->cprog_input_tps_half = load->cprog_input_tps_half;
    queued->sequence = core->next_sequence++;
+   *allocation = staged_alloc;
    return true;
 
 rollback:
