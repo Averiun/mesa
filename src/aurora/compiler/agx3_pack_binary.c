@@ -26343,11 +26343,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
 
          /*
-          * A 32-bit register move. agx_lower_pseudo() spells MOV as this
-          * BITOP, and G17P routes it through the select core's
-          * `iadd d, s, #0`. G17G has the same grounded immediate add
-          * (agx3_iadd_core.c's applegpu_g17s `iadd32` ladder), so use it
-          * with a zero addend rather than an unwitnessed 32-bit COPY.
+          * A 32-bit register move. Prefer native 32-bit COPY (4-byte ep0 /
+          * 6-byte AGX3D with wait / 8-byte ep1, matching Apple's witnessed
+          * AGX3C and AGX3D corpus vectors) and fall back to `iadd32 d, s, #0`
+          * if COPY cannot encode the operand/wait combination.
           */
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              I->op == AGX_OPCODE_BITOP &&
@@ -26360,6 +26359,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0 &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
+            uint8_t bytes[AGX3_IADD_MAX_LENGTH];
+            uint8_t len = 0;
+            if (!I->saturate && !I->src[0].kill &&
+                agx3_copy_encode_reg32(enc, I->dest[0].value, I->src[0].value,
+                                       I->dest[0].cache, I->src[0].cache,
+                                       I->src[0].discard, wait, bytes, &len)) {
+               if (!agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+               outstanding &= (uint16_t)~wait;
+               continue;
+            }
             const struct agx3_iadd_desc d = {
                .dest = I->dest[0].value,
                .dest_cache = I->dest[0].cache,
@@ -26368,8 +26378,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                .src_kill = I->src[0].discard,
                .wait_mask = wait,
             };
-            uint8_t bytes[AGX3_IADD_MAX_LENGTH];
-            uint8_t len = 0;
             if (!(agx_is_agx3d(&ctx->key->dev)
                    ? agx3_iadd_encode_g18g
                    : agx3_iadd_encode)(enc, &d, bytes, &len) ||
@@ -26448,12 +26456,20 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              agx_channels(I->dest[0]) == 1 && agx_channels(I->src[0]) == 1 &&
              agx3_src_is_zero_imm(I->src[1]) && !I->src[0].kill &&
              !(I->src[0].cache && I->src[0].discard)) {
+            uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
+            if (agx3_copy_encode_reg32(enc, I->dest[0].value, I->src[0].value,
+                                       I->dest[0].cache, I->src[0].cache,
+                                       I->src[0].discard, wait, bytes, &len)) {
+               if (!agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+               outstanding &= (uint16_t)~wait;
+               continue;
+            }
             const struct agx3_iadd_desc d = {
                .dest=I->dest[0].value, .dest_cache=I->dest[0].cache,
                .src=I->src[0].value, .src_cache=I->src[0].cache,
                .src_kill=I->src[0].discard, .wait_mask=wait,
             };
-            uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
             if (!agx3_iadd_encode(enc, &d, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
