@@ -235,12 +235,17 @@ has_independent_load_candidate(agx_block *block)
 }
 
 static bool
-is_early_vary_barrier(const agx_instr *I)
+is_early_vary_barrier(const agx_context *ctx, const agx_instr *I)
 {
+   const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    switch (I->op) {
    case AGX_OPCODE_TEXTURE_SAMPLE:
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_IMAGE_LOAD:
+      /* On AGX3C, vertex output staging is either disjoint from texture reads
+       * (G18G output base >= 80) or tracked in staging_banks (G17G), so early
+       * vertex stores may precede texture reads in the same block. */
+      return !agx3c;
    case AGX_OPCODE_IMAGE_WRITE:
    case AGX_OPCODE_ZS_EMIT:
    case AGX_OPCODE_ZS_EMIT_AGX3:
@@ -249,7 +254,11 @@ is_early_vary_barrier(const agx_instr *I)
    case AGX_OPCODE_SCOPED_BARRIER_AGX3:
       return true;
    case AGX_OPCODE_GET_SR:
-      return I->sr != AGX_SR_VERTEX_ID && I->sr != AGX_SR_INSTANCE_ID;
+      return !agx3c && I->sr != AGX_SR_VERTEX_ID &&
+             I->sr != AGX_SR_INSTANCE_ID;
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_ATOMIC:
+      return !agx3c;
    case AGX_OPCODE_STOP:
       return false;
    default:
@@ -263,7 +272,7 @@ is_early_vary_block(const agx_context *ctx, const agx_block *block)
 {
    if (!ctx->early_vertex_outputs || ctx->stage != MESA_SHADER_VERTEX ||
        ctx->is_preamble || !ctx->key ||
-       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+       !agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
 
    unsigned stores = 0;
@@ -491,7 +500,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
        * remains qualified. Immediate-indexed ST_VARY nodes have no dests or
        * outgoing dependents here, so these edges are guaranteed acyclic. */
       for (unsigned i = 0; i < count; ++i) {
-         if (!is_early_vary_barrier(nodes[i].instr))
+         if (!is_early_vary_barrier(ctx, nodes[i].instr))
             continue;
          for (unsigned j = 0; j < count; ++j) {
             if (agx_is_vertex_store(nodes[j].instr))
