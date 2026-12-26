@@ -26122,11 +26122,11 @@ TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
    }
 }
 
-/* On an AGX3C GPU of more than one die, the plain device stores of a fragment
- * shader are coherent. The multi-die property (needs_g13x_coherency) decides,
- * not chip identity; other stages, single-die targets, and emit_agx3d keep
- * the plain form. */
-TEST_F(AGX3PackBinary, MultiDieFragmentDeviceStoreIsCoherent)
+/* On an AGX3C GPU of more than one die, plain device stores of fragment and
+ * compute/kernel shaders are coherent. The multi-die property
+ * (needs_g13x_coherency) decides, not chip identity; vertex stages, single-die
+ * targets, and emit_agx3d keep the plain form. */
+TEST_F(AGX3PackBinary, MultiDieFragmentAndComputeDeviceStoreIsCoherent)
 {
    const struct {
       enum agx_chip chip;
@@ -26140,8 +26140,13 @@ TEST_F(AGX3PackBinary, MultiDieFragmentDeviceStoreIsCoherent)
       {AGX_CHIP_G17D, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
       {AGX_CHIP_G17C, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
       {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_VERTEX, false, false},
-      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, true},
+      {AGX_CHIP_G17C, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, true},
+      {AGX_CHIP_G17D, U_TRISTATE_NO, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17C, U_TRISTATE_NO, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_KERNEL, false, true},
       {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, true, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, true, false},
    };
    const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3C;
 
