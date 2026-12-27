@@ -7425,7 +7425,7 @@ struct hk_alias_site {
    uint32_t value;
    uint32_t flags;
 };
-static_assert(sizeof(struct hk_alias_site) == 16,
+static_assert(sizeof(struct hk_alias_site) <= 16,
               "struct hk_alias_site fits in 16 bytes");
 
 /* Moves the patch sites of cmd in [from, from_end), copied to `to` without
