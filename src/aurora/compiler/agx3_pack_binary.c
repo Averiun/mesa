@@ -1580,21 +1580,26 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
    const bool register_index = agx3_src_is_register(index) && plain_half;
    const bool uniform_index = index.type == AGX_INDEX_UNIFORM && plain_half;
    const bool fused = I->op != AGX_OPCODE_ST_VARY;
+   const bool inline_staged = !fused && I->agx3_inline_stage;
    if (I->nr_dests != 0 || (!fused && I->nr_srcs != 2) ||
        (index.type != AGX_INDEX_IMMEDIATE && !register_index &&
         !uniform_index) ||
        ((register_index || uniform_index) && defer_writeout) ||
-       (!fused && !agx3_vary_reg32(I->src[1]) &&
+       (!fused && !inline_staged && !agx3_vary_reg32(I->src[1]) &&
         !agx3_vary_uniform32(enc, I->src[1]) &&
-        !agx3_vary_imm32(enc, I->src[1])))
+        !agx3_vary_imm32(enc, I->src[1])) ||
+       (inline_staged && !agx_is_null(I->src[1])))
       return false;
 
    uint8_t bytes[MAX2(16, AGX3_VARY_MAX_LENGTH)];
    uint8_t len = 0;
    /* UVSW's f9=5/f5 operand is a staging-file address, not the GPR named
     * by ST_VARY IR. First transfer the source into that file and wait for
-    * its actual producer; UVSW then waits for this staging write's slot. */
-   if (fused) {
+    * its actual producer; UVSW then waits for this staging write's slot.
+    * When inline_staged is set, the immediately preceding ALU producer
+    * already wrote directly to (staging_half, slot). */
+   if (!inline_staged) {
+      if (fused) {
       const bool fma = I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
       if ((I->op != AGX_OPCODE_ST_VARY_MUL_AGX3 && !fma) ||
           I->nr_srcs != (fma ? 4 : 3))
@@ -1744,12 +1749,14 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
       if (!agx3_stage_copy_uniform(enc, staging_half, I->src[1].value, slot,
                                    wait_mask, bytes, &len))
          return false;
-   } else if (!agx3_stage_copy_source(enc, staging_half, I->src[1].value,
-                                      I->src[1].kill, slot, wait_mask, bytes, &len)) {
-      return false;
+      } else if (!agx3_stage_copy_source(enc, staging_half, I->src[1].value,
+                                         I->src[1].kill, slot, wait_mask, bytes,
+                                         &len)) {
+         return false;
+      }
+      if (!agx3_append(emission, bytes, len))
+         return false;
    }
-   if (!agx3_append(emission, bytes, len))
-      return false;
    if (defer_writeout)
       return true;
    const uint16_t staged = (uint16_t)(1u << (slot - 1));
@@ -11452,10 +11459,13 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
                 I->src[0].type != AGX_INDEX_IMMEDIATE ||
                 I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
                 outputs[I->src[0].value] ||
-                (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1]) &&
-                 !agx3_vary_uniform32(enc, I->src[1]) &&
-                 !agx3_vary_imm32(enc, I->src[1])) ||
-                agx_channels(I->src[1]) != 1) {
+                (I->op == AGX_OPCODE_ST_VARY &&
+                 (I->agx3_inline_stage
+                     ? !agx_is_null(I->src[1])
+                     : (!agx3_vary_reg32(I->src[1]) &&
+                        !agx3_vary_uniform32(enc, I->src[1]) &&
+                        !agx3_vary_imm32(enc, I->src[1])))) ||
+                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1)) {
                free(ord_of_idx);
                return 0;
             }
@@ -11661,10 +11671,13 @@ agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
                 I->nr_srcs < 2 || I->src[0].type != AGX_INDEX_IMMEDIATE ||
                 I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
                 outputs[I->src[0].value] ||
-                (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1]) &&
-                 !agx3_vary_uniform32(enc, I->src[1]) &&
-                 !agx3_vary_imm32(enc, I->src[1])) ||
-                agx_channels(I->src[1]) != 1) {
+                (I->op == AGX_OPCODE_ST_VARY &&
+                 (I->agx3_inline_stage
+                     ? !agx_is_null(I->src[1])
+                     : (!agx3_vary_reg32(I->src[1]) &&
+                        !agx3_vary_uniform32(enc, I->src[1]) &&
+                        !agx3_vary_imm32(enc, I->src[1])))) ||
+                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1)) {
                ok = false;
                goto out;
             }
@@ -11737,7 +11750,9 @@ agx3_outputs_are_terminal(agx_context *ctx, unsigned count,
             return false;
          stopped = true;
       } else if (next) {
-         return false;
+         if (!I->agx3_inline_stage || !I->agx3_tex_coord_stage ||
+             I->nr_dests != 1 || !agx_is_null(I->dest[0]))
+            return false;
       }
    }
    return next == count && stopped;
@@ -19065,7 +19080,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          AGX3_PACK_FAIL();
       if (ordered[c_idx]->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           ordered[c_idx]->op == AGX_OPCODE_TEXTURE_LOAD ||
-          ordered[c_idx]->op == AGX_OPCODE_IMAGE_LOAD) {
+          ordered[c_idx]->op == AGX_OPCODE_IMAGE_LOAD ||
+          (early_vertex_outputs && ordered[c_idx]->op == AGX_OPCODE_ST_VARY)) {
          const bool own =
             ordered[c_idx]->op == AGX_OPCODE_TEXTURE_SAMPLE &&
             split_sample_staging &&
@@ -19841,18 +19857,32 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       agx3_grad_copy_override = NULL;
       agx_foreach_instr_in_block(block, I) {
          if (early_uvsw_batch_len) {
-            bool flush_batch = !agx_is_vertex_store(I) ||
-                               early_uvsw_batch_len >= nslots;
+            const bool inline_vary_prod =
+               I->agx3_inline_stage && I->agx3_tex_coord_stage &&
+               I->agx3_tex_coord_start && k + 1 < count &&
+               ordered[k + 1]->op == AGX_OPCODE_ST_VARY &&
+               ordered[k + 1]->agx3_inline_stage;
+            const agx_instr *vary_I = inline_vary_prod ? ordered[k + 1] : I;
+            const unsigned vary_k = inline_vary_prod ? k + 1 : k;
+            bool flush_batch =
+               (!agx_is_vertex_store(I) && !inline_vary_prod) ||
+               early_uvsw_batch_len >= nslots;
             if (!flush_batch) {
                const uint16_t next_slot_bit =
-                  (uint16_t)(1u << (res[k].slot - 1));
+                  (uint16_t)(1u << (res[vary_k].slot - 1));
                const uint16_t next_half =
                   g17p_user_output_protocol
-                     ? agx3_g17p_output_staging_half(I->src[0].value)
+                     ? agx3_g17p_output_staging_half(vary_I->src[0].value)
                      : (uint16_t)(g18g_output_staging_base +
-                                  2 * (res[k].slot - 1));
-               if (res[k].war_mask != 0 ||
-                   (early_uvsw_batch_slots & (res[k].wait_mask | next_slot_bit)))
+                                  2 * (res[vary_k].slot - 1));
+               const uint16_t check_wait =
+                  inline_vary_prod ? (res[k].wait_mask | res[vary_k].wait_mask)
+                                   : res[k].wait_mask;
+               const uint16_t check_war =
+                  inline_vary_prod ? (res[k].war_mask | res[vary_k].war_mask)
+                                   : res[k].war_mask;
+               if (check_war != 0 ||
+                   (early_uvsw_batch_slots & (check_wait | next_slot_bit)))
                   flush_batch = true;
                for (unsigned bi = 0; !flush_batch && bi < early_uvsw_batch_len;
                     ++bi) {
@@ -21131,6 +21161,79 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      } else {
                         wait &= (uint16_t)~inline_retired_mask;
                      }
+                  } else if (C->op == AGX_OPCODE_ST_VARY) {
+                     const uint8_t stage_slot = g17p_terminal_outputs
+                        ? g17p_outputs_staged % nslots + 1
+                        : early_vertex_outputs
+                           ? res[c_idx].slot
+                           : (g17p_position_protocol ||
+                              g17p_user_output_protocol)
+                              ? C->src[0].value % nslots + 1 : next_uvs_slot;
+                     const uint16_t staging_half =
+                        g17p_user_output_protocol
+                           ? agx3_g17p_output_staging_half(C->src[0].value)
+                           : (uint16_t)(g18g_output_staging_base +
+                                        2 * (stage_slot - 1));
+                     if (!stage_slot)
+                        AGX3_REFUSE(I);
+                     for (unsigned j = instr_index + 1; j < c_idx; ++j) {
+                        if (res[j].slot == stage_slot)
+                           AGX3_REFUSE(I);
+                     }
+                     const uint16_t staging_bit =
+                        (uint16_t)(1u << (stage_slot - 1));
+                     const uint16_t c_wait =
+                        res[c_idx].wait_mask & outstanding_here;
+                     uint16_t stage_wait;
+                     if (g17p_terminal_outputs) {
+                        stage_wait = g17p_outputs_staged == 0
+                           ? c_wait | outstanding_here
+                           : g17p_outputs_staged % nslots == 0
+                              ? (1u << nslots) - 1 : 0;
+                        if (g17p_outputs_staged > 0)
+                           wait = 0;
+                     } else if (early_vertex_outputs) {
+                        stage_wait = c_wait | (outstanding_here & staging_bit);
+                     } else {
+                        stage_wait = c_wait |
+                           (g17p_user_output_protocol
+                               ? outstanding_here
+                               : outstanding_here & staging_bit);
+                     }
+                     stage_wait |= agx3_staging_conflicts(&staging_banks,
+                                                          staging_half, 2);
+                     const bool fold_inline_wait =
+                        enc == AGX_ISA_ENCODING_AGX3C
+                           ? stage_wait != 0
+                           : (enc == AGX_ISA_ENCODING_AGX3B &&
+                              I->op != AGX_OPCODE_FCMPSEL &&
+                              I->op != AGX_OPCODE_ICMPSEL &&
+                              stage_wait != 0 && !(stage_wait & staging_bit));
+                     if (stage_wait && !fold_inline_wait) {
+                        if (!agx3_retire_slots_noop(emission, enc, stage_wait))
+                           AGX3_REFUSE(I);
+                     }
+                     if (stage_wait) {
+                        outstanding &= (uint16_t)~stage_wait;
+                        agx3_staging_forget(&staging_banks, stage_wait);
+                     }
+                     if (!agx3_staging_hold(&staging_banks, staging_half, 2,
+                                            stage_slot))
+                        AGX3_REFUSE(I);
+                     inline_bank = staging_half;
+                     inline_slot = stage_slot;
+                     inline_span = 2;
+                     inline_consumer = C;
+                     inline_consumer_idx = c_idx;
+                     inline_staged_mask = 0;
+                     inline_retired_mask = stage_wait;
+                     if (fold_inline_wait) {
+                        wait |= stage_wait;
+                        if (loop_depth > 0)
+                           ctx->agx3_loop_folded_staging_waits++;
+                     } else {
+                        wait &= (uint16_t)~inline_retired_mask;
+                     }
                   } else {
                      AGX3_REFUSE(I);
                   }
@@ -21256,6 +21359,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   } else {
                      staging_dest = inline_bank + 2 * (uint16_t)comp;
                   }
+               } else if (inline_consumer->op == AGX_OPCODE_ST_VARY) {
+                  staging_dest = inline_bank;
                } else if (g18g_inline) {
                   staging_dest = agx3_g18g_sample_coord_dest(
                      inline_consumer, inline_slot,
@@ -21653,91 +21758,120 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
 
          if (agx_is_vertex_store(I)) {
-            /* Use a bounded staging allocation independent of GPR indices.
-             * A still-live general producer sharing the slot must retire
-             * before the staging COPY reuses it. */
-            const uint8_t stage_slot = g17p_terminal_outputs
-               ? g17p_outputs_staged % nslots + 1
-               : early_vertex_outputs
-                  ? slot
-                  : (g17p_position_protocol || g17p_user_output_protocol)
-                     ? I->src[0].value % nslots + 1 : next_uvs_slot;
-            const uint16_t staging_half =
-               g17p_user_output_protocol
-                  ? agx3_g17p_output_staging_half(I->src[0].value)
-                  : (uint16_t)(g18g_output_staging_base +
-                               2 * (stage_slot - 1));
-            const uint16_t staging_bit = 1u << (stage_slot - 1);
+            const bool inline_vary =
+               I->op == AGX_OPCODE_ST_VARY && I->agx3_inline_stage;
+            uint8_t stage_slot;
+            uint16_t staging_half;
+            uint16_t staging_bit;
             uint16_t stage_wait;
-            if (g17p_terminal_outputs) {
-               /* The first batch drains original GPR producers. Each later
-                * batch drains prior UVSWs before recycling their six slots.
-                * Staging addresses remain distinct across both batches. */
-               stage_wait = g17p_outputs_staged == 0 ? wait | outstanding_here :
-                  g17p_outputs_staged % nslots == 0 ? (1u << nslots) - 1 : 0;
-            } else if (early_vertex_outputs) {
-               /* Early nonterminal stores wait only on their own source
-                * producers (wait) and any still-outstanding owner of their
-                * assigned slot, keeping unrelated in-flight loads live. */
-               stage_wait = wait | (outstanding_here & staging_bit);
+            if (inline_vary) {
+               if (inline_consumer != I || inline_staged_mask != 1u ||
+                   !inline_slot)
+                  AGX3_REFUSE(I);
+               stage_slot = inline_slot;
+               staging_half = inline_bank;
+               staging_bit = (uint16_t)(1u << (stage_slot - 1));
+               stage_wait = inline_retired_mask;
+               const uint16_t rem_wait = wait & (uint16_t)~inline_retired_mask;
+               if (rem_wait) {
+                  if (!agx3_retire_slots_noop(emission, enc, rem_wait))
+                     AGX3_REFUSE(I);
+                  outstanding &= (uint16_t)~rem_wait;
+                  agx3_staging_forget(&staging_banks, rem_wait);
+                  stage_wait |= rem_wait;
+               }
+               inline_consumer = NULL;
+               inline_slot = 0;
+               inline_staged_mask = 0;
+               inline_retired_mask = 0;
             } else {
-               stage_wait = wait | (g17p_user_output_protocol ? outstanding_here :
-                                     outstanding_here & staging_bit);
-            }
-            /* UVSW reuses the same staging file as asynchronous image
-             * operations. Retire consumers of these two halves before the
-             * coordinate/data COPY, even if they signal another slot. */
-            agx3_staging_release(&staging_banks, outstanding_here);
-            const uint16_t staging_conflicts =
-               agx3_staging_conflicts(&staging_banks, staging_half, 2);
-            if (staging_conflicts) {
-               if (early_vertex_outputs) {
-                  /* Every AGX3B staging COPY/FMA/MUL/CLR/LDIMM accepts a full
-                   * 6-bit wait mask directly, retiring staging conflicts
-                   * without emitting a band r0 wait carrier. */
-                  stage_wait |= staging_conflicts;
-                  agx3_staging_forget(&staging_banks, staging_conflicts);
+               /* Use a bounded staging allocation independent of GPR indices.
+                * A still-live general producer sharing the slot must retire
+                * before the staging COPY reuses it. */
+               stage_slot = g17p_terminal_outputs
+                  ? g17p_outputs_staged % nslots + 1
+                  : early_vertex_outputs
+                     ? slot
+                     : (g17p_position_protocol || g17p_user_output_protocol)
+                        ? I->src[0].value % nslots + 1 : next_uvs_slot;
+               staging_half =
+                  g17p_user_output_protocol
+                     ? agx3_g17p_output_staging_half(I->src[0].value)
+                     : (uint16_t)(g18g_output_staging_base +
+                                  2 * (stage_slot - 1));
+               staging_bit = (uint16_t)(1u << (stage_slot - 1));
+               if (g17p_terminal_outputs) {
+                  /* The first batch drains original GPR producers. Each later
+                   * batch drains prior UVSWs before recycling their six slots.
+                   * Staging addresses remain distinct across both batches. */
+                  stage_wait = g17p_outputs_staged == 0 ? wait | outstanding_here :
+                     g17p_outputs_staged % nslots == 0 ? (1u << nslots) - 1 : 0;
+               } else if (early_vertex_outputs) {
+                  /* Early nonterminal stores wait only on their own source
+                   * producers (wait) and any still-outstanding owner of their
+                   * assigned slot, keeping unrelated in-flight loads live. */
+                  stage_wait = wait | (outstanding_here & staging_bit);
                } else {
-                  /* The first COPY's own wait retires the conflicts it already
-                   * waits on; only the others need a carrier before it. */
-                  const uint16_t carried =
-                     staging_conflicts & (uint16_t)~stage_wait;
-                  /* The r0 carrier reads and rewrites r0: sound only when r0
-                   * is ready or its producer is in the mask. In M5 vertex
-                   * shaders of texturelodoffset_pcoffset *shadow_vertex the
-                   * position load into r0 was outstanding when the first
-                   * output's COPY needed the sample's operand staging retired,
-                   * and the carrier waited for the sample alone (misplaced
-                   * vertices, intermittently, under concurrent load). Carry the
-                   * conflict on the stored register with this store's producer
-                   * wait, which covers every pending write of it (the COPY
-                   * waits for those producers anyway). */
-                  agx_index carrier = agx_null();
-                  if (enc == AGX_ISA_ENCODING_AGX3C) {
-                     for (unsigned s = 1; s < I->nr_srcs; ++s) {
-                        if (agx3_src_is_register(I->src[s]) &&
-                            !I->src[s].memory && I->src[s].value < 256) {
-                           carrier = I->src[s];
-                           break;
+                  stage_wait = wait | (g17p_user_output_protocol ? outstanding_here :
+                                        outstanding_here & staging_bit);
+               }
+               /* UVSW reuses the same staging file as asynchronous image
+                * operations. Retire consumers of these two halves before the
+                * coordinate/data COPY, even if they signal another slot. */
+               agx3_staging_release(&staging_banks, outstanding_here);
+               const uint16_t staging_conflicts =
+                  agx3_staging_conflicts(&staging_banks, staging_half, 2);
+               if (staging_conflicts) {
+                  if (early_vertex_outputs) {
+                     /* Every AGX3B staging COPY/FMA/MUL/CLR/LDIMM accepts a full
+                      * 6-bit wait mask directly, retiring staging conflicts
+                      * without emitting a band r0 wait carrier. */
+                     stage_wait |= staging_conflicts;
+                     agx3_staging_forget(&staging_banks, staging_conflicts);
+                  } else {
+                     /* The first COPY's own wait retires the conflicts it already
+                      * waits on; only the others need a carrier before it. */
+                     const uint16_t carried =
+                        staging_conflicts & (uint16_t)~stage_wait;
+                     /* The r0 carrier reads and rewrites r0: sound only when r0
+                      * is ready or its producer is in the mask. In M5 vertex
+                      * shaders of texturelodoffset_pcoffset *shadow_vertex the
+                      * position load into r0 was outstanding when the first
+                      * output's COPY needed the sample's operand staging retired,
+                      * and the carrier waited for the sample alone (misplaced
+                      * vertices, intermittently, under concurrent load). Carry the
+                      * conflict on the stored register with this store's producer
+                      * wait, which covers every pending write of it (the COPY
+                      * waits for those producers anyway). */
+                     agx_index carrier = agx_null();
+                     if (enc == AGX_ISA_ENCODING_AGX3C) {
+                        for (unsigned s = 1; s < I->nr_srcs; ++s) {
+                           if (agx3_src_is_register(I->src[s]) &&
+                               !I->src[s].memory && I->src[s].value < 256) {
+                              carrier = I->src[s];
+                              break;
+                           }
                         }
                      }
+                     if (carried &&
+                         !(carrier.type == AGX_INDEX_REGISTER
+                              ? agx3_retire_wait_on(emission, enc, carrier,
+                                                    carried | wait)
+                              : agx3_retire_slots_noop(emission, enc, carried)))
+                        AGX3_REFUSE(I);
+                     outstanding &= (uint16_t)~carried;
+                     agx3_staging_forget(&staging_banks, staging_conflicts);
                   }
-                  if (carried &&
-                      !(carrier.type == AGX_INDEX_REGISTER
-                           ? agx3_retire_wait_on(emission, enc, carrier,
-                                                 carried | wait)
-                           : agx3_retire_slots_noop(emission, enc, carried)))
-                     AGX3_REFUSE(I);
-                  outstanding &= (uint16_t)~carried;
-                  agx3_staging_forget(&staging_banks, staging_conflicts);
                }
             }
             const bool defer_uvsw = g17p_position_protocol ||
                                     g17p_user_output_protocol ||
                                     early_vertex_outputs;
             if (!agx3_emit_uvsw(ctx, emission, enc, I, staging_half, stage_slot,
-                                stage_wait, defer_uvsw))
+                                inline_vary ? 0 : stage_wait, defer_uvsw))
                AGX3_REFUSE(I);
+            if (inline_vary && defer_uvsw)
+               agx3_staging_forget(&staging_banks, staging_bit);
             ctx->agx3_staging_halfs =
                MAX2(ctx->agx3_staging_halfs, staging_half + 2);
             /* For the G18G image-write bank floor
@@ -21778,9 +21912,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * bundle has no intervening IR and uses unique slots per batch;
                 * its original producers were all retired by the first COPY.
                 * Each batch's UVSWs retire its staging reads instead. */
-               if (!g17p_terminal_outputs &&
-                   !agx3_retire_slots_noop(emission, enc, staging_bit))
-                  AGX3_REFUSE(I);
+               if (!g17p_terminal_outputs) {
+                  if (!agx3_retire_slots_noop(emission, enc, staging_bit))
+                     AGX3_REFUSE(I);
+                  if (inline_vary)
+                     outstanding &= (uint16_t)~staging_bit;
+               }
                /* Each batch writes the components it staged: a terminal
                 * bundle in store order, other stores in component order. */
                g17p_output_order[g17p_outputs_staged] = I->src[0].value;
