@@ -39621,7 +39621,23 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       nir_divergence_analysis(nir);
    }
 
-   if (is_agx3 && !key->is_helper)
+   bool opt_divergent_records = false;
+   if (is_agx3 && !key->is_helper && !nir->info.internal &&
+       !mesa_shader_stage_is_compute(stage)) {
+      NIR_PASS(opt_divergent_records, nir,
+               agx_nir_opt_divergent_record_bounds, true);
+      if (opt_divergent_records) {
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
+   if (is_agx3 && !key->is_helper &&
+       (!opt_divergent_records ||
+        agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX))
       agx_opt_profile_nir(nir);
 
    if (stage == MESA_SHADER_VERTEX && !key->fast_compile && !key->is_helper &&
