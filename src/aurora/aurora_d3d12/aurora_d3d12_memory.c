@@ -964,17 +964,17 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
     * submit (dirty pages are declared explicitly in v6 read_ranges, and any
     * dynamically demoted heap restores ambient v6 read_ranges on UMD). */
    uint32_t kmd_flags = !want_shared
-      ? AURORA_AGXW_ALLOC_VM_PRIVATE
-      : AURORA_AGXW_ALLOC_SHAREABLE;
+      ? AGXW_ALLOC_VM_PRIVATE
+      : AGXW_ALLOC_SHAREABLE;
    if (gpu_only && !want_shared)
-      kmd_flags |= AURORA_AGXW_ALLOC_NO_CPU_MAP;
+      kmd_flags |= AGXW_ALLOC_NO_CPU_MAP;
    else if (upload_shaped) {
-      kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC;
+      kmd_flags |= AGXW_ALLOC_EXPLICIT_CPU_SYNC;
       if (direct_wb_clean)
-         kmd_flags |= AURORA_AGXW_ALLOC_WRITEBACK;
+         kmd_flags |= AGXW_ALLOC_WRITEBACK;
    } else if (readback_shaped)
-      kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC;
-   bool is_shareable = (kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0;
+      kmd_flags |= AGXW_ALLOC_EXPLICIT_CPU_SYNC;
+   bool is_shareable = (kmd_flags & AGXW_ALLOC_SHAREABLE) != 0;
 
    /* Match AuroraD3D11Triton (tritonOpenResourceNow) and AuroraD3D12
     * OpenResource: only allocations tagged AGXW_ALLOC_PRIMARY |
@@ -1014,10 +1014,10 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       if (direct_scanout) {
          linear_primary = true;
          primary_row_bytes = row_bytes;
-         kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
-         kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY |
-                      AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
-                      AURORA_AGXW_ALLOC_NO_CPU_MAP;
+         kmd_flags &= ~(uint32_t)AGXW_ALLOC_WRITEBACK;
+         kmd_flags |= AGXW_ALLOC_PRIMARY |
+                      AGXW_ALLOC_DIRECT_SCANOUT |
+                      AGXW_ALLOC_NO_CPU_MAP;
       }
    }
 
@@ -1043,14 +1043,14 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       byte_size = align_up_u64((uint64_t)primary_row_bytes * rdesc->Height, 65536u);
       heap->size = byte_size;
       heap->linear_row_pitch = primary_row_bytes;
-   } else if ((kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) && rdesc &&
+   } else if ((kmd_flags & AGXW_ALLOC_SHAREABLE) && rdesc &&
               rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
               rdesc->Layout == D3D12DDI_TL_ROW_MAJOR) {
       bool need_align128 = false;
       uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
       if (row_bytes > 0u) {
          if (need_align128)
-            kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
+            kmd_flags |= AGXW_ALLOC_PITCH_ALIGN128;
          heap->linear_row_pitch = row_bytes;
          uint64_t min_sz = align_up_u64((uint64_t)row_bytes * rdesc->Height, 65536u);
          if (byte_size < min_sz) {
@@ -1063,11 +1063,11 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
 
    /* Pack standard_desc for shareable/primary 2D textures (DWM/DXGI scanout). */
    uint64_t standard_desc = 0;
-   if ((kmd_flags & (AURORA_AGXW_ALLOC_PRIMARY | AURORA_AGXW_ALLOC_SHAREABLE)) &&
+   if ((kmd_flags & (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE)) &&
        rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
-       rdesc->Width > 0 && rdesc->Width <= AURORA_AGXW_STD_DESC_DIM_MASK &&
-       rdesc->Height > 0 && rdesc->Height <= AURORA_AGXW_STD_DESC_DIM_MASK &&
-       rdesc->Format > 0 && rdesc->Format <= 0xffffu) {
+       rdesc->Width > 0 && rdesc->Width <= AGXW_STANDARD_DESC_DIM_MASK &&
+       rdesc->Height > 0 && rdesc->Height <= AGXW_STANDARD_DESC_DIM_MASK &&
+       rdesc->Format > 0 && rdesc->Format <= AGXW_STANDARD_DESC_FORMAT_MASK) {
       uint32_t d3d9_fmt = 21u; /* D3DFMT_A8R8G8B8 */
       if (rdesc->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
           rdesc->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
@@ -1079,24 +1079,24 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       else if (rdesc->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
                rdesc->Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
          d3d9_fmt = 31u;
-      standard_desc = (AURORA_AGXW_STD_DESC_TAG << 56) |
-                      ((uint64_t)(d3d9_fmt & 0xffffu) << 40) |
-                      ((uint64_t)(rdesc->Height & AURORA_AGXW_STD_DESC_DIM_MASK) << 20) |
-                      (uint64_t)(rdesc->Width & AURORA_AGXW_STD_DESC_DIM_MASK);
+      standard_desc = (AGXW_STANDARD_DESC_TAG << 56) |
+                      ((uint64_t)(d3d9_fmt & AGXW_STANDARD_DESC_FORMAT_MASK) << 40) |
+                      ((uint64_t)(rdesc->Height & AGXW_STANDARD_DESC_DIM_MASK) << 20) |
+                      (uint64_t)(rdesc->Width & AGXW_STANDARD_DESC_DIM_MASK);
    }
 
-   struct aurora_d3d12_alloc_private ap;
+   struct agxw_alloc_private ap;
    memset(&ap, 0, sizeof(ap));
-   ap.version = AURORA_AGXW_ALLOC_VERSION;
+   ap.version = AGXW_ALLOC_PRIVATE_VERSION;
    ap.struct_size = sizeof(ap);
    ap.size = byte_size;
    ap.flags = kmd_flags;
-   ap.align_log2 = 16u;
+   ap.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
    ap.reserved = standard_desc;
 
-   struct aurora_d3d12_resource_private rp;
+   struct agxw_resource_private rp;
    memset(&rp, 0, sizeof(rp));
-   rp.version = AURORA_AGXW_RES_VERSION;
+   rp.version = AGXW_RESOURCE_PRIVATE_VERSION;
    rp.struct_size = sizeof(rp);
    rp.allocation_count = 1u;
 
@@ -1105,7 +1105,7 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       memset(&ai, 0, sizeof(ai));
       ai.pPrivateDriverData = &ap;
       ai.PrivateDriverDataSize = sizeof(ap);
-      if (kmd_flags & AURORA_AGXW_ALLOC_PRIMARY)
+      if (kmd_flags & AGXW_ALLOC_PRIMARY)
          ai.Flags = D3D12DDI_ALLOCATION_INFO_FLAGS_0022_PRIMARY;
 
       D3D12DDICB_ALLOCATE_0022 a12;
@@ -1119,15 +1119,15 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       a12.pAllocationInfo = &ai;
 
       HRESULT hr = dev->rt_callbacks.pfnAllocateCb(dev->rt_device, &a12);
-      if (FAILED(hr) && (kmd_flags & AURORA_AGXW_ALLOC_DIRECT_SCANOUT)) {
+      if (FAILED(hr) && (kmd_flags & AGXW_ALLOC_DIRECT_SCANOUT)) {
          /* If KMD rejects DIRECT_SCANOUT (e.g. primary pool exhausted or legacy
           * profile), retry as a composed SHAREABLE plain-tiled allocation so
           * DWM opens it with matching tiled layout and memory size. */
          aurora_d3d12_log("p12UM DIRECT_SCANOUT AllocateCb hr=0x%08x size=%llu; retrying composed",
                           (unsigned)hr, (unsigned long long)byte_size);
-         kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
-                        AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
-                        AURORA_AGXW_ALLOC_NO_CPU_MAP);
+         kmd_flags &= ~(uint32_t)(AGXW_ALLOC_PRIMARY |
+                                  AGXW_ALLOC_DIRECT_SCANOUT |
+                                  AGXW_ALLOC_NO_CPU_MAP);
          heap->is_primary = false;
          heap->linear_row_pitch = 0u;
          if (rdesc) {
@@ -1172,7 +1172,7 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       memset(&ai2, 0, sizeof(ai2));
       ai2.pPrivateDriverData = &ap;
       ai2.PrivateDriverDataSize = sizeof(ap);
-      if (kmd_flags & AURORA_AGXW_ALLOC_PRIMARY)
+      if (kmd_flags & AGXW_ALLOC_PRIMARY)
          ai2.Flags.Primary = 1;
 
       D3DDDICB_ALLOCATE a;
@@ -1186,10 +1186,10 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       a.pAllocationInfo2 = &ai2;
 
       HRESULT hr = dev->kt_callbacks.pfnAllocateCb(dev->rt_device.handle, &a);
-      if (FAILED(hr) && (kmd_flags & AURORA_AGXW_ALLOC_DIRECT_SCANOUT)) {
-         kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
-                        AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
-                        AURORA_AGXW_ALLOC_NO_CPU_MAP);
+      if (FAILED(hr) && (kmd_flags & AGXW_ALLOC_DIRECT_SCANOUT)) {
+         kmd_flags &= ~(uint32_t)(AGXW_ALLOC_PRIMARY |
+                                  AGXW_ALLOC_DIRECT_SCANOUT |
+                                  AGXW_ALLOC_NO_CPU_MAP);
          heap->is_primary = false;
          heap->linear_row_pitch = 0u;
          if (rdesc) {
@@ -1968,7 +1968,7 @@ create_heap_and_resource_common(
 
       calc_resource_layout(dev, pCreateResource,
                            res_heap ? res_heap->is_primary : false,
-                           res_heap ? ((res_heap->kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0) : false,
+                           res_heap ? ((res_heap->kmd_flags & AGXW_ALLOC_SHAREABLE) != 0) : false,
                            !pCreateHeap,
                            res->num_castable_formats, res->castable_formats,
                            &res->size, NULL, &res->row_pitch, &res->slice_pitch);
@@ -1999,7 +1999,7 @@ create_heap_and_resource_common(
                (uint32_t)pCreateResource->InitialResourceState ==
                   (uint32_t)D3D12DDI_RESOURCE_STATE_COMMON;
             if ((res_heap->use_write_watch ||
-                 (res_heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK)) &&
+                 (res_heap->kmd_flags & AGXW_ALLOC_WRITEBACK)) &&
                 (pCreateResource->ResourceType != D3D12DDI_RT_BUFFER ||
                  placed_gpu_writable_tex || placed_is_common ||
                  init_state_is_gpu_write(
@@ -2384,9 +2384,9 @@ aurora_d3d12_OpenHeapAndResource_0003(
    if (pOpenHeap->NumAllocations > 0 && pOpenHeap->pOpenAllocationInfo) {
       km_alloc = pOpenHeap->pOpenAllocationInfo[0].hAllocation;
       if (pOpenHeap->pOpenAllocationInfo[0].PrivateDriverDataSize >=
-          sizeof(struct aurora_d3d12_alloc_private)) {
-         const struct aurora_d3d12_alloc_private *ap =
-            (const struct aurora_d3d12_alloc_private *)
+          sizeof(struct agxw_alloc_private)) {
+         const struct agxw_alloc_private *ap =
+            (const struct agxw_alloc_private *)
                pOpenHeap->pOpenAllocationInfo[0].pPrivateDriverData;
          if (ap && ap->size >= 4096u) {
             size = align_up_u64(ap->size, 65536u);
@@ -2404,7 +2404,7 @@ aurora_d3d12_OpenHeapAndResource_0003(
       heap->km_resource = pOpenHeap->hKMResource.handle;
       heap->size = size;
       heap->kmd_flags = ap_flags;
-      heap->is_primary = (ap_flags & AURORA_AGXW_ALLOC_PRIMARY) != 0u;
+      heap->is_primary = (ap_flags & AGXW_ALLOC_PRIMARY) != 0u;
       heap->owns_km_alloc = false;
 
       if (dev->hk_ready && km_alloc != 0) {
@@ -2468,10 +2468,11 @@ aurora_d3d12_OpenHeapAndResource_0003(
       /* Reconstruct VkImage or VkBuffer binding for opened shared resource */
       if (heap && heap->vk_mem && dev->hk_ready) {
          uint64_t tag = std_desc >> 56;
-         if (tag == AURORA_AGXW_STD_DESC_TAG) {
-            uint32_t w = (uint32_t)(std_desc & AURORA_AGXW_STD_DESC_DIM_MASK);
-            uint32_t h = (uint32_t)((std_desc >> 20) & AURORA_AGXW_STD_DESC_DIM_MASK);
-            uint32_t d3d9_fmt = (uint32_t)((std_desc >> 40) & 0xffffu);
+         if (tag == AGXW_STANDARD_DESC_TAG) {
+            uint32_t w = (uint32_t)(std_desc & AGXW_STANDARD_DESC_DIM_MASK);
+            uint32_t h = (uint32_t)((std_desc >> 20) & AGXW_STANDARD_DESC_DIM_MASK);
+            uint32_t d3d9_fmt =
+               (uint32_t)((std_desc >> 40) & AGXW_STANDARD_DESC_FORMAT_MASK);
             DXGI_FORMAT dxgi_fmt = (d3d9_fmt == 32u) ? DXGI_FORMAT_R8G8B8A8_UNORM
                                  : (d3d9_fmt == 113u) ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                  : (d3d9_fmt == 31u) ? DXGI_FORMAT_R10G10B10A2_UNORM
@@ -2499,7 +2500,7 @@ aurora_d3d12_OpenHeapAndResource_0003(
                res->desc.Flags = D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET;
                res->desc.Format = dxgi_fmt;
                uint64_t shared_pitch = res->desc.Width * bpp;
-               if (ap_flags & AURORA_AGXW_ALLOC_PITCH_ALIGN128)
+               if (ap_flags & AGXW_ALLOC_PITCH_ALIGN128)
                   shared_pitch = align_up_u64(shared_pitch, 128u);
                if ((shared_pitch & 15u) == 0u && shared_pitch <= UINT32_MAX &&
                    shared_pitch * res->desc.Height <= size) {
@@ -2606,7 +2607,7 @@ flush_ww_upload_run(struct aurora_d3d12_heap *heap, uint64_t copy_start,
 {
    struct aurora_ww_track *t = &heap->ww_track;
    if (heap->ww_demoted &&
-       (heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) &&
+       (heap->kmd_flags & AGXW_ALLOC_WRITEBACK) &&
        t->pages && t->base && copy_start < copy_end) {
       /* On WRITEBACK heaps, wc_ptr is CPU-cached memory. If a prior nested Map
        * pulled a tracked page into the CPU cache and the GPU later wrote word A
@@ -2841,7 +2842,7 @@ map_heap_again_locked(struct aurora_d3d12_device *dev,
          aurora_d3d12_cpu_dsb();
          void *addrs[512];
          bool stored = flush_ww_heap_with(heap, addrs, ARRAY_SIZE(addrs));
-         if (heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) {
+         if (heap->kmd_flags & AGXW_ALLOC_WRITEBACK) {
             if (stored)
                aurora_d3d12_cpu_dsb();
             aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
@@ -3046,7 +3047,7 @@ aurora_d3d12_invalidate_heap_cache_range_locked(struct aurora_d3d12_device *dev,
                                                 uint64_t length)
 {
    if (!dev || !heap || !heap->ww_demoted ||
-       !(heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) ||
+       !(heap->kmd_flags & AGXW_ALLOC_WRITEBACK) ||
        !heap->km_alloc || !dev->kt_callbacks.pfnInvalidateCacheCb ||
        heap->size == 0 || offset >= heap->size || length == 0)
       return;
@@ -3087,7 +3088,7 @@ aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
 {
    if (!heap)
       return;
-   bool wb = (heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) != 0;
+   bool wb = (heap->kmd_flags & AGXW_ALLOC_WRITEBACK) != 0;
    if (!__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE) &&
        (!wb || __atomic_load_n(&heap->ww_demoted, __ATOMIC_ACQUIRE)))
       return;
