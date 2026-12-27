@@ -690,8 +690,10 @@ hk_pool_alloc_from_slow(struct hk_cmd_buffer *cmd, struct hk_uploader *uploader,
 struct agx_ptr
 hk_pool_cs_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 {
-   (void)cmd; (void)size; (void)alignment;
-   abort();
+   (void)cmd;
+   (void)alignment;
+   void *p = test_alloc(size);
+   return (struct agx_ptr){.cpu = p, .gpu = (uintptr_t)p};
 }
 
 void
@@ -6525,17 +6527,44 @@ test_multi_channel_stamp(void)
       cmd->current_cs.cs = c2;
       c2->stats.cmds = 1;
       end_timestamp(cmd, 0);
-      T("multi-channel stamp: the stamp ends c2",
-        c2->timestamp.end.handle == 1 && !cmd->current_cs.cs);
-      T("multi-channel stamp: c2 waits for c1 only with several channels",
-        multi ? c2->sync.dep[HK_SYNC_CDM].cut == c1
-              : c2->sync.dep[HK_SYNC_CDM].cut == NULL);
+      struct hk_cs *last =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      T("multi-channel stamp: closes c2 without stalling independent c2 behind c1",
+        !cmd->current_cs.cs && c2->sync.dep[HK_SYNC_CDM].cut == NULL &&
+        (multi ? !c2->timestamp.end.handle && last != c2 &&
+                    last->type == HK_CS_CDM && last->timestamp.end.handle == 1 &&
+                    last->sync.dep[HK_SYNC_CDM].cut == c2 &&
+                    list_length(&cmd->control_streams) == 3
+               : c2->timestamp.end.handle == 1 && last == c2 &&
+                    list_length(&cmd->control_streams) == 2));
       T("multi-channel stamp: resolves", submit(q, cmd));
-      T("multi-channel stamp: c2 waits for the compute prefix through c1 "
-        "only with several channels",
-        multi ? c2->sync.resolved.barrier[HK_SYNC_CDM] == c1->sync.resolved.index
-              : c2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-                   c2->sync.resolved.prior[HK_SYNC_CDM] == 0);
+      T("multi-channel stamp: c2 stays un-stalled and carrier covers prefix "
+        "through c2 with several channels",
+        c2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        c2->sync.resolved.prior[HK_SYNC_CDM] == 0 &&
+        (!multi ||
+         (c1->sync.resolved.index < c2->sync.resolved.index &&
+          last->sync.resolved.barrier[HK_SYNC_CDM] == c2->sync.resolved.index)));
+
+      /* When c2 already waits on c1, even multi-channel attaches the stamp
+       * directly to c2 with no extra carrier. */
+      struct hk_cmd_buffer *dep_cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      if (multi)
+         hk_cmd_buffer_device(dep_cmd)->dev.params.features |=
+            DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+      struct hk_cs *dc1 = add(dep_cmd, true);
+      dc1->stats.cmds = 1;
+      hk_sync_barrier(dep_cmd, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      struct hk_cs *dc2 = add(dep_cmd, true);
+      dep_cmd->current_cs.cs = dc2;
+      dc2->stats.cmds = 1;
+      end_timestamp(dep_cmd, 2);
+      T("multi-channel stamp: dependent c2 keeps fast path with no carrier",
+        !dep_cmd->current_cs.cs && list_length(&dep_cmd->control_streams) == 2 &&
+        dc2->timestamp.end.handle == 1 &&
+        dc2->sync.dep[HK_SYNC_CDM].cut == dc1 &&
+        submit(new_queue(true), dep_cmd) &&
+        dc2->sync.resolved.barrier[HK_SYNC_CDM] == dc1->sync.resolved.index);
 
       /* The stamp on the first compute command of a submission waits for
        * the earlier submission's compute only with several channels. */
