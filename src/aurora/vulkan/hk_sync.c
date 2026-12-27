@@ -12094,8 +12094,13 @@ resolve_exact_cdm_ta(const struct submit_state *ss,
       if (!found_pure || !rec_dims)
          return ord;
 
+      /* A 3D image with 2D_ARRAY_COMPATIBLE or 2D_VIEW_COMPATIBLE_EXT may be
+       * written as 2D and read as 3D (image2DViewOf3D -> sampler3D) or written
+       * as 3D and read as 2D (image3D -> sampler2DViewOf3D / image2DViewOf3D). */
       if (live_3d_2d_compat && (rec_dims & HK_IMG_DIM_2D))
          rec_dims |= HK_IMG_DIM_3D;
+      if (live_3d_2d_compat && (rec_dims & HK_IMG_DIM_3D))
+         rec_dims |= HK_IMG_DIM_2D;
 
       if (cs->sync.vtx_images && (rec_dims & cs->sync.vtx_img_dims))
          return ord;

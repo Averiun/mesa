@@ -20674,8 +20674,10 @@ test_vtx_img_dims_and_pure_opt_img_cdm_narrowing(void)
         rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
         rx->sync.resolved.prior[HK_SYNC_CDM] == 1);
 
-      /* 3c. Post-record live_3d_image_2d_view_compat fails closed for 3D VS,
-       *     while non-image VS still safely skips 2D CDM. */
+      /* 3c. Post-record live_3d_image_2d_view_compat fails closed symmetrically
+       *     for both 2D CDM -> 3D VS and 3D CDM -> 2D VS, while non-image VS
+       *     still safely skips 2D CDM and disjoint 3D CDM -> 2D VS narrows to 0
+       *     when live_3d_image_2d_view_compat == 0. */
       dev->live_3d_image_2d_view_compat = 1;
       T("live_3d_image_2d_view_compat fails closed for 3D VS vs 2D CDM",
         submit(qx, sr) && rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
@@ -20691,6 +20693,31 @@ test_vtx_img_dims_and_pure_opt_img_cdm_narrowing(void)
         rx_noimg->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
         rx_noimg->sync.resolved.prior[HK_SYNC_CDM] == 1);
       dev->live_3d_image_2d_view_compat = 0;
+
+      {
+         struct hk_queue *qx3 = new_queue(true);
+         struct hk_cmd_buffer *sc3 = timestamp_cmd(AGX_CHIP_G17S, true);
+         struct hk_device *dev3 = hk_cmd_buffer_device(sc3);
+         add_pure_opt_img_cdm(sc3, HK_IMG_DIM_3D);
+         T("cross-submit 3D pure-opt-img CDM resolves", submit(qx3, sc3));
+
+         struct hk_cmd_buffer *sr_2d = timestamp_cmd(AGX_CHIP_G17S, true);
+         sr_2d->vk.base.device = &dev3->vk;
+         sr_2d->state.gfx.descriptors.buffer_active = true;
+         hk_sync_pipeline_barrier_info(sr_2d, &dep_cs, true);
+         struct hk_cs *rx_2d = add_pass_dims(sr_2d, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         sr_2d->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d;
+         hk_note_pre_raster_images(sr_2d, rx_2d);
+         T("cross-submit 2D VS skips 3D pure-opt-img CDM when 3D-as-2D compat is 0",
+           submit(qx3, sr_2d) && rx_2d->sync.resolved.ta_split &&
+           rx_2d->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+           rx_2d->sync.resolved.prior[HK_SYNC_CDM] == 1);
+
+         dev3->live_3d_image_2d_view_compat = 1;
+         T("live_3d_image_2d_view_compat fails closed for 2D VS vs 3D CDM",
+           submit(qx3, sr_2d) && rx_2d->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+         dev3->live_3d_image_2d_view_compat = 0;
+      }
 
       /* 3d. Post-record linear_alias_live and cross_type_img_alias fail closed. */
       dev->had_linear_shader_image = 1;
