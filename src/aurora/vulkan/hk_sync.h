@@ -908,8 +908,8 @@ struct hk_sync_stream {
    bool vtx_ind_checked;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
-   uint16_t vtx_vb_def_mask;
-   uint16_t vtx_ind_def_mask;
+   uint32_t vtx_vb_def_mask;
+   uint32_t vtx_ind_def_mask;
    uint32_t vtx_images_epoch;
    uint32_t vtx_mem_epoch;
    uint32_t vtx_vb_epoch;
@@ -1180,7 +1180,7 @@ struct hk_sync_cdm_ro_img_barrier {
    uint8_t pending_stages;
 };
 
-#define HK_SYNC_MAX_DEF_BUF_BARRIERS 16
+#define HK_SYNC_MAX_DEF_BUF_BARRIERS 32
 
 #define HK_SYNC_DEF_BUF_VB       (1u << 0)
 #define HK_SYNC_DEF_BUF_INDIRECT (1u << 1)
@@ -1507,8 +1507,8 @@ struct hk_sync_state {
     * targeting vertex/index input and/or indirect/conditional-render reads.
     * Entries live in def_buf_barriers[] at the tail. */
    uint8_t def_buf_barrier_count;
-   uint16_t def_buf_barrier_vb_mask;
-   uint16_t def_buf_barrier_ind_mask;
+   uint32_t def_buf_barrier_vb_mask;
+   uint32_t def_buf_barrier_ind_mask;
    uint32_t def_buf_barrier_gen;
 
    /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
