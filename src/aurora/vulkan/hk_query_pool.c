@@ -253,16 +253,17 @@ hk_query_flush_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!cs)
       return;
-   const bool need_mem =
-      hk_cmd_alias_scope(cmd) || hk_cdm_visible_completion(dev) ||
-      agx_chip_indirect_geometry_flush(dev->dev.chip);
+   const bool need_mem = hk_cmd_alias_scope(cmd) ||
+                         hk_cdm_visible_completion(dev) ||
+                         agx_chip_indirect_geometry_flush(dev->dev.chip) ||
+                         cs->has_unflushed_sparse_xfer_dst;
    if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_cdm_visibility_flush(dev, cs, need_mem);
    }
-   if (!need_mem)
+   if (!need_mem && cs->current != cs->memory_flush_end)
       hk_cdm_note_alias_site(cmd, cs);
 }
 
@@ -623,8 +624,10 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->imm_writes = UTIL_DYNARRAY_INIT;
    const bool need_flush = cs->imm_writes_need_flush;
    const bool ordered = cs->imm_writes_ordered;
+   const bool sparse_dst = cs->imm_writes_sparse_dst;
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
+   cs->imm_writes_sparse_dst = false;
 
    if (cs->sync.heap_reset_only) {
       bool heap_only = !need_flush;
@@ -680,7 +683,9 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_zclear_internal_begin(cmd);
    const enum agx_barrier base_barrier = hk_query_explicit_barrier(dev);
    const bool was_global_store = cmd->state.xfer_global_store_recording;
+   const bool was_sparse_dst = cmd->state.sparse_xfer_dst_recording;
    cmd->state.xfer_global_store_recording = true;
+   cmd->state.sparse_xfer_dst_recording = sparse_dst;
    if (pin) {
       /* End-of-stream writes belong to this exact stream. Pin it while the
        * common helper obtains its CDM stream so writes stay ordered in place. */
@@ -694,10 +699,13 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          libagx_write_u32s(cmd, agx_1d(count), base_barrier, params);
       }
       cmd->state.xfer_global_store_recording = was_global_store;
+      cmd->state.sparse_xfer_dst_recording = was_sparse_dst;
       if (heaps_only)
          hk_zclear_internal_end(cmd);
       struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
       if (!vk_command_buffer_has_error(&cmd->vk)) {
+         if (sparse_dst && dst && dst->current != dst->memory_flush_end)
+            dst->has_unflushed_sparse_xfer_dst = true;
          if (heaps_only && !need_flush) {
             const bool need_mem =
                hk_cdm_visible_completion(dev) ||
@@ -709,7 +717,9 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             }
          } else if (need_flush) {
             hk_query_flush_stream(cmd, dst);
-         } else if (dst && dst->current == dst->weak_barrier_end) {
+         } else if (dst &&
+                    (dst->current == dst->weak_barrier_end ||
+                     (sparse_dst && dst->current != dst->memory_flush_end))) {
             dst->has_unflushed_xfer_write = true;
             dst->has_unflushed_xfer_buffer_only = false;
          }
@@ -739,11 +749,14 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       libagx_write_u32s(cmd, agx_1d(count), base_barrier | AGX_POSTGFX, params);
    }
    cmd->state.xfer_global_store_recording = was_global_store;
+   cmd->state.sparse_xfer_dst_recording = was_sparse_dst;
    if (heaps_only)
       hk_zclear_internal_end(cmd);
    cmd->sync.heap_reset_recording = saved_heap_rec;
    struct hk_cs *dst = cmd->current_cs.post_gfx ? cmd->current_cs.post_gfx : cs;
    if (!vk_command_buffer_has_error(&cmd->vk)) {
+      if (sparse_dst && dst && dst->current != dst->memory_flush_end)
+         dst->has_unflushed_sparse_xfer_dst = true;
       if (heaps_only && !need_flush) {
          const bool need_mem =
             hk_cdm_visible_completion(dev) ||
@@ -755,7 +768,9 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          }
       } else if (need_flush) {
          hk_query_flush_stream(cmd, dst);
-      } else if (dst && dst->current == dst->weak_barrier_end) {
+      } else if (dst &&
+                 (dst->current == dst->weak_barrier_end ||
+                  (sparse_dst && dst->current != dst->memory_flush_end))) {
          dst->has_unflushed_xfer_write = true;
          dst->has_unflushed_xfer_buffer_only = false;
       }
@@ -4148,22 +4163,6 @@ hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 }
 
 static void
-hk_flush_sparse_residency_write(struct hk_cmd_buffer *cmd)
-{
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct hk_cs *cs = cmd->current_cs.cs;
-   if (!cs || cs->g18_dispatch_sealed ||
-       !hk_sparse_buffer_unmapped(&dev->dev) ||
-       vk_command_buffer_has_error(&cmd->vk) ||
-       !hk_cdm_visibility_flush_needed(dev, cs, true))
-      return;
-
-   hk_cdm_ensure_flush_space(cmd, cs);
-   if (!vk_command_buffer_has_error(&cmd->vk))
-      hk_cdm_visibility_flush(dev, cs, true);
-}
-
-static void
 hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
                                struct hk_query_pool *pool, uint32_t firstQuery,
                                uint32_t queryCount, struct hk_buffer *dst_buffer,
@@ -4262,6 +4261,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
+   const bool sparse_dst = hk_buffer_sparse_unmapped_dst(dev, dst_buffer);
    if (agx_chip_native_agx3(dev->dev.chip)) {
       /* The copy reads each counter through the pool's index table. Assign
        * the counters now even if their producers have not been recorded. */
@@ -4311,18 +4311,24 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          reports, info.availability != 0, info.oq_index != 0,
          info.availability_shift);
       const bool was_global_store = cmd->state.xfer_global_store_recording;
+      const bool was_sparse_dst = cmd->state.sparse_xfer_dst_recording;
       cmd->state.xfer_global_store_recording = true;
+      cmd->state.sparse_xfer_dst_recording = sparse_dst;
       libagx_copy_query_g17p_struct(cmd, agx_1d(queryCount), AGX_BARRIER_NONE,
                                    info, variant);
       cmd->state.xfer_global_store_recording = was_global_store;
+      cmd->state.sparse_xfer_dst_recording = was_sparse_dst;
       hk_note_query_access(cmd, pool, firstQuery, queryCount);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
       cs = cmd->current_cs.cs;
-      if (cs && cs->current == cs->weak_barrier_end) {
+      if (cs && (cs->current == cs->weak_barrier_end ||
+                 (sparse_dst && cs->current != cs->memory_flush_end))) {
          cs->has_unflushed_xfer_write = true;
          cs->has_unflushed_xfer_buffer_only = false;
+         if (sparse_dst && cs->current != cs->memory_flush_end)
+            cs->has_unflushed_sparse_xfer_dst = true;
       }
       for (uint32_t i = 0; i < span_count; ++i) {
          hk_drm_attachment_set_add(&cs->compute_attachments, spans[i].pointer,
@@ -4361,25 +4367,29 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          info.reports_per_query, info.availability != 0, info.oq_index != 0,
          info.availability_shift);
       const bool was_global_store = cmd->state.xfer_global_store_recording;
+      const bool was_sparse_dst = cmd->state.sparse_xfer_dst_recording;
       cmd->state.xfer_global_store_recording = true;
+      cmd->state.sparse_xfer_dst_recording = sparse_dst;
       libagx_copy_query_struct(cmd, agx_1d(queryCount),
                                hk_query_explicit_barrier(dev), info, variant);
       cmd->state.xfer_global_store_recording = was_global_store;
+      cmd->state.sparse_xfer_dst_recording = was_sparse_dst;
       hk_note_query_access(cmd, pool, firstQuery, queryCount);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       cs = cmd->current_cs.cs;
-      if (cs && cs->current == cs->weak_barrier_end) {
+      if (cs && (cs->current == cs->weak_barrier_end ||
+                 (sparse_dst && cs->current != cs->memory_flush_end))) {
          cs->has_unflushed_xfer_write = true;
          cs->has_unflushed_xfer_buffer_only = false;
+         if (sparse_dst && cs->current != cs->memory_flush_end)
+            cs->has_unflushed_sparse_xfer_dst = true;
       }
    }
 
    struct hk_cs *cs = cmd->current_cs.cs;
    if (!cs)
       return;
-   if (unlikely(dst_buffer->sparse_map))
-      hk_flush_sparse_residency_write(cmd);
    cs->stats.query_copy_dispatches++;
    cs->stats.query_copy_queries += queryCount;
    cs->stats.query_copy_counters += (uint64_t)queryCount * reports;
@@ -4645,7 +4655,7 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
       const bool can_split_att =
          att_limit != 0 && !cmd->sync.pin_cs && !cs->g18_dispatch_sealed;
       const bool was_global_store = cmd->state.xfer_global_store_recording;
-      bool chunk_writes_sparse = false;
+      const bool was_sparse_dst = cmd->state.sparse_xfer_dst_recording;
       cmd->state.xfer_global_store_recording = true;
       while (i < count) {
          if (i > chunk_start && cs && can_split_att &&
@@ -4654,7 +4664,9 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
             break;
 
          const struct hk_as_pending_qcopy *q = &qcopies[i];
-         chunk_writes_sparse |= q->dst_buffer->sparse_map != NULL;
+         const bool q_sparse_dst =
+            hk_buffer_sparse_unmapped_dst(dev, q->dst_buffer);
+         cmd->state.sparse_xfer_dst_recording = q_sparse_dst;
          struct hk_query_pool *pool = q->pool;
          const bool has_avail = hk_has_available(pool);
          const unsigned variant = libagx_query_layout_variant(
@@ -4693,12 +4705,18 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
          hk_note_query_access(cmd, pool, q->first_query, q->query_count);
          if (vk_command_buffer_has_error(&cmd->vk)) {
             cmd->state.xfer_global_store_recording = was_global_store;
+            cmd->state.sparse_xfer_dst_recording = was_sparse_dst;
             cmd->sync.kind_override = 0;
             goto out;
          }
 
          cs = cmd->current_cs.cs;
          if (cs) {
+            if (q_sparse_dst && cs->current != cs->memory_flush_end) {
+               cs->has_unflushed_xfer_write = true;
+               cs->has_unflushed_xfer_buffer_only = false;
+               cs->has_unflushed_sparse_xfer_dst = true;
+            }
             hk_drm_attachment_set_add(&cs->compute_attachments,
                                       spans[i].pointer, spans[i].size);
             cs->stats.query_copy_dispatches++;
@@ -4729,8 +4747,7 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
          i++;
       }
       cmd->state.xfer_global_store_recording = was_global_store;
-      if (unlikely(chunk_writes_sparse))
-         hk_flush_sparse_residency_write(cmd);
+      cmd->state.sparse_xfer_dst_recording = was_sparse_dst;
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->overlap_precomp_end = NULL;
          if (cmd->current_cs.cs->current ==
