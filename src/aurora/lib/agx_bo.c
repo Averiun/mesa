@@ -892,59 +892,81 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (!bo)
       return;
 
-   int refcnt = p_atomic_dec_return(&bo->refcnt);
-   assert(refcnt >= 0);
+   /* Sample shareability while holding a live reference so the slot cannot be
+    * freed or recycled before we decide whether to take bo_map_lock.
+    * AGX_BO_SHAREABLE is immutable after creation, and agx_bo_make_shared()
+    * only adds AGX_BO_SHARED to an already AGX_BO_SHAREABLE BO, so this
+    * predicate is invariant for the lifetime of the BO.
+    */
+   const bool shareable =
+      (p_atomic_read_relaxed(&bo->flags) &
+       (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0;
 
-   /* Don't return to cache if there are still references */
-   if (refcnt)
-      return;
+   if (likely(!shareable)) {
+      int refcnt = p_atomic_dec_return(&bo->refcnt);
+      assert(refcnt >= 0);
+
+      /* Don't return to cache if there are still references */
+      if (refcnt)
+         return;
+   } else {
+      assert(p_atomic_read(&bo->refcnt) > 0);
+
+      /* Keep refcnt > 0 until bo_map_lock is held so agx_bo_import() can never
+       * observe refcnt == 0 or resurrect, free, and recycle this slot before
+       * we acquire bo_map_lock.
+       */
+      if (p_atomic_dec_not_one(&bo->refcnt))
+         return;
+   }
 
    struct list_head evicted, to_advise;
    list_inithead(&evicted);
    list_inithead(&to_advise);
    bool wake_idle = false;
 
-   /* Only shareable/shared BOs can be concurrently resurrected by
-    * agx_bo_import() or exported by agx_bo_make_shared(). Private BOs are
-    * exclusively owned once their refcount hits zero, so skip bo_map_lock on
-    * the common cache-put fast path and only take it when freeing BOs or
-    * running debug hooks. */
-   const bool shareable = (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0;
    const bool bodump =
       unlikely(dev->debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE));
-   const bool trace =
-      unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
-               !(bo->flags & AGX_BO_GPU_CACHED));
 
-   if (shareable) {
+   if (unlikely(shareable)) {
       simple_mtx_lock(&dev->bo_map_lock);
 
-      /* Someone might have imported this BO while we were waiting for the
-       * lock, let's make sure it's still not referenced before freeing it.
-       */
-      if (p_atomic_read(&bo->refcnt) == 0) {
-         assert(!p_atomic_read_relaxed(&bo->writer));
-
-         if (bo->live_counted) {
-            bo->live_counted = false;
-            if (dev->live_bo_size_counter)
-               p_atomic_add(&dev->live_bo_size_counter->value,
-                            -(int64_t)bo->size);
-         }
-
-         if (trace)
-            agxdecode_track_free(dev->agxdecode, bo);
-
-         if (!agx_bo_cache_put_collect(dev, bo, &evicted, &to_advise,
-                                       &wake_idle))
-            agx_bo_free(dev, bo);
+      int refcnt = p_atomic_dec_return(&bo->refcnt);
+      assert(refcnt >= 0);
+      if (refcnt != 0) {
+         simple_mtx_unlock(&dev->bo_map_lock);
+         return;
       }
+
+      const bool trace =
+         unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+                  !(bo->flags & AGX_BO_GPU_CACHED));
+
+      assert(!p_atomic_read_relaxed(&bo->writer));
+
+      if (bo->live_counted) {
+         bo->live_counted = false;
+         if (dev->live_bo_size_counter)
+            p_atomic_add(&dev->live_bo_size_counter->value,
+                         -(int64_t)bo->size);
+      }
+
+      if (trace)
+         agxdecode_track_free(dev->agxdecode, bo);
+
+      if (!agx_bo_cache_put_collect(dev, bo, &evicted, &to_advise,
+                                    &wake_idle))
+         agx_bo_free(dev, bo);
 
       if (bodump)
          agx_bo_dump_all_periodic(dev);
 
       simple_mtx_unlock(&dev->bo_map_lock);
    } else {
+      const bool trace =
+         unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+                  !(bo->flags & AGX_BO_GPU_CACHED));
+
       assert(!p_atomic_read_relaxed(&bo->writer));
 
       if (bo->live_counted) {
