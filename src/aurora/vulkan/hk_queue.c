@@ -3607,15 +3607,11 @@ hk_sparse_image_bind_memory(struct hk_device *device,
 }
 
 static VkResult
-hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
-                                      struct hk_queue *queue,
-                                      struct vk_queue_submit *submission,
-                                      bool *sstt_updated_out)
+hk_queue_wait_sparse_bind_inputs(struct hk_device *device,
+                                 struct vk_queue_submit *submission,
+                                 uint32_t sparse_wait_handle,
+                                 uint64_t sparse_wait_point)
 {
-   assert(submission->command_buffer_count == 0);
-   if (sstt_updated_out)
-      *sstt_updated_out = false;
-
    /* VM_BIND and residency metadata updates execute synchronously on the CPU
     * across every architecture. The common queue runtime only waits for input
     * fences to be submitted; passing those fences to a later GPU submit cannot
@@ -3629,9 +3625,9 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
    if (status != VK_SUCCESS)
       return status;
 
-   if (queue && queue->drm.sparse_wait_point && queue->drm.sparse_wait_syncobj) {
-      uint32_t handle = queue->drm.sparse_wait_syncobj;
-      uint64_t point = queue->drm.sparse_wait_point;
+   if (sparse_wait_point && sparse_wait_handle) {
+      uint32_t handle = sparse_wait_handle;
+      uint64_t point = sparse_wait_point;
       for (;;) {
          status = vk_device_check_status(&device->vk);
          if (status != VK_SUCCESS)
@@ -3652,10 +3648,6 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
                           "Sparse wait syncobj timeline wait failed: %s",
                           strerror(error));
       }
-      if (queue->drm.sparse_wait_point == point)
-         queue->drm.sparse_wait_point = 0;
-      if (queue->drm.sparse_wait_external_point <= point)
-         queue->drm.sparse_wait_external_point = 0;
    }
 
    while (submission->wait_count > 0) {
@@ -3668,9 +3660,90 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
                                  os_time_get_absolute_timeout(100000000));
       if (result == VK_TIMEOUT)
          continue;
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+static void
+hk_queue_clear_waited_sparse_point(struct hk_queue *queue,
+                                   uint64_t sparse_wait_point)
+{
+   if (!queue || !sparse_wait_point)
+      return;
+
+   if (queue->drm.sparse_wait_point == sparse_wait_point)
+      queue->drm.sparse_wait_point = 0;
+   if (queue->drm.sparse_wait_external_point <= sparse_wait_point)
+      queue->drm.sparse_wait_external_point = 0;
+}
+
+/* Wait for a sparse bind's input fences (and any pending earlier-batch sparse
+ * waits on this queue) before entering the critical section of
+ * hk_queue_submit(). When distinct logical queues share a backing kernel queue,
+ * vk_queue_submit_final() holds real_queue->lock across driver_submit();
+ * releasing it around the blocking completion wait lets sibling logical queues
+ * on the same backing queue (for example Async Compute sharing a non-graphics
+ * kernel queue with Copy) keep submitting without stalling or deadlocking
+ * behind sparse-bind waits. Each logical queue without
+ * VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR is already externally
+ * synchronized (or serialized by its own submit worker), and no queue state
+ * has been touched yet.
+ */
+VkResult
+hk_queue_wait_sparse_bind_inputs_for_submit(struct hk_device *device,
+                                            struct hk_queue *queue,
+                                            struct vk_queue_submit *submission)
+{
+   assert(submission->command_buffer_count == 0);
+   const uint32_t sparse_wait_handle = queue->drm.sparse_wait_syncobj;
+   const uint64_t sparse_wait_point =
+      sparse_wait_handle ? queue->drm.sparse_wait_point : 0;
+   if (submission->wait_count == 0 && sparse_wait_point == 0)
+      return VK_SUCCESS;
+
+   const bool release_backing_lock =
+      queue->vk.real_queue != NULL && !queue->vk.internally_synchronized &&
+      !(device->dev.debug & AGX_DBG_1QUEUE);
+   if (release_backing_lock) {
+      simple_mtx_assert_locked(&queue->vk.lock);
+      simple_mtx_unlock(&queue->vk.lock);
+   }
+   VkResult result = hk_queue_wait_sparse_bind_inputs(
+      device, submission, sparse_wait_handle, sparse_wait_point);
+   if (release_backing_lock)
+      simple_mtx_lock(&queue->vk.lock);
+   if (result == VK_SUCCESS)
+      hk_queue_clear_waited_sparse_point(queue, sparse_wait_point);
+   return result;
+}
+
+static VkResult
+hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
+                                      struct hk_queue *queue,
+                                      struct vk_queue_submit *submission,
+                                      bool inputs_waited,
+                                      bool *sstt_updated_out)
+{
+   assert(submission->command_buffer_count == 0);
+   if (sstt_updated_out)
+      *sstt_updated_out = false;
+
+   if (!inputs_waited) {
+      const uint32_t sparse_wait_handle =
+         queue ? queue->drm.sparse_wait_syncobj : 0;
+      const uint64_t sparse_wait_point =
+         sparse_wait_handle ? queue->drm.sparse_wait_point : 0;
+      VkResult result = hk_queue_wait_sparse_bind_inputs(
+         device, submission, sparse_wait_handle, sparse_wait_point);
       if (result != VK_SUCCESS)
          return result;
-      break;
+      hk_queue_clear_waited_sparse_point(queue, sparse_wait_point);
+   } else {
+      VkResult status = vk_device_check_status(&device->vk);
+      if (status != VK_SUCCESS)
+         return status;
    }
 
    bool sstt_updated = false;
@@ -3704,7 +3777,8 @@ VkResult
 hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                    struct vk_queue_submit *submission)
 {
-   return hk_queue_submit_bind_sparse_memory_ex(device, NULL, submission, NULL);
+   return hk_queue_submit_bind_sparse_memory_ex(device, NULL, submission, false,
+                                                NULL);
 }
 
 /* The render stages (HK_RENDER_RQ_*) in which a command buffer runs ray
@@ -8522,8 +8596,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
 
    if (bound) {
       bool sstt_updated = false;
-      VkResult result =
-         hk_queue_submit_bind_sparse_memory_ex(dev, queue, submit, &sstt_updated);
+      VkResult result = hk_queue_submit_bind_sparse_memory_ex(
+         dev, queue, submit, queue->sparse_inputs_waited, &sstt_updated);
       if (result != VK_SUCCESS)
          return result;
 
@@ -20164,6 +20238,35 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       return vk_device_set_lost(&dev->vk, "GPU VM error observed");
    }
 
+   const bool has_sparse_bind = submit->buffer_bind_count ||
+                                submit->image_bind_count ||
+                                submit->image_opaque_bind_count;
+   bool sparse_inputs_waited = false;
+   if (unlikely(has_sparse_bind) &&
+       (submit->wait_count > 0 ||
+        (queue->drm.sparse_wait_point != 0 &&
+         queue->drm.sparse_wait_syncobj != 0))) {
+      VkResult wait_res =
+         hk_queue_wait_sparse_bind_inputs_for_submit(dev, queue, submit);
+      if (wait_res != VK_SUCCESS) {
+         if (wait_res == VK_ERROR_DEVICE_LOST ||
+             wait_res == VK_ERROR_OUT_OF_HOST_MEMORY ||
+             wait_res == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            return wait_res;
+         return vk_queue_set_lost(&queue->vk,
+                                  "Wait for sparse bind inputs failed");
+      }
+      if (vk_device_is_lost_no_report(&dev->vk))
+         return VK_ERROR_DEVICE_LOST;
+      if (unlikely(hk_device_lost_or_vm_error(dev))) {
+         VkResult status = hk_check_status(&dev->vk);
+         if (status != VK_SUCCESS)
+            return status;
+         return vk_device_set_lost(&dev->vk, "GPU VM error observed");
+      }
+      sparse_inputs_waited = true;
+   }
+
    /* Submitting a command buffer whose recording failed is invalid usage,
     * and its control streams may stop short of their end. The GPU must never
     * run them: the device is lost for this client instead.
@@ -20318,6 +20421,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
    queue->force_full_agx2_barriers = force_full_agx2_barriers;
+   queue->sparse_inputs_waited = sparse_inputs_waited;
    uint64_t prev_host_wait = 0, prev_external_wait = 0;
    if (unlikely(submit_has_host_wait)) {
       prev_host_wait =
@@ -20330,6 +20434,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    hk_desc_drain_flush_fence();
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->sparse_inputs_waited = false;
    queue->force_full_agx2_barriers = false;
    queue->cover_pending = NULL;
    queue->cover_submit = NULL;
@@ -20653,14 +20758,17 @@ translate_priority(VkQueueGlobalPriorityKHR prio)
  * (hk_queue_share()).
  *
  * drm_asahi_queue_limits::max_queues is the kernel's machine-wide pool of
- * kernel queues, shared with every other client. One Vulkan queue may hold up
- * to HK_QUEUE_SIBLINGS_MAX of them, its primary and sibling kernel queues.
- * Dividing the pool by one more than that keeps a single device from claiming
- * all of it, leaving room for the device's helper queues and for other
- * clients, and no device needs more than one family advertises. Without
- * independent kernel queues, including under virtio where the limits cannot
- * be queried, the Vulkan queues of a priority class and creation flags share
- * one kernel queue.
+ * kernel queues (or a process's half-pool share on drm/aurora), shared with
+ * every other client. One Vulkan queue may hold up to HK_QUEUE_SIBLINGS_MAX
+ * of them, its primary and sibling kernel queues. Dividing the pool by one
+ * more than that keeps a single device from claiming all of it, leaving room
+ * for helper/kick queues and other clients, while still giving every active
+ * queue family (graphics, compute, transfer) an independent kernel queue on
+ * drm/aurora (max_queues = 16 -> budget = 3) without splitting tightly-coupled
+ * compute/copy workloads across extra kernel queues. No device needs more than
+ * one family advertises. Without independent kernel queues, including under
+ * virtio where the limits cannot be queried, the Vulkan queues of a priority
+ * class and creation flags share one kernel queue.
  */
 uint32_t
 hk_queue_independent_budget(struct hk_device *dev)
@@ -20688,10 +20796,14 @@ hk_queue_sharers(struct hk_device *dev, const struct vk_queue *real)
 }
 
 /* Preference order when sharing an already-created independent kernel queue:
- * 0 = same queue family, 1 = non-graphics sharing another non-graphics family
- * (keeps async compute and transfer off the graphics kernel queue when the
- * budget is smaller than the number of active families), 2 = any matching
- * priority class and creation flags. */
+ * 0 = same queue family,
+ * 1 = non-graphics sharing another non-graphics family (keeps async compute
+ *     and transfer off graphics when the budget is smaller than the number of
+ *     active families),
+ * 2 = non-graphics falling back to a secondary graphics queue (keeps the
+ *     primary graphics queue isolated when a non-graphics class must share
+ *     graphics),
+ * 3 = any remaining matching priority class and creation flags. */
 static unsigned
 hk_queue_share_rank(struct hk_device *dev, const struct vk_queue *queue,
                     const struct vk_queue *candidate)
@@ -20710,9 +20822,11 @@ hk_queue_share_rank(struct hk_device *dev, const struct vk_queue *queue,
           VK_QUEUE_GRAPHICS_BIT) != 0;
       if (!queue_is_gfx && !cand_is_gfx)
          return 1;
+      if (!queue_is_gfx && cand_is_gfx && candidate->index_in_family > 0)
+         return 2;
    }
 
-   return 2;
+   return 3;
 }
 
 void

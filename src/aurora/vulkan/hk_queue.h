@@ -407,6 +407,10 @@ struct hk_queue {
    /* AGX2: unresolved host/external wait with may_alias_memory; force full
     * CDM barrier words on any submit-time fused AGX2 dispatch too. */
    bool force_full_agx2_barriers;
+   /* Sparse bind inputs (and any pending earlier-batch sparse waits) were
+    * already waited to completion before re-acquiring the backing queue lock
+    * in hk_queue_submit(). */
+   bool sparse_inputs_waited;
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
    uint64_t waits_internal_mask;
@@ -941,6 +945,10 @@ void hk_submit_mark_skipped_timeline_waits(const struct vk_sync_wait *waits,
 
 VkResult hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                             struct vk_queue_submit *submission);
+
+VkResult hk_queue_wait_sparse_bind_inputs_for_submit(
+   struct hk_device *device, struct hk_queue *queue,
+   struct vk_queue_submit *submission);
 
 VkResult hk_queue_try_host_reset_submit(struct hk_device *dev,
                                         struct hk_queue *queue,
