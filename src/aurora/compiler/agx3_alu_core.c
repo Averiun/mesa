@@ -2692,7 +2692,7 @@ agx3_alu_fcmp_select_imm_width_internal(enum agx_isa_encoding enc,
    if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || !src || !src_16 || !hints ||
        dest >= 256 || (!dest_16 && (dest & 1)) || (condition != 0 && condition != 1 && condition != 2 &&
        condition != 5 && condition != 6) ||
-       (wait_mask != 0 && wait_mask != 32))
+       (wait_mask & ~UINT16_C(0x3f)))
       return false;
    /* f65 negates the SECOND comparator and nothing else: it is an ordinary
     * field in the same encoding point, orthogonal to the condition, to the
@@ -2750,12 +2750,16 @@ agx3_alu_fcmp_select_imm_width_internal(enum agx_isa_encoding enc,
       {61, hints[1] == AGX3_ALU_HINT_CACHE},
       {63, hints[1] == AGX3_ALU_HINT_DISCARD}, {65, src1_neg},
       {47, src_abs[0]}, {64, src_abs[1]},
-      {68, if_true}, {85, if_false}, {110, condition}, {107, wait_mask == 32},
+      {68, if_true}, {85, if_false}, {110, condition},
+      {102, !!(wait_mask & 1)},  {103, !!(wait_mask & 2)},
+      {104, !!(wait_mask & 4)},  {105, !!(wait_mask & 8)},
+      {106, !!(wait_mask & 16)}, {107, !!(wait_mask & 32)},
    };
-   /* An absolute source moves to the fourteen-byte ep28..35 endpoints; the
-    * composer's predicates reject f47/f64 on the ten-byte ones. */
+   /* An absolute source or multi-slot wait moves to the fourteen-byte
+    * ep28..35 endpoints; the composer's predicates reject f47/f64 and
+    * non-LUT waits on the ten-byte ones. */
    for (unsigned ep = 20; ep < 36; ++ep)
-      if (agx3_bind_compose(enc, AGX3_MN_fsel, ep, base, 10, fields, 15, out, len))
+      if (agx3_bind_compose(enc, AGX3_MN_fsel, ep, base, 10, fields, 20, out, len))
          return true;
    return false;
 }
@@ -2843,9 +2847,7 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
    if (d.condition != 0 && d.condition != 1 && d.condition != 2 &&
        d.condition != 5 && d.condition != 6)
       return false;
-   /* Native corpus rows 222/429 carry slot 5 on this long endpoint; the
-    * existing slot 6 form remains unchanged. */
-   if (d.wait_mask != 0 && d.wait_mask != 16 && d.wait_mask != 32)
+   if (d.wait_mask & ~UINT16_C(0x3f))
       return false;
    if (d.dest >= 256 || (!d.dest_16 && (d.dest & 1)))
       return false;
@@ -2994,7 +2996,7 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
       {77, d.sel_16 ? 1 : 2}, {94, d.sel_16 ? 1 : 2},
    };
 
-   struct agx3_field_kv f[25];
+   struct agx3_field_kv f[32];
    unsigned n = 0;
    f[n++] = (struct agx3_field_kv){3, d.dest};
    f[n++] = (struct agx3_field_kv){12, d.dest_cache};
@@ -3046,8 +3048,8 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
    f[n++] = (struct agx3_field_kv){97, d.sel1_hint == AGX3_ALU_HINT_DISCARD};
 
    f[n++] = (struct agx3_field_kv){110, d.condition};
-   f[n++] = (struct agx3_field_kv){106, d.wait_mask == 16};
-   f[n++] = (struct agx3_field_kv){107, d.wait_mask == 32};
+   for (unsigned i = 0; i < 6; ++i)
+      f[n++] = (struct agx3_field_kv){102 + i, !!(d.wait_mask & (1u << i))};
 
    /*
     * The destination block has TWO placements on this endpoint family: dest
@@ -3060,9 +3062,10 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
     * -- but they are not interchangeable for a non-zero immediate select: the
     * f0 placement reads f68/f85 as minifloats and the f3 placement as
     * integers (see agx3_alu_fcmp_select_imm_width_abs() for the witnessed
-    * pair). FCMPSEL selects integer bit patterns, so pick f3/f11 first and
-    * fall back to the shifted block only when every immediate select is zero,
-    * which is the same bits in either.
+    * pair). FCMPSEL selects integer bit patterns by default (f3/f11), or
+    * minifloats when d.minifloat_select is set (f0/f17). Fall back across
+    * placements only when every immediate select is zero, which is the same
+    * bits in either.
     *
     * What the first row does settle is that an IMMEDIATE comparator is not a
     * separate form: against (fabs(a) < c) ? 1.0h : 0.0h, which is
@@ -3071,15 +3074,20 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
     * non-zero immediate comparator recorded what had been measured, not what
     * the field can hold.
     */
-   const bool integer_select =
+   const bool non_zero_imm_select =
       (d.sel0_kind == AGX3_FSEL_SEL_IMMEDIATE && d.sel0 != 0) ||
       (d.sel1_kind == AGX3_FSEL_SEL_IMMEDIATE && d.sel1 != 0);
    /* Native AGX3B uniform-comparand witnesses only select registers or an
-    * immediate zero (never a non-zero integer immediate like #1/#0 from
-    * lowered FCMP). Refuse unwitnessed combinations here so the packer
-    * never emits them. */
-   if ((d.cmp0_uniform || d.cmp1_uniform) && integer_select)
+    * immediate zero (never a non-zero immediate). Refuse unwitnessed
+    * combinations here so the packer never emits them. */
+   if ((d.cmp0_uniform || d.cmp1_uniform) && non_zero_imm_select)
       return false;
+   if (d.minifloat_select &&
+       (d.dest_16 || d.sel_16 ||
+        (d.sel0_kind == AGX3_FSEL_SEL_IMMEDIATE &&
+         d.sel1_kind == AGX3_FSEL_SEL_IMMEDIATE)))
+      return false;
+   const bool integer_select = !d.minifloat_select && non_zero_imm_select;
    struct agx3_field_kv alt_base[9];
    unsigned nab = 0;
    alt_base[nab++] = (struct agx3_field_kv){0, 1};
@@ -3093,13 +3101,16 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
    alt_base[nab++] = (struct agx3_field_kv){94, d.sel_16 ? 1 : 2};
 
    /* With a uniform comparand and a zero alternative Apple uses the shifted
-    * block (form 130 / 124 in the native corpus); keep the f3 block first
-    * everywhere else so existing encodings stay byte-identical. */
+    * block (form 130 / 124 in the native corpus); minifloat_select requires
+    * the shifted (f0) block exclusively; keep the f3 block first everywhere
+    * else so existing encodings stay byte-identical. */
+   const bool single_pass = integer_select || d.minifloat_select;
    const bool shifted_first =
-      d.cmp0_uniform && !integer_select &&
-      (d.sel0_kind == AGX3_FSEL_SEL_IMMEDIATE ||
-       d.sel1_kind == AGX3_FSEL_SEL_IMMEDIATE);
-   for (unsigned pass = 0; pass < (integer_select ? 1 : 2); ++pass) {
+      d.minifloat_select ||
+      (d.cmp0_uniform && !integer_select &&
+       (d.sel0_kind == AGX3_FSEL_SEL_IMMEDIATE ||
+        d.sel1_kind == AGX3_FSEL_SEL_IMMEDIATE));
+   for (unsigned pass = 0; pass < (single_pass ? 1 : 2); ++pass) {
       const bool shifted = (pass == 1) != shifted_first;
       f[0] = (struct agx3_field_kv){shifted ? 17 : 3, d.dest};
       f[1] = (struct agx3_field_kv){shifted ? 26 : 12, d.dest_cache};
@@ -3195,7 +3206,7 @@ agx3_alu_fcmp_minifloat_select_half(
        (unsigned)compare_hint > AGX3_ALU_HINT_CACHE ||
        (unsigned)true_hint > AGX3_ALU_HINT_CACHE ||
        condition > 2 ||
-       (wait_mask != 0 && wait_mask != 32))
+       (wait_mask & ~UINT16_C(0x3f)))
       return false;
 
    /* Native vector `select(half(0), h, x == -1.0f)` lanes:
@@ -3222,11 +3233,14 @@ agx3_alu_fcmp_minifloat_select_half(
       {46, compare_hint == AGX3_ALU_HINT_DISCARD},
       {78, true_hint == AGX3_ALU_HINT_CACHE},
       {80, true_hint == AGX3_ALU_HINT_DISCARD},
-      {107, wait_mask == 32}, {110, condition},
+      {102, !!(wait_mask & 1)},  {103, !!(wait_mask & 2)},
+      {104, !!(wait_mask & 4)},  {105, !!(wait_mask & 8)},
+      {106, !!(wait_mask & 16)}, {107, !!(wait_mask & 32)},
+      {110, condition},
    };
-   return agx3_bind_compose_ep_range(enc, AGX3_MN_fsel, 20, 27, -1, 0, false,
+   return agx3_bind_compose_ep_range(enc, AGX3_MN_fsel, 20, 35, -1, 0, false,
                                      integer ? integer_base : float_base,
-                                     integer ? 10 : 11, fields, 12, out, len);
+                                     integer ? 10 : 11, fields, 17, out, len);
 }
 
 bool
@@ -4585,7 +4599,7 @@ bool agx3_alu_fcmp_select_reg_imm(enum agx_isa_encoding enc, uint16_t dest,
    if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || dest>=256 ||
        (!dest_16 && (dest&1)) ||
        (condition!=0 && condition!=1 && condition!=2 && condition!=5 && condition!=6) ||
-       (wait_mask!=0 && wait_mask!=32) ||
+       (wait_mask & ~UINT16_C(0x3f)) ||
        (compare_zero && (src[1]!=0 || compare_abs[1])))
       return false;
    for(unsigned i=0;i<4;i++) {
@@ -4711,16 +4725,19 @@ bool agx3_alu_fcmp_select_reg_imm(enum agx_isa_encoding enc, uint16_t dest,
       base[nbase++]=(struct agx3_field_kv){10,2};
       base[nbase++]=(struct agx3_field_kv){11,dest_16?1:2};
    }
-   struct agx3_field_kv fields[19]={
+   struct agx3_field_kv fields[24]={
       {abs_immediate_select?17:3,dest},
       {abs_immediate_select?26:12,dest_cache},
       {35,src[0]},{compare_zero?51:52,src[1]},
       {immediate[0]?68:69,src[2]},{immediate[1]?85:86,src[3]},
-      {110,condition},{107,wait_mask==32},{47,compare_abs[0]},
+      {110,condition},{47,compare_abs[0]},
       {64,compare_abs[1]},{65,negate_second},
+      {102,!!(wait_mask&1)},{103,!!(wait_mask&2)},
+      {104,!!(wait_mask&4)},{105,!!(wait_mask&8)},
+      {106,!!(wait_mask&16)},{107,!!(wait_mask&32)},
    };
    const unsigned cache[]={44,61,78,95},discard[]={46,63,80,97};
-   unsigned n=11;
+   unsigned n=16;
    for(unsigned i=0;i<4;i++) if((i<2 && !(i==1 && compare_zero)) || (i>=2 && !immediate[i-2])) {
       fields[n++]=(struct agx3_field_kv){cache[i],hints[i]==AGX3_ALU_HINT_CACHE};
       fields[n++]=(struct agx3_field_kv){discard[i],hints[i]==AGX3_ALU_HINT_DISCARD};
@@ -4745,7 +4762,7 @@ agx3_alu_fcmp_select_f32_f16(enum agx_isa_encoding enc, uint16_t dest,
         * not witnessed here and stay out. */
        (condition != 0 && condition != 1 && condition != 2 &&
         condition != 5 && condition != 6) ||
-       (wait_mask != 0 && wait_mask != 32))
+       (wait_mask & ~UINT16_C(0x3f)))
       return false;
 
    for (unsigned i = 0; i < 4; ++i) {
@@ -4761,13 +4778,16 @@ agx3_alu_fcmp_select_f32_f16(enum agx_isa_encoding enc, uint16_t dest,
       {10, 2}, {11, 2}, {42, 2}, {43, 2}, {59, 2},
       {60, 1}, {76, 2}, {77, 2}, {93, 2}, {94, 2},
    };
-   struct agx3_field_kv fields[16] = {
+   struct agx3_field_kv fields[22] = {
       {3, dest}, {12, dest_cache}, {35, src[0]}, {52, src[1]},
-      {69, src[2]}, {86, src[3]}, {110, condition}, {107, wait_mask == 32},
+      {69, src[2]}, {86, src[3]}, {110, condition},
+      {102, !!(wait_mask & 1)},  {103, !!(wait_mask & 2)},
+      {104, !!(wait_mask & 4)},  {105, !!(wait_mask & 8)},
+      {106, !!(wait_mask & 16)}, {107, !!(wait_mask & 32)},
    };
    const unsigned cache[] = {44, 61, 78, 95};
    const unsigned discard[] = {46, 63, 80, 97};
-   unsigned n = 8;
+   unsigned n = 13;
    for (unsigned i = 0; i < 4; ++i) {
       fields[n++] = (struct agx3_field_kv){cache[i],
                                            hints[i] == AGX3_ALU_HINT_CACHE};
@@ -4775,7 +4795,7 @@ agx3_alu_fcmp_select_f32_f16(enum agx_isa_encoding enc, uint16_t dest,
                                            hints[i] == AGX3_ALU_HINT_DISCARD};
    }
 
-   return agx3_bind_compose_ep_range(enc, AGX3_MN_fsel, 0, 27, -1, 0, false,
+   return agx3_bind_compose_ep_range(enc, AGX3_MN_fsel, 0, 35, -1, 0, false,
                                      base, 10, fields, n, out, len);
 }
 
@@ -4804,7 +4824,7 @@ agx3_alu_fcmp_select_f16_f16_f32(
        !src_abs || dest >= 256 || (dest & 1) ||
        (condition != 0 && condition != 1 && condition != 2 &&
         condition != 5 && condition != 6) ||
-       (wait_mask != 0 && wait_mask != 32))
+       (wait_mask & ~UINT16_C(0x3f)))
       return false;
 
    for (unsigned i = 0; i < 4; ++i) {
@@ -4818,14 +4838,17 @@ agx3_alu_fcmp_select_f16_f16_f32(
       {10, 2}, {11, 2}, {42, 2}, {43, 1}, {59, 2},
       {60, 1}, {76, 2}, {77, 2}, {93, 2}, {94, 2},
    };
-   struct agx3_field_kv fields[18] = {
+   struct agx3_field_kv fields[24] = {
       {3, dest}, {12, dest_cache}, {35, src[0]}, {52, src[1]},
       {69, src[2]}, {86, src[3]}, {110, condition},
-      {107, wait_mask == 32}, {47, src_abs[0]}, {64, src_abs[1]},
+      {47, src_abs[0]}, {64, src_abs[1]},
+      {102, !!(wait_mask & 1)},  {103, !!(wait_mask & 2)},
+      {104, !!(wait_mask & 4)},  {105, !!(wait_mask & 8)},
+      {106, !!(wait_mask & 16)}, {107, !!(wait_mask & 32)},
    };
    const unsigned cache[] = {44, 61, 78, 95};
    const unsigned discard[] = {46, 63, 80, 97};
-   unsigned n = 10;
+   unsigned n = 15;
    for (unsigned i = 0; i < 4; ++i) {
       fields[n++] = (struct agx3_field_kv){cache[i],
                                            hints[i] == AGX3_ALU_HINT_CACHE};
@@ -4896,12 +4919,10 @@ agx3_alu_fcmp_select_f32_imm(enum agx_isa_encoding enc, uint16_t dest,
        condition != 5 && condition != 6)
       return false;
 
-   /* The compact endpoint exposes the full single-slot wait selector.  The
-    * absolute endpoint is freshly witnessed with the native load slot (5);
-    * callers retire any other slot before composing it. */
-   if ((wait_mask & ~UINT16_C(0x3f)) || (wait_mask & (wait_mask - 1)))
-      return false;
-   if (src0_abs && wait_mask != 0 && wait_mask != 32)
+   /* The compact endpoint exposes the 3-bit wait LUT (single slot or slots
+    * 0+1); the fourteen-byte ep35 endpoint exposes all six independent wait
+    * bits alongside f47. */
+   if (wait_mask & ~UINT16_C(0x3f))
       return false;
 
    for (unsigned i = 0; i < 4; ++i) {
@@ -4914,7 +4935,7 @@ agx3_alu_fcmp_select_f32_imm(enum agx_isa_encoding enc, uint16_t dest,
    if (hints[1] != AGX3_ALU_HINT_NONE)
       return false;
 
-   struct agx3_field_kv fields[25];
+   struct agx3_field_kv fields[32];
    unsigned n = 0;
    fields[n++] = (struct agx3_field_kv){3, dest};
    fields[n++] = (struct agx3_field_kv){10, 2};
@@ -4941,14 +4962,14 @@ agx3_alu_fcmp_select_f32_imm(enum agx_isa_encoding enc, uint16_t dest,
    fields[n++] = (struct agx3_field_kv){95, hints[3] == AGX3_ALU_HINT_CACHE};
    fields[n++] = (struct agx3_field_kv){97, hints[3] == AGX3_ALU_HINT_DISCARD};
    fields[n++] = (struct agx3_field_kv){110, condition};
-   for (unsigned i = 0; i < 6; ++i) {
-      if (wait_mask & (1u << i)) {
-         fields[n++] = (struct agx3_field_kv){(uint16_t)(102 + i), 1};
-         break;
-      }
-   }
+   for (unsigned i = 0; i < 6; ++i)
+      fields[n++] = (struct agx3_field_kv){(uint16_t)(102 + i),
+                                           !!(wait_mask & (1u << i))};
 
-   return agx3_bind_compose(enc, AGX3_MN_fsel, src0_abs ? 35 : 27, NULL, 0,
+   if (!src0_abs && agx3_bind_compose(enc, AGX3_MN_fsel, 27, NULL, 0,
+                                      fields, n, out, len))
+      return true;
+   return agx3_bind_compose(enc, AGX3_MN_fsel, 35, NULL, 0,
                             fields, n, out, len);
 }
 
@@ -4963,7 +4984,8 @@ agx3_alu_fcmp_select_half(enum agx_isa_encoding enc, uint16_t dest,
    if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || !src || !hints ||
        dest >= 256 ||
        (condition != 0 && condition != 1 && condition != 2 &&
-        condition != 5 && condition != 6) || wait_mask != 0)
+        condition != 5 && condition != 6) ||
+       (wait_mask & ~UINT16_C(0x3f)))
       return false;
 
    for (unsigned i = 0; i < 4; ++i) {
@@ -4986,27 +5008,20 @@ agx3_alu_fcmp_select_half(enum agx_isa_encoding enc, uint16_t dest,
       {80, hints[2] == AGX3_ALU_HINT_DISCARD},
       {95, hints[3] == AGX3_ALU_HINT_CACHE},
       {97, hints[3] == AGX3_ALU_HINT_DISCARD},
-      {110, condition}, {107, 0},
+      {110, condition},
+      {102, !!(wait_mask & 1)},  {103, !!(wait_mask & 2)},
+      {104, !!(wait_mask & 4)},  {105, !!(wait_mask & 8)},
+      {106, !!(wait_mask & 16)}, {107, !!(wait_mask & 32)},
    };
 
-   for (unsigned ep = 0; ep < 28; ++ep) {
-      uint8_t candidate[AGX3_ALU_MAX_LENGTH], candidate_len;
-      if (!agx3_bind_compose(enc, AGX3_MN_fsel, ep, base, 10, fields, 16,
-                             candidate, &candidate_len))
-         continue;
-
-      /* Apple's G17P compiler canonicalizes scalar-half FSEL with bits62:63
-       * set. Keep that exact choice. Destination cache is already field12;
-       * byte0 bit3 is field3's low destination bit and must only come from
-       * the requested half-register address.
-       */
-      if (candidate_len != 10)
-         continue;
-      candidate[7] |= 0xc0;
-      for (unsigned i = 0; i < candidate_len; ++i)
-         out[i] = candidate[i];
-      *len = candidate_len;
-      return true;
+   /* Ten-byte ep20..27 carry the g451 wait LUT (no wait, single slots 1..6,
+    * and slots 1+2); fourteen-byte ep28..35 carry full 6-bit f102..f107 masks.
+    * Do not set byte7 bits 6:7 on wait_mask == 0: word3[13:15] = 0xc000 is
+    * g451's slot-6 wait (f107 = 1), not a no-wait canonical bit. */
+   for (unsigned ep = 20; ep < 36; ++ep) {
+      if (agx3_bind_compose(enc, AGX3_MN_fsel, ep, base, 10, fields, 21, out,
+                            len))
+         return true;
    }
 
    return false;
@@ -5121,7 +5136,7 @@ agx3_alu_fminmax_half(enum agx_isa_encoding enc, uint16_t dest,
    for (unsigned i = 0; i < 6; ++i)
       fields[n++] =
          (struct agx3_field_kv){102 + i, !!(wait_mask & (1u << i))};
-   return agx3_bind_compose_ep_range(enc, AGX3_MN_fsel, 0, 27, -1, 0, false,
+   return agx3_bind_compose_ep_range(enc, AGX3_MN_fsel, 0, 35, -1, 0, false,
                                      base, 10, fields, n, out, len);
 }
 
@@ -5216,9 +5231,6 @@ agx3_alu_fminmax32(enum agx_isa_encoding enc, uint16_t dest, uint16_t src0,
       return false;
    if (wait_mask & ~(gpu1 ? UINT16_C(0xff) : UINT16_C(0x3f)))
       return false;
-   /* One scoreboard slot at a time: the selector is a three-bit code. */
-   if (!gpu1 && (wait_mask & (wait_mask - 1)))
-      return false;
    for (unsigned i = 0; i < 4; ++i) {
       if ((unsigned)hints[i] > AGX3_ALU_HINT_CACHE)
          return false;
@@ -5282,8 +5294,11 @@ agx3_alu_fminmax32(enum agx_isa_encoding enc, uint16_t dest, uint16_t src0,
    }
    all[m++] = (struct agx3_field_kv){110, maximum ? 7 : 3};
 
-   return agx3_bind_compose(enc, AGX3_MN_fsel, src1_immediate ? 2 : 7, NULL, 0, all,
-                            m, out, len);
+   if (agx3_bind_compose(enc, AGX3_MN_fsel, src1_immediate ? 2 : 7, NULL, 0,
+                         all, m, out, len))
+      return true;
+   return agx3_bind_compose(enc, AGX3_MN_fsel, src1_immediate ? 30 : 35, NULL,
+                            0, all, m, out, len);
 }
 
 bool
