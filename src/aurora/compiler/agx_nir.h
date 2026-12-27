@@ -217,6 +217,12 @@ bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
 bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
                                     enum agx_isa_encoding encoding,
                                     bool aggressive);
+bool agx_nir_has_hoist_before_loops_candidate(struct nir_shader *shader);
+bool agx_nir_opt_hoist_before_loops_ex(struct nir_shader *shader,
+                                       enum agx_isa_encoding encoding,
+                                       unsigned *saved_halves_out);
+bool agx_nir_opt_hoist_before_loops(struct nir_shader *shader,
+                                    enum agx_isa_encoding encoding);
 bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_sink_to_lca_for_encoding(struct nir_shader *shader,
                                           enum agx_isa_encoding encoding);
