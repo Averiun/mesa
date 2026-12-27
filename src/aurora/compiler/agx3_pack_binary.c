@@ -8971,9 +8971,9 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
 
    /* AGX3c SIMD ballots the forms below cannot take: simd_ballot(true) --
     * `#1 != #0`, both operands immediate -- and an unsigned less-than of two
-    * registers. Each is Apple's own instruction for the same predicate
-    * (agx3_subgroup_encode_ballot_true_gpu1/_ult_reg_gpu1). Neither witness
-    * carries a wait, so any producer retires first, as below. */
+    * registers. Both encode via AGX3C simdiballot (f46..f53 carry scoreboard
+    * waits directly); fall back to the no-wait helpers only if wait_mask
+    * overflows 8 bits. */
    if (enc == AGX_ISA_ENCODING_AGX3C && !quad && !is_float &&
        I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
        agx3_subgroup_plain(I->dest[0], AGX_INDEX_REGISTER)) {
@@ -8988,6 +8988,31 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
          agx3_subgroup_plain(b, AGX_INDEX_REGISTER) && b.discard;
       if (always || ult_regs) {
          uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;
+         if (always && wait_mask <= 255) {
+            return agx3_subgroup_encode_active_mask(
+                      I->dest[0].value, I->dest[0].cache, wait_mask, bytes,
+                      &length) &&
+                   agx3_append(emission, bytes, length);
+         }
+         if (ult_regs && wait_mask <= 255) {
+            const struct agx3_subgroup_ballot_desc d = {
+               .type = AGX3_SUBGROUP_BALLOT_INTEGER,
+               .dest = I->dest[0].value,
+               .dest_cache = I->dest[0].cache,
+               .src = a.value,
+               .src_live = !a.discard,
+               .src_cache = a.cache,
+               .compare_register = true,
+               .compare_value = b.value,
+               .compare_cache = b.cache,
+               .compare_discard = b.discard,
+               .condition = 1,
+               .invert = false,
+               .wait_mask = wait_mask,
+            };
+            return agx3_subgroup_encode_ballot(enc, &d, bytes, &length) &&
+                   agx3_append(emission, bytes, length);
+         }
          if (wait_mask != 0 &&
              !agx3_retire_slots_noop(emission, enc, wait_mask))
             return false;
@@ -9143,11 +9168,13 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
          return false;
    }
 
-   /* The native ballot itself has no witnessed scoreboard field.  A ballot
-    * predicate may still come directly from an asynchronous SSBO/device
-    * load, so retire those exact producer slots with the existing synchronous
-    * identity prelude before issuing the unchanged no-wait ballot. */
-   if (wait_mask != 0 &&
+   /* AGX3B and AGX3C (including G18G/AGX3D) integer SIMD ballots carry their
+    * scoreboard waits directly in f46..f51 (AGX3B) / f46..f53 (AGX3C/AGX3D).
+    * Float and quad ballots keep the synchronous identity prelude. */
+   const bool direct_wait =
+      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+      !is_float && !quad;
+   if (!direct_wait && wait_mask != 0 &&
        !agx3_retire_result_wait(emission, enc, I, wait_mask))
       return false;
 
@@ -9166,7 +9193,7 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
                    !compare_immediate && !src_half && src.cache,
       .condition = condition,
       .invert = compare_immediate ? immediate_invert : I->invert_cond,
-      .wait_mask = 0,
+      .wait_mask = direct_wait ? wait_mask : 0,
    };
    uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;
    return agx3_subgroup_encode_ballot_g18g(enc, &d, bytes, &length) &&

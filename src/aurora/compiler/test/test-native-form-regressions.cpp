@@ -15766,3 +15766,80 @@ TEST(NativeForms, Agx3cMixedHalfFaluLoweringAndPacking)
       }
    }
 }
+
+/* G18G (AGX3D) integer SIMD ballots (simdiballot: immediate compare, active
+ * mask ballot(true), and unsigned register less-than) carry scoreboard waits
+ * directly in f46..f53 instead of emitting separate wait carriers. */
+TEST(NativeForms, G18GIntegerSimdBallotCarriesDirectWait)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 16;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index r0 = agx_register(0, AGX_SIZE_32);
+      agx_index r2 = agx_register(2, AGX_SIZE_32);
+      agx_index r4 = agx_register(4, AGX_SIZE_32);
+      agx_device_load_to(b, r0, base, agx_zero(), AGX_FORMAT_I32, 0x1, 2, 0);
+      if (mode == 2)
+         agx_device_load_to(b, r2, base, agx_immediate(1), AGX_FORMAT_I32, 0x1,
+                            2, 0);
+
+      agx_instr *bal = NULL;
+      if (mode == 0) {
+         /* Immediate compare: r0 != 0 */
+         bal = agx_icmp_ballot_to(b, r4, r0, agx_zero(), AGX_ICOND_UEQ, true);
+      } else if (mode == 1) {
+         /* Active mask: #1 != #0 overwriting async dest r0 */
+         bal = agx_icmp_ballot_to(b, r0, agx_immediate(1), agx_zero(),
+                                  AGX_ICOND_UEQ, true);
+      } else {
+         /* Unsigned register less-than: ^r0 < ^r2 */
+         agx_index s0 = r0, s1 = r2;
+         s0.discard = true;
+         s1.discard = true;
+         bal = agx_icmp_ballot_to(b, r4, s0, s1, AGX_ICOND_ULT, false);
+      }
+      ASSERT_NE(bal, nullptr);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+
+      const uint8_t *code = (const uint8_t *)binary.data;
+      unsigned off = 0;
+      bool found_ballot = false;
+      while (off < binary.size) {
+         int len = agx3d_instr_length(code + off, binary.size - off, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3d_table, code + off, len, AGX3_MN_simdiballot,
+                         f) >= 0) {
+            unsigned wait_bits = 0;
+            for (unsigned slot = 0; slot < 8; ++slot)
+               wait_bits |= (unsigned)(f[46 + slot] != 0) << slot;
+            EXPECT_NE(wait_bits, 0u);
+            found_ballot = true;
+            break;
+         }
+         off += (unsigned)len;
+      }
+      EXPECT_TRUE(found_ballot);
+      ralloc_free(mem);
+   }
+}
