@@ -1044,6 +1044,24 @@ hk_sync_chain_classes(VkPipelineStageFlags2 stages)
              : dst;
 }
 
+uint16_t
+hk_sync_wait_dst_kinds(VkPipelineStageFlags2 stages)
+{
+   /* An unspecified stage mask (0) fails closed to all GPU destination and
+    * chain classes, matching queue submission's conservative fallback. Keep
+    * HK_SYNC_GFX unexpanded so HK_SYNC_GFX_IMG and tail_cdm_img_bloom stay
+    * untouched for unrelated narrower image barriers (every render and
+    * pre-graphics stream reads HK_SYNC_GFX in both halves). */
+   if (!stages)
+      return HK_SYNC_ALL | HK_SYNC_GFX_INDIRECT | HK_SYNC_CHAIN_CLASSES;
+
+   const uint16_t kinds = hk_sync_kinds_dst(stages);
+   uint16_t dst = kinds | hk_sync_chain_classes(stages);
+   if ((kinds & HK_SYNC_ALL) == HK_SYNC_ALL)
+      dst |= HK_SYNC_GFX_INDIRECT | HK_SYNC_CHAIN_COMPUTE;
+   return dst;
+}
+
 /* The first scope of a barrier: its kinds, and the stages that its chains
  * continue from (hk_sync_first_scope()). */
 static uint16_t
@@ -10589,27 +10607,68 @@ hk_sync_resolve_end(struct hk_cmd_buffer *cmd)
    st->kind_override = 0;
 }
 
-void
-hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                     const struct hk_image *dst_image, uint32_t level,
-                     uint32_t layer, uint32_t width, uint32_t height)
+static void
+fold_resolve_compute_waits(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                           uint16_t dst_kind_mask,
+                           const struct hk_sync_dep *extra_dep,
+                           const struct hk_sync_dep *extra_dep_ta,
+                           const struct hk_sync_footprint *fp,
+                           struct hk_sync_dep out[HK_SYNC_NUM_SQ])
 {
    struct hk_sync_state *st = &cmd->sync;
-   assert(!st->in_pass && cs->type == HK_CS_VDM);
-   assert(cs == list_last_entry(&cmd->control_streams, struct hk_cs, node));
-   st->epoch++;
 
-   /* Apply pending transfer requirements to cs's fragment half. If an
-    * intervening render->transfer barrier overwrote the VDM cut with cs
-    * itself, conservatively preserve ordering against the latest VDM stream
-    * strictly before cs so earlier passes touching dst_image stay ordered. */
-   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
-   req_for_mask(cmd, HK_SYNC_XFER, dep);
-   if (dep[HK_SYNC_VDM].cut == cs)
-      dep[HK_SYNC_VDM].cut = latest_before(cmd, HK_SYNC_VDM, cs);
-   stream_wait_frag(cs, dep);
-   if (st->internal_active)
-      stream_wait_frag(cs, st->internal);
+   /* Combine pending requirements for dst_kind_mask, any extra incoming
+    * dependencies captured on a dropped resolve-only render stream, internal
+    * resolve dependencies, and tile-hazard waits against earlier passes
+    * touching dst_image. Clamp any cut >= cs to latest_before(cmd, sq, cs) so
+    * earlier streams stay ordered without introducing a self-wait. */
+   req_for_mask(cmd, dst_kind_mask, out);
+   clamp_dep_before(cmd, cs, out, true);
+
+   if (extra_dep) {
+      struct hk_sync_dep edep[HK_SYNC_NUM_SQ];
+      memcpy(edep, extra_dep, sizeof(edep));
+      clamp_dep_before(cmd, cs, edep, true);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         dep_max(&out[sq], &edep[sq]);
+   }
+   if (extra_dep_ta) {
+      struct hk_sync_dep edep_ta[HK_SYNC_NUM_SQ];
+      memcpy(edep_ta, extra_dep_ta, sizeof(edep_ta));
+      clamp_dep_before(cmd, cs, edep_ta, true);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         dep_max(&out[sq], &edep_ta[sq]);
+   }
+   if (st->internal_active) {
+      struct hk_sync_dep idep[HK_SYNC_NUM_SQ];
+      memcpy(idep, st->internal, sizeof(idep));
+      clamp_dep_before(cmd, cs, idep, true);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         dep_max(&out[sq], &idep[sq]);
+   }
+
+   struct hk_sync_dep tile_wait[HK_SYNC_NUM_SQ] = {{0}, {0}};
+   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
+                         rec) {
+      if (!rec->last || rec->last == cs || !hk_sync_before(rec->last, cs))
+         continue;
+      if (footprints_share_tile(&rec->fp, fp)) {
+         const unsigned sq = hk_sync_sq(rec->last);
+         tile_wait[sq].cut = hk_sync_later(tile_wait[sq].cut, rec->last);
+      }
+   }
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+      dep_max(&out[sq], &tile_wait[sq]);
+}
+
+bool
+hk_sync_fold_resolve_would_raise_wait(
+   struct hk_cmd_buffer *cmd, const struct hk_cs *cs, uint16_t dst_kind_mask,
+   const struct hk_sync_dep *extra_dep, const struct hk_sync_dep *extra_dep_ta,
+   const struct hk_image *dst_image, uint32_t level, uint32_t layer,
+   uint32_t width, uint32_t height)
+{
+   assert(cs && cs->type == HK_CS_VDM);
 
    const struct hk_sync_footprint fp = {
       .preserve = false,
@@ -10622,17 +10681,57 @@ hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .cy0 = 0,
       .cy1 = (int32_t)((height - 1) >> HK_SYNC_TILE_CELL_LOG2),
    };
-   struct hk_sync_dep tile_wait[HK_SYNC_NUM_SQ] = {{0}, {0}};
-   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
-                         rec) {
-      if (!rec->last || rec->last == cs)
-         continue;
-      if (footprints_share_tile(&rec->fp, &fp)) {
-         const unsigned sq = hk_sync_sq(rec->last);
-         tile_wait[sq].cut = hk_sync_later(tile_wait[sq].cut, rec->last);
-      }
-   }
-   stream_wait_frag(cs, tile_wait);
+   struct hk_sync_dep needed[HK_SYNC_NUM_SQ];
+   fold_resolve_compute_waits(cmd, cs, dst_kind_mask, extra_dep, extra_dep_ta,
+                              &fp, needed);
+
+   /* Refuse if folding would pull a new CDM (async compute/transfer) wait onto
+    * cs's fragment half — either an intra-CB cut or a cross-CB async prior bit
+    * — which would serialize cs behind independent compute/transfer work that
+    * only the separate resolve pass had to wait for. VDM-only fragment waits
+    * (including clamping a post-pass render->resolve self-cut to an earlier
+    * VDM pass or materializing att_barrier_fallback) stay on the same VDM
+    * subqueue and do not add a direct wait on async CDM work. */
+   const struct hk_sync_dep *cur_cdm = &cs->sync.dep[HK_SYNC_CDM];
+   if (needed[HK_SYNC_CDM].cut &&
+       (!cur_cdm->cut || hk_sync_before(cur_cdm->cut, needed[HK_SYNC_CDM].cut)))
+      return true;
+   const uint16_t cross_cb_cdm_async =
+      HK_SYNC_COMPUTE | HK_SYNC_XFER | HK_SYNC_XFER_MEM |
+      HK_SYNC_CHAIN_COMPUTE | HK_SYNC_CHAIN_BUILD;
+   if ((needed[HK_SYNC_CDM].prior & ~cur_cdm->prior) & cross_cb_cdm_async)
+      return true;
+   return false;
+}
+
+void
+hk_sync_fold_resolve_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        uint16_t dst_kind_mask,
+                        const struct hk_sync_dep *extra_dep,
+                        const struct hk_sync_dep *extra_dep_ta,
+                        const struct hk_image *dst_image, uint32_t level,
+                        uint32_t layer, uint32_t width, uint32_t height)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   assert(!st->in_pass && cs->type == HK_CS_VDM);
+   assert(cs == list_last_entry(&cmd->control_streams, struct hk_cs, node));
+   st->epoch++;
+
+   const struct hk_sync_footprint fp = {
+      .preserve = false,
+      .image = &dst_image->vk,
+      .level = level,
+      .layer0 = layer,
+      .layer1 = layer + 1,
+      .cx0 = 0,
+      .cx1 = (int32_t)((width - 1) >> HK_SYNC_TILE_CELL_LOG2),
+      .cy0 = 0,
+      .cy1 = (int32_t)((height - 1) >> HK_SYNC_TILE_CELL_LOG2),
+   };
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   fold_resolve_compute_waits(cmd, cs, dst_kind_mask, extra_dep, extra_dep_ta,
+                              &fp, dep);
+   stream_wait_frag(cs, dep);
 
    sync_pass_record_append(cmd, &fp, cs, cs);
 
@@ -10656,14 +10755,26 @@ hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_sync_restore_usc_inval(cmd, cs);
    st->usc_inval_vdm = NULL;
 
-   cs->sync.kind = hk_sync_with_xfer_mem(cs->sync.kind | HK_SYNC_XFER,
-                                         cs->type == HK_CS_VDM);
-   cs->sync.xfer_img_bloom |= dst_bloom;
-   u_foreach_bit(k, cs->sync.kind & (HK_SYNC_XFER | HK_SYNC_XFER_MEM))
+   uint16_t added_kinds = dst_kind_mask & ~HK_SYNC_GFX_FRAG;
+   if (added_kinds & HK_SYNC_XFER) {
+      added_kinds = hk_sync_with_xfer_mem(added_kinds, cs->type == HK_CS_VDM);
+      cs->sync.xfer_img_bloom |= dst_bloom;
+   }
+   cs->sync.kind |= added_kinds;
+   u_foreach_bit(k, added_kinds)
       st->last[k][HK_SYNC_VDM] = cs;
    st->last_any[HK_SYNC_VDM] = cs;
    if (dst_image->vk.tiling == VK_IMAGE_TILING_LINEAR)
       hk_sync_note_memory_write(cmd, cs);
+}
+
+void
+hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                     const struct hk_image *dst_image, uint32_t level,
+                     uint32_t layer, uint32_t width, uint32_t height)
+{
+   hk_sync_fold_resolve_ex(cmd, cs, HK_SYNC_XFER, NULL, NULL, dst_image, level,
+                           layer, width, height);
 }
 
 /*
@@ -11091,6 +11202,7 @@ hk_sync_host_flush_prefix(struct hk_sync_queue *q, uint16_t kinds,
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
             v = MAX2(v, q->tail[k][sq]);
          v = MAX2(v, q->wait_floor[sq]);
+         v = MAX2(v, q->sem_wait_floor[sq]);
          if (count[sq])
             v = MAX2(v, base[sq] + count[sq]);
          if (v > base[sq] && v - base[sq] < DRM_ASAHI_BARRIER_NONE)
@@ -11201,7 +11313,8 @@ hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
       if (wait_floor && wait_floor[sq] > q->retired_ord[sq])
          return true;
       if (q->tail_vtx_indirect[sq] > q->retired_ord[sq] ||
-          q->tail_buf_mem_linear_img[sq] > q->retired_ord[sq])
+          q->tail_buf_mem_linear_img[sq] > q->retired_ord[sq] ||
+          q->sem_wait_floor[sq] > q->retired_ord[sq])
          return true;
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          if (q->tail[k][sq] > q->retired_ord[sq])
@@ -11276,6 +11389,8 @@ sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
          q->tail_vtx_indirect[sq] = 0;
       if (q->tail_buf_mem_linear_img[sq] <= ret)
          q->tail_buf_mem_linear_img[sq] = 0;
+      if (q->sem_wait_floor[sq] <= ret)
+         q->sem_wait_floor[sq] = 0;
    }
 }
 
@@ -12122,8 +12237,8 @@ resolve_exact_cdm_ta(const struct submit_state *ss,
  * carried requirements of the given destination classes. */
 static inline void
 resolve_one(const struct submit_state *ss, unsigned sq,
-            const struct hk_sync_dep *dep, uint16_t kinds, uint16_t *barrier,
-            uint64_t *prior)
+            const struct hk_sync_dep *dep, uint16_t kinds, bool brl_transition,
+            uint16_t *barrier, uint64_t *prior)
 {
    *prior = 0;
    if (likely(ss->queue->sync.exact_prior)) {
@@ -12131,6 +12246,8 @@ resolve_one(const struct submit_state *ss, unsigned sq,
       v = MAX2(v, chain_writers(&ss->queue->sync, ss->carry_abs, ss->last_abs,
                                 dep->prior, sq));
       v = MAX2(v, ss->queue->sync.wait_floor[sq]);
+      if (unlikely(brl_transition))
+         v = MAX2(v, ss->queue->sync.sem_wait_floor[sq]);
       if (v < ss->carry_max[sq]) {
          u_foreach_bit(k, kinds & ss->carry_mask[sq])
             v = MAX2(v, ss->carry_abs[k][sq]);
@@ -12181,10 +12298,51 @@ stamp_tail(const struct hk_sync_queue *q, unsigned sq)
                q->tail[util_logbase2(HK_SYNC_XFER)][sq]);
 }
 
+void
+hk_sync_apply_wait_tails(
+   struct hk_sync_queue *q, uint64_t completed,
+   const uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
+   const uint64_t wait_any_floor[HK_SYNC_NUM_SQ], bool *stamp_raised_out)
+{
+   if (stamp_raised_out)
+      *stamp_raised_out = false;
+   if (!q->exact_prior)
+      return;
+
+   if (completed)
+      sync_advance_retired(q, completed);
+
+   const uint64_t stamp_before[HK_SYNC_NUM_SQ] = {
+      stamp_raised_out ? stamp_tail(q, HK_SYNC_VDM) : 0,
+      stamp_raised_out ? stamp_tail(q, HK_SYNC_CDM) : 0,
+   };
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      const uint64_t ret = q->retired_ord[sq];
+      if (wait_any_floor && wait_any_floor[sq] > ret &&
+          wait_any_floor[sq] > q->sem_wait_floor[sq])
+         q->sem_wait_floor[sq] = wait_any_floor[sq];
+      if (!wait_tail)
+         continue;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         const uint64_t v = wait_tail[k][sq];
+         if (v > ret && v > q->tail[k][sq])
+            q->tail[k][sq] = v;
+      }
+   }
+
+   if (stamp_raised_out) {
+      *stamp_raised_out =
+         stamp_tail(q, HK_SYNC_VDM) > stamp_before[HK_SYNC_VDM] ||
+         stamp_tail(q, HK_SYNC_CDM) > stamp_before[HK_SYNC_CDM];
+   }
+}
+
 static inline void
 resolve_one_single_exact(const struct hk_sync_queue *q, unsigned sq,
                          const struct hk_sync_dep *dep, uint16_t kinds,
-                         uint16_t *barrier, uint64_t *prior)
+                         bool brl_transition, uint16_t *barrier,
+                         uint64_t *prior)
 {
    const uint64_t base = q->submitted[sq];
    uint64_t v = dep->cut ? base + 1 : 0;
@@ -12194,6 +12352,8 @@ resolve_one_single_exact(const struct hk_sync_queue *q, unsigned sq,
    u_foreach_bit(k, kinds)
       v = MAX2(v, q->tail[k][sq]);
    v = MAX2(v, q->wait_floor[sq]);
+   if (unlikely(brl_transition))
+      v = MAX2(v, q->sem_wait_floor[sq]);
    if (v > base && v - base < DRM_ASAHI_BARRIER_NONE) {
       *barrier = (uint16_t)(v - base);
       *prior = 0;
@@ -12292,7 +12452,8 @@ resolve_submit_single_stream(struct hk_queue *queue,
    for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
       const struct hk_sync_dep dep = cs->sync.dep[d];
       resolve_one_single_exact(q, d, &dep, carry | stream_chain(cs, dep.prior),
-                               &r->barrier[d], &r->prior[d]);
+                               cs->sync.brl_transition, &r->barrier[d],
+                               &r->prior[d]);
 
       struct hk_sync_dep t = cs->sync.dep_ta[d];
       if (d == HK_SYNC_VDM && cs->sync.dep_ta_img_prior)
@@ -12307,7 +12468,8 @@ resolve_submit_single_stream(struct hk_queue *queue,
       } else {
          resolve_one_single_exact(q, d, &t,
                                   ta_carry | stream_chain(cs, t.prior),
-                                  &r->barrier_ta[d], &r->prior_ta[d]);
+                                  cs->sync.brl_transition, &r->barrier_ta[d],
+                                  &r->prior_ta[d]);
       }
 
       const uint64_t ret = q->retired_ord[d];
@@ -12922,7 +13084,8 @@ resolve_submit_general(struct hk_queue *queue,
             }
 
             resolve_one(&ss, sq, &d, carry | stream_chain(cs, d.prior),
-                        &r->barrier[sq], &r->prior[sq]);
+                        cs->sync.brl_transition, &r->barrier[sq],
+                        &r->prior[sq]);
             if (is_cdm) {
                /* Compute commands have no separate vertex/tiling half. */
                if (cs->sync.vtx_indirect) {
@@ -13012,7 +13175,8 @@ resolve_submit_general(struct hk_queue *queue,
                   } else {
                      resolve_one(&ss, sq, &t,
                                  ta_carry | stream_chain(cs, t.prior),
-                                 &r->barrier_ta[sq], &r->prior_ta[sq]);
+                                 cs->sync.brl_transition, &r->barrier_ta[sq],
+                                 &r->prior_ta[sq]);
                   }
                }
                if (sq == HK_SYNC_CDM && queue->sync.exact_prior &&

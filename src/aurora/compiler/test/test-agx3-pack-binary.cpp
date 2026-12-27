@@ -4511,6 +4511,326 @@ TEST_F(AGX3PackBinary, DeviceAtomicReturnIsTiedWithoutClobberingIndex)
    EXPECT_FALSE(pack(b).empty());
 }
 
+TEST_F(AGX3PackBinary, DeviceAtomicCmpxchgPrivateAndSharedOnAgx3b)
+{
+   /* 1. Already-private single-use cmpxchg COLLECT in the same block needs no
+    *    extra move and packs cleanly on AGX3B. */
+   {
+      key = {};
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index rep = agx_mov_imm(b, 32, 1);
+      agx_index cmp = agx_mov_imm(b, 32, 0);
+      agx_index pair = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, pair, 2);
+      col->src[0] = rep;
+      col->src[1] = cmp;
+      agx_index old = agx_temp(b->shader, AGX_SIZE_32);
+      agx_atomic_to(b, old, pair, agx_uniform(0, AGX_SIZE_64),
+                    agx_immediate(0), AGX_ATOMIC_OPC_CMPXCHG);
+      agx_device_store(b, old, agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+
+      unsigned movs = 0, atomics = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV)
+            movs++;
+         if (I->op == AGX_OPCODE_ATOMIC) {
+            atomics++;
+            EXPECT_EQ(I->dest[0].value, I->src[0].value);
+            EXPECT_TRUE(I->src[0].discard);
+         }
+      }
+      EXPECT_EQ(atomics, 1u);
+      EXPECT_EQ(movs, 0u);
+
+      agx_lower_pseudo(b->shader);
+      EXPECT_FALSE(pack(b).empty());
+   }
+
+   /* 2. A shared cmpxchg COLLECT feeding two returning cmpxchg instructions
+    *    must be privatized by RA so both satisfy AGX3B's in-place ABI. */
+   {
+      key = {};
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index rep = agx_mov_imm(b, 32, 1);
+      agx_index cmp = agx_mov_imm(b, 32, 0);
+      agx_index shared = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, shared, 2);
+      col->src[0] = rep;
+      col->src[1] = cmp;
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_atomic_to(b, r0, shared, agx_uniform(0, AGX_SIZE_64),
+                    agx_immediate(0), AGX_ATOMIC_OPC_CMPXCHG);
+      agx_atomic_to(b, r1, shared, agx_uniform(0, AGX_SIZE_64),
+                    agx_immediate(1), AGX_ATOMIC_OPC_CMPXCHG);
+      agx_index sum = agx_iadd(b, r0, r1, 0);
+      agx_device_store(b, sum, agx_uniform(0, AGX_SIZE_64), agx_immediate(2),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+
+      unsigned atomics = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_ATOMIC) {
+            atomics++;
+            EXPECT_EQ(I->dest[0].value, I->src[0].value);
+            EXPECT_TRUE(I->src[0].discard);
+         }
+      }
+      EXPECT_EQ(atomics, 2u);
+
+      agx_lower_pseudo(b->shader);
+      EXPECT_FALSE(pack(b).empty());
+   }
+}
+
+TEST_F(AGX3PackBinary, DeviceAtomicSpilledReturnsSurvivePostSpillCseOnAgx3b)
+{
+   key = {};
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem_ctx, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   /* Force real scratch spilling on AGX3B (>192 live halves of non-remat
+    * device loads) so post-spill agx_opt_cse_bounded_cap() runs after
+    * agx_lower_agx3b_atomic_returns(). */
+   agx_index val = agx_mov_imm(b, 32, 3);
+   agx_index live[104];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+      live[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, live[i], agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(i), AGX_FORMAT_I32, 1, 0, false);
+   }
+
+   agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_atomic_to(b, r0, val, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                 AGX_ATOMIC_OPC_ADD);
+   agx_atomic_to(b, r1, val, agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                 AGX_ATOMIC_OPC_ADD);
+
+   agx_index acc = agx_fadd(b, r0, r1);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      acc = agx_fadd(b, acc, live[i]);
+   agx_device_store(b, acc, agx_uniform(0, AGX_SIZE_64), agx_immediate(2),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   ASSERT_GT(b->shader->scratch_size_B, 0u);
+   b->shader->agx3_atomic_return_tps_half =
+      align(b->shader->scratch_size_B, 4) / 2;
+
+   unsigned atomics = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_ATOMIC) {
+         atomics++;
+         EXPECT_EQ(I->dest[0].value, I->src[0].value);
+         EXPECT_TRUE(I->src[0].discard);
+      }
+   }
+   EXPECT_EQ(atomics, 2u);
+
+   agx_lower_pseudo(b->shader);
+   EXPECT_FALSE(pack(b).empty());
+}
+
+TEST_F(AGX3PackBinary, DeviceAtomicLiveSourceNotDiscardedOnAgx3cAndAgx3d)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool cmpxchg : {false, true}) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(cmpxchg);
+         key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+         agx_index v0 = agx_mov_imm(b, 32, 1);
+         agx_index v1 = agx_mov_imm(b, 32, 2);
+         agx_index src = v0;
+         if (cmpxchg) {
+            src = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+            agx_instr *col = agx_collect_to(b, src, 2);
+            col->src[0] = v0;
+            col->src[1] = v1;
+         }
+
+         agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+         enum agx_atomic_opc opc =
+            cmpxchg ? AGX_ATOMIC_OPC_CMPXCHG : AGX_ATOMIC_OPC_ADD;
+         agx_instr *a0 = agx_atomic_to(b, r0, src, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(0), opc);
+         agx_instr *a1 = agx_atomic_to(b, r1, src, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(1), opc);
+         agx_index sum = agx_iadd(b, r0, r1, 0);
+         agx_device_store(b, sum, agx_uniform(0, AGX_SIZE_64), agx_immediate(2),
+                          AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         /* a0's src[0] stays live for a1: RA must keep distinct registers and
+          * must NOT mark a0->src[0].discard = true. */
+         EXPECT_NE(a0->dest[0].value, a0->src[0].value);
+         EXPECT_FALSE(a0->src[0].discard);
+         EXPECT_EQ(a1->dest[0].value, a1->src[0].value);
+         EXPECT_TRUE(a1->src[0].discard);
+
+         agx_lower_pseudo(b->shader);
+         EXPECT_FALSE(pack(b).empty());
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, DeviceAtomicRespectsDestinationBankConstraints)
+{
+   /* 1. AGX3C/D: a dying src[0] above dest_limit (128 halves for SINC_AGX3)
+    *    must not be blindly coalesced into dest[0]; when src[0] is already
+    *    inside the bank, zero-copy in-place coalescing is preserved. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (unsigned src_reg : {140u, 16u}) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(src_reg);
+         key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+         agx_index val = agx_preload(b, agx_register(src_reg, AGX_SIZE_32));
+         agx_index old = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *at = agx_atomic_to(b, old, val, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(0), AGX_ATOMIC_OPC_ADD);
+         /* SINC_AGX3 constrains its source (old) to texture_gpr (< 128). */
+         agx_index s = agx_temp(b->shader, AGX_SIZE_32);
+         agx_sinc_agx3_to(b, s, old);
+         agx_device_store(b, s, agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                          AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+         EXPECT_LE(at->dest[0].value + 2u, 128u);
+         if (src_reg >= 128u) {
+            EXPECT_NE(at->dest[0].value, at->src[0].value);
+            EXPECT_FALSE(at->src[0].discard);
+         } else {
+            EXPECT_EQ(at->dest[0].value, at->src[0].value);
+            EXPECT_TRUE(at->src[0].discard);
+         }
+
+         agx_lower_pseudo(b->shader);
+         EXPECT_FALSE(pack(b).empty());
+      }
+   }
+
+   /* 2. AGX3B: destination bank constraints propagate backwards through
+    *    returning device atomics (including chained atomics, cmpxchg, and
+    *    preloaded high-bank sources) so src[0] and dest[0] stay equal and
+    *    inside the consumer's bank. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      /* Fill the low 128 halves with unconstrained live values so an
+       * unconstrained atomic source would otherwise be placed >= 128. */
+      agx_index fill[64];
+      for (unsigned i = 0; i < ARRAY_SIZE(fill); ++i)
+         fill[i] = agx_preload(b, agx_register(2 * i, AGX_SIZE_32));
+
+      agx_index old;
+      if (mode == 0) {
+         /* Chained returning scalar atomics feeding SINC_AGX3 (< 128). */
+         agx_index v = agx_mov_imm(b, 32, 5);
+         agx_index mid = agx_temp(b->shader, AGX_SIZE_32);
+         agx_atomic_to(b, mid, v, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(0), AGX_ATOMIC_OPC_ADD);
+         old = agx_temp(b->shader, AGX_SIZE_32);
+         agx_atomic_to(b, old, mid, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(1), AGX_ATOMIC_OPC_ADD);
+      } else if (mode == 1) {
+         /* Returning cmpxchg feeding SINC_AGX3 (< 128). */
+         agx_index rep = agx_mov_imm(b, 32, 1);
+         agx_index cmp = agx_mov_imm(b, 32, 0);
+         agx_index pair = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, pair, 2);
+         col->src[0] = rep;
+         col->src[1] = cmp;
+         old = agx_temp(b->shader, AGX_SIZE_32);
+         agx_atomic_to(b, old, pair, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(0), AGX_ATOMIC_OPC_CMPXCHG);
+      } else {
+         /* High-bank preloaded source (> 128) feeding returning atomic ->
+          * SINC_AGX3 (< 128): must move into < 128 before atomic. */
+         agx_index hi = agx_preload(b, agx_register(140, AGX_SIZE_32));
+         old = agx_temp(b->shader, AGX_SIZE_32);
+         agx_atomic_to(b, old, hi, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(0), AGX_ATOMIC_OPC_ADD);
+      }
+
+      agx_index s = agx_temp(b->shader, AGX_SIZE_32);
+      agx_sinc_agx3_to(b, s, old);
+
+      agx_index acc = s;
+      for (unsigned i = 0; i < ARRAY_SIZE(fill); ++i)
+         acc = agx_fadd(b, acc, fill[i]);
+      agx_device_store(b, acc, agx_uniform(0, AGX_SIZE_64), agx_immediate(2),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+
+      unsigned atomics = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_ATOMIC) {
+            atomics++;
+            EXPECT_EQ(I->dest[0].value, I->src[0].value);
+            EXPECT_LE(I->dest[0].value + 2u, 128u);
+         }
+      }
+      EXPECT_EQ(atomics, mode == 0 ? 2u : 1u);
+
+      agx_lower_pseudo(b->shader);
+      EXPECT_FALSE(pack(b).empty());
+   }
+}
+
 TEST_F(AGX3PackBinary, LocalAtomicScalarZeroAddress)
 {
    for (int e = 0; e < 2; ++e) {
@@ -35711,6 +36031,97 @@ TEST_F(AGX3PackBinary, Agx3bSixteenBitUniformIcmpselEncodesAndPromotes)
       EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(I->src[3].type, AGX_INDEX_UNIFORM);
+   }
+}
+
+/*
+ * AGX3D shares AGX3C's 16-bit immediate control-flow integer compare
+ * encoding (agx3_cf_icmp_imm16_runtime): nonzero 8-bit immediates stay inline
+ * across agx_lower_agx3_cf_constants(), pack across all five integer
+ * conditions and both even/odd halves, and transcode cleanly to agx3d.
+ */
+TEST_F(AGX3PackBinary, Agx3dHalfImmediateControlFlow)
+{
+   /* 1. agx_lower_agx3_cf_constants() keeps 16-bit IF_ICMP/WHILE_ICMP/
+    *    BREAK_IF_ICMP nonzero 8-bit immediates inline on AGX3D. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = true;
+      agx_block *after = agx_test_block(b->shader);
+      agx_index h = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *br =
+         agx_if_icmp(b, h, agx_immediate(3), 1, AGX_ICOND_UEQ, false, after);
+      agx_pop_exec(b, 1);
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_stop(&ab);
+
+      EXPECT_FALSE(agx_lower_agx3_cf_constants(b->shader));
+      EXPECT_EQ(br->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(br->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(br->src[1].value, 3u);
+   }
+
+   /* 2. Pack + transcode to agx3d across all five conditions (EQ/ULT/UGT/
+    *    SLT/SGT), nonzero immediates, odd high half, and reversed operand
+    *    order. */
+   struct Case {
+      enum agx_icond icond;
+      uint16_t reg;
+      uint8_t imm;
+      bool imm_first;
+      bool expect_sign;
+   };
+   const Case cases[] = {
+      {AGX_ICOND_UEQ, 5, 2, false, false},
+      {AGX_ICOND_ULT, 17, 3, false, false},
+      {AGX_ICOND_UGT, 199, 4, false, false},
+      {AGX_ICOND_SLT, 11, 127, false, true},
+      {AGX_ICOND_SGT, 12, 255, false, true},
+      {AGX_ICOND_ULT, 7, 5, true, false},
+   };
+   for (const Case &c : cases) {
+      SCOPED_TRACE(std::to_string(c.icond) + "_" + std::to_string(c.reg) + "_" +
+                   std::to_string(c.imm));
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = true;
+      b->shader->max_reg = 220;
+      agx_block *after = agx_test_block(b->shader);
+      agx_index h = agx_register(c.reg, AGX_SIZE_16);
+      agx_index imm = agx_immediate(c.imm);
+      agx_if_icmp(b, c.imm_first ? imm : h, c.imm_first ? h : imm, 1, c.icond,
+                  false, after);
+      agx_pop_exec(b, 1);
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_stop(&ab);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      unsigned saw_icmp = 0;
+      for (size_t at = 0; at < bin.size;) {
+         const signed len = agx3d_instr_length(code + at, bin.size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(&agx3d_table, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0 && agx3d_table.forms[form].mnemonic == AGX3_MN_icmp) {
+            saw_icmp++;
+            EXPECT_EQ(f[2], c.reg);
+            EXPECT_EQ(f[10], 1u);
+            EXPECT_EQ(f[14], c.expect_sign ? 1u : 0u);
+            EXPECT_EQ(f[16], c.imm);
+            EXPECT_EQ(f[24], 1u);
+            EXPECT_EQ(f[25], 1u);
+         }
+         at += len;
+      }
+      EXPECT_EQ(saw_icmp, 1u);
+      util_dynarray_fini(&bin);
    }
 }
 

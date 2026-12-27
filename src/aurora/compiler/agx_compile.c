@@ -8249,33 +8249,6 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
             }
             continue;
          }
-
-         switch (I->op) {
-         case AGX_OPCODE_IF_ICMP:
-         case AGX_OPCODE_ELSE_ICMP:
-         case AGX_OPCODE_WHILE_ICMP:
-         case AGX_OPCODE_BREAK_IF_ICMP:
-            break;
-         default:
-            continue;
-         }
-         if (I->nr_srcs != 2)
-            continue;
-
-         /* G18G has a grounded half register/register comparison. Its
-          * immediate form only accepts zero, so allocate other constants
-          * before RA without changing operand order or the predicate. */
-         for (unsigned s = 0; s < 2; ++s) {
-            agx_index src = I->src[s], other = I->src[1 - s];
-            if (src.type != AGX_INDEX_IMMEDIATE || src.value == 0 ||
-                src.value > UINT8_MAX || src.abs || src.neg ||
-                other.type == AGX_INDEX_IMMEDIATE ||
-                other.size != AGX_SIZE_16 || agx_channels(other) != 1)
-               continue;
-            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            I->src[s] = agx_mov_imm(&b, 16, src.value);
-            progress = true;
-         }
       }
       return progress;
    }
@@ -25990,7 +25963,11 @@ after_schedule:
           * after ourselves, else the hardware faults. */
          if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
              ctx->key->fs.inside_sample_loop) {
-            _b = agx_init_builder(ctx, agx_after_block(agx_end_block(ctx)));
+            agx_block *end_block = agx_end_block(ctx);
+            agx_instr *last = agx_last_instr(end_block);
+            _b = agx_init_builder(ctx, (last && last->op == AGX_OPCODE_STOP)
+                                          ? agx_before_instr(last)
+                                          : agx_after_block(end_block));
             agx_stack_adjust(&_b, -stack_size);
          }
       }
@@ -38312,6 +38289,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
       if (fma_reassoc) {
          post_opt_progress = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
       }
@@ -38453,6 +38431,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          bool post_fma_reassoc = false;
          NIR_PASS(post_fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
          if (post_fma_reassoc) {
+            NIR_PASS(_, nir, nir_opt_constant_folding);
             NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
          }
@@ -38478,6 +38457,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(post_fma_reassoc, nir,
                      agx_nir_reassociate_loop_invariant_fma);
             if (post_fma_reassoc) {
+               NIR_PASS(_, nir, nir_opt_constant_folding);
                NIR_PASS(_, nir, nir_opt_cse);
                NIR_PASS(_, nir, nir_opt_dce);
             }

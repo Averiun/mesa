@@ -21628,6 +21628,193 @@ main(void)
         n->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
         n->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
    }
+   /* H1: Lowered same-queue semaphore waits applied via
+    * hk_sync_apply_wait_tails() persist in stage-scoped queue tails across
+    * subsequent submissions until producer retirement, without clobbering
+    * tail_cdm_img_bloom. */
+   {
+      /* 1. 3-submission cross-engine ordering:
+       *    Sub 1 (point 10): render writing SSBO (VDM ord 1).
+       *    Sub 2 (point 11): unrelated render waiting on Sub 1 at ALL_COMMANDS.
+       *    Sub 3 (point 12): independent compute dispatch reading SSBO -> MUST
+       *      wait on VDM ord 1.
+       *    Sub 4 (point 13, completed=10): Sub 1 retired -> compute dispatch
+       *      prunes cleanly to prior 0. */
+      struct hk_queue *wq = new_queue(true);
+      wq->drm.timeline_value = 10;
+      struct hk_cmd_buffer *sub1 = new_cmd();
+      struct hk_cs *r1 = add(sub1, false);
+      hk_sync_note_memory_write(sub1, r1);
+      T("wait_tails: sub1 resolves",
+        hk_sync_resolve_submit(wq, &sub1, 1, false, false, 0, NULL));
+      T("wait_tails: sub1 VDM ord 1",
+        wq->sync.submitted[HK_SYNC_VDM] == 1 &&
+           wq->sync.submitted[HK_SYNC_CDM] == 0);
+
+      /* Seed a narrow tail_cdm_img_bloom to prove ALL_COMMANDS wait tails never
+       * clobber it to UINT64_MAX. */
+      wq->sync.tail_cdm_img_bloom = UINT64_C(0x42);
+
+      wq->drm.timeline_value = 11;
+      uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {{0}};
+      const uint16_t all_dst =
+         hk_sync_wait_dst_kinds(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+      u_foreach_bit(k, all_dst)
+         wait_tail[k][HK_SYNC_VDM] = 1;
+      const uint64_t any_floor[HK_SYNC_NUM_SQ] = {1, 0};
+      bool stamp_raised = false;
+      hk_sync_apply_wait_tails(&wq->sync, 0, wait_tail, any_floor,
+                               &stamp_raised);
+      T("wait_tails: ALL_COMMANDS raises stamp_tail without clobbering bloom",
+        stamp_raised && wq->sync.tail_cdm_img_bloom == UINT64_C(0x42) &&
+           wq->sync.sem_wait_floor[HK_SYNC_VDM] == 1);
+
+      struct hk_cmd_buffer *sub2 = new_cmd();
+      struct hk_cs *r2 = add(sub2, false);
+      T("wait_tails: sub2 resolves",
+        hk_sync_resolve_submit(wq, &sub2, 1, false, false, 0, NULL));
+      T("wait_tails: sub2 render waits on VDM 1 in both halves",
+        r2->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+
+      wq->drm.timeline_value = 12;
+      struct hk_cmd_buffer *sub3 = new_cmd();
+      struct hk_cs *c3 = add(sub3, true);
+      T("wait_tails: sub3 resolves",
+        hk_sync_resolve_submit(wq, &sub3, 1, false, false, 0, NULL));
+      T("wait_tails: sub3 independent compute still waits on sub1 VDM 1",
+        c3->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           c3->sync.resolved.prior[HK_SYNC_CDM] == 0);
+
+      /* Also verify general resolver path (2 CBs) sees the same persisted tail
+       * and brl_transition with brl_carry == 0 honors sem_wait_floor. */
+      wq->drm.timeline_value = 13;
+      struct hk_cmd_buffer *sub3b_a = new_cmd();
+      struct hk_cs *tr_single = add(sub3b_a, false);
+      tr_single->sync.brl_transition = true;
+      tr_single->sync.brl_carry = 0;
+      T("wait_tails: single-stream brl_transition resolves",
+        hk_sync_resolve_submit(wq, &sub3b_a, 1, false, false, 0, NULL));
+      T("wait_tails: single-stream brl_transition honors sem_wait_floor",
+        tr_single->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           tr_single->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+
+      wq->drm.timeline_value = 14;
+      struct hk_cmd_buffer *gen_cbs[2] = {new_cmd(), new_cmd()};
+      struct hk_cs *tr_gen = add(gen_cbs[0], false);
+      tr_gen->sync.brl_transition = true;
+      tr_gen->sync.brl_carry = 0;
+      struct hk_cs *c_gen = add(gen_cbs[1], true);
+      T("wait_tails: general path resolves",
+        hk_sync_resolve_submit(wq, gen_cbs, 2, false, false, 0, NULL));
+      T("wait_tails: general path honors sem_wait_floor and persisted compute tail",
+        tr_gen->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           tr_gen->sync.resolved.prior_ta[HK_SYNC_VDM] == 1 &&
+           c_gen->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      /* Once sub1 (point 10) retires, both tail and sem_wait_floor prune to 0,
+       * and re-applying an already-retired wait_tail is a no-op. */
+      wq->drm.timeline_value = 15;
+      struct hk_cmd_buffer *sub4 = new_cmd();
+      struct hk_cs *c4 = add(sub4, true);
+      T("wait_tails: sub4 resolves after sub1 retirement",
+        hk_sync_resolve_submit(wq, &sub4, 1, false, false, 10, NULL));
+      T("wait_tails: retired producer pruned cleanly",
+        c4->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           wq->sync.sem_wait_floor[HK_SYNC_VDM] == 0);
+
+      bool retired_stamp_raised = true;
+      hk_sync_apply_wait_tails(&wq->sync, 10, wait_tail, any_floor,
+                               &retired_stamp_raised);
+      T("wait_tails: already-retired producer ignored",
+        !retired_stamp_raised && wq->sync.sem_wait_floor[HK_SYNC_VDM] == 0 &&
+           wq->sync.tail[ffs(HK_SYNC_COMPUTE) - 1][HK_SYNC_VDM] == 0);
+
+      /* 2. Stage-scoped precision: FRAGMENT_SHADER-only wait does NOT stall
+       *    subsequent independent compute or vertex/TA halves, yet chains when
+       *    a later barrier names FRAGMENT_SHADER -> COMPUTE_SHADER. */
+      struct hk_queue *fq = new_queue(true);
+      fq->drm.timeline_value = 20;
+      struct hk_cmd_buffer *fp1 = new_cmd();
+      add(fp1, false);
+      T("wait_tails frag: prod resolves",
+        hk_sync_resolve_submit(fq, &fp1, 1, false, false, 0, NULL));
+
+      uint64_t frag_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {{0}};
+      const uint16_t frag_dst =
+         hk_sync_wait_dst_kinds(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+      T("wait_tails frag: dst_kinds is HK_SYNC_GFX_FRAG only",
+        frag_dst == HK_SYNC_GFX_FRAG);
+      u_foreach_bit(k, frag_dst)
+         frag_tail[k][HK_SYNC_VDM] = 1;
+      bool frag_stamp = true;
+      hk_sync_apply_wait_tails(&fq->sync, 0, frag_tail, any_floor, &frag_stamp);
+      T("wait_tails frag: does not raise stamp_tail", !frag_stamp);
+
+      fq->drm.timeline_value = 21;
+      struct hk_cmd_buffer *fc_ind = new_cmd();
+      struct hk_cs *c_ind = add(fc_ind, true);
+      T("wait_tails frag: independent compute resolves",
+        hk_sync_resolve_submit(fq, &fc_ind, 1, false, false, 0, NULL));
+      T("wait_tails frag: independent compute not stalled",
+        c_ind->sync.resolved.prior[HK_SYNC_VDM] == 0);
+
+      fq->drm.timeline_value = 22;
+      struct hk_cmd_buffer *fr = new_cmd();
+      struct hk_cs *r_frag = add(fr, false);
+      T("wait_tails frag: render resolves",
+        hk_sync_resolve_submit(fq, &fr, 1, false, false, 0, NULL));
+      T("wait_tails frag: render fragment waits while TA overlaps",
+        r_frag->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           r_frag->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+           r_frag->sync.resolved.ta_split);
+
+      fq->drm.timeline_value = 23;
+      struct hk_cmd_buffer *fc_chain = new_cmd();
+      hk_sync_barrier(fc_chain, HK_SYNC_GFX | HK_SYNC_GFX_FRAG,
+                      HK_SYNC_COMPUTE);
+      struct hk_cs *c_chain = add(fc_chain, true);
+      T("wait_tails frag: chained compute resolves",
+        hk_sync_resolve_submit(fq, &fc_chain, 1, false, false, 0, NULL));
+      T("wait_tails frag: barrier from FRAGMENT chains to persisted tail",
+        c_chain->sync.resolved.prior[HK_SYNC_VDM] == 2);
+
+      /* 3. COMPUTE_SHADER-only wait orders compute without stalling renders. */
+      struct hk_queue *cq = new_queue(true);
+      cq->drm.timeline_value = 30;
+      struct hk_cmd_buffer *cp1 = new_cmd();
+      add(cp1, false);
+      T("wait_tails compute: prod resolves",
+        hk_sync_resolve_submit(cq, &cp1, 1, false, false, 0, NULL));
+
+      uint64_t comp_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {{0}};
+      const uint16_t comp_dst =
+         hk_sync_wait_dst_kinds(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      T("wait_tails compute: dst_kinds is HK_SYNC_COMPUTE only",
+        comp_dst == HK_SYNC_COMPUTE);
+      u_foreach_bit(k, comp_dst)
+         comp_tail[k][HK_SYNC_VDM] = 1;
+      bool comp_stamp = true;
+      hk_sync_apply_wait_tails(&cq->sync, 0, comp_tail, any_floor, &comp_stamp);
+      T("wait_tails compute: does not raise stamp_tail", !comp_stamp);
+
+      cq->drm.timeline_value = 31;
+      struct hk_cmd_buffer *cr = new_cmd();
+      struct hk_cs *r_comp = add(cr, false);
+      T("wait_tails compute: render resolves",
+        hk_sync_resolve_submit(cq, &cr, 1, false, false, 0, NULL));
+      T("wait_tails compute: render not stalled",
+        r_comp->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           r_comp->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      cq->drm.timeline_value = 32;
+      struct hk_cmd_buffer *cc = new_cmd();
+      struct hk_cs *c_comp = add(cc, true);
+      T("wait_tails compute: subsequent compute resolves",
+        hk_sync_resolve_submit(cq, &cc, 1, false, false, 0, NULL));
+      T("wait_tails compute: subsequent compute waits on VDM 1",
+        c_comp->sync.resolved.prior[HK_SYNC_VDM] == 1);
+   }
    test_depth_only_pre_graphics();
    test_vertex_image_bloom();
    test_vertex_image_excl();

@@ -5398,6 +5398,7 @@ test_robust_index_pre_cs_coalesce(void)
       pkt->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM] = &pre[2];
       pkt->sync.last_any[HK_SYNC_CDM] = &pre[2];
       pkt->sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM].cut = &pre[1];
+      pkt->sync.req_vtx_indirect[HK_SYNC_CDM].cut = &pre[2];
 
       struct hk_rpack_pre_group groups[4];
       unsigned ng = 0;
@@ -5445,6 +5446,7 @@ test_robust_index_pre_cs_coalesce(void)
         pkt->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM] == &pre[0] &&
         pkt->sync.last_any[HK_SYNC_CDM] == &pre[0] &&
         pkt->sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM].cut == &pre[0] &&
+        pkt->sync.req_vtx_indirect[HK_SYNC_CDM].cut == &pre[0] &&
         list_length(&pkt->control_streams) == 3 &&
         pre[0].sync.seq == 1 && render.sync.seq == 2 && post.sync.seq == 3);
    }
@@ -5468,8 +5470,10 @@ test_robust_index_pre_cs_coalesce(void)
       pre[2].sync.dep[HK_SYNC_CDM].cut = &pre[1]; /* internal cut -> keep barrier! */
       pre[3].sync.dep[HK_SYNC_CDM].cut = &pre[2];
       render.type = HK_CS_VDM;
+      render.sync.kind = HK_SYNC_GFX;
       render.sync.dep[HK_SYNC_CDM].cut = &pre[3];
       render.sync.dep_ta[HK_SYNC_CDM].cut = &pre[3];
+      pkt->sync.req_vtx_indirect[HK_SYNC_CDM].cut = &pre[3];
       list_inithead(&pkt->control_streams);
       for (unsigned i = 0; i < 4; ++i)
          list_addtail(&pre[i].node, &pkt->control_streams);
@@ -5495,8 +5499,28 @@ test_robust_index_pre_cs_coalesce(void)
         pre[1].sync.dep[HK_SYNC_CDM].cut == &pre[0] &&
         pre[2].sync.dep[HK_SYNC_CDM].cut == &pre[1] &&
         render.sync.dep[HK_SYNC_CDM].cut == &pre[2] &&
+        pkt->sync.req_vtx_indirect[HK_SYNC_CDM].cut == &pre[2] &&
         list_length(&pkt->control_streams) == 4 &&
         memcmp(out_buf + 20, &strong_bar, 4) == 0);
+
+      /* Resolving a following indirect-draw CB waits on remapped pre[2]. */
+      struct hk_cmd_buffer *cb_ind = new_cmd();
+      struct hk_cs *vdm_ind = test_alloc(sizeof(*vdm_ind));
+      vdm_ind->type = HK_CS_VDM;
+      vdm_ind->cmd = cb_ind;
+      vdm_ind->sync.seq = 1;
+      vdm_ind->sync.kind = HK_SYNC_GFX;
+      vdm_ind->sync.vtx_indirect = true;
+      list_addtail(&vdm_ind->node, &cb_ind->control_streams);
+      struct hk_cmd_buffer *sub[] = {pkt, cb_ind};
+      T("remapped req_vtx_indirect CDM cut resolves onto compacted pre[2]",
+        hk_sync_resolve_submit(new_queue(true), sub, 2, false, false, 0,
+                               NULL) &&
+           vdm_ind->sync.resolved.barrier[HK_SYNC_CDM] ==
+              pre[2].sync.resolved.index &&
+           vdm_ind->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+              pre[2].sync.resolved.index &&
+           pre[2].sync.resolved.index != DRM_ASAHI_BARRIER_NONE);
    }
 
    /* 3. Heap slots: same heap_slot coalesces while keeping intermediate strong
@@ -6561,6 +6585,99 @@ test_slice_preserves_usc_inval_elided(void)
 }
 
 static void
+test_slice_propagates_summary_flags(void)
+{
+   struct hk_cmd_buffer *src = new_cmd();
+   struct hk_cs *cdm_rt = test_alloc(sizeof(*cdm_rt));
+   struct hk_cs *cdm_plain = test_alloc(sizeof(*cdm_plain));
+   struct hk_cs *vdm_fc = test_alloc(sizeof(*vdm_fc));
+
+   cdm_rt->type = HK_CS_CDM;
+   cdm_rt->cmd = src;
+   cdm_rt->sync.seq = 1;
+   cdm_rt->sync.kind = HK_SYNC_COMPUTE;
+   cdm_rt->sync.heap_slot = 2;
+   cdm_rt->rt_stack_replay = (struct hk_rt_stack_replay *)(uintptr_t)0x1234;
+   util_dynarray_init(&cdm_rt->stamp_redirects, test_context);
+   struct hk_stamp_redirect redir = {.handle = 1, .count = 1, .stride_B = 8};
+   util_dynarray_append(&cdm_rt->stamp_redirects, redir);
+   list_addtail(&cdm_rt->node, &src->control_streams);
+
+   cdm_plain->type = HK_CS_CDM;
+   cdm_plain->cmd = src;
+   cdm_plain->sync.seq = 2;
+   cdm_plain->sync.kind = HK_SYNC_COMPUTE;
+   list_addtail(&cdm_plain->node, &src->control_streams);
+
+   vdm_fc->type = HK_CS_VDM;
+   vdm_fc->cmd = src;
+   vdm_fc->sync.seq = 3;
+   vdm_fc->sync.kind = HK_SYNC_GFX;
+   vdm_fc->fused_copy = (struct hk_fused_copy *)(uintptr_t)0x5678;
+   list_addtail(&vdm_fc->node, &src->control_streams);
+
+   src->has_rt_stack_replay = true;
+   src->has_stamp_redirects = true;
+   src->has_fused_copy = true;
+   src->uses_heap = true;
+   src->submit_flags = HK_CMD_SUBMIT_FLAGS_VALID;
+   src->pack_gen = 99;
+
+   struct hk_cmd_buffer *slice = new_cmd();
+   struct hk_cs *storage = test_alloc(3 * sizeof(struct hk_cs));
+   unsigned count = 0;
+
+   slice->submit_flags = HK_CMD_SUBMIT_FLAGS_VALID;
+   slice->pack_gen = 77;
+   T("slice containing RT stack replay, stamp redirect, and heap slot sets flags",
+     hk_render_pack_build_slice(slice, storage, src, cdm_rt, cdm_rt, false,
+                                false, NULL, NULL, &count) &&
+        count == 1 && slice->has_rt_stack_replay &&
+        slice->has_stamp_redirects && slice->uses_heap &&
+        !slice->has_fused_copy && slice->submit_flags == 0 &&
+        slice->pack_gen == 0);
+
+   /* Reusing the same slice struct for a plain stream clears all stale flags. */
+   T("reused slice without RT replay/redirects/heap/fused_copy clears flags",
+     hk_render_pack_build_slice(slice, storage, src, cdm_plain, cdm_plain,
+                                false, false, NULL, NULL, &count) &&
+        count == 1 && !slice->has_rt_stack_replay &&
+        !slice->has_stamp_redirects && !slice->uses_heap &&
+        !slice->has_fused_copy && slice->submit_flags == 0);
+
+   /* Slice over VDM stream with fused_copy sets has_fused_copy only. */
+   T("slice containing fused_copy sets has_fused_copy without other flags",
+     hk_render_pack_build_slice(slice, storage, src, vdm_fc, vdm_fc, false,
+                                false, NULL, NULL, &count) &&
+        count == 1 && slice->has_fused_copy && !slice->has_rt_stack_replay &&
+        !slice->has_stamp_redirects && !slice->uses_heap);
+
+   /* Full-range slice sets every matching summary flag. */
+   T("multi-stream slice unions per-stream summary flags",
+     hk_render_pack_build_slice(slice, storage, src, cdm_rt, vdm_fc, true,
+                                false, NULL, NULL, &count) &&
+        count == 3 && slice->has_rt_stack_replay &&
+        slice->has_stamp_redirects && slice->uses_heap &&
+        slice->has_fused_copy);
+
+   /* Failed slice build leaves previous summary flags untouched. */
+   struct hk_cmd_buffer *bad_src = new_cmd();
+   struct hk_cs *bad_cs = test_alloc(sizeof(*bad_cs));
+   bad_cs->type = HK_CS_CDM;
+   bad_cs->cmd = bad_src;
+   bad_cs->sync.seq = 1;
+   bad_cs->sync.kind = HK_SYNC_COMPUTE;
+   list_addtail(&bad_cs->node, &bad_src->control_streams);
+   bad_src->sync_pass_records.size = sizeof(struct hk_sync_pass_record);
+   bad_src->sync_pass_records.data = NULL;
+   T("failed build_slice leaves prior slice summary flags intact",
+     !hk_render_pack_build_slice(slice, storage, bad_src, bad_cs, bad_cs,
+                                 false, false, NULL, NULL, &count) &&
+        slice->has_rt_stack_replay && slice->has_stamp_redirects &&
+        slice->uses_heap && slice->has_fused_copy);
+}
+
+static void
 test_packed_vtx_img_dims_narrowing(void)
 {
    /* Two packed CBs: CB1 has a 3D bindless VS skipping prior 2D VDM (so
@@ -6690,6 +6807,7 @@ main(int argc, char **argv)
       test_zs_store_drop();
       test_zclear_cclear_render_pack();
       test_slice_preserves_usc_inval_elided();
+      test_slice_propagates_summary_flags();
       test_packed_vtx_img_dims_narrowing();
    }
 

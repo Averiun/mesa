@@ -2319,7 +2319,6 @@ hk_device_memory_note_qcopy_dst_use(struct hk_device *dev,
    if (!gen) {
       __atomic_store_n(&mem->has_qcopy_dst_binding, true, __ATOMIC_SEQ_CST);
       gen = __atomic_add_fetch(&dev->qcopy_dst_bind_gen, 1, __ATOMIC_SEQ_CST);
-      __atomic_store_n(&mem->qcopy_dst_bind_gen, gen, __ATOMIC_RELEASE);
 
       if (!p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
           mem->cover_size > 0 && mem->bo) {
@@ -2365,6 +2364,12 @@ hk_device_memory_note_qcopy_dst_use(struct hk_device *dev,
           !p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
           !p_atomic_read_relaxed(&dev->has_qcopy_dst_bda))
          p_atomic_set(&dev->has_qcopy_dst_bda, true);
+
+      /* Publish mem->qcopy_dst_bind_gen only after watch registration, bloom
+       * conflict demotion, and BDA flush arming have all completed, so
+       * concurrent callers taking the lockless ACQUIRE fast path observe all
+       * of them. */
+      __atomic_store_n(&mem->qcopy_dst_bind_gen, gen, __ATOMIC_RELEASE);
    }
    simple_mtx_unlock(&dev->qcopy_dst_bind_lock);
    return gen;

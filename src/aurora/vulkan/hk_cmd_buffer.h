@@ -6799,8 +6799,9 @@ struct hk_cmd_buffer {
 
       /* AGX3: the last ended single-stream multisample render pass stored one
        * active colour attachment without resolving it. An immediately following
-       * full-image vkCmdResolveImage2 of that attachment can fold into cs's
-       * end-of-tile program via store_and_resolve, avoiding a meta resolve pass. */
+       * full-image vkCmdResolveImage2 or zero-draw MSAA resolve-only render
+       * pass of that attachment can fold into cs's end-of-tile program via
+       * store_and_resolve, avoiding a separate resolve pass. */
       struct hk_pending_msaa_resolve {
          struct hk_cs *cs;
          const struct hk_image *src_image;
@@ -6813,7 +6814,9 @@ struct hk_cmd_buffer {
          uint32_t src_mip_level;
          uint32_t src_base_layer;
          uint32_t next_seq;
+         uint64_t alias_gen;
          bool fs_barrier_seen;
+         bool resolve_pass_active;
       } pending_msaa_resolve;
 
       /* The last ended single-stream single-sample render pass stored one
@@ -9393,8 +9396,12 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (unlikely(cmd->state.pending_z_store.cs) &&
        !cmd->state.deferred_clear_hold)
       cmd->state.pending_z_store.cs = NULL;
-   if (unlikely(cmd->state.pending_msaa_resolve.cs))
+   if (unlikely(cmd->state.pending_msaa_resolve.cs) &&
+       (compute || !cmd->state.pending_msaa_resolve.resolve_pass_active ||
+        ptr != &cmd->current_cs.gfx)) {
       cmd->state.pending_msaa_resolve.cs = NULL;
+      cmd->state.pending_msaa_resolve.resolve_pass_active = false;
+   }
    if (unlikely(cmd->state.pending_dual_store.cs) &&
        !cmd->state.deferred_clear_hold &&
        (compute || !cmd->state.pending_dual_store.copy_pass_active ||
@@ -12402,7 +12409,7 @@ void hk_cmd_dgc_vdm_truncate_end(struct hk_cmd_buffer *cmd,
                                  bool ok);
 void hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid);
 bool hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
-                                 uint64_t args_size_B, uint32_t stride_B,
+                                 uint64_t avail_size_B, uint32_t stride_B,
                                  uint32_t max_count, uint64_t count,
                                  bool indexed);
 void hk_cmd_dispatch_generated(struct hk_cmd_buffer *cmd, uint64_t args);

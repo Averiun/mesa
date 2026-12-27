@@ -7,6 +7,7 @@
  */
 #undef NDEBUG
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,18 +24,43 @@ static unsigned g_bind_calls;
 static unsigned g_last_bind_op_count;
 static uint64_t g_last_bind_addrs[8];
 static struct drm_asahi_gem_bind_op g_last_bind_ops[8];
+static pthread_barrier_t *g_bind_enter_barrier;
+static pthread_barrier_t *g_bind_exit_barrier;
+static unsigned g_bo_freed_count;
+
+void __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
+void
+__wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
+{
+   (void)dev;
+   if (!bo)
+      return;
+   int refcnt = p_atomic_dec_return(&bo->refcnt);
+   assert(refcnt >= 0);
+   if (refcnt == 0) {
+      p_atomic_inc(&g_bo_freed_count);
+      /* Poison and free heap-allocated test BOs so any subsequent dereference
+       * (e.g. a stale e->bo pointer in sa->bo_table) is caught immediately. */
+      memset(bo, 0xdd, sizeof(*bo));
+      free(bo);
+   }
+}
 
 static int
 stub_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
              unsigned count)
 {
    (void)dev;
+   if (g_bind_enter_barrier)
+      pthread_barrier_wait(g_bind_enter_barrier);
    g_bind_calls++;
    g_last_bind_op_count = count;
    for (unsigned i = 0; i < count && i < 8; ++i) {
       g_last_bind_addrs[i] = ops[i].addr;
       g_last_bind_ops[i] = ops[i];
    }
+   if (g_bind_exit_barrier)
+      pthread_barrier_wait(g_bind_exit_barrier);
    if (g_fail_next_bind) {
       g_fail_next_bind = false;
       errno = ENOMEM;
@@ -1161,6 +1187,277 @@ test_sparse_image_single_va_opaque_tiled_and_cross_alias(void)
    destroy_test_device(dev);
 }
 
+struct ro_promote_thread_args {
+   struct hk_device *dev;
+   struct hk_buffer *buf;
+   VkResult res;
+};
+
+static void *
+ro_promote_thread_fn(void *arg)
+{
+   struct ro_promote_thread_args *a = arg;
+   a->res = hk_buffer_ensure_ro_shadow(a->dev, a->buf);
+   return NULL;
+}
+
+static void
+test_memory_free_transient_ro_ref_and_multi_owner(void)
+{
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+
+   /* 1. Concurrent hk_buffer_ensure_ro_shadow() + hk_sparse_alias_memory_free()
+    *    on a single-owner shareable/shared BO: while RO-shadow promotion holds
+    *    a transient agx_bo_reference() across bo_bind() (refcnt == 2),
+    *    freeing the sole VkDeviceMemory owner must still retire the BO entry
+    *    immediately so no dangling e->bo / closed uapi_handle survives. */
+   struct agx_va va1 = {.addr = UINT64_C(0x4800000000), .size_B = 4 * AIL_PAGESIZE};
+   struct agx_va va2 = {.addr = UINT64_C(0x4900000000), .size_B = 4 * AIL_PAGESIZE};
+   struct hk_buffer buf1 = {0}, buf2 = {0};
+
+   buf1.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   buf1.vk.base.device = &dev->vk;
+   buf1.vk.size = va1.size_B;
+   buf1.vk.device_address = va1.addr;
+   buf1.vk.create_flags =
+      VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+   buf1.va = &va1;
+   simple_mtx_init(&buf1.ro_shadow_lock, mtx_plain);
+   buf1.ro_shadow_lock_init = true;
+   buf1.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   buf2.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   buf2.vk.base.device = &dev->vk;
+   buf2.vk.size = va2.size_B;
+   buf2.vk.device_address = va2.addr;
+   buf2.vk.create_flags =
+      VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+   buf2.va = &va2;
+   simple_mtx_init(&buf2.ro_shadow_lock, mtx_plain);
+   buf2.ro_shadow_lock_init = true;
+   buf2.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   struct agx_bo *heap_bo = calloc(1, sizeof(*heap_bo));
+   assert(heap_bo != NULL);
+   heap_bo->dev = &dev->dev;
+   heap_bo->handle = 70;
+   heap_bo->uapi_handle = 70;
+   heap_bo->size = 2 * AIL_PAGESIZE;
+   heap_bo->flags = AGX_BO_SHARED | AGX_BO_SHAREABLE;
+   p_atomic_set(&heap_bo->refcnt, 1);
+
+   struct hk_device_memory mem1 = {.bo = heap_bo};
+   mem1.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   /* Bind the same BO page in both buf1 and buf2 so alias_live == 1. */
+   VkSparseMemoryBind bind_p0 = {
+      .resourceOffset = 0,
+      .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&mem1),
+      .memoryOffset = 0,
+   };
+   VkSparseBufferMemoryBindInfo binfo1 = {
+      .buffer = hk_buffer_to_handle(&buf1),
+      .bindCount = 1,
+      .pBinds = &bind_p0,
+   };
+   VkSparseBufferMemoryBindInfo binfo2 = {
+      .buffer = hk_buffer_to_handle(&buf2),
+      .bindCount = 1,
+      .pBinds = &bind_p0,
+   };
+   assert(hk_sparse_buffer_bind_memory(dev, &binfo1) == VK_SUCCESS);
+   assert(hk_sparse_buffer_bind_memory(dev, &binfo2) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 1);
+   assert(mem1.sparse_bo_owner_epoch != 0);
+
+   /* Start RO-shadow promotion of buf1 on a worker thread and hold it inside
+    * stub_bo_bind() while it holds the transient agx_bo_reference() (refcnt 2). */
+   pthread_barrier_t enter_bar, exit_bar;
+   assert(!pthread_barrier_init(&enter_bar, NULL, 2));
+   assert(!pthread_barrier_init(&exit_bar, NULL, 2));
+   g_bind_enter_barrier = &enter_bar;
+   g_bind_exit_barrier = &exit_bar;
+   const unsigned freed_before = p_atomic_read(&g_bo_freed_count);
+
+   struct ro_promote_thread_args pargs = {.dev = dev, .buf = &buf1};
+   pthread_t th;
+   assert(!pthread_create(&th, NULL, ro_promote_thread_fn, &pargs));
+   pthread_barrier_wait(&enter_bar);
+
+   /* Worker now holds transient BO ref (refcnt == 2) across bo_bind(). */
+   assert(p_atomic_read(&heap_bo->refcnt) == 2);
+
+   /* Free the sole VkDeviceMemory owner concurrently (as in hk_FreeMemory). */
+   hk_sparse_alias_memory_free(dev, &mem1);
+   assert(mem1.sparse_bo_owner_epoch == 0);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   agx_bo_unreference(&dev->dev, mem1.bo);
+   assert(p_atomic_read(&heap_bo->refcnt) == 1);
+   assert(p_atomic_read(&g_bo_freed_count) == freed_before);
+
+   /* Let worker finish bo_bind() and drop the transient ref -> frees heap_bo. */
+   pthread_barrier_wait(&exit_bar);
+   assert(!pthread_join(th, NULL));
+   g_bind_enter_barrier = NULL;
+   g_bind_exit_barrier = NULL;
+   pthread_barrier_destroy(&enter_bar);
+   pthread_barrier_destroy(&exit_bar);
+   assert(pargs.res == VK_SUCCESS);
+   assert(p_atomic_read(&g_bo_freed_count) == freed_before + 1);
+
+   /* Promote buf2's RO shadow AFTER heap_bo was poisoned and freed: stale VA
+    * slots must NOT dereference freed heap_bo or replay closed handle 70. */
+   assert(hk_buffer_ensure_ro_shadow(dev, &buf2) == VK_SUCCESS);
+   assert(g_last_bind_op_count == 1);
+   assert(g_last_bind_ops[0].handle == zero.uapi_handle);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
+
+   /* Reusing handle 70 for a fresh BO must create a fresh entry/epoch cleanly. */
+   struct agx_bo bo_reused = {
+      .dev = &dev->dev,
+      .handle = 70,
+      .uapi_handle = 70,
+      .size = 2 * AIL_PAGESIZE,
+      .flags = AGX_BO_SHARED | AGX_BO_SHAREABLE,
+   };
+   struct hk_device_memory mem_reused = {.bo = &bo_reused};
+   mem_reused.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   bind_p0.memory = hk_device_memory_to_handle(&mem_reused);
+   assert(hk_sparse_buffer_bind_memory(dev, &binfo1) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+
+   hk_sparse_va_table_fini(dev, &buf1.sparse_va_table);
+   hk_sparse_va_table_fini(dev, &buf2.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_device_ro_shadow_put(dev);
+   hk_device_ro_shadow_put(dev);
+   simple_mtx_destroy(&buf1.ro_shadow_lock);
+   simple_mtx_destroy(&buf2.ro_shadow_lock);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
+
+   /* 2. Multiple VkDeviceMemory objects sharing one agx_bo (imported dma-buf):
+    *    - Freeing an unregistered sibling leaves the entry alive.
+    *    - Freeing one registered owner while another remains keeps the entry
+    *      alive and replayable in collect_ro_binds().
+    *    - Freeing the final registered owner retires the entry even if a
+    *      transient collect_ro_binds() ref holds bo->refcnt == 2. */
+   struct agx_va va3 = {.addr = UINT64_C(0x4a00000000), .size_B = 4 * AIL_PAGESIZE};
+   struct hk_buffer buf3 = {0};
+   buf3.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   buf3.vk.base.device = &dev->vk;
+   buf3.vk.size = va3.size_B;
+   buf3.vk.device_address = va3.addr;
+   buf3.vk.create_flags =
+      VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+   buf3.va = &va3;
+   simple_mtx_init(&buf3.ro_shadow_lock, mtx_plain);
+   buf3.ro_shadow_lock_init = true;
+   buf3.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   struct agx_bo *shared_bo = calloc(1, sizeof(*shared_bo));
+   assert(shared_bo != NULL);
+   shared_bo->dev = &dev->dev;
+   shared_bo->handle = 71;
+   shared_bo->uapi_handle = 71;
+   shared_bo->size = 2 * AIL_PAGESIZE;
+   shared_bo->flags = AGX_BO_SHARED | AGX_BO_SHAREABLE;
+   p_atomic_set(&shared_bo->refcnt, 3); /* mem_a, mem_b, mem_unreg */
+
+   struct hk_device_memory mem_a = {.bo = shared_bo};
+   struct hk_device_memory mem_b = {.bo = shared_bo};
+   struct hk_device_memory mem_unreg = {.bo = shared_bo};
+   mem_a.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   mem_b.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   mem_unreg.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   VkSparseMemoryBind shared_binds[2] = {
+      {.resourceOffset = 0,
+       .size = AIL_PAGESIZE,
+       .memory = hk_device_memory_to_handle(&mem_a),
+       .memoryOffset = 0},
+      {.resourceOffset = AIL_PAGESIZE,
+       .size = AIL_PAGESIZE,
+       .memory = hk_device_memory_to_handle(&mem_b),
+       .memoryOffset = AIL_PAGESIZE},
+   };
+   VkSparseBufferMemoryBindInfo binfo3 = {
+      .buffer = hk_buffer_to_handle(&buf3),
+      .bindCount = 2,
+      .pBinds = shared_binds,
+   };
+   assert(hk_sparse_buffer_bind_memory(dev, &binfo3) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 1);
+   assert(mem_a.sparse_bo_owner_epoch != 0);
+   assert(mem_b.sparse_bo_owner_epoch == mem_a.sparse_bo_owner_epoch);
+   assert(mem_unreg.sparse_bo_owner_epoch == 0);
+
+   /* Freeing unregistered sibling must not decrement owner count or retire. */
+   hk_sparse_alias_memory_free(dev, &mem_unreg);
+   agx_bo_unreference(&dev->dev, mem_unreg.bo);
+   assert(p_atomic_read(&shared_bo->refcnt) == 2);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 1);
+
+   /* Freeing mem_a while mem_b is still alive keeps entry alive & replayable. */
+   hk_sparse_alias_memory_free(dev, &mem_a);
+   agx_bo_unreference(&dev->dev, mem_a.bo);
+   assert(p_atomic_read(&shared_bo->refcnt) == 1);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 1);
+
+   struct util_dynarray ops = UTIL_DYNARRAY_INIT;
+   struct util_dynarray refs = UTIL_DYNARRAY_INIT;
+   assert(hk_sparse_alias_collect_ro_binds(
+      dev, &buf3, va3.addr + dev->dev.sparse_ro_offset, va3.size_B, &ops,
+      &refs));
+   assert(util_dynarray_num_elements(&ops, struct drm_asahi_gem_bind_op) == 1);
+   assert(util_dynarray_element(&ops, struct drm_asahi_gem_bind_op, 0)->handle ==
+          71);
+   assert(util_dynarray_num_elements(&refs, struct agx_bo *) == 1);
+   /* Transient ref bumped shared_bo->refcnt from 1 -> 2. */
+   assert(p_atomic_read(&shared_bo->refcnt) == 2);
+
+   /* Freeing final registered owner mem_b while transient ref holds refcnt==2
+    * MUST immediately retire the BO entry. */
+   hk_sparse_alias_memory_free(dev, &mem_b);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
+   agx_bo_unreference(&dev->dev, mem_b.bo);
+   assert(p_atomic_read(&shared_bo->refcnt) == 1);
+
+   const unsigned freed_shared_before = p_atomic_read(&g_bo_freed_count);
+   util_dynarray_foreach(&refs, struct agx_bo *, bo_ptr)
+      agx_bo_unreference(&dev->dev, *bo_ptr);
+   assert(p_atomic_read(&g_bo_freed_count) == freed_shared_before + 1);
+   util_dynarray_fini(&ops);
+   util_dynarray_fini(&refs);
+
+   /* Subsequent collection sees no stale BO entry and touches nothing freed. */
+   ops = UTIL_DYNARRAY_INIT;
+   refs = UTIL_DYNARRAY_INIT;
+   assert(hk_sparse_alias_collect_ro_binds(
+      dev, &buf3, va3.addr + dev->dev.sparse_ro_offset, va3.size_B, &ops,
+      &refs));
+   assert(util_dynarray_num_elements(&ops, struct drm_asahi_gem_bind_op) == 0);
+   assert(util_dynarray_num_elements(&refs, struct agx_bo *) == 0);
+   util_dynarray_fini(&ops);
+   util_dynarray_fini(&refs);
+
+   hk_sparse_va_table_fini(dev, &buf3.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   simple_mtx_destroy(&buf3.ro_shadow_lock);
+
+   destroy_test_device(dev);
+}
+
 int
 main(void)
 {
@@ -1170,6 +1467,7 @@ main(void)
    test_failed_vm_bind_fails_safe();
    test_sparse_residency_single_va_and_lazy_ro_shadow();
    test_sparse_image_single_va_opaque_tiled_and_cross_alias();
+   test_memory_free_transient_ro_ref_and_multi_owner();
    puts("PASS: hk_sparse_alias_live exact single-VA sparse alias tracking");
    return 0;
 }
