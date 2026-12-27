@@ -3584,6 +3584,44 @@ hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
    cmd->state.render_stores = 0;
 }
 
+void
+hk_cmd_finish_sparse_ro_xfer_write(struct hk_cmd_buffer *cmd, bool prev_state)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* Flush any queued tiled uploads to this read-only sparse image before
+    * emitting the memory-scoped visibility flush so the upload dispatches
+    * execute with sparse_ro_xfer_write still active (for sealed G18G streams)
+    * and are covered by the flush below. */
+   hk_tiled_upload_pending_drain(cmd);
+
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      struct hk_cs *cs = cmd->current_cs.cs;
+      if (cs && cs->stats.cmds > 0 && !cs->g18_dispatch_sealed) {
+         /* Prevent a following overlapping launch (e.g. G18G precomp/app
+          * dispatch elision) from rewinding and stripping the FLUSH_MEMORY
+          * barrier even when it was already emitted inline. */
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
+         if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
+            hk_cdm_ensure_flush_space(cmd, cs);
+            if (!vk_command_buffer_has_error(&cmd->vk))
+               hk_cdm_visibility_flush(dev, cs, true);
+         }
+      }
+
+      if (agx_chip_cdm_flush_reaches_render_stores(dev->dev.chip) &&
+          !list_is_empty(&cmd->control_streams)) {
+         struct hk_cs *last =
+            list_last_entry(&cmd->control_streams, struct hk_cs, node);
+         if (last->type == HK_CS_VDM || cmd->state.render_stores)
+            hk_flush_render_stores(cmd, 0);
+      }
+   }
+
+   cmd->state.sparse_ro_xfer_write = prev_state;
+}
+
 /* The flush goes ahead of the dependency, whose own work, such as a layout
  * transition, may already use the memory. Within a render pass instance there
  * is no place for it: the stores stay noted for the next dependency after the
@@ -16017,7 +16055,7 @@ hk_g18_emit_indirect_launch(
       .dimensions = 3,
    };
    const bool flush_mem =
-      hk_cmd_alias_scope(cmd) ||
+      hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
       (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
    if (!agx3_g17g_native_compute_dispatch_append_ex(launch, &dummy_3d, 5,
@@ -16281,7 +16319,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       }
       const bool will_seal = cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES;
       const bool flush_mem =
-         hk_cmd_alias_scope(cmd) ||
+         hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
          (will_seal && dev->host_alias.dynamic &&
           p_atomic_read(&dev->ro_shadow_live) != 0) ||
          (will_seal && cs->pending_gfx_visibility_alias) ||

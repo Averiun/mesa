@@ -838,12 +838,18 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
+   const bool sparse_ro_dst = hk_image_is_sparse_ro_only(image);
+   const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
+   if (unlikely(sparse_ro_dst))
+      cmd->state.sparse_ro_xfer_write = true;
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
                                 hk_image_att_bloom_cmd(cmd, &image->vk));
    hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
+   if (unlikely(sparse_ro_dst))
+      hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -868,10 +874,16 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
+   const bool sparse_ro_dst = hk_image_is_sparse_ro_only(image);
+   const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
+   if (unlikely(sparse_ro_dst))
+      cmd->state.sparse_ro_xfer_write = true;
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
                                 hk_image_att_bloom_cmd(cmd, &image->vk));
    hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
+   if (unlikely(sparse_ro_dst))
+      hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }

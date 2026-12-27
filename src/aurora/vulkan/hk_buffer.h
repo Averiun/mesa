@@ -87,6 +87,9 @@ struct hk_buffer {
    bool ro_shadow_lock_init;
    simple_mtx_t ro_shadow_lock;
    struct hk_sparse_va_table sparse_va_table;
+   /* Exact page-range direct binding record in dev->sparse_alias when bound
+    * without a dedicated VA (!buffer->va). */
+   struct hk_sparse_direct_bind sparse_direct_bind;
 
    /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
     * for exact ALIAS_BIT image att_bloom (hk_sync.c). Tree linkage and

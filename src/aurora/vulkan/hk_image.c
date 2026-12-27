@@ -1828,10 +1828,15 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
     * transfer compression, which M5 cannot submit alongside plain depth.
     */
    const VkImageUsageFlags stencil_usage = image->vk.stencil_usage;
+   const VkImageUsageFlags app_usage = pCreateInfo->usage | stencil_usage;
    image->app_attachment =
-      ((pCreateInfo->usage | stencil_usage) &
-       (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+      (app_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+   image->sparse_ro_only =
+      app_usage != 0 &&
+      (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT)) == 0;
 
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
@@ -2213,6 +2218,7 @@ hk_image_plane_finish(struct hk_device *dev, struct hk_image_plane *plane,
                       VkImageCreateFlags create_flags,
                       const VkAllocationCallbacks *pAllocator)
 {
+   hk_sparse_alias_unbind_direct(dev, &plane->sparse_direct_bind);
    if (plane->va) {
       agx_va_free(&dev->dev, plane->va, true);
       plane->va = NULL;
@@ -2760,6 +2766,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
       plane->mem = mem;
+      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
+                                  plane->bo_offset_B,
+                                  hk_ax03_plane_size_B(plane));
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2768,8 +2777,6 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
       }
-      if (p_atomic_read(&dev->sparse_alias.active_objects))
-         hk_sparse_alias_note_direct_bind(dev, mem);
       return true;
    }
 
@@ -2808,6 +2815,8 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
+      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
+                                  bo_offset_B, plane->layout.size_B);
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2823,9 +2832,6 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
           (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
           unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
          hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
-      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
-         hk_sparse_alias_note_direct_bind(dev, mem);
-      }
    }
 
    return true;

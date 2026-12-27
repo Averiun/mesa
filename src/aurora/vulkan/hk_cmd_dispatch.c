@@ -1645,19 +1645,21 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    const bool alias_scope = hk_cmd_alias_scope(cmd);
+   const bool sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
    const bool flush_mem_scope =
-      alias_scope || gfx_vis_alias ||
+      alias_scope || sparse_ro_xfer || gfx_vis_alias ||
       ((indirect_vdm_flush_pending || dgc_prep_flush_pending ||
         pre_gfx_overlap_pending || cs->pre_gfx_writes_preamble) &&
        hk_cdm_visible_completion(dev));
-   if ((alias_scope || gfx_vis_alias || cs->pre_gfx_writes_preamble ||
-        ssbo_image_flush || hk_cs_has_unflushed_fs2cs(dev, cs)) &&
+   if ((alias_scope || sparse_ro_xfer || gfx_vis_alias ||
+        cs->pre_gfx_writes_preamble || ssbo_image_flush ||
+        hk_cs_has_unflushed_fs2cs(dev, cs)) &&
        hk_cdm_visibility_flush_needed(dev, cs, flush_mem_scope)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, flush_mem_scope);
    }
 
-   if (!alias_scope)
+   if (!alias_scope && !sparse_ro_xfer)
       hk_cdm_note_alias_site(cmd, cs);
 }
 
@@ -7772,7 +7774,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool will_seal =
       g18 && (cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES || rt_replay);
    const bool flush_mem =
-      g18 && (hk_cmd_alias_scope(cmd) ||
+      g18 && (hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
               (will_seal &&
                (cs->pending_gfx_visibility_alias ||
                 (dev->host_alias.dynamic &&

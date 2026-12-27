@@ -6676,6 +6676,12 @@ struct hk_cmd_buffer {
        * GPU address only (hk_buffer_has_one_address()). */
       bool xfer_one_address_recording;
 
+      /* Scoped around a TRANSFER_DST command targeting a read-only sampled
+       * sparse image (hk_image_is_sparse_ro_only()), which may alias tiles
+       * while dev->alias_live == 0. Ensures memory-scoped visibility flushes
+       * on both sealed G18G dispatches and open CDM/VDM streams. */
+      bool sparse_ro_xfer_write;
+
       /* Stores of earlier renders' shaders that a use of the same memory
        * through another address does not see yet (enum hk_render_stores).
        * Only where a flush can make them visible
@@ -7423,6 +7429,13 @@ hk_note_render_stores(struct hk_cmd_buffer *cmd)
  * while memory may have a second address. */
 void hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info);
+
+/* Finish a TRANSFER_DST command targeting a read-only sampled sparse image
+ * (hk_image_is_sparse_ro_only()): drain any queued tiled uploads and emit a
+ * memory-scoped visibility flush so aliased tiles read the updated bytes even
+ * when dev->alias_live == 0, then restore cmd->state.sparse_ro_xfer_write. */
+void hk_cmd_finish_sparse_ro_xfer_write(struct hk_cmd_buffer *cmd,
+                                        bool prev_state);
 
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command
