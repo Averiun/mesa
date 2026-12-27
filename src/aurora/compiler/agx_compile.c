@@ -13281,6 +13281,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    ctx->out->loop_ra_spill_ops = 0;
    ctx->out->innermost_loop_ra_spill_ops = 0;
    ctx->out->device_loads = 0;
+   ctx->out->loop_device_loads = 0;
    ctx->out->shared_loads = 0;
    ctx->out->waits = 0;
    ctx->out->sampled_cap_dense =
@@ -13294,14 +13295,16 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    unsigned nr_blocks = 0;
    bool *in_innermost_loop = NULL;
    bool *in_loop = NULL;
-   if (ctx->loop_count > 0 && ctx->out->ra_spill_bytes > 0) {
+   if (ctx->loop_count > 0) {
       agx_foreach_block(ctx, block)
          nr_blocks = MAX2(nr_blocks, block->index + 1);
-      in_innermost_loop =
-         nr_blocks ? rzalloc_array(ctx, bool, nr_blocks) : NULL;
       in_loop = nr_blocks ? rzalloc_array(ctx, bool, nr_blocks) : NULL;
+      if (ctx->out->ra_spill_bytes > 0) {
+         in_innermost_loop =
+            nr_blocks ? rzalloc_array(ctx, bool, nr_blocks) : NULL;
+      }
    }
-   if (in_innermost_loop && in_loop) {
+   if (in_loop) {
       unsigned *loop_last = rzalloc_array(ctx, unsigned, nr_blocks);
       bool *has_loop_backedge = rzalloc_array(ctx, bool, nr_blocks);
       if (loop_last && has_loop_backedge) {
@@ -13321,18 +13324,21 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
                has_loop_backedge[header->index] = true;
             }
          }
-         /* In structured AGX CF each loop spans [h, last]; it is innermost iff
-          * the next loop header after h lies past last (O(nr_blocks)). */
-         unsigned next_header = nr_blocks;
-         for (unsigned h = nr_blocks; h-- > 0;) {
-            if (!has_loop_backedge[h])
-               continue;
-            const unsigned last = MIN2(loop_last[h], nr_blocks - 1);
-            if (next_header > last) {
-               for (unsigned i = h; i <= last; ++i)
-                  in_innermost_loop[i] = true;
+         if (in_innermost_loop) {
+            /* In structured AGX CF each loop spans [h, last]; it is innermost
+             * iff the next loop header after h lies past last (O(nr_blocks)).
+             */
+            unsigned next_header = nr_blocks;
+            for (unsigned h = nr_blocks; h-- > 0;) {
+               if (!has_loop_backedge[h])
+                  continue;
+               const unsigned last = MIN2(loop_last[h], nr_blocks - 1);
+               if (next_header > last) {
+                  for (unsigned i = h; i <= last; ++i)
+                     in_innermost_loop[i] = true;
+               }
+               next_header = h;
             }
-            next_header = h;
          }
          unsigned loop_end = 0;
          for (unsigned b = 0; b < nr_blocks; ++b) {
@@ -13356,7 +13362,11 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
          stats->texture_operations += I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
                                       I->op == AGX_OPCODE_TEXTURE_LOAD ||
                                       I->op == AGX_OPCODE_IMAGE_LOAD;
-         ctx->out->device_loads += I->op == AGX_OPCODE_DEVICE_LOAD;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            ctx->out->device_loads++;
+            if (looped)
+               ctx->out->loop_device_loads++;
+         }
          ctx->out->shared_loads += I->op == AGX_OPCODE_LOCAL_LOAD;
          ctx->out->waits += I->op == AGX_OPCODE_WAIT;
 
@@ -32045,11 +32055,29 @@ agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
       trial->ra_spill_ops > current->ra_spill_ops
          ? trial->ra_spill_ops - current->ra_spill_ops
          : 0;
+   const unsigned added_device_loads =
+      trial->device_loads > current->device_loads
+         ? trial->device_loads - current->device_loads
+         : 0;
+   if (trial->loop_device_loads > current->loop_device_loads)
+      return false;
+
+   /* RA rematerializes eligible read-only DEVICE_LOADs instead of spilling to
+    * scratch (one cached load instead of a stack store + fill + scratch slot).
+    * Allow strictly straight-line rematerialized loads (zero loop_device_loads
+    * growth) charged against the same bounded op budget and capped to both
+    * one-third of max_added_ops and half of the baseline device_loads. */
    const unsigned max_added_ops = MIN2(
       AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS,
       trial->stats.texture_operations *
          AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX);
-   if (added_ops > max_added_ops)
+   const unsigned added_mem_ops = added_ops + added_device_loads;
+   const unsigned max_added_device_loads =
+      current->device_loads
+         ? MIN2(max_added_ops / 3u, (current->device_loads + 1u) / 2u)
+         : 0u;
+   if (added_mem_ops > max_added_ops ||
+       added_device_loads > max_added_device_loads)
       return false;
 
    /* Never trade texture or memory MLP for occupancy: collapsing batched
@@ -32061,7 +32089,7 @@ agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
       return false;
 
    const unsigned max_extra_carriers =
-      added_ops ? MIN2(4u, MAX2(2u, added_ops / 8u)) : 0u;
+      added_mem_ops ? MIN2(4u, MAX2(2u, added_mem_ops / 8u)) : 0u;
    const unsigned base_native = agx_pre_dead_copy_native(current);
    const unsigned max_extra_native =
       MAX2(24u, base_native / 32u);
@@ -32073,9 +32101,8 @@ agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
           trial->stats.carriers <=
              current->stats.carriers + max_extra_carriers &&
           trial->shared_loads <= current->shared_loads &&
-          trial->device_loads <= current->device_loads &&
           agx_pre_dead_copy_native(trial) <=
-             base_native + added_ops + max_extra_native;
+             base_native + added_mem_ops + max_extra_native;
 }
 
 /* Try tighter register budgets gentlest-first (192 -> 184 -> 160 halves ->
@@ -32114,6 +32141,17 @@ agx_try_sampled_frag_cliff_ladder(
       184u,
       cap,
    };
+
+   /* Prefer a zero-extra-device_loads rescue if any budget in the ladder finds
+    * one; otherwise commit the gentlest qualifying straight-line remat rescue.
+    */
+   bool have_remat_fallback = false;
+   struct util_dynarray fb_binary = {0};
+   struct agx_shader_key fb_key = {0};
+   struct agx_shader_info fb_info = {0};
+   unsigned fb_offset = 0;
+   bool fb_shifted = false;
+   unsigned fb_hoist_dist = 0;
 
    for (unsigned bi = 0; bi < ARRAY_SIZE(budgets); ++bi) {
       const unsigned budget = budgets[bi];
@@ -32180,20 +32218,47 @@ agx_try_sampled_frag_cliff_ladder(
             trial_dense_cap, &trial_hoist_dist, NULL, snap, NULL);
 
          if (ok && agx_sampled_frag_cliff_worthwhile(out, &info, budget)) {
-            util_dynarray_fini(binary);
-            *binary = trial;
-            *key = trial_key;
-            *out = info;
-            *offset_out = offset;
-            if (did_select_shifted_half)
-               *did_select_shifted_half = shifted;
-            if (hoist_max_dist)
-               *hoist_max_dist = trial_hoist_dist;
-            return true;
+            if (info.device_loads <= out->device_loads) {
+               if (have_remat_fallback)
+                  util_dynarray_fini(&fb_binary);
+               util_dynarray_fini(binary);
+               *binary = trial;
+               *key = trial_key;
+               *out = info;
+               *offset_out = offset;
+               if (did_select_shifted_half)
+                  *did_select_shifted_half = shifted;
+               if (hoist_max_dist)
+                  *hoist_max_dist = trial_hoist_dist;
+               return true;
+            }
+            if (!have_remat_fallback) {
+               have_remat_fallback = true;
+               fb_binary = trial;
+               fb_key = trial_key;
+               fb_info = info;
+               fb_offset = offset;
+               fb_shifted = shifted;
+               fb_hoist_dist = trial_hoist_dist;
+               continue;
+            }
          }
 
          agx_drop_trial(&trial, refusal);
       }
+   }
+
+   if (have_remat_fallback) {
+      util_dynarray_fini(binary);
+      *binary = fb_binary;
+      *key = fb_key;
+      *out = fb_info;
+      *offset_out = fb_offset;
+      if (did_select_shifted_half)
+         *did_select_shifted_half = fb_shifted;
+      if (hoist_max_dist)
+         *hoist_max_dist = fb_hoist_dist;
+      return true;
    }
 
    return false;
@@ -33038,13 +33103,17 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
 
    const unsigned base_carriers = agx_trial_carriers(base);
    const unsigned cand_carriers = agx_trial_carriers(cand);
+   const unsigned base_loop_carriers = agx_trial_loop_carriers(base);
+   const unsigned cand_loop_carriers = agx_trial_loop_carriers(cand);
+   const unsigned loop_carrier_drop =
+      base_loop_carriers > cand_loop_carriers
+         ? base_loop_carriers - cand_loop_carriers
+         : 0u;
    const unsigned cfd_extra =
       cand->stats.cf_drains > base->stats.cf_drains
          ? cand->stats.cf_drains - base->stats.cf_drains
          : 0u;
-   if (cfd_extra > 0 &&
-       (base->stats.cf_drains == 0 || cfd_extra > 2u ||
-        cand_carriers + 4u * cfd_extra > base_carriers))
+   if (cfd_extra > 0 && (base->stats.cf_drains == 0 || cfd_extra > 2u))
       return false;
 
    if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
@@ -33069,10 +33138,26 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
       cand->nonloop_mem_overlaps > base->nonloop_mem_overlaps
          ? cand->nonloop_mem_overlaps - base->nonloop_mem_overlaps
          : 0u;
-   const unsigned mem_ovl_gain =
-      nonloop_mem_gain + (cand->loop_mem_overlaps - base->loop_mem_overlaps);
+   const unsigned loop_mem_gain =
+      cand->loop_mem_overlaps - base->loop_mem_overlaps;
+   const unsigned loop_mem_dist_gain =
+      cand->loop_mem_issue_dist > base->loop_mem_issue_dist
+         ? cand->loop_mem_issue_dist - base->loop_mem_issue_dist
+         : 0u;
+   const unsigned mem_ovl_gain = nonloop_mem_gain + loop_mem_gain;
    const unsigned total_ovl_gain = MAX2(sample_ovl_gain, mem_ovl_gain);
-   if (cfd_extra > 0 && total_ovl_gain < 64u * cfd_extra)
+
+   /* Recovering loop-body memory MLP and eliminating in-loop wait carriers
+    * repeats per loop iteration and outweighs a couple of once-per-shader
+    * non-loop CF drains (with loop_cf_drains strictly non-increasing). */
+   const bool strong_loop_recovery =
+      cfd_extra > 0 && loop_carrier_drop > 0 &&
+      cand->nonloop_mem_overlaps >= base->nonloop_mem_overlaps &&
+      loop_mem_gain >= 10u * cfd_extra &&
+      loop_mem_dist_gain >= 100u * cfd_extra;
+   if (cfd_extra > 0 && !strong_loop_recovery &&
+       (cand_carriers + 4u * cfd_extra > base_carriers ||
+        total_ovl_gain < 64u * cfd_extra))
       return false;
 
    if (sample_ovl_gain == 0 &&
@@ -33091,7 +33176,8 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
    const unsigned dist_gain = MAX2(sample_dist_gain, mem_dist_gain);
 
    const unsigned max_extra_carriers =
-      MIN2(4u, MIN2(total_ovl_gain / 16u, dist_gain / 64u));
+      MIN2(4u, MAX2(MIN2(total_ovl_gain / 16u, dist_gain / 64u),
+                    strong_loop_recovery ? 2u * loop_carrier_drop : 0u));
    if (cand_carriers > base_carriers + max_extra_carriers)
       return false;
 

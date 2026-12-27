@@ -538,6 +538,80 @@ TEST(Agx3FragLatencyRecovery, TierLimitAndAcceptanceGate)
    dist_gpr.nr_gprs += 2;
    EXPECT_FALSE(
       agx3_frag_latency_recovery_better(&devload_base, &dist_gpr, 104));
+
+   /* Strong loop-MLP recovery: eliminating an in-loop wait carrier alongside a
+    * large loop memory overlap and issue-distance gain (>= 10*extra overlaps,
+    * >= 100*extra issue distance, nonloop_mem_overlaps non-decreasing)
+    * justifies <= 2 extra non-loop cf_drains (when base already has cf_drains
+    * > 0 and loop_cf_drains is unchanged) and up to 2*loop_carrier_drop extra
+    * total carriers. */
+   struct agx_shader_info loop_base =
+      make_info(136, 1750, 1786, 40, 7, 5, 1, 20, 0, 10);
+   loop_base.loop_carriers = 1;
+   loop_base.nonloop_mem_overlaps = 100;
+   loop_base.nonloop_mem_issue_dist = 900;
+   loop_base.loop_mem_overlaps = 30;
+   loop_base.loop_mem_issue_dist = 220;
+
+   struct agx_shader_info loop_win = loop_base;
+   loop_win.stats.instrs = 1765;
+   loop_win.stats.native = 1805;
+   loop_win.stats.carriers = 9; /* +2 <= 2 * loop_carrier_drop */
+   loop_win.loop_carriers = 0;  /* -1 in-loop wait carrier */
+   loop_win.stats.cf_drains = 7; /* +2 non-loop cf_drains */
+   loop_win.loop_mem_overlaps = 50; /* +20 >= 10 * 2 */
+   loop_win.loop_mem_issue_dist = 479; /* +259 >= 100 * 2 */
+   EXPECT_TRUE(agx3_frag_latency_recovery_better(&loop_base, &loop_win, 136));
+
+   /* Must drop effective in-loop carriers (counting loop_folded_waits too). */
+   struct agx_shader_info loop_no_drop = loop_win;
+   loop_no_drop.loop_carriers = 1;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_no_drop, 136));
+
+   struct agx_shader_info loop_folded_wash = loop_win;
+   loop_folded_wash.loop_folded_waits = 1;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_folded_wash, 136));
+
+   /* Strict guards on loop_cf_drains, base.cf_drains, cfd_extra, non-loop
+    * overlaps, loop overlap/distance thresholds, and total carrier slack. */
+   struct agx_shader_info loop_lcfd_reg = loop_win;
+   loop_lcfd_reg.stats.loop_cf_drains = 2;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_lcfd_reg, 136));
+
+   struct agx_shader_info loop_zero_cfd_base = loop_base;
+   loop_zero_cfd_base.stats.cf_drains = 0;
+   struct agx_shader_info loop_zero_cfd_cand = loop_win;
+   loop_zero_cfd_cand.stats.cf_drains = 1;
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(
+      &loop_zero_cfd_base, &loop_zero_cfd_cand, 136));
+
+   struct agx_shader_info loop_too_many_cfd = loop_win;
+   loop_too_many_cfd.stats.cf_drains = 8;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_too_many_cfd, 136));
+
+   struct agx_shader_info loop_weak_ovl = loop_win;
+   loop_weak_ovl.loop_mem_overlaps = 49; /* +19 < 10 * 2 */
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_weak_ovl, 136));
+
+   struct agx_shader_info loop_weak_dist = loop_win;
+   loop_weak_dist.loop_mem_issue_dist = 419; /* +199 < 100 * 2 */
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_weak_dist, 136));
+
+   struct agx_shader_info loop_nlm_drop = loop_win;
+   loop_nlm_drop.nonloop_mem_overlaps = 99;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_nlm_drop, 136));
+
+   struct agx_shader_info loop_too_many_car = loop_win;
+   loop_too_many_car.stats.carriers = 10; /* +3 > 2 * 1 */
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&loop_base, &loop_too_many_car, 136));
 }
 
 TEST(Agx3FragLatencyRecovery, Agx3CDenseSampleAndHighLiveInBackoff)
