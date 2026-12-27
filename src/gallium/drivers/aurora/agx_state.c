@@ -19289,27 +19289,44 @@ agx_ia_update_without_draw(struct agx_context *ctx,
 }
 
 uint32_t
-agx_geometry_heap_target_size(uint32_t current_B, uint32_t min_size_B)
+agx_geometry_heap_max_size_B(uint64_t total_ram_B)
 {
-   uint32_t target_B = current_B ? current_B : AGX_GEOMETRY_HEAP_MIN_SIZE_B;
+   /* Match Borealis hk_geometry_heap_max_size_B(): allow growth above the
+    * 128 MiB default up to the largest power of two <= RAM/32 (capped at
+    * 512 MiB), never below 128 MiB.
+    */
+   uint64_t max_B = total_ram_B / 32;
+   max_B = max_B ? (1ull << util_logbase2_64(max_B)) : 0;
+   return (uint32_t)CLAMP(max_B, AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B,
+                          AGX_GEOMETRY_HEAP_MAX_SIZE_B);
+}
+
+uint32_t
+agx_geometry_heap_target_size(uint64_t total_ram_B, uint32_t current_B,
+                              uint32_t min_size_B)
+{
+   const uint32_t max_B = agx_geometry_heap_max_size_B(total_ram_B);
+   uint32_t target_B =
+      current_B ? current_B : AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B;
 
    if (min_size_B > target_B) {
-      if (min_size_B >= AGX_GEOMETRY_HEAP_MAX_SIZE_B)
-         target_B = AGX_GEOMETRY_HEAP_MAX_SIZE_B;
+      if (min_size_B >= max_B)
+         target_B = max_B;
       else
          target_B = (uint32_t)util_next_power_of_two64(min_size_B);
    }
 
-   return CLAMP(target_B, AGX_GEOMETRY_HEAP_MIN_SIZE_B,
-                AGX_GEOMETRY_HEAP_MAX_SIZE_B);
+   return CLAMP(target_B, AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B, max_B);
 }
 
 uint64_t
 agx_batch_heap_sized(struct agx_batch *batch, uint32_t min_size_B)
 {
    struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
    const uint32_t target_B =
-      agx_geometry_heap_target_size(ctx->heap_size_B, min_size_B);
+      agx_geometry_heap_target_size(dev->total_ram_B, ctx->heap_size_B,
+                                    min_size_B);
 
    if (target_B > ctx->heap_size_B)
       ctx->heap_size_B = target_B;
@@ -19671,8 +19688,8 @@ agx_draw_without_restart(struct agx_batch *batch,
 
    if (!indirect) {
       /* Upper bound on unrolled index buffer bytes (matches
-       * poly_setup_unroll_for_draw), avoiding an avoidable overflow on a large
-       * first direct draw while keeping small desktop draws at 2 MiB.
+       * poly_setup_unroll_for_draw), letting direct draws that exceed the
+       * 128 MiB default request a larger heap up front when system RAM allows.
        */
       uint64_t max_prims =
          u_decomposed_prims_for_vertices(info->mode, draw->count);
@@ -19726,7 +19743,8 @@ agx_draw_without_restart(struct agx_batch *batch,
 
    /* Out of memory, there is no heap or descriptor to draw from. The batch is
     * dropped. */
-   if (unlikely(agx_batch_alloc_failed(batch)))
+   if (unlikely(!unroll.heap || !batch->heap_rsrc ||
+                agx_batch_alloc_failed(batch)))
       goto out;
 
    /* Unroll the index buffer for each draw */
@@ -20442,7 +20460,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    assert((tcs->tess.output_stride & 3) == 0 && "must be aligned");
 
    /* Out of memory, there may be no heap to point at. The batch is dropped. */
-   if (unlikely(agx_batch_alloc_failed(batch)))
+   if (unlikely(!heap || !batch->heap_rsrc || agx_batch_alloc_failed(batch)))
       goto out;
 
    struct poly_tess_params params = {
@@ -24659,7 +24677,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
       /* Out of memory, the parameters, the heap or the index buffer that the
        * draw below reads may be missing. The batch is dropped. */
-      if (unlikely(agx_batch_alloc_failed(batch)))
+      if (unlikely(agx_batch_alloc_failed(batch) ||
+                   (indirect && !batch->heap_rsrc)))
          return;
 
       /* Setup to rasterize the GS results */

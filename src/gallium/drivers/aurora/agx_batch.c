@@ -712,6 +712,8 @@ agx_batch_check_geometry_heap(struct agx_context *ctx, struct agx_batch *batch,
    const uint32_t heap_B = batch->heap_rsrc->width0;
    if (!reset && batch->heap_cpu && !batch->pool.failed &&
        !batch->compute_dropped && heap_B >= POLY_HEAP_UNIT_B) {
+      struct agx_device *dev = agx_device(ctx->base.screen);
+      const uint32_t max_B = agx_geometry_heap_max_size_B(dev->total_ram_B);
       const struct poly_heap h = *batch->heap_cpu;
       const uint32_t size_B = h.size ? MIN2(h.size, heap_B) : heap_B;
       const uint32_t capacity = size_B / POLY_HEAP_UNIT_B;
@@ -719,22 +721,17 @@ agx_batch_check_geometry_heap(struct agx_context *ctx, struct agx_batch *batch,
       const bool overflowed =
          h.bottom > capacity || h.large_demand > max_large ||
          (h.refused & POLY_HEAP_REFUSED_ROOM) != 0;
-      const uint64_t used_B = (uint64_t)h.bottom * POLY_HEAP_UNIT_B;
-      const bool high_watermark = used_B >= (uint64_t)size_B / 2;
 
-      if (overflowed || high_watermark) {
+      if (overflowed) {
          const uint32_t cur_B = MAX2(ctx->heap_size_B, size_B);
-         if (cur_B < AGX_GEOMETRY_HEAP_MAX_SIZE_B) {
-            const uint32_t next_B =
-               MIN2(cur_B * 2u, AGX_GEOMETRY_HEAP_MAX_SIZE_B);
+         if (cur_B < max_B) {
+            const uint32_t next_B = MIN2(cur_B * 2u, max_B);
             ctx->heap_size_B = next_B;
-            if (overflowed) {
-               mesa_logw("aurora: geometry heap: a geometry, tessellation or "
-                         "index pass needed more than %u MiB; growing next "
-                         "batch heap to %u MiB",
-                         size_B >> 20, next_B >> 20);
-            }
-         } else if (overflowed && !ctx->heap_drop_logged) {
+            mesa_logw("aurora: geometry heap: a geometry, tessellation or "
+                      "index pass needed more than %u MiB; growing next "
+                      "batch heap to %u MiB",
+                      size_B >> 20, next_B >> 20);
+         } else if (!ctx->heap_drop_logged) {
             ctx->heap_drop_logged = true;
             mesa_logw("aurora: geometry heap: a geometry, tessellation or "
                       "index pass needed more than %u MiB, the maximum on "

@@ -59,15 +59,17 @@
 
 #define AGX_NUM_TEXTURE_STATE_REGS 16
 
-/* Progressive geometry/tessellation/primitive-restart heap bounds and idle
- * trim thresholds. Starts at 2 MiB (one ARM64 PTE_CONT huge mapping) instead
- * of pinning 128 MiB per client, grows on CPU hint / high-watermark / overflow
- * up to 128 MiB, and trims back to 0 once idle with no live batch references.
+/* Geometry/tessellation/primitive-restart heap bounds and idle trim
+ * thresholds. Matches Borealis HK_GEOMETRY_HEAP_SIZE_B: allocated lazily on
+ * first use at 128 MiB (so fresh-context indirect GS and tessellation draws
+ * never overflow and drop first frames), grows upward on >128 MiB overflow up
+ * to RAM/32 (capped at 512 MiB), and trims back to 0 once idle with no live
+ * batch references.
  */
-#define AGX_GEOMETRY_HEAP_MIN_SIZE_B (2u << 20)
-#define AGX_GEOMETRY_HEAP_MAX_SIZE_B (128u << 20)
-#define AGX_GEOMETRY_HEAP_IDLE_NS    (5ll * 1000 * 1000 * 1000)
-#define AGX_SCRATCH_IDLE_TRIM_NS     (5ll * 1000 * 1000 * 1000)
+#define AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B (128u << 20)
+#define AGX_GEOMETRY_HEAP_MAX_SIZE_B     (512u << 20)
+#define AGX_GEOMETRY_HEAP_IDLE_NS        (5ll * 1000 * 1000 * 1000)
+#define AGX_SCRATCH_IDLE_TRIM_NS         (5ll * 1000 * 1000 * 1000)
 
 struct agx_streamout_target {
    struct pipe_stream_output_target base;
@@ -2651,7 +2653,9 @@ void agx_batch_drop_alloc_failed(struct agx_context *ctx,
 int agx_cleanup_batches(struct agx_context *ctx);
 unsigned agx_reap_completed_batches(struct agx_context *ctx);
 bool agx_is_pipe_context(const struct pipe_context *pctx);
-uint32_t agx_geometry_heap_target_size(uint32_t current_B, uint32_t min_size_B);
+uint32_t agx_geometry_heap_max_size_B(uint64_t total_ram_B);
+uint32_t agx_geometry_heap_target_size(uint64_t total_ram_B, uint32_t current_B,
+                                       uint32_t min_size_B);
 uint64_t agx_batch_heap_sized(struct agx_batch *batch, uint32_t min_size_B);
 bool agx_context_trim_heap_if_idle(struct agx_context *ctx, int64_t now_ns,
                                    int64_t idle_ns);
