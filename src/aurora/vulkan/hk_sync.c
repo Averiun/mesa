@@ -16102,7 +16102,9 @@ hk_sync_build_lead_ts_detached_cb(
    wrapper->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
    wrapper->sync.has_usc_inval_elided = source->sync.has_usc_inval_elided;
    wrapper->sync.heap_pass = source->sync.heap_pass;
-   wrapper->sync.cdm_img_bloom = source->sync.cdm_img_bloom;
+   wrapper->sync.buf_barrier_skipped_gfx_img =
+      source->sync.buf_barrier_skipped_gfx_img;
+   wrapper->sync.cdm_img_bloom = carried_cdm_img_bloom(source);
    list_inithead(&wrapper->control_streams);
 
    unsigned count = 0;
@@ -16156,6 +16158,10 @@ hk_sync_build_lead_ts_detached_cb(
          orig->sync.frag_vdm_mem_covered, source, target_cs, cs_storage);
       dst->sync.vtx_dim_vdm_fallback = find_detached_copy(
          orig->sync.vtx_dim_vdm_fallback, source, target_cs, cs_storage);
+      dst->sync.att_barrier_fallback = find_detached_copy(
+         orig->sync.att_barrier_fallback, source, target_cs, cs_storage);
+      dst->sync.usc_inval_anchor = find_detached_copy(
+         orig->sync.usc_inval_anchor, source, target_cs, cs_storage);
 
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          if (dst->sync.dep[sq].cut) {
@@ -16165,6 +16171,10 @@ hk_sync_build_lead_ts_detached_cb(
          if (dst->sync.dep_ta[sq].cut) {
             dst->sync.dep_ta[sq].cut = find_detached_copy(
                dst->sync.dep_ta[sq].cut, source, target_cs, cs_storage);
+         }
+         if (dst->sync.skip_fallback[sq]) {
+            dst->sync.skip_fallback[sq] = find_detached_copy(
+               dst->sync.skip_fallback[sq], source, target_cs, cs_storage);
          }
       }
       if (dst->sync.dep_cdm_vdm_ta.cut) {
@@ -16221,7 +16231,7 @@ hk_sync_build_lead_ts_detached_cb(
 
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-         wrapper->sync.req[k][sq] = source->sync.req[k][sq];
+         wrapper->sync.req[k][sq] = carried_requirement(source, k, sq);
          if (wrapper->sync.req[k][sq].cut) {
             wrapper->sync.req[k][sq].cut = find_detached_copy(
                wrapper->sync.req[k][sq].cut, source, target_cs, cs_storage);
@@ -16243,6 +16253,21 @@ hk_sync_build_lead_ts_detached_cb(
       const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
       wrapper->sync.req[comp_k][HK_SYNC_CDM].cut =
          hk_sync_later(wrapper->sync.req[comp_k][HK_SYNC_CDM].cut, carrier);
+   }
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      wrapper->sync.req_vtx_indirect[sq] =
+         carried_vtx_indirect_requirement(source, sq);
+      if (wrapper->sync.req_vtx_indirect[sq].cut) {
+         wrapper->sync.req_vtx_indirect[sq].cut = find_detached_copy(
+            wrapper->sync.req_vtx_indirect[sq].cut, source, target_cs,
+            cs_storage);
+      }
+   }
+   if (carrier && target_copy &&
+       wrapper->sync.req_vtx_indirect[HK_SYNC_VDM].cut == target_copy) {
+      wrapper->sync.req_vtx_indirect[HK_SYNC_CDM].cut =
+         hk_sync_later(wrapper->sync.req_vtx_indirect[HK_SYNC_CDM].cut, carrier);
    }
 
    if (rec_dst) {
