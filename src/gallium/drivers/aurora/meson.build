@@ -1174,6 +1174,37 @@ if with_tests and with_tools.contains('drm-shim')
     suite : ['asahi'],
   )
 
+  asahi_idle_mem_test = executable(
+    'asahi-idle-mem',
+    files('tests/test-agx-idle-mem.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig, dep_dl,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach run : [
+    ['g13g', []],
+    ['g17p', []],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
+  ]
+    test(
+      'asahi-' + run[0] + '-idle-mem',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_idle_mem_test],
+      env : ['ASAHI_SHIM_CHIP=' + run[0], 'MESA_SHADER_CACHE_DISABLE=true'] + run[1],
+      suite : ['asahi'],
+    )
+  endforeach
+
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 't6041']
     test(
       'asahi-' + chip + '-gallium-submit',

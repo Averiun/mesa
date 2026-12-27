@@ -59,6 +59,16 @@
 
 #define AGX_NUM_TEXTURE_STATE_REGS 16
 
+/* Progressive geometry/tessellation/primitive-restart heap bounds and idle
+ * trim thresholds. Starts at 2 MiB (one ARM64 PTE_CONT huge mapping) instead
+ * of pinning 128 MiB per client, grows on CPU hint / high-watermark / overflow
+ * up to 128 MiB, and trims back to 0 once idle with no live batch references.
+ */
+#define AGX_GEOMETRY_HEAP_MIN_SIZE_B (2u << 20)
+#define AGX_GEOMETRY_HEAP_MAX_SIZE_B (128u << 20)
+#define AGX_GEOMETRY_HEAP_IDLE_NS    (5ll * 1000 * 1000 * 1000)
+#define AGX_SCRATCH_IDLE_TRIM_NS     (5ll * 1000 * 1000 * 1000)
+
 struct agx_streamout_target {
    struct pipe_stream_output_target base;
    struct pipe_resource *offset;
@@ -929,8 +939,10 @@ struct agx_batch {
    unsigned uploaded_attribs;
    struct agx_stage_uniforms stage_uniforms[MESA_SHADER_STAGES];
 
-   /* Heap descriptor if dynamic allocation is required */
+   /* Heap descriptor and backing resource if dynamic allocation is required */
    uint64_t heap;
+   struct poly_heap *heap_cpu;
+   struct pipe_resource *heap_rsrc;
 
    /* Uploaded descriptors */
    uint32_t texture_count[MESA_SHADER_STAGES];
@@ -1326,6 +1338,10 @@ struct agx_context {
 
    /* Heap for dynamic memory allocation for geometry/tessellation shaders */
    struct pipe_resource *heap;
+   uint32_t heap_size_B;
+   uint32_t heap_batch_refs;
+   int64_t heap_last_used_ns;
+   bool heap_drop_logged;
 
    /* Occlusion query heap */
    simple_mtx_t oq_lock;
@@ -2633,6 +2649,14 @@ void agx_batch_retire_faulted(struct agx_context *ctx,
 void agx_batch_drop_alloc_failed(struct agx_context *ctx,
                                  struct agx_batch *batch);
 int agx_cleanup_batches(struct agx_context *ctx);
+unsigned agx_reap_completed_batches(struct agx_context *ctx);
+bool agx_is_pipe_context(const struct pipe_context *pctx);
+uint32_t agx_geometry_heap_target_size(uint32_t current_B, uint32_t min_size_B);
+uint64_t agx_batch_heap_sized(struct agx_batch *batch, uint32_t min_size_B);
+bool agx_context_trim_heap_if_idle(struct agx_context *ctx, int64_t now_ns,
+                                   int64_t idle_ns);
+size_t agx_context_trim_scratch_if_idle(struct agx_context *ctx, int64_t now_ns,
+                                        int64_t idle_ns);
 
 struct agx_batch_timestamp {
    uint64_t *cpu;
