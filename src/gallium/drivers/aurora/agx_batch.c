@@ -441,10 +441,12 @@ agx_append_m5_render_resources(struct agx_device *dev, struct agx_batch *batch,
 static struct agx_timestamps *
 agx_batch_timestamps(struct agx_batch *batch)
 {
-   if (!batch->ctx->timestamps)
+   struct agx_bo *ts_bo =
+      __atomic_load_n(&batch->ctx->timestamps, __ATOMIC_ACQUIRE);
+   if (!ts_bo)
       return NULL;
 
-   struct agx_timestamps *ts = agx_bo_map(batch->ctx->timestamps);
+   struct agx_timestamps *ts = agx_bo_map(ts_bo);
    return ts ? ts + agx_batch_idx(batch) : NULL;
 }
 
@@ -531,6 +533,23 @@ agx_batch_init(struct agx_context *ctx,
    agx_pool_init(&batch->pool, dev, "Batch pool", 0, true);
    agx_pool_init(&batch->pipeline_pool, dev, "Batch executable low VA pool",
                  AGX_BO_LOW_VA | AGX_BO_EXEC, true);
+
+   if (!batch->stage_uniforms) {
+      if (ctx->stage_uniforms_cache) {
+         batch->stage_uniforms = ctx->stage_uniforms_cache;
+         ctx->stage_uniforms_cache = NULL;
+         memset(batch->stage_uniforms, 0,
+                MESA_SHADER_STAGES * sizeof(*batch->stage_uniforms));
+      } else {
+         batch->stage_uniforms =
+            calloc(MESA_SHADER_STAGES, sizeof(*batch->stage_uniforms));
+      }
+   } else {
+      memset(batch->stage_uniforms, 0,
+             MESA_SHADER_STAGES * sizeof(*batch->stage_uniforms));
+   }
+   if (!batch->stage_uniforms)
+      batch->pool.failed = true;
 
    /* Reuse storage across batches; both allocations are context-owned. */
    if (!batch->bo_list.set) {
@@ -663,7 +682,8 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
       abort();
    }
 
-   if (likely(!(dev->debug & AGX_DBG_STATS)) || !batch->ctx->timestamps)
+   if (likely(!(dev->debug & AGX_DBG_STATS)) ||
+       !__atomic_load_n(&batch->ctx->timestamps, __ATOMIC_ACQUIRE))
       return;
 
    struct agx_timestamps *ts = agx_batch_timestamps(batch);
@@ -828,6 +848,14 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
 
    if (!(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC))) {
       agx_batch_print_stats(dev, batch);
+   }
+
+   if (batch->stage_uniforms) {
+      if (!ctx->stage_uniforms_cache)
+         ctx->stage_uniforms_cache = batch->stage_uniforms;
+      else
+         free(batch->stage_uniforms);
+      batch->stage_uniforms = NULL;
    }
 
    util_unreference_framebuffer_state(&batch->key);
@@ -4798,7 +4826,7 @@ agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q)
          util_dynarray_top_ptr(&ctx->pending.batches, struct agx_pending_batch);
       agx_batch_add_timestamp_query(last->batch, q);
 
-      if (ctx->timestamps) {
+      if (__atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE)) {
          if (last->has_compute) {
             last->compute.ts.start.handle = ctx->timestamp_handle;
             last->compute.ts.end.handle = ctx->timestamp_handle;
