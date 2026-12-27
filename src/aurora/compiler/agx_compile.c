@@ -25976,7 +25976,11 @@ after_schedule:
           * after ourselves, else the hardware faults. */
          if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
              ctx->key->fs.inside_sample_loop) {
-            _b = agx_init_builder(ctx, agx_after_block(agx_end_block(ctx)));
+            agx_block *end_block = agx_end_block(ctx);
+            agx_instr *last = agx_last_instr(end_block);
+            _b = agx_init_builder(ctx, (last && last->op == AGX_OPCODE_STOP)
+                                          ? agx_before_instr(last)
+                                          : agx_after_block(end_block));
             agx_stack_adjust(&_b, -stack_size);
          }
       }
