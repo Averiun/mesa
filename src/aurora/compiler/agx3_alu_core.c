@@ -232,41 +232,37 @@ agx3_alu_ft1_u32(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       return agx3_bind_compose(enc,AGX3_MN_ft1,0,base,6,f,13,out,len);
    }
 
-   if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || dest >= 256 ||
-       src >= 256 || ((dest | src) & 1) ||
+   if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || dest >= 192 ||
+       src >= 192 || ((dest | src) & 1) ||
        (unsigned)hint > AGX3_ALU_HINT_CACHE ||
        (wait_mask & ~UINT16_C(0x3f)))
       return false;
 
-   /* Direct llvm.agx2.ft1 witness:
-    *   a705560202004c04  ft1 r1, wait0
-    * A live ALU chain independently grounds destination/source caching:
-    *   a705540003005c04  ft1 $r0, $r0
-    * Apple's clz lowering grounds independent destination/source plus wait0:
-    *   a705560603044e04  ft1 $r3, ^r2, wait0 */
+   /* AGX3B ft1 (ep0, 8 bytes) has the exact same layout as cbs (group 38/39
+    * destination f2 in 0..191 + f11 dest_cache, group 41 source f16 in 0..191
+    * at 16[0+7]>2.9 and 16[7+1]>3.0 + f25 cache / f27 discard, and f31..f36
+    * scoreboard wait slots 0..5):
+    *   a705560202004c04  r1 <- ft1(r0), wait slot 6 (f36)
+    *   a705540003005c04  $r0 <- ft1(^r0)
+    *   a705560603004e04  $r3 <- ft1($r0), wait slot 6 (f36)
+    *   a705560603044e04  $r3 <- ft1($r1), wait slot 6 (f36) */
    const struct agx3_field_kv base[] = {
       {9, 2}, {10, 2}, {23, 2}, {24, 2},
    };
    struct agx3_field_kv fields[11] = {
       {2, dest},
       {11, dest_cache},
-      {25, hint == AGX3_ALU_HINT_DISCARD},
-      {27, hint == AGX3_ALU_HINT_CACHE},
+      {16, src},
+      {25, hint == AGX3_ALU_HINT_CACHE},
+      {27, hint == AGX3_ALU_HINT_DISCARD},
    };
-   unsigned n = 4;
-   for (unsigned slot = 0; slot < 6; ++slot)
-      fields[n++] = (struct agx3_field_kv){36 + slot,
-                                          !!(wait_mask & (1u << slot))};
+   unsigned n = 5;
+   for (unsigned slot = 0; slot < 6; ++slot) {
+      if (wait_mask & (1u << slot))
+         fields[n++] = (struct agx3_field_kv){31 + slot, 1};
+   }
 
-   if (!agx3_bind_compose(enc, AGX3_MN_ft1, 0, base, 4, fields, n, out, len))
-      return false;
-
-   /* The recovered composer form fixes the independent source byte to zero,
-    * but fresh Apple clz kernels vary it directly with the source half:
-    * a705560603004e04 (src half0) -> a705560603044e04 (src half4).
-    * The full byte is the source field and every admitted register is even. */
-   out[5] = (uint8_t)src;
-   return true;
+   return agx3_bind_compose(enc, AGX3_MN_ft1, 0, base, 4, fields, n, out, len);
 }
 
 /* f10, f24 and f38 are the result's and the two operands' widths: 1 for a
