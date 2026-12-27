@@ -4402,8 +4402,7 @@ TEST_F(Optimizer, Agx3bFoldHalfGprIntoFmulAndFfma)
          agx_unit_test(b, res);
 
          agx_optimize_and_dce(b->shader);
-         EXPECT_EQ(I->src[0].size, shape != 2 ? AGX_SIZE_16 : AGX_SIZE_32)
-            << "g18g shape " << shape;
+         EXPECT_EQ(I->src[0].size, AGX_SIZE_16) << "g18g shape " << shape;
       }
    }
 }

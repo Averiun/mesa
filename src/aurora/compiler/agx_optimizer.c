@@ -323,20 +323,21 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       if (src.size == AGX_SIZE_16 && def->src[0].size == AGX_SIZE_32)
          continue;
 
-      /* G17P (AGX3B) and G18G (AGX3C/AGX3D) do not have generally grounded f32
-       * arithmetic over an f16 register with mixed operand kinds.  On both
-       * AGX3B and G18G, unmodified all-scalar-register F32 FFMA carries
-       * independent per-operand f16/f32 width bits via
-       * agx3_falu_fma_mod_runtime, unmodified all-scalar-register F32 FADD
-       * takes one f16 GPR alongside an f32 GPR (via agx3_alu_fadd_mixed_half /
-       * agx3_falu_add_mod_runtime), and unmodified all-scalar-register F32 FMUL
-       * reads f16 GPR operands natively (agx3_alu_fmul_mixed on AGX3B,
-       * agx3_falu_mul_mod_runtime on G18G). Allow folding unmodified scalar f16
-       * GPR widenings into those forms while keeping explicit widening for
-       * unsupported mixed-kind or modified shapes. */
+      /* G17P (AGX3B) does not have generally grounded f32 arithmetic over an
+       * f16 register with mixed operand kinds.  On AGX3B, unmodified
+       * all-scalar-register F32 FFMA carries independent per-operand f16/f32
+       * width bits via agx3_falu_fma_mod_runtime, unmodified all-scalar-register
+       * F32 FADD takes one f16 GPR alongside an f32 GPR (via
+       * agx3_alu_fadd_mixed_half), and unmodified all-scalar-register F32 FMUL
+       * reads f16 GPR operands natively (agx3_alu_fmul_mixed). Allow folding
+       * unmodified scalar f16 GPR widenings into those forms while keeping
+       * explicit widening for unsupported mixed-kind or modified shapes.
+       * AGX3C (including G18G/AGX3D) handles half GPRs across modified,
+       * saturated, single-minifloat, and uniform-mixed FADD/FMUL/FFMA forms
+       * and legalizes any remaining unsupported shape in
+       * agx_lower_agx3_fma_sources() / agx_materialize_agx3_alu_constants(). */
       if (ctx->key &&
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_agx3d(&ctx->key->dev)) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           (ins->op == AGX_OPCODE_FADD || ins->op == AGX_OPCODE_FMUL ||
            ins->op == AGX_OPCODE_FFMA) &&
           src.size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16) {
