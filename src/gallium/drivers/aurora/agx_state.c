@@ -14249,6 +14249,15 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
+   if (unlikely(!cs)) {
+      /* Precompiled upload can fail under OOM (including the first lazy
+       * allocation of ctx->bg_eot.pool). Charge the failure to this batch so
+       * it is dropped at flush instead of dereferencing a NULL program. */
+      agx_batch_alloc_failed(batch);
+      batch->pool.failed = true;
+      return;
+   }
+
    struct agx_ptr t =
       agx_pool_alloc_aligned(&batch->pipeline_pool, agx_usc_size(15), 64);
 
