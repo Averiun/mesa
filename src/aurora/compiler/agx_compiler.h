@@ -931,6 +931,11 @@ typedef struct {
    /* Interlock waits guard memory, not the tilebuffer, so keep them. */
    bool any_interlock;
 
+   /* On AGX3, whether begin_invocation_interlock must acquire class 1
+    * alongside pair 0 (0xd) because a depth/stencil or testing sample-mask
+    * update runs after the interlock (in this part or in a linked epilog). */
+   bool agx3_interlock_needs_class1;
+
    /* Mask of pixel fences we've definitely already waited for. */
    uint16_t already_pixel_waited;
 

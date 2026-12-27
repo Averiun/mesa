@@ -1115,6 +1115,7 @@ if with_tests
          'test/test-agx3-unary-lowering.cpp',
          'test/test-agx3-pixel-hoist.cpp',
          'test/test-agx3-pixel-lock-shrink.cpp',
+         'test/test-agx3-interlock-epilog-pixwait.cpp',
          'test/test-agx3-fsel-uniform.cpp',
          'test/test-agx3-uniform-comparands.cpp',
          'test/test-agx3-cube-scratch.cpp',

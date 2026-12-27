@@ -7209,6 +7209,43 @@ agx3_emit_pixel(struct util_dynarray *emission, enum agx_isa_encoding enc,
    return ok && agx3_append(emission, bytes, len);
 }
 
+static bool
+agx3_emit_masked_pixel_wait(struct util_dynarray *emission,
+                            enum agx_isa_encoding enc, uint32_t mask,
+                            uint16_t wait)
+{
+   if (mask == 0)
+      return wait == 0 || agx3_retire_slots_noop(emission, enc, wait);
+
+   uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
+   if (agx3_pixel_wait(enc, mask, wait, bytes, &len))
+      return agx3_append(emission, bytes, len);
+
+   /* Split unwitnessed combinations (such as 205 = 204 | 1, or partial
+    * pair-0 + upper-pair masks when class 8 is already held) into depth/pair-0
+    * first, then the remaining upper colour pairs. */
+   const uint32_t low = mask & 0xdu;
+   const uint32_t high = mask & ~0xdu;
+   if (!low || !high)
+      return false;
+
+   if (agx3_pixel_wait(enc, low, wait, bytes, &len)) {
+      if (!agx3_append(emission, bytes, len))
+         return false;
+   } else if ((low & 1u) && (low & 0xcu)) {
+      if (!agx3_pixel_wait(enc, 1u, wait, bytes, &len) ||
+          !agx3_append(emission, bytes, len) ||
+          !agx3_pixel_wait(enc, low & 0xcu, 0, bytes, &len) ||
+          !agx3_append(emission, bytes, len))
+         return false;
+   } else {
+      return false;
+   }
+
+   return agx3_pixel_wait(enc, high, 0, bytes, &len) &&
+          agx3_append(emission, bytes, len);
+}
+
 /* Append the half-registers an operand occupies (empty for immediates,
  * uniforms, or null). */
 static unsigned
@@ -14734,6 +14771,10 @@ agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
       const off_t recorded[] = {
          ctx->agx3_colour_link.entry_emitted
             ? (off_t)(initial_size + ctx->agx3_colour_link.entry_offset) : -1,
+         ctx->agx3_colour_link.interlock_wait_emitted
+            ? (off_t)(initial_size +
+                      ctx->agx3_colour_link.interlock_wait_offset)
+            : -1,
       };
       for (unsigned r = 0; r < ARRAY_SIZE(recorded); ++r)
          ok &= !(recorded[r] >= lo && recorded[r] < c->compare_end);
@@ -17166,14 +17207,22 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       !ctx->key->fs.ignore_tib_dependencies && tile_stores_left == 0 &&
       !(ctx->nir && (ctx->nir->info.outputs_written &
                      BITFIELD64_RANGE(FRAG_RESULT_DATA0, AGX_MAX_RTS)));
+   const uint8_t main_pixel_held =
+      ctx->key->secondary ? ctx->key->fs.main_pixel_held : 0;
+   const uint32_t held_colour = (main_pixel_held & 0xcu) == 0xcu ? 0xcu : 0u;
+   bool class1_held = (main_pixel_held & 0x1u) != 0;
+   bool class1_from_main = class1_held;
+   bool class1_ever_used = class1_held;
+   const bool main_interlock_held = held_colour != 0 || class1_from_main;
    const agx_instr *g17p_deferred_write =
-      g17p_pixel_protocol && !g17p_mrt.valid && !interlock
+      g17p_pixel_protocol && !g17p_mrt.valid && !interlock && !main_interlock_held
          ? agx3_g17p_deferred_write_wait(ctx, g17p_blend_protocol)
          : NULL;
    const agx_instr *g17g_deferred_write =
       enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
       ctx->stage == MESA_SHADER_FRAGMENT &&
-      !ctx->key->fs.ignore_tib_dependencies && !g17p_mrt.valid && !interlock
+      !ctx->key->fs.ignore_tib_dependencies && !g17p_mrt.valid && !interlock &&
+      !main_interlock_held
          ? agx3_g17g_deferred_colour_wait(ctx) : NULL;
    /* The partition a non-MRT colour transaction belongs to selects its
     * classes, exactly as the MRT protocol selects a lone store's. */
@@ -17195,6 +17244,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       g17p_mrt.valid ? g17p_mrt.classes
                      : (lone_tile_colour ? BITFIELD_BIT(g17p_lone_pair) : 0);
    ctx->agx3_colour_link.interlock = interlock;
+   ctx->agx3_colour_link.interlock_class1_from_main = false;
    /* The interlock's own bracket, for a program that also accesses the tile
     * or needs a final release: the classes acquired at its wait and released
     * at STOP. The 2x/4x form holds every partition's classes there; otherwise
@@ -17206,8 +17256,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                     interlock_final_release);
    const uint32_t interlock_classes =
       g17p_mrt.valid
-         ? (g17p_mrt.multisample_combined ? g17p_mrt.combined_classes : 12)
-         : 12 | agx3_g17p_colour_writeout(12, g17p_lone_pair);
+         ? (g17p_mrt.multisample_combined ? (g17p_mrt.combined_classes | 12u)
+                                          : 12u)
+         : 12u | agx3_g17p_colour_writeout(12, g17p_lone_pair);
    ctx->agx3_colour_link.straight_line = list_length(&ctx->blocks) == 1;
    agx_foreach_instr_global(ctx, entry_I) {
       if (agx3_is_cf_op(entry_I) ||
@@ -18551,16 +18602,29 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    }
 
    if (interleaved_zs) {
-      uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
+      if (!g17p_colour_open) {
+         uint8_t entry[AGX3_PIXEL_MAX_LENGTH], entry_len = 0;
+         if (!agx3_pixel_colour_entry(enc, entry, &entry_len) ||
+             !agx3_append(emission, entry, entry_len))
+            AGX3_PACK_FAIL();
+         ctx->agx3_colour_link.entry_emitted = true;
+         ctx->agx3_colour_link.entry_offset =
+            emission->size - entry_len - initial_size;
+         g17p_colour_open = true;
+      }
       /* Together with the depth class, only one pair or a leading run of pairs
        * is known. Two pairs with a gap take all three; the final release ends
        * every class held. */
       const uint32_t classes =
          g17p_mrt.combined_classes == 204 || g17p_mrt.combined_classes == 240
             ? 252 : g17p_mrt.combined_classes;
-      if (!agx3_pixel_wait(enc, classes | 1, 0, bytes, &len) ||
-          !agx3_append(emission, bytes, len))
+      const uint32_t need = (classes & ~held_colour) | (class1_held ? 0u : 1u);
+      if (class1_from_main)
+         ctx->agx3_colour_link.interlock_class1_from_main = true;
+      if (!agx3_emit_masked_pixel_wait(emission, enc, need, 0))
          AGX3_PACK_FAIL();
+      class1_held = true;
+      class1_ever_used = true;
       g17p_mrt_acquired = true;
    }
 
@@ -18906,6 +18970,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !agx3_pixel_release(enc, classes, true, 0, bytes, &len) ||
                    !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
+               class1_held = false;
+               class1_from_main = false;
                final_release_emitted = true;
             }
             continue;
@@ -21728,33 +21794,49 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                if (g17p_mrt_acquired)
                   continue;
 
+               const uint32_t need_c1 =
+                  (I->writeout & 1) && !class1_held ? 1u : 0u;
+               if ((I->writeout & 1) && class1_from_main)
+                  ctx->agx3_colour_link.interlock_class1_from_main = true;
+               const uint32_t need =
+                  (interlock_classes & ~held_colour) | need_c1;
                if (g17p_mrt.valid && g17p_mrt.multisample_combined) {
-                  if (!agx3_pixel_wait(enc, interlock_classes, 0, bytes,
-                                       &len) ||
-                      !agx3_append(emission, bytes, len))
+                  if (!agx3_emit_masked_pixel_wait(emission, enc, need, 0))
                      AGX3_REFUSE(I);
                } else {
                   /* A multisample eMRT epilog that does not store every
                    * partition fails closed, as it does without an interlock.
                    * Pair 0 has a wait of its own: agx_fast_link rewrites it
                    * behind a main part that holds the write class. */
-                  const agx_instr pair0 = {
-                     .op = AGX_OPCODE_WAIT_PIX,
-                     .writeout = 12,
-                  };
-                  const uint32_t others = interlock_classes & ~12u;
-                  if ((ctx->key->g17p_emrt && g17p_mrt.multisample) ||
-                      !agx3_emit_pixel(emission, enc, &pair0, 0, false, 0,
-                                       &ctx->agx3_colour_link, initial_size) ||
-                      (others &&
-                       (!agx3_pixel_wait(enc, others, 0, bytes, &len) ||
-                        !agx3_append(emission, bytes, len))))
+                  const uint32_t low = need & 0xdu;
+                  const uint32_t others = need & ~0xdu;
+                  if (ctx->key->g17p_emrt && g17p_mrt.multisample)
                      AGX3_REFUSE(I);
+                  if (low == 12) {
+                     const agx_instr pair0 = {
+                        .op = AGX_OPCODE_WAIT_PIX,
+                        .writeout = 12,
+                     };
+                     if (!agx3_emit_pixel(emission, enc, &pair0, 0, false, 0,
+                                          &ctx->agx3_colour_link, initial_size))
+                        AGX3_REFUSE(I);
+                  } else if (low &&
+                             !agx3_emit_masked_pixel_wait(emission, enc, low,
+                                                          0)) {
+                     AGX3_REFUSE(I);
+                  }
+                  if (others &&
+                      !agx3_emit_masked_pixel_wait(emission, enc, others, 0))
+                     AGX3_REFUSE(I);
+               }
+               if (need_c1) {
+                  class1_held = true;
+                  class1_ever_used = true;
                }
                g17p_mrt_acquired = true;
                continue;
             }
-            if (g18_sample_colour_stores) {
+            if (g18_sample_colour_stores && I->writeout != 1) {
                if (I->op == AGX_OPCODE_WAIT_PIX) {
                   uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
                   if (!g17p_colour_open) {
@@ -21766,8 +21848,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         emission->size - len - initial_size;
                      g17p_colour_open = true;
                   }
-                  if (!agx3_pixel_wait(enc, 12, wait, bytes, &len) ||
-                      !agx3_append(emission, bytes, len))
+                  if (!agx3_emit_masked_pixel_wait(emission, enc,
+                                                   12u & ~held_colour, wait))
                      AGX3_REFUSE(I);
                } else if (!agx3_retire_slots_noop(emission, enc, wait)) {
                   AGX3_REFUSE(I);
@@ -21787,7 +21869,19 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * class 1 once, ahead of the loop and its staging, instead. */
             if (has_zs_emit && !zs_sample_loop && I->op == AGX_OPCODE_WAIT_PIX &&
                 I->writeout == 1) {
-               if (interleaved_zs && g17p_zs_writes > 0) {
+               if ((interleaved_zs && g17p_zs_writes > 0) || class1_held) {
+                  if (class1_from_main)
+                     ctx->agx3_colour_link.interlock_class1_from_main = true;
+                  if (!g17p_colour_open && class1_held) {
+                     uint8_t entry[AGX3_PIXEL_MAX_LENGTH], entry_len = 0;
+                     if (!agx3_pixel_colour_entry(enc, entry, &entry_len) ||
+                         !agx3_append(emission, entry, entry_len))
+                        AGX3_REFUSE(I);
+                     ctx->agx3_colour_link.entry_emitted = true;
+                     ctx->agx3_colour_link.entry_offset =
+                        emission->size - entry_len - initial_size;
+                     g17p_colour_open = true;
+                  }
                   if (!agx3_retire_slots_noop(emission, enc, wait))
                      AGX3_REFUSE(I);
                   continue;
@@ -21829,11 +21923,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * -- still fails closed. */
                if (ctx->key->g17p_emrt && !g17p_mrt_acquired &&
                    g17p_mrt.multisample) {
-                  uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
                   if (!g17p_mrt.multisample_combined ||
-                      !agx3_pixel_wait(enc, g17p_mrt.combined_classes, 0,
-                                       bytes, &len) ||
-                      !agx3_append(emission, bytes, len))
+                      !agx3_emit_masked_pixel_wait(
+                         emission, enc,
+                         g17p_mrt.combined_classes & ~held_colour, 0))
                      AGX3_REFUSE(I);
                   g17p_mrt_acquired = true;
                }
@@ -21852,9 +21945,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                /* Dead blend reads can leave separate class-8/class-4
                 * waits around a store-only shader. Acquire before the
                 * first surviving colour wait, preserving both waits. */
-               (g17p_colour_protocol && (I->writeout & 0xc)) ||
+               ((g17p_colour_protocol || interlock || main_interlock_held) &&
+                (I->writeout & 0xc)) ||
                I->writeout == (g17p_blend_protocol ? 8 : 0xc);
-            if (g17p_pixel_protocol && I->op == AGX_OPCODE_WAIT_PIX &&
+            if ((g17p_pixel_protocol || interlock || main_interlock_held) &&
+                I->op == AGX_OPCODE_WAIT_PIX &&
                 colour_entry_wait &&
                 !g17p_colour_open) {
                uint8_t entry[AGX3_PIXEL_MAX_LENGTH];
@@ -21865,6 +21960,44 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                ctx->agx3_colour_link.entry_emitted = true;
                ctx->agx3_colour_link.entry_offset = emission->size - entry_len - initial_size;
                g17p_colour_open = true;
+            }
+            if (I->op == AGX_OPCODE_WAIT_PIX) {
+               const uint32_t mapped =
+                  agx3_g17p_colour_writeout(I->writeout, g17p_lone_pair);
+               if ((mapped & 1u) && class1_from_main)
+                  ctx->agx3_colour_link.interlock_class1_from_main = true;
+               const uint32_t already =
+                  held_colour | (class1_held ? 1u : 0u);
+               const uint32_t remaining = mapped & ~already;
+               if (remaining == 0) {
+                  if (!agx3_retire_slots_noop(emission, enc, wait))
+                     AGX3_REFUSE(I);
+                  continue;
+               }
+               if (remaining == mapped) {
+                  const size_t wait_at = emission->size;
+                  if (!agx3_emit_pixel(emission, enc, I, wait, false,
+                                       g17p_lone_pair, &ctx->agx3_colour_link,
+                                       initial_size))
+                     AGX3_REFUSE(I);
+                  if (interlock && !ctx->key->secondary && ctx->key->no_stop &&
+                      remaining == 12 && !class1_ever_used &&
+                      !ctx->agx3_colour_link.interlock_wait_emitted &&
+                      emission->size - wait_at == AGX3_PIXEL_MAX_LENGTH) {
+                     ctx->agx3_colour_link.interlock_wait_emitted = true;
+                     ctx->agx3_colour_link.interlock_wait_offset =
+                        wait_at - initial_size;
+                     ctx->agx3_colour_link.interlock_wait_mask = wait;
+                  }
+               } else if (!agx3_emit_masked_pixel_wait(emission, enc,
+                                                       remaining, wait)) {
+                  AGX3_REFUSE(I);
+               }
+               if (remaining & 1) {
+                  class1_held = true;
+                  class1_ever_used = true;
+               }
+               continue;
             }
             /* G18's 4x colour fragment ends like Apple's: the release after
              * its masked store carries the 0x200 bit (pixrel f14 0x20c). */
@@ -21883,7 +22016,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             /* The class-1 release closing a covered-sample loop, recorded
              * for agx_fast_link when it is the plain form. */
             const bool zs_loop_release =
-               zs_sample_loop && I->op == AGX_OPCODE_SIGNAL_PIX &&
+               zs_sample_loop && !main_interlock_held && !interlock &&
+               I->op == AGX_OPCODE_SIGNAL_PIX &&
                I->writeout == 1 && wait == 0 && g17p_zs_writes > 0 &&
                I != g17p_final_release && !ctx->agx3_colour_link.zs_loop_release;
             const size_t release_at = emission->size;
@@ -21893,8 +22027,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                  emit_final_release,
                                  g17p_lone_pair, &ctx->agx3_colour_link, initial_size))
                AGX3_REFUSE(I);
-            if (I->op == AGX_OPCODE_SIGNAL_PIX && emit_final_release)
-               final_release_emitted = true;
+            if (I->op == AGX_OPCODE_SIGNAL_PIX) {
+               if ((I->writeout & 1) || emit_final_release) {
+                  class1_held = false;
+                  class1_from_main = false;
+                  if (I->writeout & 1)
+                     class1_ever_used = true;
+               }
+               if (emit_final_release)
+                  final_release_emitted = true;
+            }
             if (zs_loop_release && emission->size - release_at == AGX3_PIXEL_MAX_LENGTH) {
                ctx->agx3_colour_link.zs_loop_release = true;
                ctx->agx3_colour_link.zs_loop_release_offset =
@@ -21979,19 +22121,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   g17p_colour_open = true;
                }
                if (load && first) {
-                  if (g17p_mrt.load_only_classes &&
-                      (!agx3_pixel_wait(enc, g17p_mrt.load_only_classes, 0,
-                                        bytes, &len) ||
-                       !agx3_append(emission, bytes, len)))
+                  const uint32_t load_only =
+                     g17p_mrt.load_only_classes & ~held_colour;
+                  if (load_only &&
+                      !agx3_emit_masked_pixel_wait(emission, enc, load_only, 0))
                      AGX3_REFUSE(I);
                   for (unsigned pair = 0; pair < 3; ++pair) {
                      if (!(g17p_mrt.shared_rw_pairs & BITFIELD_BIT(pair)))
                         continue;
                      uint32_t rc, wc, cc;
                      if (!agx3_pixel_colour_partition_classes(pair, &rc, &wc,
-                                                              &cc) ||
-                         !agx3_pixel_wait(enc, rc, 0, bytes, &len) ||
-                         !agx3_append(emission, bytes, len))
+                                                              &cc))
+                        AGX3_REFUSE(I);
+                     const uint32_t need = rc & ~held_colour;
+                     if (need &&
+                         !agx3_emit_masked_pixel_wait(emission, enc, need, 0))
                         AGX3_REFUSE(I);
                   }
                   g17p_mrt_acquired = true;
@@ -22002,15 +22146,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         continue;
                      uint32_t rc, wc, cc;
                      if (!agx3_pixel_colour_partition_classes(pair, &rc, &wc,
-                                                              &cc) ||
-                         !agx3_pixel_wait(enc, wc, 0, bytes, &len) ||
-                         !agx3_append(emission, bytes, len))
+                                                              &cc))
+                        AGX3_REFUSE(I);
+                     const uint32_t need = wc & ~held_colour;
+                     if (need &&
+                         !agx3_emit_masked_pixel_wait(emission, enc, need, 0))
                         AGX3_REFUSE(I);
                   }
-                  if (g17p_mrt.store_only_classes &&
-                      (!agx3_pixel_wait(enc, g17p_mrt.store_only_classes, 0,
-                                        bytes, &len) ||
-                       !agx3_append(emission, bytes, len)))
+                  const uint32_t store_only =
+                     g17p_mrt.store_only_classes & ~held_colour;
+                  if (store_only &&
+                      !agx3_emit_masked_pixel_wait(emission, enc, store_only, 0))
                      AGX3_REFUSE(I);
                }
                if (!agx3_emit_tile(
@@ -22085,8 +22231,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      (g17p_mrt.local_read_combined ||
                       (load ? first : (!g17p_mrt.has_loads &&
                                        g17p_mrt_stores_seen == 0)));
-               const uint32_t acquire_classes = single_blend
+               const uint32_t raw_acquire = single_blend
                   ? (load ? 8 : 4) : g17p_mrt.combined_classes;
+               const uint32_t acquire_classes = raw_acquire & ~held_colour;
                /* Native454's G18 three-target wide reloads retain the combined
                 * acquire across all samples and end with PIXREL512, as do
                 * physical native464's three-target float fragments. Native513
@@ -22116,9 +22263,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      AGX3_REFUSE(I);
                   tile_wait = 0;
                }
-               if ((acquire &&
-                    (!agx3_pixel_wait(enc, acquire_classes, 0, bytes, &len) ||
-                     !agx3_append(emission, bytes, len))) ||
+               if ((acquire && acquire_classes &&
+                    !agx3_emit_masked_pixel_wait(emission, enc,
+                                                 acquire_classes, 0)) ||
                    !agx3_emit_tile(
                       emission, enc, I, slot, tile_wait, false,
                       /* Native567's single-target register read
@@ -22182,12 +22329,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   agx3_g17p_mrt_class_pair(g17p_mrt.targets[partition]) == 0;
                const bool loaded = shared ? g17p_mrt.shared_loaded
                                           : g17p_mrt.loads[partition];
-               const uint32_t acquire =
+               const uint32_t raw_acquire =
                   load ? read_class : loaded ? write_class : combined_class;
+               const uint32_t acquire =
+                  shared ? (raw_acquire & ~held_colour) : raw_acquire;
                const bool acquire_class =
-                  !shared || (!interlock_bracket &&
-                              partition == (load ? g17p_mrt.shared_load_first
-                                                 : g17p_mrt.shared_first));
+                  acquire != 0 &&
+                  (!shared || (!interlock_bracket &&
+                               partition == (load ? g17p_mrt.shared_load_first
+                                                  : g17p_mrt.shared_first)));
                const bool release_class =
                   !shared || (!interlock_bracket &&
                               partition == g17p_mrt.shared_last);
@@ -22468,9 +22618,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                        (I->src[0].value & 1) ||
                        (g18_msaa4
                           ? (g17p_zs_writes >= 4 ||
-                             (g17p_zs_writes == 0) !=
-                                (g17p_deferred_zs_wait != NULL))
-                          : (!g17p_deferred_zs_wait ||
+                             (g17p_zs_writes == 0
+                                 ? (!g17p_deferred_zs_wait && !class1_held)
+                                 : (g17p_deferred_zs_wait != NULL)))
+                          : ((!g17p_deferred_zs_wait && !class1_held) ||
                              ctx->key->fs.nr_samples > 1)))
                     : (!(I->zs & 3) || I->zs > 7 ||
                        (sample_loop && ((I->zs & 3) == 3 || !zs_sample_loop ||
@@ -22479,7 +22630,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                        !agx3_vary_reg32(I->src[0]) ||
                        agx_channels(I->src[0]) != (depth ? 2 : 1) ||
                        (!sample_loop &&
-                        (g17p_zs_writes == 0) != (g17p_deferred_zs_wait != NULL)) ||
+                        (g17p_zs_writes == 0
+                            ? (!g17p_deferred_zs_wait && !class1_held)
+                            : (g17p_deferred_zs_wait != NULL))) ||
                        g17p_zs_writes >=
                           (enc == AGX_ISA_ENCODING_AGX3C ? 8 : 4))))
                AGX3_REFUSE(I);
@@ -22528,10 +22681,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                  !agx3_append(emission, bytes, len)))
                AGX3_REFUSE(I);
             }
-            if (g17p_deferred_zs_wait && !interleaved_zs &&
-                !agx3_emit_pixel(emission, enc, g17p_deferred_zs_wait, 0, false,
-                                 0, &ctx->agx3_colour_link, initial_size))
-               AGX3_REFUSE(I);
+            if (g17p_deferred_zs_wait && !interleaved_zs) {
+               if (!agx3_emit_pixel(emission, enc, g17p_deferred_zs_wait, 0,
+                                    false, 0, &ctx->agx3_colour_link,
+                                    initial_size))
+                  AGX3_REFUSE(I);
+               class1_held = true;
+               class1_ever_used = true;
+            }
             g17p_deferred_zs_wait = NULL;
 
             /* The loop restages the word each iteration; native keeps f13
@@ -22649,7 +22806,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 samples.size != AGX_SIZE_16 || samples.value != 0xff ||
                 !agx3_vary_reg32(depth) || agx_channels(depth) != 1 ||
                 !depth.discard || depth.kill || depth.cache ||
-                !g17p_deferred_zs_wait)
+                (!g17p_deferred_zs_wait && !class1_held))
                AGX3_REFUSE(I);
 
             uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
@@ -22664,10 +22821,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
             if (!agx3_stage_copy_kill(enc, 0, depth.value, true, 1, wait,
                                       bytes, &len) ||
-                !agx3_append(emission, bytes, len) ||
-                !agx3_emit_pixel(emission, enc, g17p_deferred_zs_wait, 0,
-                                 false, 0, &ctx->agx3_colour_link, initial_size))
+                !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
+            if (g17p_deferred_zs_wait) {
+               if (!agx3_emit_pixel(emission, enc, g17p_deferred_zs_wait, 0,
+                                    false, 0, &ctx->agx3_colour_link,
+                                    initial_size))
+                  AGX3_REFUSE(I);
+               class1_held = true;
+               class1_ever_used = true;
+            }
             const struct agx3_zs_desc d = {
                .value = 0, .value_kill = true, .slot = 1, .wait_mask = 1,
             };
@@ -22750,10 +22913,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * SR2's complete coverage word before acquiring class1. Keep
              * this ordering within the atomic pseudo rather than inheriting
              * the AGX2 wait-before-mask-calculation schedule. */
-            if ((I->imm & 2) && !force_early &&
-                (!agx3_pixel_wait(enc, 1, 0, bytes, &len) ||
-                 !agx3_append(emission, bytes, len)))
-               AGX3_REFUSE(I);
+            if ((I->imm & 2) && !force_early) {
+               if (class1_from_main)
+                  ctx->agx3_colour_link.interlock_class1_from_main = true;
+               if (!class1_held &&
+                   (!agx3_pixel_wait(enc, 1, 0, bytes, &len) ||
+                    !agx3_append(emission, bytes, len)))
+                  AGX3_REFUSE(I);
+            }
             const struct agx3_zs_desc zs = {
                .value = stage_dest, .value_kill = true, .slot = stage_slot,
                .wait_mask = (uint16_t)BITFIELD_BIT(stage_slot - 1),
@@ -22772,6 +22939,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 (!agx3_pixel_release(enc, 1, false, 0, bytes, &len) ||
                  !agx3_append(emission, bytes, len)))
                AGX3_REFUSE(I);
+            if (I->imm & 2) {
+               class1_held = false;
+               class1_from_main = false;
+               class1_ever_used = true;
+            }
             outstanding = 0;
             ctx->agx3_staging_halfs =
                MAX2(ctx->agx3_staging_halfs, stage_dest + 2);
@@ -30184,7 +30356,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
        !ctx->is_preamble && !ctx->key->no_stop &&
        !ctx->key->fs.ignore_tib_dependencies && emission->size == initial_size &&
        ((enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d) ||
-        (ctx->nir && ctx->nir->info.fs.uses_fbfetch_output))) {
+        (ctx->nir && ctx->nir->info.fs.uses_fbfetch_output) ||
+        main_interlock_held)) {
       uint8_t pixel[AGX3_PIXEL_MAX_LENGTH], length = 0;
       if (!agx3_pixel_colour_entry(enc, pixel, &length) ||
           !agx3_append(emission, pixel, length))
@@ -30210,14 +30383,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              !agx3_pixel_release(enc, 0, true, 0, bytes, &len) ||
              !agx3_append(emission, bytes, len))
             AGX3_PACK_FAIL();
+         ctx->agx3_colour_link.entry_emitted = true;
+         ctx->agx3_colour_link.entry_offset = 0;
          final_release_emitted = true;
       } else if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
-                 !ctx->key->secondary &&
                  !ctx->key->fs.ignore_tib_dependencies &&
                  !final_release_emitted &&
-                 ctx->nir && ctx->nir->info.fs.uses_fbfetch_output &&
-                 !(enc == AGX_ISA_ENCODING_AGX3C && fragment_ray_query &&
-                   g17p_colourless_fragment && ray_query_acquired)) {
+                 ((!ctx->key->secondary &&
+                   ctx->nir && ctx->nir->info.fs.uses_fbfetch_output &&
+                   !(enc == AGX_ISA_ENCODING_AGX3C && fragment_ray_query &&
+                     g17p_colourless_fragment && ray_query_acquired)) ||
+                  (ctx->key->secondary && held_colour != 0))) {
          /* A complete attachmentless side-effecting fragment (marked
           * translucent via uses_fbfetch_output) has no tile or Z/S store to
           * carry the final pixel release; retire any live scoreboard slots,

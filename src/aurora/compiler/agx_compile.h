@@ -615,6 +615,13 @@ struct agx_fs_shader_key {
     * all-samples constant, at one and at several samples. 0 is one sample.
     */
    uint8_t nr_samples;
+
+   /* Pixel classes already held by a linked main fragment shader upon entry
+    * to this secondary epilog (agx_shader_info::agx3_pixel_held, plus bit 0
+    * when agx_fast_link upgrades main's interlock wait from 0xc to 0xd for a
+    * late Z/S or coverage epilog). The epilog omits waits on these classes.
+    */
+   uint8_t main_pixel_held;
 };
 
 struct agx_device_key {

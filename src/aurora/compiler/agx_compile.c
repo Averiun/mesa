@@ -1736,8 +1736,11 @@ agx_emit_zs_word_agx3(agx_builder *b, nir_intrinsic_instr *instr,
    agx_wait_pixel_mask(b, 0x1);
    agx_instr *I = agx_zs_emit_agx3(b, word, base);
    assert(b->shader->zs_writes_left > 0);
-   if (--b->shader->zs_writes_left == 0)
+   if (--b->shader->zs_writes_left == 0) {
       agx_signal_pix(b, 0x1);
+      if (b->shader->total_nesting == 0)
+         b->shader->already_pixel_waited &= ~0x1;
+   }
    return I;
 }
 
@@ -1846,8 +1849,11 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
          agx_wait_pixel_mask(b, 0x1);
          last = agx_zs_emit_agx3(b, word, base);
          assert(b->shader->zs_writes_left > 0);
-         if (--b->shader->zs_writes_left == 0)
+         if (--b->shader->zs_writes_left == 0) {
             agx_signal_pix(b, 0x1);
+            if (b->shader->total_nesting == 0)
+               b->shader->already_pixel_waited &= ~0x1;
+         }
       }
       return last;
    }
@@ -1917,6 +1923,8 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
       agx_wait_pixel_mask(b, 0x1);
       agx_instr *I = agx_zs_emit_agx3(b, word, base);
       agx_signal_pix(b, 0x1);
+      if (b->shader->total_nesting == 0)
+         b->shader->already_pixel_waited &= ~0x1;
       return I;
    }
 
@@ -4399,7 +4407,10 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
          agx_wait_pixel_mask(b, 0x1);
          return NULL;
       }
-      return agx_signal_pix(b, 0x1);
+      agx_instr *sig = agx_signal_pix(b, 0x1);
+      if (b->shader->total_nesting == 0)
+         b->shader->already_pixel_waited &= ~0x1;
+      return sig;
 
    case nir_intrinsic_store_local_pixel_agx:
       return agx_emit_local_store_pixel(b, instr);
@@ -5388,7 +5399,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_begin_invocation_interlock: {
       b->shader->any_interlock = true;
-      agx_wait_pixel_mask(b, 0xC);
+      agx_wait_pixel_mask(b, b->shader->agx3_interlock_needs_class1 ? 0xD : 0xC);
       return NULL;
    }
 
@@ -24308,6 +24319,85 @@ agx_nir_begin_interlock_uniformly(nir_function_impl *impl)
    nir_begin_invocation_interlock(&b);
 }
 
+/* On AGX3, depth/coverage class 1 must not be acquired after a colour class
+ * is already held, or concurrent fragments can deadlock between class 1 and
+ * pair 0 (0xc). When an interlock executes before any depth/stencil or
+ * testing sample-mask update (either later in this part or deferred into a
+ * linked epilog via FOUT_Z/FOUT_S/FOUT_WRITE_SAMPLES), acquire class 1
+ * atomically with pair 0 (pixwait 0xd) at begin_invocation_interlock instead.
+ */
+static bool
+agx_nir_interlock_needs_class1(const nir_shader *nir,
+                               nir_function_impl *impl,
+                               const struct agx_shader_key *key)
+{
+   bool seen_interlock = false;
+   bool class1_before_interlock = false;
+   bool class1_after_interlock = false;
+   bool epilog_class1 = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_begin_invocation_interlock:
+            seen_interlock = true;
+            break;
+         case nir_intrinsic_store_zs_agx:
+         case nir_intrinsic_zs_transaction_agx:
+            if (!seen_interlock)
+               class1_before_interlock = true;
+            else
+               class1_after_interlock = true;
+            break;
+         case nir_intrinsic_sample_mask_agx: {
+            if (nir_src_is_const(intr->src[0]) &&
+                nir_src_as_uint(intr->src[0]) == 0)
+               break;
+            if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !agx_is_agx3d(&key->dev) && key->fs.nr_samples > 1 &&
+                nir_src_is_const(intr->src[0]) &&
+                !(nir_src_as_uint(intr->src[0]) & 255))
+               break;
+            const bool force_tests =
+               key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+               (nir_intrinsic_flags(intr) & AGX_SAMPLE_MASK_FORCE_TESTS);
+            const bool no_tests =
+               !force_tests && nir_src_is_const(intr->src[1]) &&
+               (nir_src_as_uint(intr->src[1]) == 0 ||
+                (nir_src_is_const(intr->src[0]) &&
+                 !(nir_src_as_uint(intr->src[0]) &
+                   nir_src_as_uint(intr->src[1]))));
+            if (!no_tests) {
+               if (!seen_interlock)
+                  class1_before_interlock = true;
+               else
+                  class1_after_interlock = true;
+            }
+            break;
+         }
+         case nir_intrinsic_export_agx: {
+            const unsigned base = nir_intrinsic_base(intr);
+            if (key->no_stop && !key->secondary &&
+                !nir->info.fs.early_fragment_tests &&
+                (base == AGX_ABI_FOUT_Z || base == AGX_ABI_FOUT_S ||
+                 base == AGX_ABI_FOUT_WRITE_SAMPLES))
+               epilog_class1 = true;
+            break;
+         }
+         default:
+            break;
+         }
+      }
+   }
+
+   return seen_interlock && !class1_before_interlock &&
+          (class1_after_interlock || epilog_class1);
+}
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -24461,7 +24551,9 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       /* A G17G epilog runs inside the pixel transaction its main opened:
        * agx_nir_fs_epilog marks a main that holds the read class. */
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          nir->info.internal && nir->info.fs.pixel_interlock_ordered)
+          nir->info.internal &&
+          (nir->info.fs.pixel_interlock_ordered ||
+           (key->secondary && (key->fs.main_pixel_held & 0xc) == 0x8)))
          ctx->already_pixel_waited = 0x8;
 
       nir_foreach_block(block, impl) {
@@ -24480,8 +24572,11 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    /* AGX3 uniform control-flow hints need divergence metadata for this final
     * IR. AGX2 keeps upstream's conservative hints. */
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
-      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble) {
          agx_nir_begin_interlock_uniformly(impl);
+         ctx->agx3_interlock_needs_class1 =
+            agx_nir_interlock_needs_class1(nir, impl, key);
+      }
 
       nir_divergence_analysis(nir);
       nir_metadata_require(impl,
@@ -25482,15 +25577,28 @@ after_schedule:
       /* G18G: the G17G code just packed, re-encoded as agx3d. */
       const char *why;
       unsigned at;
-      unsigned *entry = ctx->agx3_colour_link.entry_emitted
-                           ? &ctx->agx3_colour_link.entry_offset : NULL;
+      unsigned transcode_offsets[2];
+      unsigned transcode_count = 0;
+      const int entry_idx =
+         ctx->agx3_colour_link.entry_emitted ? (int)transcode_count++ : -1;
+      if (entry_idx >= 0)
+         transcode_offsets[entry_idx] = ctx->agx3_colour_link.entry_offset;
+      const int interlock_idx =
+         ctx->agx3_colour_link.interlock_wait_emitted
+            ? (int)transcode_count++
+            : -1;
+      if (interlock_idx >= 0)
+         transcode_offsets[interlock_idx] =
+            ctx->agx3_colour_link.interlock_wait_offset;
       /* Run 1139: a G18 mixed-format fragment epilog's reads take the long
        * form when the packer emitted them through the native1130 protocol,
        * inside the 0x200 entry and final release. */
       const bool long_tile_reads = ctx->agx3_g18_mixed_protocol;
       if (ctx->key->dev.emit_agx3d &&
-          !agx3_transcode_agx3d_tile_reads(binary, offset, entry,
-                                          entry ? 1 : 0,
+          !agx3_transcode_agx3d_tile_reads(binary, offset,
+                                          transcode_count ? transcode_offsets
+                                                          : NULL,
+                                          transcode_count,
                                           ctx->stage == MESA_SHADER_FRAGMENT,
                                           long_tile_reads, &why, &at)) {
          if (agx_compiler_debug & AGX_DBG_REFUSE)
@@ -25499,6 +25607,13 @@ after_schedule:
          binary->size = initial_binary_size;
          ralloc_free(ctx);
          return false;
+      }
+      if (ctx->key->dev.emit_agx3d) {
+         if (entry_idx >= 0)
+            ctx->agx3_colour_link.entry_offset = transcode_offsets[entry_idx];
+         if (interlock_idx >= 0)
+            ctx->agx3_colour_link.interlock_wait_offset =
+               transcode_offsets[interlock_idx];
       }
    }
 
@@ -25570,7 +25685,8 @@ after_schedule:
       out->agx3_staging_known = ctx->agx3_staging_known;
       out->agx3_fltnorm_start = ctx->agx3_fltnorm_start;
       out->agx3_colour_link = ctx->agx3_colour_link;
-      out->agx3_pixel_held = ctx->already_pixel_waited;
+      out->agx3_pixel_held =
+         agx_isa_is_agx3(ctx->key->dev.encoding) ? ctx->already_pixel_waited : 0;
    }
 
    if (impl->function->is_preamble) {

@@ -18139,6 +18139,10 @@ hk_compile_prolog_epilog_unlocked(struct hk_device *dev,
       .secondary = true,
       .no_stop = !stop,
    };
+   if (builder == agx_nir_fs_epilog || builder == build_g17p_fs_epilog ||
+       builder == build_g18_msaa4_fs_epilog)
+      backend_key.fs.main_pixel_held =
+         ((const struct agx_fs_epilog_key *)key->key)->main_pixel_held;
    if (builder == build_g17p_fs_epilog)
       backend_key.g17p_emrt =
          ((const struct agx_fs_epilog_key *)key->key)->native_spills;
@@ -19457,22 +19461,24 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    /* Build the epilog first so trivial non-ALU epilogs can reuse the
     * standalone fragment's post-agx_optimize_nir clone during pre-linking
     * without deserializing or re-running late NIR optimization passes. */
+   struct agx_fs_epilog_key inline_ekey = *ekey;
+   inline_ekey.main_pixel_held = 0;
    eb = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
    struct agx_fs_epilog_result epilog_res = {0};
    if (inline_samples) {
-      struct agx_fs_epilog_key pixel = *ekey;
+      struct agx_fs_epilog_key pixel = inline_ekey;
       pixel.link.sample_shading = false;
       pixel.defer_monolithic_msaa = true;
       agx_nir_fs_epilog_ex(&eb, &pixel, &epilog_res);
    } else if (agx_chip_is_agx3d(dev->dev.chip) &&
-              (ekey->nr_samples == 2 || ekey->nr_samples == 4)) {
-      build_g18_msaa4_fs_epilog_ex(&eb, ekey, &epilog_res);
+              (inline_ekey.nr_samples == 2 || inline_ekey.nr_samples == 4)) {
+      build_g18_msaa4_fs_epilog_ex(&eb, &inline_ekey, &epilog_res);
    } else if (uniform_blend ||
               (agx_chip_hal300_path(dev->dev.chip) &&
-               !ekey->link.sample_shading && !ekey->native_spills)) {
-      agx_nir_fs_epilog_ex(&eb, ekey, &epilog_res);
+               !inline_ekey.link.sample_shading && !inline_ekey.native_spills)) {
+      agx_nir_fs_epilog_ex(&eb, &inline_ekey, &epilog_res);
    } else {
-      agx_nir_fs_epilog_g17p_ex(&eb, ekey, &epilog_res);
+      agx_nir_fs_epilog_g17p_ex(&eb, &inline_ekey, &epilog_res);
    }
    const bool preopt =
       shader->g17p_mono_preoptimized && !inline_samples && !uniform_blend;
@@ -20129,6 +20135,7 @@ hk_g17p_local_read_inline_epilog_part(
             lr_ekey.ms_whole_sample, lr_ekey.g17p_tile_formats,
             lr_ekey.native_epilog);
 
+   lr_ekey.main_pixel_held = 0;
    const bool inline_samples =
       samples > 1 && shader->local_read.uses_sample_shading;
    eb = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
@@ -25168,6 +25175,8 @@ hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
            agx_chip_is_agx2(dev->dev.chip)) &&
           fs && fs->b.info.writes_sample_mask && !fs->info.fs.static_tests &&
           !fs->b.info.early_fragment_tests && !fs->info.fs.writes_memory &&
+          !(fs->b.info.agx3_colour_link.interlock &&
+            (fs->b.info.agx3_pixel_held & 1)) &&
           fs->b.info.depth_layout == FRAG_DEPTH_LAYOUT_UNCHANGED &&
           !fs->info.fs.epilog_key.write_z && !fs->info.fs.epilog_key.write_s;
 }
@@ -25894,6 +25903,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    key->prolog.run_zs_tests =
       early_prolog_zs ||
       (!nontrivial_force_early && !fs->b.info.writes_sample_mask &&
+       !(fs->b.info.agx3_colour_link.interlock &&
+         (fs->b.info.agx3_pixel_held & 1)) &&
        !epilog_discards && !epilog_cuts && prolog_discards);
    if ((key->prolog.statistics || prolog_discards) &&
        (key->prolog.cull_distance_size || key->prolog.line_stipple))
@@ -25907,6 +25918,11 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
             (struct hk_physical_device *)dev->vk.physical)
             ->drirc.misc.d3d_clamp_float_rt,
       .nr_samples = samples,
+      .main_pixel_held =
+         agx_chip_agx3_path(dev->dev.chip) && fs &&
+         fs->b.info.agx3_colour_link.interlock
+            ? (fs->b.info.agx3_pixel_held & 0xd)
+            : 0,
       .a2c_in_main = fs->info.fs.a2c_in_main,
       .blend.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable,
       .blend.alpha_to_one = dyn->ms.alpha_to_one_enable,
@@ -26279,6 +26295,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       fs->info.fs.writes_memory &&
       !fs->b.info.early_fragment_tests &&
       !fs->b.info.writes_sample_mask &&
+      !(fs->b.info.agx3_colour_link.interlock &&
+        (fs->b.info.agx3_pixel_held & 1)) &&
       in->color_att_count == 0 &&
       !any_color_written &&
       !key->epilog.native_spills &&
@@ -26299,6 +26317,21 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       key->epilog.link.sample_mask_after_force_early = false;
       key->epilog.attachmentless_sidefx = true;
    }
+
+   /* If an AGX3 split interlock main shader holds pair 0 alone (0xc) and this
+    * draw's dynamic epilog runs late Z/S or coverage tests (alpha-to-coverage,
+    * deferred API sample mask, viewport cuts, etc.), have agx_fast_link upgrade
+    * main's interlock wait from 0xc to 0xd and tell the epilog that class 1 is
+    * already held so it never acquires class 1 behind colour class 0xc. */
+   if (agx_chip_agx3_path(dev->dev.chip) && fs &&
+       (key->epilog.main_pixel_held & 0xd) == 0xc &&
+       fs->b.info.agx3_colour_link.interlock_wait_emitted &&
+       !key->epilog.link.already_ran_zs && !key->prolog.run_zs_tests &&
+       (epilog_discards || epilog_cuts ||
+        key->epilog.defer_api_sample_mask ||
+        key->epilog.link.sample_mask_after_force_early ||
+        key->epilog.link.write_z || key->epilog.link.write_s))
+      key->epilog.main_pixel_held |= 0x1;
 
    const bool pure_noop =
       dev->null_fs != NULL &&

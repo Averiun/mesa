@@ -5,6 +5,8 @@
  * compiled shaders and host-backed GPU allocations.
  */
 #include "../hk_cmd_draw.c"
+#include "aurora/compiler/agx3_compose/agx3_decode.h"
+#include "aurora/isa/disasm.h"
 #include "hk_buffer_view.h"
 #include "hk_instance.h"
 #include "vk_alloc.h"
@@ -5515,6 +5517,238 @@ check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
    }
 }
 
+/* End-to-end Vulkan GPL split ROV (interlock + color + late-Z / A2C / blend)
+ * check through hk_compile_shader() -> hk_fs_link_key_build() ->
+ * hk_get_fast_linked(). Decodes the linked AGX3 binary and verifies:
+ *  - at most one 0x200 entry gate across the linked program,
+ *  - zero duplicate pair-0 (0xc) waits across Main -> Epilog,
+ *  - class 1 is never acquired after colour class pair 0 is already held,
+ *  - no class is re-acquired after being released,
+ *  - the final 0x200 release closes the linked program.
+ */
+static void
+check_split_interlock_epilog_link(enum agx_chip chip)
+{
+   static const struct {
+      unsigned samples;
+      bool early_tests;
+      bool write_depth;
+      bool blend;
+      bool a2c;
+      bool cond_discard;
+   } cases[] = {
+      {1, false, true, false, false, true},
+      {4, false, true, false, false, true},
+      {1, true, false, true, false, false},
+      {4, false, false, false, true, false},
+      {1, false, false, true, false, false},
+   };
+
+   const bool is_agx3d = agx_chip_is_agx3d(chip);
+   const bool is_agx3c = agx_chip_g17_m5(chip) && !is_agx3d;
+   const agx3_table *table =
+      is_agx3d ? &agx3d_table : (is_agx3c ? &agx3c_table : &agx3b_table);
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
+      struct hk_instance *instance = calloc(1, sizeof(*instance));
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      CHECK(instance && pdev && dev);
+      list_inithead(&instance->vk.debug_utils.callbacks);
+      list_inithead(&instance->vk.debug_utils.instance_callbacks);
+      mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+      pdev->vk.instance = &instance->vk;
+      pdev->dev.chip = chip;
+      pdev->dev.shader_base = UINT64_C(0x100000000);
+      pdev->dev.params.num_clusters_total = 1;
+      pdev->dev.params.num_cores_per_cluster = 10;
+      dev->vk.base.device = &dev->vk;
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->dev = pdev->dev;
+      CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+      const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+      struct hk_descriptor_set_layout *set = calloc(
+         1, sizeof(*set) + sizeof(struct hk_descriptor_set_binding_layout));
+      CHECK(set);
+      set->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+      set->descriptor_generation = generation;
+      set->binding_count = 1;
+      set->binding[0] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .array_size = 1,
+         .offset = 0,
+         .stride = sizeof(struct hk_storage_buffer_address),
+      };
+      set->non_variable_descriptor_buffer_size = set->binding[0].stride;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "split interlock epilog");
+      b.shader->info.internal = false;
+      b.shader->info.fs.early_fragment_tests = cases[ci].early_tests;
+      b.shader->info.fs.pixel_interlock_ordered = true;
+
+      const nir_address_format ssbo_fmt = hk_buffer_addr_format(
+         vk_robustness_disabled.storage_buffers, false,
+         hk_device_ssbo_addr_has_map(&dev->dev), false);
+      const unsigned ssbo_comps = nir_address_format_num_components(ssbo_fmt);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *ssbo = nir_load_vulkan_descriptor(
+         &b, ssbo_comps, 32, idx,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *ssbo_deref =
+         nir_build_deref_cast(&b, ssbo, nir_var_mem_ssbo, glsl_uint_type(), 4);
+
+      nir_begin_invocation_interlock(&b);
+      nir_def *prev = nir_load_deref(&b, ssbo_deref);
+      nir_def *next = nir_iadd_imm(&b, prev, 1);
+      nir_store_deref(&b, ssbo_deref, next, 0x1);
+      nir_end_invocation_interlock(&b);
+      b.shader->info.num_ssbos = 1;
+
+      if (cases[ci].cond_discard)
+         nir_discard_if(&b, nir_ieq_imm(&b, prev, 0));
+
+      nir_def *val = nir_u2f32(&b, next);
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "color");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&b, out, nir_vec4(&b, val, val, val, val), 0xf);
+      if (cases[ci].write_depth) {
+         nir_variable *depth_out = nir_variable_create(
+            b.shader, nir_var_shader_out, glsl_float_type(), "depth");
+         depth_out->data.location = FRAG_RESULT_DEPTH;
+         nir_store_var(&b, depth_out, val, 0x1);
+      }
+      nir_shader_gather_info(b.shader, b.impl);
+
+      struct vk_multisample_state ms = {
+         .rasterization_samples = cases[ci].samples,
+         .sample_mask = 0xff,
+      };
+      struct vk_graphics_pipeline_state state = {.ms = &ms};
+      if (cases[ci].a2c)
+         BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+      struct vk_descriptor_set_layout *layouts[] = {&set->vk};
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = b.shader,
+         .robustness = &vk_robustness_disabled,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      };
+      struct hk_api_shader *api = NULL;
+      CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                              &dev->vk.alloc, &api) == VK_SUCCESS);
+      free(set);
+
+      struct hk_shader *fs = hk_fs_variant(api, cases[ci].samples);
+      CHECK(fs && fs->b.info.agx3_colour_link.interlock);
+
+      const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+         dev, &fmt, sizeof(fmt), 1, cases[ci].samples, false, false, 0x1);
+      struct vk_dynamic_graphics_state dyn;
+      vk_dynamic_graphics_state_init(&dyn);
+      dyn.ms.rasterization_samples = cases[ci].samples;
+      dyn.ms.sample_mask = 0xff;
+      dyn.ms.alpha_to_coverage_enable = cases[ci].a2c;
+      dyn.cb.attachment_count = 1;
+      dyn.cb.color_write_enables = 0x1;
+      dyn.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+         .blend_enable = cases[ci].blend,
+         .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .write_mask = 0xf,
+      };
+      const struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .tib = &tib,
+         .color_formats = &fmt,
+         .color_formats_stride = sizeof(fmt),
+         .color_att_count = 1,
+         .active_color_mask = 0x1,
+         .depth_attachment = true,
+      };
+
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      CHECK((key.epilog.main_pixel_held & 0xc) == 0xc);
+      if (cases[ci].write_depth || cases[ci].a2c)
+         CHECK((key.epilog.main_pixel_held & 0xd) == 0xd);
+      struct hk_linked_shader *linked = hk_get_fast_linked(dev, fs, &key);
+      CHECK(linked && linked->b.bo != NULL && linked->b.bo->_map != NULL);
+      CHECK(linked->b.entry_offset < linked->b.bo->size);
+
+      const uint8_t *code =
+         (const uint8_t *)linked->b.bo->_map + linked->b.entry_offset;
+      const size_t code_sz = linked->b.bo->size - linked->b.entry_offset;
+      uint32_t held = 0, released = 0;
+      unsigned entry_count = 0, final_rel_count = 0, stores = 0;
+      bool saw_end = false;
+      for (size_t at = 0; at < code_sz;) {
+         int len = is_agx3d ? agx3d_instr_length(code + at, code_sz - at, NULL)
+                   : is_agx3c
+                      ? agx3c_instr_length(code + at, code_sz - at, NULL)
+                      : agx3b_instr_length(code + at, code_sz - at, NULL);
+         CHECK(len > 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         if (agx3_decode(table, code + at, len, AGX3_MN_pixwait, f) >= 0) {
+            const uint32_t mask = (uint32_t)f[14];
+            if (mask == 0x200) {
+               entry_count++;
+               CHECK(held == 0 && released == 0);
+            } else {
+               CHECK(entry_count == 1);
+               CHECK(!(mask & released));
+               CHECK(!(mask & held));
+               if ((mask & 0x1u) && (held & 0xcu))
+                  CHECK(!"class 1 acquired while pair 0 is held");
+               held |= mask;
+            }
+         } else if (agx3_decode(table, code + at, len, AGX3_MN_pixrel, f) >= 0) {
+            const uint32_t mask = (uint32_t)f[14];
+            if (mask & 0x200u) {
+               final_rel_count++;
+               released |= held;
+               held = 0;
+            } else {
+               released |= mask;
+               held &= ~mask;
+            }
+         } else if (agx3_decode(table, code + at, len, AGX3_MN_lstcol, f) >= 0) {
+            CHECK((held & 0xcu) == 0xcu);
+            stores++;
+         } else if (agx3_decode(table, code + at, len, AGX3_MN_end, f) >= 0) {
+            saw_end = true;
+            break;
+         }
+         at += (size_t)len;
+      }
+      CHECK(saw_end);
+      CHECK(entry_count == 1);
+      CHECK(final_rel_count == 1);
+      CHECK(stores > 0);
+
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+      hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+      while (bo_count)
+         free(bos[--bo_count].bo._map);
+      free(dev);
+      free(pdev);
+      mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+      free(instance);
+   }
+}
+
 int
 main(void)
 {
@@ -5561,6 +5795,9 @@ main(void)
    check_late_writes_memory_defers_api_sample_mask(AGX_CHIP_G15S);
    check_late_writes_memory_defers_api_sample_mask(AGX_CHIP_G16G);
    check_late_writes_memory_defers_api_sample_mask(AGX_CHIP_G17P);
+   check_split_interlock_epilog_link(AGX_CHIP_G17P);
+   check_split_interlock_epilog_link(AGX_CHIP_G17G);
+   check_split_interlock_epilog_link(AGX_CHIP_G18G);
    check_chip(AGX_CHIP_G13G, 1);
    check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);
