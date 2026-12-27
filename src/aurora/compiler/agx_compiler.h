@@ -1112,6 +1112,15 @@ typedef struct {
     * but still stalls the loop on an in-flight bank holder, so CF-attempt
     * selection counts them alongside agx3_loop_carriers. */
    unsigned agx3_loop_folded_staging_waits;
+   /* AGX3 control-flow and spill-store WAR waits folded directly onto native
+    * wait-capable instructions: folding removes the wait-carrier instruction
+    * but still stalls on in-flight slots, so CF-attempt selection counts them
+    * alongside wait carriers to avoid trading joined arms or spill reductions
+    * for extra drains or WAR stalls. */
+   unsigned agx3_folded_cf_drains;
+   unsigned agx3_loop_folded_cf_drains;
+   unsigned agx3_folded_war_waits;
+   unsigned agx3_loop_folded_war_waits;
    /* Pack with an if's arms draining at their ends instead of joining, and
     * how many arm ends of the last pack the join kept from draining
     * (agx3_pack_program()). */
