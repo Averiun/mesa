@@ -38792,11 +38792,17 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          nir_divergence_analysis(nir);
       }
 
-      if (is_agx3 && stage == MESA_SHADER_FRAGMENT && !key->secondary) {
+      if (is_agx3 &&
+          (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE) &&
+          !key->secondary) {
          bool sunk_frag_samples = false;
          NIR_PASS(sunk_frag_samples, nir, agx_nir_opt_sink_frag_sample_uses);
          if (sunk_frag_samples) {
+            if (stage == MESA_SHADER_COMPUTE)
+               NIR_PASS(_, nir, nir_opt_copy_prop);
             NIR_PASS(_, nir, nir_opt_dce);
+            if (stage == MESA_SHADER_COMPUTE)
+               NIR_PASS(_, nir, nir_opt_if_merge);
             nir_divergence_analysis(nir);
          }
       }
