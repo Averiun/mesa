@@ -1017,7 +1017,10 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
              (I->src[0].type == AGX_INDEX_NORMAL ||
               I->src[6].type == AGX_INDEX_NORMAL ||
               (I->dim == AGX_DIM_3D &&
-               I->src[7].type == AGX_INDEX_NORMAL)))))) {
+               I->src[7].type == AGX_INDEX_NORMAL) ||
+              (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->shadow &&
+               I->dim != AGX_DIM_3D && (!I->offset || I->offset_xyz > 0) &&
+               I->src[5].type == AGX_INDEX_NORMAL)))))) {
          has_candidate = true;
          break;
       }
@@ -1092,6 +1095,16 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
                   I->src[s], defs, immutable_uniforms);
                if (resolved.type != I->src[s].type) {
                   I->src[s] = resolved;
+                  progress = true;
+               }
+            }
+            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->shadow &&
+                I->dim != AGX_DIM_3D && (!I->offset || I->offset_xyz > 0) &&
+                I->src[5].type == AGX_INDEX_NORMAL) {
+               agx_index resolved = agx3b_resolve_scalar_pub_source(
+                  I->src[5], defs, immutable_uniforms);
+               if (resolved.type != I->src[5].type) {
+                  I->src[5] = resolved;
                   progress = true;
                }
             }
@@ -1177,6 +1190,15 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
       split->agx3_split_coords = true;
       if (zero_only)
          split->src[7] = agx_zero();
+      if (direct_coords && split->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          split->shadow && split->dim != AGX_DIM_3D &&
+          (!split->offset || split->offset_xyz > 0) &&
+          split->src[5].type == AGX_INDEX_NORMAL) {
+         agx_index ref = split->src[5];
+         ref.kill = ref.cache = ref.discard = false;
+         split->src[5] =
+            agx3b_resolve_scalar_pub_source(ref, defs, immutable_uniforms);
+      }
 
       /* A fetch keeps the vector's placement as an RA affinity hint: where
        * the components can sit together, allocation matches the vector's. A
@@ -2145,7 +2167,8 @@ cleanup_single_use_texture_publications(agx_context *ctx, bool include_direct)
                     !agx3b_scalar_publication_source(c2, true)) ||
                    (sample->dim == AGX_DIM_2D_ARRAY && pub->nr_srcs == 4 &&
                     c2.type != AGX_INDEX_NORMAL) ||
-                   (sample->shadow && ref.type != AGX_INDEX_NORMAL) ||
+                   (sample->shadow &&
+                    !agx3b_scalar_publication_source(ref, true)) ||
                    (pub_level_word &&
                     !agx3b_scalar_publication_source(level, true)))
                   continue;
@@ -2716,6 +2739,10 @@ agx3_fuse_inline_staging(agx_context *ctx)
 
          const bool is_write = consumer->op == AGX_OPCODE_IMAGE_WRITE;
          const bool is_vary = consumer->op == AGX_OPCODE_ST_VARY;
+         const bool is_sample_shadow =
+            consumer->op == AGX_OPCODE_TEXTURE_SAMPLE && consumer->shadow &&
+            consumer->dim != AGX_DIM_3D &&
+            (!consumer->offset || consumer->offset_xyz > 0);
          const bool g18g_one = is_write && agx_is_agx3d(&ctx->key->dev) &&
                                consumer->format == AGX_FORMAT_I32 &&
                                consumer->dim == AGX_DIM_2D;
@@ -2730,7 +2757,7 @@ agx3_fuse_inline_staging(agx_context *ctx)
                : 0u;
          const unsigned ncomps =
             is_write ? (coord_ncomps ? 4u + coord_ncomps : data_ncomps)
-                     : data_ncomps;
+                     : (is_sample_shadow ? 4u : data_ncomps);
          const bool can_sink_pred =
             is_write && single_pred && single_pred != consumer_block &&
             !consumer_block->loop_header &&
@@ -2745,11 +2772,14 @@ agx3_fuse_inline_staging(agx_context *ctx)
          for (unsigned c = 0; c < ncomps; ++c) {
             if (is_write && c < 4 && c >= data_ncomps)
                continue;
+            if (is_sample_shadow && c == 2)
+               continue;
             const unsigned s =
                is_vary  ? 1u
                : is_write ? (c < 4 ? agx3_image_write_data_src(consumer, c)
                                    : agx3_image_write_coord_src(consumer, c - 4))
-                          : (c ? c + 5 : 0);
+               : (is_sample_shadow && c == 3) ? 5u
+                                              : (c ? c + 5 : 0);
             src_slot[c] = s;
             const agx_index src = consumer->src[s];
             if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
