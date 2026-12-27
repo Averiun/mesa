@@ -1119,6 +1119,8 @@ typedef struct {
     * for extra drains or WAR stalls. */
    unsigned agx3_folded_cf_drains;
    unsigned agx3_loop_folded_cf_drains;
+   unsigned agx3_folded_war_waits;
+   unsigned agx3_loop_folded_war_waits;
    /* Pack with an if's arms draining at their ends instead of joining, and
     * how many arm ends of the last pack the join kept from draining
     * (agx3_pack_program()). */

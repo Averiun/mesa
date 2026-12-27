@@ -12027,6 +12027,109 @@ TEST_F(AGX3PackBinary, AGX3UnifiedWaitRoundTrip)
    EXPECT_EQ(off, stream.size);
 }
 
+/* Verify AGX3B STACK_STORE WAR wait folding onto native 6-bit wait-capable
+ * instructions (IADD, BITOP, IMAD, MOV_IMM, STACK_LOAD, DEVICE_LOAD) and safe
+ * fallback to a carrier for non-foldable consumers. */
+TEST_F(AGX3PackBinary, AGX3BSpillStoreWarFoldingAndSafeFallback)
+{
+   for (unsigned kind = 0; kind < 6; ++kind) {
+      SCOPED_TRACE(kind);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G15S;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_stack_store(b, agx_register(4, AGX_SIZE_32), agx_immediate(16),
+                      AGX_FORMAT_I32, 1);
+      switch (kind) {
+      case 0:
+         agx_mov_imm_to(b, agx_register(4, AGX_SIZE_32), 0x3f800000u);
+         break;
+      case 1:
+         agx_iadd_to(b, agx_register(4, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32),
+                     agx_register(8, AGX_SIZE_32), 0);
+         break;
+      case 2:
+         agx_bitop_to(b, agx_register(4, AGX_SIZE_32),
+                      agx_register(6, AGX_SIZE_32),
+                      agx_register(8, AGX_SIZE_32), AGX3_SEL_TT_AND);
+         break;
+      case 3:
+         agx_imad_to(b, agx_register(4, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32),
+                     agx_register(8, AGX_SIZE_32),
+                     agx_register(10, AGX_SIZE_32), 0);
+         break;
+      case 4:
+         agx_stack_load_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(32),
+                           AGX_FORMAT_I32, 1);
+         break;
+      case 5:
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         break;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_EQ(b->shader->agx3_folded_war_waits, 1u);
+   }
+
+   /* Non-foldable consumer (FADD) still emits a safe wait carrier. */
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G15S;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   agx_stack_store(b, agx_register(4, AGX_SIZE_32), agx_immediate(16),
+                   AGX_FORMAT_I32, 1);
+   agx_fadd_to(b, agx_register(4, AGX_SIZE_32), agx_register(6, AGX_SIZE_32),
+               agx_register(8, AGX_SIZE_32));
+   agx_stop(b);
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+   EXPECT_EQ(b->shader->agx3_folded_war_waits, 0u);
+}
+
+/* Folded AGX3B CF/WAR waits must still count as scoreboard wait points in
+ * trial-selection predicates so folding a carrier never looks like a removed
+ * stall or masks extra waits. */
+TEST_F(AGX3PackBinary, AGX3BFoldedWaitsTrialAccounting)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 112;
+   base.stats.instrs = 200;
+   base.stats.native = 200;
+   base.stats.carriers = 2;
+   base.folded_waits = 0;
+
+   struct agx_shader_info cand = base;
+   cand.stats.instrs = 199;
+   cand.stats.native = 198;
+   cand.stats.carriers = 1;
+   cand.folded_waits = 2;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+
+   cand.folded_waits = 1;
+   EXPECT_TRUE(agx_same_spills_but_shorter(&base, &cand));
+
+   struct agx_shader_info folded_only = base;
+   folded_only.stats.carriers = 1;
+   folded_only.folded_waits = 1;
+   EXPECT_FALSE(agx3b_frag_dense_sample_sched_better(&base, &folded_only, 128));
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &folded_only, 128));
+
+   struct agx_shader_info real_drop = base;
+   real_drop.stats.carriers = 0;
+   real_drop.folded_waits = 1;
+   EXPECT_TRUE(agx3b_frag_dense_sample_sched_better(&base, &real_drop, 128));
+   EXPECT_TRUE(agx3_frag_latency_recovery_better(&base, &real_drop, 128));
+}
+
 /* Build: loop { load r4; [if (r8 < r10) { break }] break if (r0 < r2);
  * [store r4] } store r4. When the body consumes its load after the break,
  * the lanes that stay retire it before the backedge, and the lanes that

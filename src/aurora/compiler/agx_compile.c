@@ -13364,9 +13364,12 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       stats->loop_cf_drains = agx3_native_stats.loop_cf_drains;
       stats->staging_copies = agx3_native_stats.staging_copies;
       ctx->out->loop_carriers = MIN2(ctx->agx3_loop_carriers, UINT16_MAX);
-      ctx->out->folded_waits = MIN2(ctx->agx3_folded_cf_drains, UINT16_MAX);
+      ctx->out->folded_waits =
+         MIN2(ctx->agx3_folded_war_waits + ctx->agx3_folded_cf_drains,
+              UINT16_MAX);
       ctx->out->loop_folded_waits =
-         MIN2(ctx->agx3_loop_folded_cf_drains, UINT16_MAX);
+         MIN2(ctx->agx3_loop_folded_war_waits + ctx->agx3_loop_folded_cf_drains,
+              UINT16_MAX);
    }
 }
 

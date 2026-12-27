@@ -10731,6 +10731,230 @@ agx3_cf_op_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
           agx3_cf_non_compare_can_wait(enc, I, wait_mask, after_loop_backedge);
 }
 
+static bool
+agx3_folds_war_waits(enum agx_isa_encoding enc)
+{
+   return enc == AGX_ISA_ENCODING_AGX3B;
+}
+
+static bool
+agx3_can_fold_war_mask(enum agx_isa_encoding enc, const agx_instr *I,
+                       uint16_t combined_wait, bool g17p_position_protocol)
+{
+   if (combined_wait == 0 || !agx3_wait_mask_valid(enc, combined_wait) ||
+       I->agx3_inline_stage || I->agx3_tex_coord_start ||
+       I->agx3_tex_coord_stage || I->agx3_tex_coords_staged)
+      return false;
+
+   bool has_uniform = false;
+   agx_foreach_src(I, s)
+      has_uniform |= I->src[s].type == AGX_INDEX_UNIFORM;
+
+   switch (I->op) {
+   case AGX_OPCODE_STACK_LOAD:
+      /* Static TPS reload (rld) natively encodes all six wait bits. */
+      return !agx3_dynamic_stack_load(I);
+   case AGX_OPCODE_MOV_IMM:
+      /* AGX3B ldimm ep1 encodes all six wait bits (f17..f22) for both 16-bit
+       * and 32-bit destinations. */
+      return I->nr_dests == 1 && I->nr_srcs == 0 && !I->saturate &&
+             agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
+             agx_channels(I->dest[0]) == 1 &&
+             ((I->dest[0].size == AGX_SIZE_16 && I->imm <= 0xffff &&
+               I->dest[0].value < 256) ||
+              (I->dest[0].size == AGX_SIZE_32 && I->imm <= UINT32_MAX &&
+               !(I->dest[0].value & 1) && I->dest[0].value < 256));
+   case AGX_OPCODE_BITOP: {
+      if (I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate ||
+          !agx3_src_is_register(I->dest[0]) || I->dest[0].memory ||
+          agx_channels(I->dest[0]) != 1 ||
+          (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32) ||
+          (I->dest[0].size == AGX_SIZE_32 &&
+           ((I->dest[0].value & 1) || I->dest[0].value >= 256)) ||
+          (I->dest[0].size == AGX_SIZE_16 && I->dest[0].value >= 256))
+         return false;
+      const unsigned tt = I->truth_table & 0xfu;
+      if (tt == AGX3_SEL_TT_MOV) {
+         return I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0 &&
+                !I->src[1].memory && !I->src[1].abs && !I->src[1].neg &&
+                !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
+                !I->src[0].kill && !(I->src[0].cache && I->src[0].discard) &&
+                agx_channels(I->src[0]) == 1 &&
+                I->src[0].size == I->dest[0].size &&
+                ((agx3_src_is_register(I->src[0]) &&
+                  I->src[0].value < 256 &&
+                  (I->src[0].size != AGX_SIZE_32 || !(I->src[0].value & 1))) ||
+                 (I->src[0].type == AGX_INDEX_UNIFORM &&
+                  I->src[0].value < 512 &&
+                  (I->src[0].size != AGX_SIZE_32 || !(I->src[0].value & 1))));
+      }
+      if (tt == AGX3_SEL_TT_NOT) {
+         return agx3_src_is_register(I->src[0]) && !I->src[0].memory &&
+                !I->src[0].abs && !I->src[0].neg && !I->src[0].kill &&
+                !(I->src[0].cache && I->src[0].discard) &&
+                agx_channels(I->src[0]) == 1 &&
+                I->src[0].size == I->dest[0].size && I->src[0].value < 256 &&
+                (I->src[0].size != AGX_SIZE_32 || !(I->src[0].value & 1));
+      }
+      const bool imm_first = I->src[0].type == AGX_INDEX_IMMEDIATE;
+      const bool has_imm = imm_first || I->src[1].type == AGX_INDEX_IMMEDIATE;
+      const bool comp_imm_tt =
+         (tt == 0x2u || tt == 0xbu || tt == 0x9u) && (!imm_first || tt == 0x9u);
+      if (has_uniform ||
+          (tt != AGX3_SEL_TT_AND && tt != AGX3_SEL_TT_OR &&
+           tt != AGX3_SEL_TT_XOR && !(has_imm && comp_imm_tt)))
+         return false;
+      if (has_imm) {
+         const agx_index imm = I->src[imm_first ? 0 : 1];
+         const agx_index reg = I->src[imm_first ? 1 : 0];
+         return imm.type == AGX_INDEX_IMMEDIATE && imm.value <= 0xff &&
+                !imm.abs && !imm.neg && !imm.memory &&
+                agx3_src_is_register(reg) && !reg.memory && !reg.abs &&
+                !reg.neg && !reg.kill && !(reg.cache && reg.discard) &&
+                agx_channels(reg) == 1 && reg.size == I->dest[0].size &&
+                reg.value < 256 &&
+                (reg.size != AGX_SIZE_32 || !(reg.value & 1));
+      }
+      for (unsigned s = 0; s < 2; ++s) {
+         if (!agx3_src_is_register(I->src[s]) || I->src[s].memory ||
+             I->src[s].abs || I->src[s].neg || I->src[s].kill ||
+             (I->src[s].cache && I->src[s].discard) ||
+             agx_channels(I->src[s]) != 1 || I->src[s].value >= 256)
+            return false;
+         if (I->dest[0].size == AGX_SIZE_32) {
+            if (I->src[s].size != AGX_SIZE_32 || (I->src[s].value & 1))
+               return false;
+         } else {
+            if (I->src[s].size != AGX_SIZE_16 &&
+                !(I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1)))
+               return false;
+         }
+      }
+      return true;
+   }
+   case AGX_OPCODE_IMAD: {
+      if (has_uniform || I->saturate || I->shift != 0 || I->nr_dests != 1 ||
+          I->nr_srcs < 3 || !agx3_src_is_register(I->dest[0]) ||
+          I->dest[0].memory || agx_channels(I->dest[0]) != 1 ||
+          (I->dest[0].size != AGX_SIZE_16 &&
+           I->dest[0].size != AGX_SIZE_32 &&
+           I->dest[0].size != AGX_SIZE_64))
+         return false;
+      for (unsigned s = 0; s < 3; ++s) {
+         if (I->src[s].memory || agx_channels(I->src[s]) != 1 ||
+             (I->src[s].cache && I->src[s].discard))
+            return false;
+      }
+      const bool constant_first = I->src[0].type == AGX_INDEX_IMMEDIATE &&
+                                  I->src[1].type == AGX_INDEX_REGISTER;
+      agx_index a = I->src[constant_first ? 1 : 0];
+      agx_index m = I->src[constant_first ? 0 : 1];
+      const agx_index c = I->src[2];
+      if (I->dest[0].size == AGX_SIZE_32 && a.size == AGX_SIZE_16 &&
+          agx3_src_is_register(m) && m.size == AGX_SIZE_32) {
+         const agx_index half = a;
+         a = m;
+         m = half;
+      }
+      const bool narrow = I->dest[0].size == AGX_SIZE_16;
+      const bool wide = I->dest[0].size == AGX_SIZE_64;
+      const bool widening = !narrow && !wide;
+      const bool mult_imm = m.type == AGX_INDEX_IMMEDIATE && !m.abs &&
+                            !m.neg && m.value <= 0xff;
+      const bool mult_reg =
+         agx3_src_is_register(m) &&
+         ((m.size == (narrow ? AGX_SIZE_16 : AGX_SIZE_32) &&
+           (wide || !m.abs) && !m.neg) ||
+          (widening && m.size == AGX_SIZE_16 && !m.neg));
+      const bool no_addend = c.type == AGX_INDEX_IMMEDIATE &&
+                             c.value == 0 && !c.abs && !c.neg;
+      const bool addend_imm = c.type == AGX_INDEX_IMMEDIATE && c.value != 0 &&
+                              c.value <= 0xff && !c.abs;
+      const bool addend_ok =
+         no_addend || addend_imm ||
+         (agx3_src_is_register(c) && !(c.abs && c.neg) &&
+          ((!narrow && c.size == AGX_SIZE_32) ||
+           (wide && c.size == AGX_SIZE_64) ||
+           (c.size == AGX_SIZE_16 &&
+            (narrow ? (!c.abs && !c.neg) : (c.abs || c.neg)))));
+      const bool a_ok = agx3_src_is_register(a) &&
+         (narrow ? (a.size == AGX_SIZE_16 && !a.abs && !a.neg)
+                 : (((wide || !a.abs) && !a.neg && a.size == AGX_SIZE_32) ||
+                    (widening && a.size == AGX_SIZE_16 && !a.neg)));
+      const bool half_a = widening && a.size == AGX_SIZE_16;
+      const bool half_m = widening && mult_reg && m.size == AGX_SIZE_16;
+      const bool half_operands_ok =
+         (!half_a && !half_m) ||
+         (!addend_imm &&
+          (no_addend || c.size == AGX_SIZE_32 ||
+           (!half_m && c.size == AGX_SIZE_16)));
+      return a_ok && (mult_imm || mult_reg) && addend_ok && half_operands_ok;
+   }
+   case AGX_OPCODE_IADD: {
+      if (has_uniform || I->saturate || I->nr_dests != 1 || I->nr_srcs != 2 ||
+          !agx3_src_is_register(I->dest[0]) || I->dest[0].memory ||
+          agx_channels(I->dest[0]) != 1)
+         return false;
+      if (I->dest[0].size == AGX_SIZE_32) {
+         if ((I->dest[0].value & 1) || I->dest[0].value >= 256)
+            return false;
+         if (agx3_src_is_register(I->src[0]) &&
+             agx3_src_is_register(I->src[1])) {
+            return (I->shift == 0 || (I->src[1].neg && I->shift <= 4)) &&
+                   agx3_mod_src_ok(I->src[0]) && agx3_mod_src_ok(I->src[1]) &&
+                   !I->src[0].abs && !I->src[0].neg && !I->src[1].abs &&
+                   !I->src[0].kill && !I->src[1].kill &&
+                   !(I->src[0].cache && I->src[0].discard) &&
+                   !(I->src[1].cache && I->src[1].discard);
+         }
+         const bool imm_first = I->src[0].type == AGX_INDEX_IMMEDIATE;
+         const agx_index constant = I->src[imm_first ? 0 : 1];
+         const agx_index reg = I->src[imm_first ? 1 : 0];
+         return I->shift == 0 && constant.type == AGX_INDEX_IMMEDIATE &&
+                !constant.abs && !constant.memory && constant.value <= 0xff &&
+                (!constant.neg || !imm_first) &&
+                agx3_src_is_register(reg) && !reg.memory && !reg.kill &&
+                !(reg.cache && reg.discard) && agx_channels(reg) == 1 &&
+                reg.size == AGX_SIZE_32 && !(reg.value & 1) && reg.value < 256 &&
+                !reg.abs && !reg.neg;
+      }
+      if (I->dest[0].size == AGX_SIZE_16) {
+         if (I->dest[0].value >= 256)
+            return false;
+         if (agx3_src_is_register(I->src[0]) &&
+             agx3_src_is_register(I->src[1])) {
+            return I->shift <= 4 && I->dest[0].value < 192 &&
+                   I->src[0].value < 192 && I->src[1].value < 192 &&
+                   I->src[0].size == AGX_SIZE_16 &&
+                   I->src[1].size == AGX_SIZE_16 &&
+                   !I->src[0].memory && !I->src[1].memory &&
+                   !I->src[0].abs && !I->src[0].neg &&
+                   !I->src[1].abs && !I->src[1].neg &&
+                   !I->src[0].kill && !I->src[1].kill &&
+                   !(I->src[0].cache && I->src[0].discard) &&
+                   !(I->src[1].cache && I->src[1].discard) &&
+                   agx_channels(I->src[0]) == 1 &&
+                   agx_channels(I->src[1]) == 1;
+         }
+         const bool imm_first = I->src[0].type == AGX_INDEX_IMMEDIATE;
+         const agx_index imm = I->src[imm_first ? 0 : 1];
+         const agx_index reg = I->src[imm_first ? 1 : 0];
+         return I->shift == 0 && imm.type == AGX_INDEX_IMMEDIATE &&
+                imm.value <= 255 && !imm.abs && !imm.neg && !imm.memory &&
+                reg.type == AGX_INDEX_REGISTER && !reg.memory &&
+                reg.size == AGX_SIZE_16 && reg.value < 256 &&
+                agx_channels(reg) == 1 && !reg.abs && !reg.neg && !reg.kill &&
+                !(reg.cache && reg.discard);
+      }
+      return false;
+   }
+   case AGX_OPCODE_DEVICE_LOAD:
+      return !g17p_position_protocol;
+   default:
+      return false;
+   }
+}
+
 static int
 agx3_try_control_flow(struct util_dynarray *emission,
                       struct util_dynarray *fixups, enum agx_isa_encoding enc,
@@ -15559,6 +15783,8 @@ enum agx3_emit_total {
    AGX3_TOTAL_LOOP_FOLDED_STAGING_WAITS,
    AGX3_TOTAL_FOLDED_CF_DRAINS,
    AGX3_TOTAL_LOOP_FOLDED_CF_DRAINS,
+   AGX3_TOTAL_FOLDED_WAR_WAITS,
+   AGX3_TOTAL_LOOP_FOLDED_WAR_WAITS,
    AGX3_TOTAL_CARRIERS,
    AGX3_TOTAL_CARRIERS_SEEN,
    AGX3_TOTAL_DRAINS,
@@ -15630,6 +15856,7 @@ struct agx3_cf_attempt {
    enum agx3_break_joins breaks;
    unsigned size, carriers, loop_carriers, loop_folded_staging_waits;
    unsigned folded_cf_drains, loop_folded_cf_drains;
+   unsigned folded_war_waits, loop_folded_war_waits;
    unsigned loop_drains, drains;
    unsigned joined_arms, joined_breaks, refused_breaks, kept_loop_entries;
 };
@@ -15673,6 +15900,8 @@ agx3_cf_attempt_measure(const agx_context *ctx, unsigned size,
    a->loop_folded_staging_waits = ctx->agx3_loop_folded_staging_waits;
    a->folded_cf_drains = ctx->agx3_folded_cf_drains;
    a->loop_folded_cf_drains = ctx->agx3_loop_folded_cf_drains;
+   a->folded_war_waits = ctx->agx3_folded_war_waits;
+   a->loop_folded_war_waits = ctx->agx3_loop_folded_war_waits;
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->out && ctx->out->uses_ray_traversal) {
@@ -15695,22 +15924,26 @@ agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
       return a->loop_drains < b->loop_drains;
    const unsigned a_loop_waits = a->loop_carriers +
                                  a->loop_folded_staging_waits +
-                                 a->loop_folded_cf_drains;
+                                 a->loop_folded_cf_drains +
+                                 a->loop_folded_war_waits;
    const unsigned b_loop_waits = b->loop_carriers +
                                  b->loop_folded_staging_waits +
-                                 b->loop_folded_cf_drains;
+                                 b->loop_folded_cf_drains +
+                                 b->loop_folded_war_waits;
    if (a_loop_waits != b_loop_waits)
       return a_loop_waits < b_loop_waits;
    const unsigned a_loop_cf_waits =
-      a->loop_carriers + a->loop_folded_cf_drains;
+      a->loop_carriers + a->loop_folded_cf_drains + a->loop_folded_war_waits;
    const unsigned b_loop_cf_waits =
-      b->loop_carriers + b->loop_folded_cf_drains;
+      b->loop_carriers + b->loop_folded_cf_drains + b->loop_folded_war_waits;
    if (a_loop_cf_waits != b_loop_cf_waits)
       return a_loop_cf_waits < b_loop_cf_waits;
    if (a->loop_folded_cf_drains != b->loop_folded_cf_drains)
       return a->loop_folded_cf_drains < b->loop_folded_cf_drains;
-   const unsigned a_waits = a->carriers + a->folded_cf_drains;
-   const unsigned b_waits = b->carriers + b->folded_cf_drains;
+   const unsigned a_waits =
+      a->carriers + a->folded_cf_drains + a->folded_war_waits;
+   const unsigned b_waits =
+      b->carriers + b->folded_cf_drains + b->folded_war_waits;
    if (a_waits != b_waits)
       return a_waits < b_waits;
    if (a->drains != b->drains)
@@ -15726,11 +15959,11 @@ agx3_cf_attempt_wins(const struct agx3_cf_attempt *a,
 {
    if (a->join_all_break_footers &&
        (a->loop_carriers + a->loop_folded_staging_waits +
-           a->loop_folded_cf_drains >
+           a->loop_folded_cf_drains + a->loop_folded_war_waits >
            best->loop_carriers + best->loop_folded_staging_waits +
-           best->loop_folded_cf_drains ||
-        a->carriers + a->folded_cf_drains >
-           best->carriers + best->folded_cf_drains ||
+           best->loop_folded_cf_drains + best->loop_folded_war_waits ||
+        a->carriers + a->folded_cf_drains + a->folded_war_waits >
+           best->carriers + best->folded_cf_drains + best->folded_war_waits ||
         a->drains > best->drains))
       return false;
    return agx3_cf_attempt_better(a, best) ||
@@ -15788,6 +16021,8 @@ agx3_emit_totals(const agx_context *ctx, unsigned bytes,
       ctx->agx3_loop_folded_staging_waits;
    total[AGX3_TOTAL_FOLDED_CF_DRAINS] = ctx->agx3_folded_cf_drains;
    total[AGX3_TOTAL_LOOP_FOLDED_CF_DRAINS] = ctx->agx3_loop_folded_cf_drains;
+   total[AGX3_TOTAL_FOLDED_WAR_WAITS] = ctx->agx3_folded_war_waits;
+   total[AGX3_TOTAL_LOOP_FOLDED_WAR_WAITS] = ctx->agx3_loop_folded_war_waits;
    total[AGX3_TOTAL_CARRIERS] = agx3_native_stats.wait_carriers;
    total[AGX3_TOTAL_CARRIERS_SEEN] = carriers_seen;
    total[AGX3_TOTAL_DRAINS] = agx3_native_stats.cf_drains;
@@ -15959,6 +16194,9 @@ agx3_emit_copy(agx_context *ctx, struct util_dynarray *emission,
    ctx->agx3_folded_cf_drains += AGX3_COPIED(AGX3_TOTAL_FOLDED_CF_DRAINS);
    ctx->agx3_loop_folded_cf_drains +=
       AGX3_COPIED(AGX3_TOTAL_LOOP_FOLDED_CF_DRAINS);
+   ctx->agx3_folded_war_waits += AGX3_COPIED(AGX3_TOTAL_FOLDED_WAR_WAITS);
+   ctx->agx3_loop_folded_war_waits +=
+      AGX3_COPIED(AGX3_TOTAL_LOOP_FOLDED_WAR_WAITS);
    agx3_native_stats.wait_carriers += AGX3_COPIED(AGX3_TOTAL_CARRIERS);
    agx3_native_stats.cf_drains += AGX3_COPIED(AGX3_TOTAL_DRAINS);
    agx3_native_stats.loop_cf_drains += AGX3_COPIED(AGX3_TOTAL_LOOP_DRAINS);
@@ -19208,6 +19446,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    ctx->agx3_loop_folded_staging_waits = 0;
    ctx->agx3_folded_cf_drains = 0;
    ctx->agx3_loop_folded_cf_drains = 0;
+   ctx->agx3_folded_war_waits = 0;
+   ctx->agx3_loop_folded_war_waits = 0;
    unsigned carriers_seen = agx3_native_stats.wait_carriers;
    bool last_in_loop = false;
 
@@ -19543,19 +19783,29 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * for an in-flight r0 producer. Tokens below 2 are r0's halves. */
          agx3_r0_inflight &= (uint16_t)~r0_waited;
          agx3_r0_inflight |= r0_issued;
-         r0_waited = wait;
          r0_issued = 0;
 
-         /* Write-after-read on a static spill store: retire it on its own
-          * carrier before this instruction redefines the store's data. The
-          * carrier is part of this instruction's span (and wait) for an early
-          * compare crossing it. */
+         /* Write-after-read on a static spill store: fold directly into the
+          * redefiner's wait mask when enabled for this encoding and the
+          * redefiner natively encodes the combined wait; otherwise retire it
+          * on its own carrier before this instruction redefines the store's
+          * data. The carrier is part of this instruction's span (and wait) for
+          * an early compare crossing it. */
          if (res[instr_index].war_mask) {
-            if (!agx3_retire_slots_noop(emission, enc,
-                                        res[instr_index].war_mask))
-               AGX3_REFUSE(I);
-            outstanding &= (uint16_t)~res[instr_index].war_mask;
+            const uint16_t war = res[instr_index].war_mask;
+            if (agx3_folds_war_waits(enc) && !inline_consumer &&
+                agx3_can_fold_war_mask(enc, I, (uint16_t)(wait | war),
+                                       g17p_position_protocol)) {
+               wait |= war;
+               ctx->agx3_folded_war_waits++;
+               ctx->agx3_loop_folded_war_waits += loop_depth > 0;
+            } else {
+               if (!agx3_retire_slots_noop(emission, enc, war))
+                  AGX3_REFUSE(I);
+               outstanding &= (uint16_t)~war;
+            }
          }
+         r0_waited = wait;
 
          /* A wait retires its slots before this instruction issues its own. */
          outstanding &= (uint16_t)~wait;
