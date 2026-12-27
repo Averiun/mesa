@@ -27,6 +27,11 @@
 #endif
 
 #define IQ DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES
+#define SIB                                                                    \
+   (IQ | DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |                              \
+    DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |                                     \
+    DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
+#define MULTICHAN (SIB | DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL)
 
 /* drm.virt_ring_idx of the MEDIUM, LOW and HIGH priority classes. */
 #define MEDIUM (DRM_ASAHI_PRIORITY_MEDIUM + 1)
@@ -38,11 +43,19 @@
 static struct hk_device *dev;
 static struct hk_physical_device *pdev;
 
-/* The budget and the queue choice read nothing of the chip. */
 static const enum agx_chip chips[] = {
    AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-   AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
 };
+
+static bool
+chip_supports_siblings(enum agx_chip chip)
+{
+   /* Without aurora_v2, AGX2 chips serialize and disable exact_prior;
+    * AGX3D (G18G) disables sibling compute queues. */
+   return agx_chip_command_stream_generation(chip) != AGX_CS_GENERATION_AGX2 &&
+          !agx_chip_is_agx3d(chip);
+}
 
 static void
 set_kernel(uint64_t features, bool virtio, uint32_t max_queues,
@@ -67,35 +80,69 @@ test_budget(void)
    CHECK(hk_queue_independent_budget(dev) == 1);
    set_kernel(0, false, 0, 0);
    CHECK(hk_queue_independent_budget(dev) == 1);
-   set_kernel(IQ, true, 58, 2);
+   set_kernel(SIB, true, 58, 2);
    CHECK(hk_queue_independent_budget(dev) == 1);
-   set_kernel(IQ, false, 58, 2);
+   set_kernel(MULTICHAN, true, 58, 2);
+   CHECK(hk_queue_independent_budget(dev) == 1);
+   set_kernel(SIB, false, 58, 2);
    dev->dev.debug = AGX_DBG_1QUEUE;
    CHECK(hk_queue_independent_budget(dev) == 1);
    dev->dev.debug = 0;
 
-   /* A pool of 58 or 42 kernel queues allows 11 or 8 Vulkan queues, one per
-    * 1 + HK_QUEUE_SIBLINGS_MAX kernel queues, capped at the advertised count.
-    * Render credits per kernel queue do not matter. */
+   /* A pool of 58 or 42 kernel queues saturates the advertised count both
+    * with and without sibling compute queues. Render credits do not matter. */
    for (uint32_t credits = 1; credits <= 2; credits++) {
-      set_kernel(IQ, false, 58, credits);
+      set_kernel(SIB, false, 58, credits);
       CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
-      set_kernel(IQ, false, 42, credits);
+      set_kernel(SIB, false, 42, credits);
+      CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
+      set_kernel(MULTICHAN, false, 58, credits);
+      CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
+      set_kernel(MULTICHAN, false, 42, credits);
       CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
    }
 
-   /* A scarce pool bounds the budget, but never below one. */
-   set_kernel(IQ, false, 15, 2);
+   /* With COMPUTE_MULTI_CHANNEL (or without sibling-compute prerequisites),
+    * each independent Vulkan queue holds 1 kernel queue (divisor = 2), so
+    * drm/aurora's max_queues = 16 grants the full HK_ADVERTISED_QUEUES (8). */
+   set_kernel(MULTICHAN, false, 16, 2);
+   CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
+   set_kernel(IQ, false, 16, 2);
+   CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
+   set_kernel(MULTICHAN, false, 8, 2);
+   CHECK(hk_queue_independent_budget(dev) == 4);
+   set_kernel(MULTICHAN, false, 6, 2);
    CHECK(hk_queue_independent_budget(dev) == 3);
-   set_kernel(IQ, false, 2 * (1 + HK_QUEUE_SIBLINGS_MAX) - 1, 2);
+   set_kernel(MULTICHAN, false, 4, 2);
+   CHECK(hk_queue_independent_budget(dev) == 2);
+   set_kernel(MULTICHAN, false, 3, 2);
    CHECK(hk_queue_independent_budget(dev) == 1);
-   set_kernel(IQ, false, 8, 2);
+   set_kernel(MULTICHAN, false, 1, 1);
    CHECK(hk_queue_independent_budget(dev) == 1);
-   set_kernel(IQ, false, 1, 1);
+
+   /* With sibling compute enabled (no COMPUTE_MULTI_CHANNEL), each independent
+    * Vulkan queue on sibling-capable chips may open HK_G17P_SIBLING_QUEUES (3)
+    * kernel queues (divisor = 4), so drm/aurora's max_queues = 16 grants 4
+    * independent Vulkan queues (4 * 3 = 12 <= 16). Chips that disable sibling
+    * compute keep divisor = 2. */
+   const uint32_t sib_div =
+      chip_supports_siblings(dev->dev.chip) ? (1u + HK_G17P_SIBLING_QUEUES) : 2u;
+   set_kernel(SIB, false, 16, 2);
+   CHECK(hk_queue_independent_budget(dev) ==
+         CLAMP(16u / sib_div, 1u, HK_ADVERTISED_QUEUES));
+   set_kernel(SIB, false, 3 * sib_div, 2);
+   CHECK(hk_queue_independent_budget(dev) == 3);
+   set_kernel(SIB, false, 2 * sib_div, 2);
+   CHECK(hk_queue_independent_budget(dev) == 2);
+   set_kernel(SIB, false, 2 * sib_div - 1, 2);
+   CHECK(hk_queue_independent_budget(dev) == 1);
+   set_kernel(SIB, false, 1, 1);
    CHECK(hk_queue_independent_budget(dev) == 1);
 
    /* A large pool: never more than the advertised count. */
-   set_kernel(IQ, false, 4096, 2);
+   set_kernel(SIB, false, 4096, 2);
+   CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
+   set_kernel(MULTICHAN, false, 4096, 2);
    CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
 }
 
@@ -113,27 +160,44 @@ idle_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
 
 /* Like hk_queue_create(): initialize, pick the class, then share. */
 static void
-create(struct hk_queue *queue, uint32_t family, uint8_t ring,
-       VkDeviceQueueCreateFlags flags, submit_fn driver_submit)
+create_index(struct hk_queue *queue, uint32_t family, uint32_t index_in_family,
+             uint8_t ring, VkDeviceQueueCreateFlags flags,
+             submit_fn driver_submit)
 {
    const VkDeviceQueueCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .flags = flags,
       .queueFamilyIndex = family,
-      .queueCount = 1,
+      .queueCount = index_in_family + 1,
    };
-   CHECK(vk_queue_init(&queue->vk, &dev->vk, &info, 0) == VK_SUCCESS);
+   CHECK(vk_queue_init(&queue->vk, &dev->vk, &info, index_in_family) ==
+         VK_SUCCESS);
    queue->drm.virt_ring_idx = ring;
    queue->vk.driver_submit = driver_submit;
    hk_queue_share(dev, queue);
 }
 
+static void
+create(struct hk_queue *queue, uint32_t family, uint8_t ring,
+       VkDeviceQueueCreateFlags flags, submit_fn driver_submit)
+{
+   create_index(queue, family, 0, ring, flags, driver_submit);
+}
+
+static unsigned
+add_family_index(uint32_t family, uint32_t index_in_family, uint8_t ring,
+                 VkDeviceQueueCreateFlags flags)
+{
+   CHECK(pool_count < ARRAY_SIZE(pool));
+   create_index(&pool[pool_count], family, index_in_family, ring, flags,
+                idle_submit);
+   return pool_count++;
+}
+
 static unsigned
 add_family(uint32_t family, uint8_t ring, VkDeviceQueueCreateFlags flags)
 {
-   CHECK(pool_count < ARRAY_SIZE(pool));
-   create(&pool[pool_count], family, ring, flags, idle_submit);
-   return pool_count++;
+   return add_family_index(family, 0, ring, flags);
 }
 
 static unsigned
@@ -192,7 +256,8 @@ finish_all(void)
 static void
 test_spread(void)
 {
-   set_kernel(IQ, false, 15, 2);
+   set_kernel(MULTICHAN, false, 6, 2);
+   CHECK(hk_queue_independent_budget(dev) == 3);
    for (unsigned i = 0; i < 9; i++)
       add(MEDIUM, 0);
    const unsigned expect[] = {0, 1, 2, 0, 1, 2, 0, 1, 2};
@@ -207,7 +272,7 @@ test_spread(void)
 static void
 test_isolation(void)
 {
-   set_kernel(IQ, false, 10, 1);
+   set_kernel(MULTICHAN, false, 4, 1);
    CHECK(hk_queue_independent_budget(dev) == 2);
    const unsigned m0 = add(MEDIUM, 0);
    const unsigned m1 = add(MEDIUM, 0);
@@ -297,24 +362,70 @@ test_multi_family_sharing(void)
       .queue_count = HK_ADVERTISED_QUEUES,
    };
 
-   /* 1. drm_aurora max_queues=16 (budget=3), vkd3d-proton 2-family layout
-    *    (4 Graphics + 4 Compute/Copy created round-robin): Graphics and
-    *    Compute/Copy never collide onto the same kernel queue regardless of
-    *    which queue runs sparse binds (mesa#4691 and vkd3d-proton#28). */
-   set_kernel(IQ, false, 16, 2);
-   CHECK(hk_queue_independent_budget(dev) == 3);
-   unsigned g[4], c[4];
+   /* 1. drm/aurora max_queues=16 with COMPUTE_MULTI_CHANNEL (budget=8),
+    *    vkd3d-proton 2-family layout (4 Graphics + 4 Compute/Copy created
+    *    round-robin): every Direct, internal-sparse, Async Compute, and Copy
+    *    queue gets its own independent kernel queue with zero collisions. */
+   set_kernel(MULTICHAN, false, 16, 2);
+   CHECK(hk_queue_independent_budget(dev) == HK_ADVERTISED_QUEUES);
+   unsigned g[4], c[4], t[4];
    for (unsigned q = 0; q < 4; q++) {
-      g[q] = add_family(0, MEDIUM, 0);
-      c[q] = add_family(1, MEDIUM, 0);
+      g[q] = add_family_index(0, q, MEDIUM, 0);
+      c[q] = add_family_index(1, q, MEDIUM, 0);
    }
-   CHECK(independent() == 3);
+   CHECK(independent() == 8);
+   for (unsigned q = 0; q < 4; q++) {
+      CHECK(backing(g[q]) == g[q]);
+      CHECK(backing(c[q]) == c[q]);
+      CHECK(!pool[g[q]].vk.real_queue);
+      CHECK(!pool[c[q]].vk.real_queue);
+   }
+   finish_all();
+
+   /* 2. drm/aurora max_queues=16 with COMPUTE_MULTI_CHANNEL (budget=8),
+    *    3-family layout (2 Graphics + 2 Compute + 1 Transfer): every queue
+    *    gets its own independent kernel queue. */
+   set_kernel(MULTICHAN, false, 16, 2);
+   for (unsigned q = 0; q < 2; q++) {
+      g[q] = add_family_index(0, q, MEDIUM, 0);
+      c[q] = add_family_index(1, q, MEDIUM, 0);
+      if (q == 0)
+         t[q] = add_family_index(2, q, MEDIUM, 0);
+   }
+   CHECK(independent() == 5);
+   CHECK(backing(g[0]) == g[0] && backing(g[1]) == g[1]);
+   CHECK(backing(c[0]) == c[0] && backing(c[1]) == c[1]);
+   CHECK(backing(t[0]) == t[0]);
+   finish_all();
+
+   /* 3. drm/aurora max_queues=16 with sibling compute enabled (budget=4 on
+    *    sibling-capable chips, 8 otherwise), vkd3d-proton 2-family layout
+    *    (4 Graphics + 4 Compute/Copy created round-robin): Direct (g0),
+    *    Async Compute (c1), and Copy (c2, sharing only c0 internal-sparse
+    *    at budget=4) all land on distinct backing kernel queues and never
+    *    collide across families. */
+   set_kernel(SIB, false, 16, 2);
+   const unsigned sib_budget = hk_queue_independent_budget(dev);
+   CHECK(sib_budget ==
+         (chip_supports_siblings(dev->dev.chip) ? 4u : HK_ADVERTISED_QUEUES));
+   for (unsigned q = 0; q < 4; q++) {
+      g[q] = add_family_index(0, q, MEDIUM, 0);
+      c[q] = add_family_index(1, q, MEDIUM, 0);
+   }
+   CHECK(independent() == sib_budget);
    CHECK(backing(g[0]) == g[0]);
    CHECK(backing(c[0]) == c[0]);
    CHECK(backing(g[1]) == g[1]);
-   CHECK(backing(g[2]) == g[0] && backing(g[3]) == g[1]);
+   CHECK(backing(c[1]) == c[1]);
+   /* Direct (g0), Async Compute (c1), and Copy (c2) must never collide. */
+   CHECK(backing(g[0]) != backing(c[1]));
+   CHECK(backing(g[0]) != backing(c[2]));
+   CHECK(backing(c[1]) != backing(c[2]));
+   if (sib_budget == 4) {
+      CHECK(backing(g[2]) == g[0] && backing(g[3]) == g[1]);
+      CHECK(backing(c[2]) == c[0] && backing(c[3]) == c[1]);
+   }
    for (unsigned q = 0; q < 4; q++) {
-      CHECK(backing(c[q]) == c[0]);
       CHECK(pool[backing(g[q])].vk.queue_family_index == 0);
       CHECK(pool[backing(c[q])].vk.queue_family_index == 1);
       for (unsigned k = 0; k < 4; k++)
@@ -322,15 +433,32 @@ test_multi_family_sharing(void)
    }
    finish_all();
 
-   /* 2. drm_aurora max_queues=16 (budget=3), 3-family layout (Graphics,
-    *    Compute, Transfer created round-robin): each family gets its own
-    *    dedicated independent kernel queue with zero cross-family sharing. */
-   set_kernel(IQ, false, 16, 2);
-   unsigned t[4];
+   /* 4. drm/aurora max_queues=16 with sibling compute enabled, 3-family
+    *    layout (2 Graphics + 2 Compute + 1 Transfer): every family gets an
+    *    independent kernel queue with zero cross-family sharing. */
+   set_kernel(SIB, false, 16, 2);
+   for (unsigned q = 0; q < 2; q++) {
+      g[q] = add_family_index(0, q, MEDIUM, 0);
+      c[q] = add_family_index(1, q, MEDIUM, 0);
+      if (q == 0)
+         t[q] = add_family_index(2, q, MEDIUM, 0);
+   }
+   CHECK(backing(g[0]) == g[0] && backing(c[0]) == c[0] &&
+         backing(t[0]) == t[0] && backing(g[1]) == g[1]);
+   CHECK(pool[backing(c[1])].vk.queue_family_index == 1);
+   CHECK(backing(g[0]) != backing(c[0]) && backing(g[0]) != backing(t[0]) &&
+         backing(c[0]) != backing(t[0]));
+   finish_all();
+
+   /* 5. Constrained budget=3, 3-family layout (Graphics, Compute, Transfer
+    *    created round-robin): each family gets its own dedicated independent
+    *    kernel queue with zero cross-family sharing. */
+   set_kernel(MULTICHAN, false, 6, 2);
+   CHECK(hk_queue_independent_budget(dev) == 3);
    for (unsigned q = 0; q < 4; q++) {
-      g[q] = add_family(0, MEDIUM, 0);
-      c[q] = add_family(1, MEDIUM, 0);
-      t[q] = add_family(2, MEDIUM, 0);
+      g[q] = add_family_index(0, q, MEDIUM, 0);
+      c[q] = add_family_index(1, q, MEDIUM, 0);
+      t[q] = add_family_index(2, q, MEDIUM, 0);
    }
    CHECK(independent() == 3);
    for (unsigned q = 0; q < 4; q++) {
@@ -342,14 +470,14 @@ test_multi_family_sharing(void)
          backing(c[0]) != backing(t[0]));
    finish_all();
 
-   /* 3. Budget smaller than active families (budget=2, 3 families): Transfer
+   /* 6. Budget smaller than active families (budget=2, 3 families): Transfer
     *    shares Compute instead of Graphics so Graphics stays isolated. */
-   set_kernel(IQ, false, 10, 2);
+   set_kernel(MULTICHAN, false, 4, 2);
    CHECK(hk_queue_independent_budget(dev) == 2);
    for (unsigned q = 0; q < 2; q++) {
-      g[q] = add_family(0, MEDIUM, 0);
-      c[q] = add_family(1, MEDIUM, 0);
-      t[q] = add_family(2, MEDIUM, 0);
+      g[q] = add_family_index(0, q, MEDIUM, 0);
+      c[q] = add_family_index(1, q, MEDIUM, 0);
+      t[q] = add_family_index(2, q, MEDIUM, 0);
    }
    CHECK(independent() == 2);
    CHECK(backing(g[0]) == g[0] && backing(g[1]) == g[0]);
@@ -357,14 +485,30 @@ test_multi_family_sharing(void)
    CHECK(backing(t[0]) == c[0] && backing(t[1]) == c[0]);
    finish_all();
 
-   /* 4. Priority class fallback: when a family has no independent queue of a
-    *    given priority class, fall back to another family's matching class
-    *    rather than crossing priority classes. */
-   set_kernel(IQ, false, 10, 2);
-   const unsigned fg_med = add_family(0, MEDIUM, 0);
-   const unsigned fc_med = add_family(1, MEDIUM, 0);
-   const unsigned fg_low = add_family(0, LOW, 0);
-   const unsigned fc_low = add_family(1, LOW, 0);
+   /* 7. Priority class fallback preferring secondary graphics over primary
+    *    graphics: when a non-graphics queue must share a graphics kernel queue
+    *    in its priority class, prefer index_in_family > 0 over primary g0. */
+   set_kernel(MULTICHAN, false, 6, 2);
+   CHECK(hk_queue_independent_budget(dev) == 3);
+   const unsigned sg0_low = add_family_index(0, 0, LOW, 0);
+   const unsigned sc0_med = add_family_index(1, 0, MEDIUM, 0);
+   const unsigned sg1_low = add_family_index(0, 1, LOW, 0);
+   const unsigned sc1_low = add_family_index(1, 1, LOW, 0);
+   const unsigned st0_low = add_family_index(2, 0, LOW, 0);
+   CHECK(backing(sg0_low) == sg0_low);
+   CHECK(backing(sc0_med) == sc0_med);
+   CHECK(backing(sg1_low) == sg1_low);
+   CHECK(backing(sc1_low) == sg1_low);
+   CHECK(backing(st0_low) == sg1_low);
+   finish_all();
+
+   /* 8. Priority class fallback to primary graphics when no secondary graphics
+    *    or non-graphics queue exists in that priority class. */
+   set_kernel(MULTICHAN, false, 4, 2);
+   const unsigned fg_med = add_family_index(0, 0, MEDIUM, 0);
+   const unsigned fc_med = add_family_index(1, 0, MEDIUM, 0);
+   const unsigned fg_low = add_family_index(0, 0, LOW, 0);
+   const unsigned fc_low = add_family_index(1, 0, LOW, 0);
    CHECK(backing(fg_med) == fg_med);
    CHECK(backing(fc_med) == fc_med);
    CHECK(backing(fg_low) == fg_low);
@@ -461,7 +605,8 @@ test_serialization(void)
    CHECK(mtx_init(&lock, mtx_plain) == thrd_success);
    CHECK(cnd_init(&cond) == thrd_success);
    dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;
-   set_kernel(IQ, false, 1 + HK_QUEUE_SIBLINGS_MAX, 1);
+   set_kernel(MULTICHAN, false, 2, 1);
+   CHECK(hk_queue_independent_budget(dev) == 1);
 
    for (unsigned i = 0; i < ARRAY_SIZE(queues); i++) {
       create(&queues[i], i % 3, i == 2 ? LOW : MEDIUM, i == 3 ? PROTECTED : 0,

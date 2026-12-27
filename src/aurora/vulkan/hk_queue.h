@@ -141,6 +141,11 @@ struct hk_host_qcopy_worker {
 
 /* Kernel queues one hk_queue may spread its independent work over. */
 #define HK_QUEUE_SIBLINGS_MAX 4
+/* Sibling kernel queues (hk_queue::sib) when sibling compute is supported:
+ * kernel queues per VkQueue, the primary included. */
+#define HK_G17P_SIBLING_QUEUES 3
+static_assert(HK_G17P_SIBLING_QUEUES <= HK_QUEUE_SIBLINGS_MAX,
+              "sibling kernel queue IDs do not fit hk_queue::sib.id");
 
 /* Per-queue ring of private binary syncobjs tracking asynchronous submissions
  * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT), sized above the kernel's per-queue

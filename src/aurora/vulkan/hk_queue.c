@@ -3384,16 +3384,13 @@ hk_QueueWaitIdle(VkQueue _queue)
    return vk_device_check_status_after_wait(&dev->vk);
 }
 
-/* Sibling kernel queues (hk_queue::sib) on G17P: kernel queues per VkQueue,
- * the primary included. macOS spreads one Metal queue over up to three
- * firmware compute queues of one context and runs two kicks at once
- * (d33c6d37328). With the two gates below, three cut M4 Pro (J616s) ALU
- * depth 4/16 from 285.7/283.5 to 275.0/274.7 us per submission
+/* Sibling kernel queues (hk_queue::sib) on G17P: HK_G17P_SIBLING_QUEUES
+ * kernel queues per VkQueue, the primary included. macOS spreads one Metal
+ * queue over up to three firmware compute queues of one context and runs two
+ * kicks at once (d33c6d37328). With the two gates below, three cut M4 Pro
+ * (J616s) ALU depth 4/16 from 285.7/283.5 to 275.0/274.7 us per submission
  * (f22f0908629), and the A18 Pro's bandwidth depth 4/16 by 25/13 %; neither
  * part loses at depth 1-2 or with several processes. */
-#define HK_G17P_SIBLING_QUEUES 3
-static_assert(HK_G17P_SIBLING_QUEUES <= HK_QUEUE_SIBLINGS_MAX,
-              "sibling kernel queue IDs do not fit hk_queue::sib.id");
 
 /* Earlier submissions still in flight before a sibling takes one
  * (hk_sibling_deep). At depth 2 both kicks run at half speed and finish
@@ -19658,18 +19655,48 @@ translate_priority(VkQueueGlobalPriorityKHR prio)
    }
 }
 
+static bool
+hk_queue_device_serialize(const struct hk_device *dev)
+{
+   return !dev->dev.aurora_v2 &&
+          agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2;
+}
+
+static bool
+hk_queue_device_exact_prior(const struct hk_device *dev)
+{
+   return !hk_queue_device_serialize(dev) &&
+          (dev->dev.params.features &
+           DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) != 0;
+}
+
+/* Maximum kernel queues (primary plus lazy compute siblings) that one
+ * independent Vulkan queue on `dev` may open (see hk_queue_create()). */
+static uint32_t
+hk_queue_sibling_count(const struct hk_device *dev)
+{
+   return hk_queue_sibling_compute_supported(&dev->dev,
+                                             hk_queue_device_exact_prior(dev))
+             ? HK_G17P_SIBLING_QUEUES
+             : 1u;
+}
+
 /* Vulkan queues of one device that keep a kernel queue of their own
  * (hk_queue_share()).
  *
- * drm_asahi_queue_limits::max_queues is the kernel's machine-wide pool of
- * kernel queues, shared with every other client. One Vulkan queue may hold up
- * to HK_QUEUE_SIBLINGS_MAX of them, its primary and sibling kernel queues.
- * Dividing the pool by one more than that keeps a single device from claiming
- * all of it, leaving room for the device's helper queues and for other
- * clients, and no device needs more than one family advertises. Without
- * independent kernel queues, including under virtio where the limits cannot
- * be queried, the Vulkan queues of a priority class and creation flags share
- * one kernel queue.
+ * drm_asahi_queue_limits::max_queues is the kernel's queue budget (the
+ * machine-wide pool on drm/asahi, or a process's half-pool share on
+ * drm/aurora). Each independent Vulkan queue may hold up to
+ * hk_queue_sibling_count() kernel queues: HK_G17P_SIBLING_QUEUES when lazy
+ * sibling compute queues are enabled, or 1 when the kernel already spreads
+ * compute across firmware channels (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL)
+ * or sibling compute is otherwise disabled. Dividing max_queues by one more
+ * than that keeps a single device from claiming the full pool, leaving room
+ * for helper/kick queues and other clients, while capping at
+ * HK_ADVERTISED_QUEUES. Without independent kernel queues, including under
+ * virtio where the limits cannot be queried, the Vulkan queues of a priority
+ * class and creation flags share one kernel queue.
  */
 uint32_t
 hk_queue_independent_budget(struct hk_device *dev)
@@ -19679,8 +19706,8 @@ hk_queue_independent_budget(struct hk_device *dev)
       return 1;
 
    const uint32_t max_queues = hk_device_physical(dev)->queue_limits.max_queues;
-   return CLAMP(max_queues / (1u + HK_QUEUE_SIBLINGS_MAX), 1u,
-                HK_ADVERTISED_QUEUES);
+   const uint32_t per_queue = hk_queue_sibling_count(dev);
+   return CLAMP(max_queues / (1u + per_queue), 1u, HK_ADVERTISED_QUEUES);
 }
 
 /* Vulkan queues of the device that run on the kernel queue of `real`, other
@@ -19697,10 +19724,14 @@ hk_queue_sharers(struct hk_device *dev, const struct vk_queue *real)
 }
 
 /* Preference order when sharing an already-created independent kernel queue:
- * 0 = same queue family, 1 = non-graphics sharing another non-graphics family
- * (keeps async compute and transfer off the graphics kernel queue when the
- * budget is smaller than the number of active families), 2 = any matching
- * priority class and creation flags. */
+ * 0 = same queue family,
+ * 1 = non-graphics sharing another non-graphics family (keeps async compute
+ *     and transfer off graphics when the budget is smaller than the number of
+ *     active families),
+ * 2 = non-graphics falling back to a secondary graphics queue (keeps the
+ *     primary graphics queue isolated when a non-graphics class must share
+ *     graphics),
+ * 3 = any remaining matching priority class and creation flags. */
 static unsigned
 hk_queue_share_rank(struct hk_device *dev, const struct vk_queue *queue,
                     const struct vk_queue *candidate)
@@ -19719,9 +19750,11 @@ hk_queue_share_rank(struct hk_device *dev, const struct vk_queue *queue,
           VK_QUEUE_GRAPHICS_BIT) != 0;
       if (!queue_is_gfx && !cand_is_gfx)
          return 1;
+      if (!queue_is_gfx && cand_is_gfx && candidate->index_in_family > 0)
+         return 2;
    }
 
-   return 2;
+   return 3;
 }
 
 void
@@ -19860,10 +19893,7 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.ta_waits_previous =
       dev->dev.aurora_v2 &&
       agx_aurora_v2_tiling_waits_previous(&dev->dev.aurora_v2->info);
-   queue->sync.serialize =
-      !dev->dev.aurora_v2 &&
-      agx_chip_command_stream_generation(dev->dev.chip) ==
-         AGX_CS_GENERATION_AGX2;
+   queue->sync.serialize = hk_queue_device_serialize(dev);
    /* A legacy serialized queue orders every command after both engines'
     * complete prefixes, earlier submissions included. The legacy header
     * encodes that exactly (a zero barrier names every earlier command), so
@@ -19875,21 +19905,15 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.stage_overlap =
       queue->sync.serialize &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
-   queue->sync.exact_prior =
-      !queue->sync.serialize &&
-      (dev->dev.params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) != 0;
+   queue->sync.exact_prior = hk_queue_device_exact_prior(dev);
 
    p_atomic_set(&queue->drm.id, UINT32_MAX);
    for (unsigned i = 0; i < HK_QUEUE_SIBLINGS_MAX; ++i)
       queue->sib.id[i] = UINT32_MAX;
-   queue->sib.count = 1;
-   if (hk_queue_sibling_compute_supported(&dev->dev,
-                                          queue->sync.exact_prior)) {
-      /* Firmware runs compute kicks of one context from sibling kernel queues
-       * at once, so independent compute streams overlap
-       * (see HK_G17P_SIBLING_QUEUES). */
-      queue->sib.count = HK_G17P_SIBLING_QUEUES;
-   }
+   /* Firmware runs compute kicks of one context from sibling kernel queues
+    * at once when sibling compute is supported, so independent compute
+    * streams overlap (see HK_G17P_SIBLING_QUEUES). */
+   queue->sib.count = hk_queue_sibling_count(dev);
    queue->drm.render_rq = 0;
    queue->drm.virt_ring_idx = drm_priority + 1;
 
