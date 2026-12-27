@@ -780,11 +780,16 @@ struct trig_entry {
    nir_alu_instr *alu;
    bool is_cos;
    bool removed;
+   bool is_base;
 };
 
 /* Rewrite fsin(+-2*u) -> +-2*fsin(u)*fcos(u) and
  * fcos(+-2*u) -> 1 - 2*fsin(u)^2 (or 2*fcos(u)^2 - 1) when trig(u) exists in
- * the same or a dominating block. */
+ * the same or a dominating block.
+ *
+ * Each of these steps multiplies the error of trig(u) by up to 4. A trig op
+ * that a rewritten one was built from is therefore kept, so the steps never
+ * chain, in whatever order the octaves of a shader come. */
 static bool
 opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
 {
@@ -812,6 +817,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
             .alu = alu,
             .is_cos = alu->op == nir_op_fcos,
             .removed = false,
+            .is_base = false,
          };
       }
    }
@@ -826,7 +832,8 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
 
    for (unsigned i = 0; i < count; i++) {
       struct trig_entry *e2 = &entries[i];
-      if (e2->removed || (e2->alu->fp_math_ctrl & nir_fp_exact))
+      if (e2->removed || e2->is_base ||
+          (e2->alu->fp_math_ctrl & nir_fp_exact))
          continue;
 
       /* Read the current operand live from the instruction because earlier
@@ -892,6 +899,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          struct trig_entry *e1 = &entries[pick];
          if (!ensure_dominates(&e1->alu->def, &e2->alu->instr))
             continue;
+         e1->is_base = true;
 
          b.cursor = nir_before_instr(&e2->alu->instr);
          b.fp_math_ctrl = e2->alu->fp_math_ctrl;
@@ -917,6 +925,8 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          if (!ensure_dominates(&es->alu->def, &e2->alu->instr) ||
              !ensure_dominates(&ec->alu->def, &e2->alu->instr))
             continue;
+         es->is_base = true;
+         ec->is_base = true;
 
          b.cursor = nir_before_instr(&e2->alu->instr);
          b.fp_math_ctrl = e2->alu->fp_math_ctrl;
@@ -931,6 +941,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          struct trig_entry *e1 = &entries[pick];
          if (!ensure_dominates(&e1->alu->def, &e2->alu->instr))
             continue;
+         e1->is_base = true;
 
          b.cursor = nir_before_instr(&e2->alu->instr);
          b.fp_math_ctrl = e2->alu->fp_math_ctrl;

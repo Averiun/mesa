@@ -507,6 +507,37 @@ TEST(OptTrigIdentities, DoubleAngleMixedArgumentSigns)
    }
 }
 
+TEST(OptTrigIdentities, DoubleAngleOctavesDoNotChain)
+{
+   /* cos(u), cos(2*u) ... cos(512*u), highest or lowest octave first. */
+   const unsigned octaves = 10;
+   for (bool highest_first : {false, true}) {
+      nir_builder b = make_compute_shader("double_angle_octaves");
+      nir_def *x = load_in(&b, 0);
+      for (unsigned i = 0; i < octaves; i++) {
+         unsigned o = highest_first ? octaves - 1 - i : i;
+         store_out(&b, o,
+                   nir_fcos(&b, nir_fmul_imm(&b, x, (float)(1u << o))));
+      }
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
+      nir_opt_dce(b.shader);
+
+      /* Every second octave is still built from the one below it. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fcos), octaves / 2);
+
+      double worst = 0.0;
+      for (int k = -100; k <= 100; k++) {
+         float u = k * (float)M_PI / (100 << (octaves - 1));
+         auto out = eval_shader(b.shader, {u});
+         for (unsigned o = 0; o < octaves; o++)
+            worst = fmax(worst, fabs(out[o] - cos((double)u * (1u << o))));
+      }
+      EXPECT_LT(worst, 1e-6) << "highest_first=" << highest_first;
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(OptAffineFP, LinearCancellationAndRcpProduct)
 {
    nir_builder b = make_compute_shader("ycocg_cancel");
