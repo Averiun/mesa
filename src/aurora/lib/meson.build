@@ -239,10 +239,16 @@ else
   ]
 endif
 
+libagx_compiler = [prog_asahi_clc]
+if with_aurora_vk and host_machine.system() == 'windows' and \
+   get_option('precomp-compiler') == 'system'
+  libagx_compiler = [prog_python, files('compile_libagx.py'), prog_asahi_clc]
+endif
+
 libagx_shaders = custom_target(
   input : libagx_spv,
   output : ['libagx_shaders.h', 'libagx_shaders.c'],
-  command : [prog_asahi_clc, libagx_spv, '@OUTPUT0@', '@OUTPUT1@'],
+  command : [libagx_compiler, libagx_spv, '@OUTPUT0@', '@OUTPUT1@'],
 )
 
 idep_libagx_shaders_h = declare_dependency(
