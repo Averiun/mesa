@@ -1673,28 +1673,27 @@ TEST(NativeForms, ImageFenceWaitsRotatingWriteSlots)
    util_dynarray_init(&binary, mem);
    ASSERT_TRUE(agx3_pack_binary(b->shader, &binary));
 
-   agx3_encoded_scoped_barrier fence;
-   ASSERT_TRUE(agx3_pack_scoped_barrier(AGX_ISA_ENCODING_AGX3B,
-                                       AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT,
-                                       &fence));
+   /* Each rotating image write's fence encodes its own slot wait bit directly
+    * on AGX3B (f16..f21), with zero preceding wait carriers. */
    const uint8_t *bytes = (const uint8_t *)binary.data;
    unsigned fences = 0;
-   for (unsigned i = 0; i + fence.length <= binary.size; ++i) {
-      if (memcmp(bytes + i, fence.bytes, fence.length))
-         continue;
-      /* The first write uses the fence's embedded slot1 wait. Later writes
-       * rotate to slots2/3 and must finish before the cache fence, not after. */
-      if (fences > 0) {
-         uint8_t carrier[AGX3_ALU_MAX_LENGTH], len = 0;
-         ASSERT_TRUE(agx3_alu_band_identity_wait(
-            AGX_ISA_ENCODING_AGX3B, 0, 1u << fences, carrier, &len));
-         ASSERT_GE(i, len);
-         EXPECT_EQ(memcmp(bytes + i - len, carrier, len), 0) << fences;
+   for (unsigned slot = 0; slot < 3; ++slot) {
+      agx3_encoded_scoped_barrier fence;
+      ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+         AGX_ISA_ENCODING_AGX3B, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT,
+         1u << slot, &fence));
+      bool found = false;
+      for (unsigned i = 0; i + fence.length <= binary.size; ++i) {
+         if (!memcmp(bytes + i, fence.bytes, fence.length)) {
+            found = true;
+            break;
+         }
       }
-      ++fences;
-      i += fence.length - 1;
+      EXPECT_TRUE(found) << slot;
+      fences += found;
    }
    EXPECT_EQ(fences, 3u);
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    util_dynarray_fini(&binary);
    ralloc_free(mem);
 }

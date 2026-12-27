@@ -11698,6 +11698,7 @@ TEST_F(AGX3PackBinary, LoopEntryNeverAddsCarriersToTheBody)
       for (bool alu : {false, true}) {
          SCOPED_TRACE(::testing::Message() << "enc=" << enc << " alu=" << alu);
          size_t sizes[2];
+         unsigned carriers[2], drains[2];
          for (unsigned drain_all = 0; drain_all < 2; ++drain_all) {
             agx_builder *b = builder(enc);
             if (alu)
@@ -11713,10 +11714,43 @@ TEST_F(AGX3PackBinary, LoopEntryNeverAddsCarriersToTheBody)
                ASSERT_TRUE(agx3_pack_program(b->shader, &bin));
             }
             sizes[drain_all] = bin.size;
+            carriers[drain_all] = agx3_native_stats.wait_carriers;
+            drains[drain_all] = agx3_native_stats.cf_drains;
          }
-         EXPECT_LE(sizes[0], sizes[1]);
+         EXPECT_LE(carriers[0], carriers[1]);
+         if (enc == AGX_ISA_ENCODING_AGX3B && alu) {
+            /* AGX3B cndst natively drains in 0 extra bytes, so agx3_pack_program
+             * keeps the pre-loop load in flight across cndst (drains == 0) with
+             * zero wait carriers added to the loop body. */
+            EXPECT_EQ(carriers[0], 0u);
+            EXPECT_EQ(drains[0], 0u);
+         } else {
+            EXPECT_LE(sizes[0], sizes[1]);
+         }
       }
    }
+}
+
+/* Folding an AGX3B control-flow wait into cndef/cndend takes 0 extra bytes, so
+ * agx3_pack_program() must still count folded CF drains when comparing attempts
+ * and keep the joined arms rather than trading one post-pop carrier for two CF
+ * drains. */
+TEST_F(AGX3PackBinary, AGX3BFoldedCfWaitPreservesArmJoin)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   const agx_index result = agx_register(8, AGX_SIZE_32);
+   build_if_else_loads(b, [&](agx_builder *pb, agx_index value) {
+      agx_instr *sub =
+         agx_iadd_to(pb, result, agx_abs(value),
+                     agx_neg(agx_abs(agx_register(10, AGX_SIZE_32))), 0);
+      sub->saturate = true;
+      return result;
+   });
+
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_program(b->shader, &bin)) << agx3_last_pack_refusal();
+   EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
 }
 
 /* Exhaustively verify unified AGX3B (6-bit) and AGX3C/AGX3D (8-bit) scoreboard
@@ -24032,14 +24066,13 @@ TEST_F(AGX3PackBinary, G17PWorkgroupBarriersRetirePendingLoads)
       const auto code = pack(b);
       ASSERT_FALSE(code.empty());
 
+      /* AGX3B workgroup barriers natively encode the pending slot-1 wait
+       * directly in their first word (f16..f21), with zero wait carriers. */
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
       std::vector<uint8_t> want_tail;
-      uint8_t wait_bytes[AGX3_ALU_MAX_LENGTH], wait_len = 0;
-      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 0x01, wait_bytes,
-                                              &wait_len));
-      append(want_tail, wait_bytes, wait_len);
       struct agx3_encoded_scoped_barrier barrier;
-      ASSERT_TRUE(agx3_pack_scoped_barrier(
-         enc, (enum agx3_barrier_scope)scope, &barrier));
+      ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+         enc, (enum agx3_barrier_scope)scope, 0x01, &barrier));
       append(want_tail, barrier.bytes, barrier.length);
       struct agx3_local_desc ld = {
          .data = 4,
@@ -31603,7 +31636,29 @@ TEST_F(AGX3PackBinary, AGX3BStaticSpillStoresJoinSharedSlot)
    util_dynarray_init(&bin, mem_ctx);
    ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
       << agx3_last_pack_refusal();
-   EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+   /* Consecutive AGX3B static TPS spill stores join onto one scoreboard slot,
+    * and the first redefining MOV_IMM folds the shared WAR wait directly onto
+    * ldimm (f17..f22) with zero wait carriers; the second MOV_IMM needs no wait. */
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+   std::vector<unsigned> ldimm_waits;
+   const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+   for (size_t at = 0; at < bin.size;) {
+      const signed ilen = agx3b_instr_length(code + at, bin.size - at, NULL);
+      ASSERT_GT(ilen, 0);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      const int32_t form = agx3_decode(&agx3b_table, code + at, ilen, AGX3_MN_NONE, f);
+      if (form >= 0 && agx3b_table.forms[form].mnemonic == AGX3_MN_ldimm) {
+         unsigned w = 0;
+         for (unsigned bit = 0; bit < 6; ++bit)
+            if (f[17 + bit])
+               w |= 1u << bit;
+         ldimm_waits.push_back(w);
+      }
+      at += ilen;
+   }
+   ASSERT_EQ(ldimm_waits.size(), 2u);
+   EXPECT_EQ(ldimm_waits[0], 1u);
+   EXPECT_EQ(ldimm_waits[1], 0u);
 
    /* On Gen1 mesh with pending UVB exports, STACK_STORE must stay unjoined on
     * slot 1 so it never touches the observed UVST phase channels (slots 2+). */

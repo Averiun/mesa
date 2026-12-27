@@ -13364,6 +13364,9 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       stats->loop_cf_drains = agx3_native_stats.loop_cf_drains;
       stats->staging_copies = agx3_native_stats.staging_copies;
       ctx->out->loop_carriers = MIN2(ctx->agx3_loop_carriers, UINT16_MAX);
+      ctx->out->folded_waits = MIN2(ctx->agx3_folded_cf_drains, UINT16_MAX);
+      ctx->out->loop_folded_waits =
+         MIN2(ctx->agx3_loop_folded_cf_drains, UINT16_MAX);
    }
 }
 
@@ -32420,6 +32423,21 @@ agx_m5_sampled_sched_better(const struct agx_shader_info *base,
    return agx_sampled_sched_better(base, cand, true);
 }
 
+/* Effective scoreboard wait points (standalone carriers plus folded AGX3
+ * WAR/CF waits) so trial selection does not mistake a folded carrier for a
+ * removed hardware stall. */
+static unsigned
+agx_trial_carriers(const struct agx_shader_info *info)
+{
+   return info->stats.carriers + info->folded_waits;
+}
+
+static unsigned
+agx_trial_loop_carriers(const struct agx_shader_info *info)
+{
+   return info->loop_carriers + info->loop_folded_waits;
+}
+
 static bool
 agx_m5_diamond_share_better(const struct agx_shader_info *base,
                             const struct agx_shader_info *cand)
@@ -32438,7 +32456,7 @@ agx_m5_diamond_share_better(const struct agx_shader_info *base,
           cand->stats.texture_operations == base->stats.texture_operations &&
           cand->stats.cf_drains <= base->stats.cf_drains &&
           cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
-          cand->stats.carriers <= base->stats.carriers &&
+          agx_trial_carriers(cand) <= agx_trial_carriers(base) &&
           cand->stats.instrs < base->stats.instrs &&
           cand->stats.native <= base->stats.native;
 }
@@ -32498,9 +32516,10 @@ agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
 static unsigned
 agx_weighted_waits(const struct agx_shader_info *info)
 {
-   const unsigned in_loops = info->loop_carriers + info->stats.loop_cf_drains;
+   const unsigned in_loops =
+      agx_trial_loop_carriers(info) + info->stats.loop_cf_drains;
 
-   return info->stats.carriers + info->stats.cf_drains +
+   return agx_trial_carriers(info) + info->stats.cf_drains +
           (AGX_LOOP_WAIT_WEIGHT - 1) * in_loops;
 }
 
@@ -32557,11 +32576,11 @@ static bool
 agx_waits_no_costlier(const struct agx_shader_info *base,
                       const struct agx_shader_info *cand)
 {
-   if (cand->stats.carriers <= base->stats.carriers &&
+   if (agx_trial_carriers(cand) <= agx_trial_carriers(base) &&
        cand->stats.cf_drains <= base->stats.cf_drains)
       return true;
 
-   return cand->loop_carriers <= base->loop_carriers &&
+   return agx_trial_loop_carriers(cand) <= agx_trial_loop_carriers(base) &&
           cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
           cand->stats.instrs <= base->stats.instrs &&
           cand->stats.native <= base->stats.native &&
@@ -32577,8 +32596,10 @@ bool
 agx_same_spills_but_shorter(const struct agx_shader_info *base,
                             const struct agx_shader_info *cand)
 {
-   const unsigned base_waits = base->stats.carriers + base->stats.cf_drains;
-   const unsigned cand_waits = cand->stats.carriers + cand->stats.cf_drains;
+   const unsigned base_waits =
+      agx_trial_carriers(base) + base->stats.cf_drains;
+   const unsigned cand_waits =
+      agx_trial_carriers(cand) + cand->stats.cf_drains;
 
    return agx_spill_ops(&cand->stats) == agx_spill_ops(&base->stats) &&
           agx_effective_scratch_B(cand) == agx_effective_scratch_B(base) &&
@@ -32636,7 +32657,7 @@ agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
           cand->device_loads <= base->device_loads &&
           cand->shared_loads <= base->shared_loads &&
           cand->stats.texture_operations == base->stats.texture_operations &&
-          cand->stats.carriers <= base->stats.carriers &&
+          agx_trial_carriers(cand) <= agx_trial_carriers(base) &&
           cand->stats.cf_drains <= base->stats.cf_drains &&
           cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
           agx_pre_dead_copy_instrs(cand) <= base_instrs + air_slack &&
@@ -32867,13 +32888,13 @@ agx3b_frag_dense_sample_sched_better(const struct agx_shader_info *base,
     * gains strictly carrier-neutral. */
    const unsigned max_extra_carriers =
       MIN2(2u, MIN2(ovl_gain / 16u, dist_gain / 64u));
-   if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
+   const unsigned base_carriers = agx_trial_carriers(base);
+   const unsigned cand_carriers = agx_trial_carriers(cand);
+   if (cand_carriers > base_carriers + max_extra_carriers)
       return false;
 
    const unsigned carrier_drop =
-      base->stats.carriers > cand->stats.carriers
-         ? base->stats.carriers - cand->stats.carriers
-         : 0u;
+      base_carriers > cand_carriers ? base_carriers - cand_carriers : 0u;
    const bool better_overlap = ovl_gain > 0 || dist_gain > 0;
    const bool fewer_carriers = carrier_drop > 0;
    const bool better_threads = cand_occ.max_threads > base_occ.max_threads;
@@ -32946,13 +32967,15 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
        cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
       return false;
 
+   const unsigned base_carriers = agx_trial_carriers(base);
+   const unsigned cand_carriers = agx_trial_carriers(cand);
    const unsigned cfd_extra =
       cand->stats.cf_drains > base->stats.cf_drains
          ? cand->stats.cf_drains - base->stats.cf_drains
          : 0u;
    if (cfd_extra > 0 &&
        (base->stats.cf_drains == 0 || cfd_extra > 2u ||
-        cand->stats.carriers + 4u * cfd_extra > base->stats.carriers))
+        cand_carriers + 4u * cfd_extra > base_carriers))
       return false;
 
    if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
@@ -33000,13 +33023,11 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
 
    const unsigned max_extra_carriers =
       MIN2(4u, MIN2(total_ovl_gain / 16u, dist_gain / 64u));
-   if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
+   if (cand_carriers > base_carriers + max_extra_carriers)
       return false;
 
    const unsigned carrier_drop =
-      base->stats.carriers > cand->stats.carriers
-         ? base->stats.carriers - cand->stats.carriers
-         : 0u;
+      base_carriers > cand_carriers ? base_carriers - cand_carriers : 0u;
    const bool better_overlap = total_ovl_gain > 0 || dist_gain > 0;
    const bool fewer_carriers = carrier_drop > 0;
    const bool better_threads = cand_occ.max_threads > base_occ.max_threads;
@@ -33053,7 +33074,7 @@ agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
       return false;
 
    if (cand->stats.cf_drains > base->stats.cf_drains ||
-       cand->stats.carriers > base->stats.carriers)
+       agx_trial_carriers(cand) > agx_trial_carriers(base))
       return false;
 
    const unsigned base_mem_dist =
@@ -33163,7 +33184,8 @@ agx3_image_write_split_better(const struct agx_shader_info *base,
           (cand->nr_gprs < base->nr_gprs || c->native < b->native) &&
           c->spills <= b->spills && c->fills <= b->fills &&
           agx_effective_scratch_B(cand) <= agx_effective_scratch_B(base) &&
-          c->carriers <= b->carriers && c->cf_drains <= b->cf_drains &&
+          agx_trial_carriers(cand) <= agx_trial_carriers(base) &&
+          c->cf_drains <= b->cf_drains &&
           c->loop_cf_drains <= b->loop_cf_drains &&
           c->staging_copies <= b->staging_copies &&
           c->texture_operations == b->texture_operations &&
@@ -33581,7 +33603,7 @@ agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
       cand->stats.cf_drains == base->stats.cf_drains + 1u &&
       cand->stats.instrs < base->stats.instrs &&
       cand->stats.native < base->stats.native &&
-      cand->stats.carriers <= base->stats.carriers;
+      agx_trial_carriers(cand) <= agx_trial_carriers(base);
    if (cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
        (cand->stats.cf_drains > base->stats.cf_drains &&
         !allow_one_nonloop_cf_drain))
@@ -34720,12 +34742,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                unhoisted_threads > hoisted_threads &&
                agx_spill_ops(&info.stats) == 0 &&
                agx_effective_scratch_B(&info) == 0 &&
-               info.stats.carriers <= out->stats.carriers &&
+               agx_trial_carriers(&info) <= agx_trial_carriers(out) &&
                info.stats.cf_drains <= out->stats.cf_drains;
          } else if (check_agx3b_cliff_hoist) {
             take_unhoist =
                agx3b_cliff_unhoist_better(out, &info) &&
-               info.stats.carriers <= out->stats.carriers &&
+               agx_trial_carriers(&info) <= agx_trial_carriers(out) &&
                (!m5_fragment ||
                 info.stats.texture_operations == out->stats.texture_operations) &&
                (!m5_vertex ||
@@ -34736,7 +34758,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                agx_m5_sampled_sched_better(out, &info) &&
                (!m5_fragment ||
                 info.stats.texture_operations == out->stats.texture_operations) &&
-               info.stats.carriers <= out->stats.carriers;
+               agx_trial_carriers(&info) <= agx_trial_carriers(out);
          }
       }
       if (take_unhoist) {
@@ -35170,7 +35192,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               pi == NIR_PRESSURE_PACK_DISJOINT_PHIS) &&
              !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info) &&
              (cur_sampled_cap != AGX_SAMPLED_CAP_OFF || try_remat_cap != 0) &&
-             info.stats.carriers > out->stats.carriers) {
+             agx_trial_carriers(&info) > agx_trial_carriers(out)) {
             struct util_dynarray off_trial = {0};
             bool ook = agx_copy_prefix(&off_trial, binary, prefix);
             struct agx_shader_info oinfo = initial_out;
@@ -35274,7 +35296,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                /* Allow trading stack accesses for non-loop scoreboard waits
                 * when no loop wait carrier is added. */
                if (!agx_nir_has_loop(cand_nir) ||
-                   info.loop_carriers <= out->loop_carriers)
+                   agx_trial_loop_carriers(&info) <=
+                      agx_trial_loop_carriers(out))
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
@@ -35293,8 +35316,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                take =
                   (spill_better &&
                    (weighted_waits_ok ||
-                    info.stats.carriers <=
-                       out->stats.carriers + carrier_slack) &&
+                    agx_trial_carriers(&info) <=
+                       agx_trial_carriers(out) + carrier_slack) &&
                    (pi != NIR_PRESSURE_SINK_LOOPS ||
                     agx_frag_sink_retry_better(out, &info))) ||
                   agx_same_spills_but_shorter(out, &info);
@@ -35954,8 +35977,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             cand_threads > threads && !agx_spill_ops(&info.stats) &&
             !agx_effective_scratch_B(&info) &&
             (g18g_unhoist_occ_fallback ||
-             info.stats.carriers <=
-                out->stats.carriers + agx3b_occ_carrier_slack) &&
+             agx_trial_carriers(&info) <=
+                agx_trial_carriers(out) + agx3b_occ_carrier_slack) &&
             (g18g_unhoist_occ_fallback ||
              info.stats.cf_drains <= out->stats.cf_drains) &&
             info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
@@ -36014,7 +36037,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                    !agx_effective_scratch_B(&info) &&
                    info.stats.texture_operations ==
                       out->stats.texture_operations &&
-                   info.stats.carriers <= out->stats.carriers + carrier_slack &&
+                   agx_trial_carriers(&info) <=
+                      agx_trial_carriers(out) + carrier_slack &&
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    agx_m5_sampled_sched_better(out, &info)))
                : (clean_occ_better || agx_m5_sampled_sched_better(out, &info)) &&
@@ -36022,7 +36046,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   info.stats.texture_operations ==
                      out->stats.texture_operations) &&
                  (g18g_unhoist_occ_fallback ||
-                  info.stats.carriers <= out->stats.carriers + carrier_slack) &&
+                  agx_trial_carriers(&info) <=
+                     agx_trial_carriers(out) + carrier_slack) &&
                  (!split_remat || g18g_unhoist_occ_fallback ||
                   info.stats.cf_drains <= out->stats.cf_drains);
          const bool m5_strict_occ_remat = !agx3b_main && target != 0 && !spilling;
@@ -36036,8 +36061,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 info.pure_load_stream_overlaps >=
                    out->pure_load_stream_overlaps) &&
                (g18g_unhoist_occ_fallback ||
-                info.stats.carriers <=
-                   out->stats.carriers +
+                agx_trial_carriers(&info) <=
+                   agx_trial_carriers(out) +
                       (clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u)) &&
                (g18g_unhoist_occ_fallback ||
                 info.stats.cf_drains <= out->stats.cf_drains) &&
@@ -36393,7 +36418,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      cand_scratch <= cur_scratch &&
                      (cur_spills > 0 || (cand_spills == 0 && cand_scratch == 0));
                   const bool no_extra_waits =
-                     info.stats.carriers <= out->stats.carriers &&
+                     agx_trial_carriers(&info) <= agx_trial_carriers(out) &&
                      info.stats.cf_drains <= out->stats.cf_drains &&
                      info.stats.loop_cf_drains <= out->stats.loop_cf_drains;
                   const bool no_extra_loads =
@@ -36515,7 +36540,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      cand_scratch <= cur_scratch &&
                      (cur_spills > 0 || (cand_spills == 0 && cand_scratch == 0));
                   const bool no_extra_waits =
-                     info.stats.carriers <= out->stats.carriers &&
+                     agx_trial_carriers(&info) <= agx_trial_carriers(out) &&
                      info.stats.cf_drains <= out->stats.cf_drains &&
                      info.stats.loop_cf_drains <= out->stats.loop_cf_drains;
                   const bool no_extra_loads =
@@ -36974,7 +36999,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   agx_effective_scratch_B(&info) <=
                      agx_effective_scratch_B(out);
                if (trial_fit &&
-                   (!m5_vertex || info.stats.carriers <= out->stats.carriers) &&
+                   (!m5_vertex ||
+                    agx_trial_carriers(&info) <= agx_trial_carriers(out)) &&
                    agx3_frag_spill_hoist_recovery_better(out, &info)) {
                   util_dynarray_fini(binary);
                   *binary = trial;

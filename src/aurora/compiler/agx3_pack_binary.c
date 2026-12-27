@@ -9267,6 +9267,19 @@ agx3_m5_texture_barrier(enum agx_isa_encoding enc, unsigned scope)
            scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP);
 }
 
+/* Whether the packer folds scoreboard waits directly onto this scoped barrier
+ * word via agx3_pack_scoped_barrier_wait(). All three AGX3 encodings carry
+ * barrier waits in f16..f21 (AGX3B) / f16..f23 (AGX3C/AGX3D); AGX3B folds
+ * waits on every emitted barrier scope, while AGX3C/G18G keep folding
+ * restricted to the witnessed M5 texture barriers. */
+static bool
+agx3_scoped_barrier_folds_wait(enum agx_isa_encoding enc, unsigned scope)
+{
+   if (scope == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED)
+      return false;
+   return enc == AGX_ISA_ENCODING_AGX3B || agx3_m5_texture_barrier(enc, scope);
+}
+
 /* Whether a barrier is a workgroup rendezvous at which every load still in
  * flight is retired first: every invocation of the workgroup stops there until
  * all of them arrive. EXECUTION and THREADGROUP are the workgroup barriers
@@ -9298,8 +9311,7 @@ agx3_emit_scoped_barrier(struct util_dynarray *emission,
       return false;
 
    struct agx3_encoded_scoped_barrier encoded;
-   /* AGX3C texture barriers wait in their own first word, as on G17G. */
-   if (agx3_m5_texture_barrier(enc, I->imm))
+   if (agx3_scoped_barrier_folds_wait(enc, I->imm))
       return agx3_pack_scoped_barrier_wait(enc, I->imm, wait_mask, &encoded) &&
              agx3_append(emission, encoded.bytes, encoded.length);
 
@@ -9840,7 +9852,8 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
 
 static bool
 agx3_emit_cnd(struct util_dynarray *emission, enum agx_isa_encoding enc,
-              unsigned op, unsigned flag_slot, bool invert, unsigned count)
+              unsigned op, unsigned flag_slot, bool invert, unsigned count,
+              uint16_t wait_mask)
 {
    uint8_t bytes[AGX3_CF_MAX_LENGTH];
    uint8_t len = 0;
@@ -9849,12 +9862,15 @@ agx3_emit_cnd(struct util_dynarray *emission, enum agx_isa_encoding enc,
    switch (op) {
    case AGX_OPCODE_IF_ICMP:
    case AGX_OPCODE_IF_FCMP:
-      ok = agx3_cf_cndst(enc, flag_slot, invert, count, bytes, &len);
+      ok = agx3_cf_cndst_wait(enc, flag_slot, invert, count, wait_mask, bytes,
+                              &len);
       break;
    case AGX_OPCODE_WHILE_ICMP:
    case AGX_OPCODE_WHILE_FCMP:
    case AGX_OPCODE_BREAK_IF_ICMP:
    case AGX_OPCODE_BREAK_IF_FCMP:
+      if (wait_mask != 0)
+         return false;
       /* cndlt IS the two-level cndcf, in a compact four-byte form. A loop
        * owns two architectural levels, so a break with nothing else open --
        * and the loop's own continue test -- lands on it; a break that also
@@ -9865,10 +9881,10 @@ agx3_emit_cnd(struct util_dynarray *emission, enum agx_isa_encoding enc,
       break;
    case AGX_OPCODE_ELSE_ICMP:
    case AGX_OPCODE_ELSE_FCMP:
-      ok = agx3_cf_cndef(enc, bytes, &len);
+      ok = agx3_cf_cndef_wait(enc, wait_mask, bytes, &len);
       break;
    case AGX_OPCODE_POP_EXEC:
-      ok = agx3_cf_cndend(enc, count, bytes, &len);
+      ok = agx3_cf_cndend_wait(enc, count, wait_mask, bytes, &len);
       break;
    default:
       return false;
@@ -10675,6 +10691,46 @@ agx3_cf_compare_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
                                g18g);
 }
 
+/* Non-compare structured control-flow ops whose unified AGX3B/AGX3C/AGX3D
+ * encoders accept scoreboard waits via agx3_cf_{cndst,cndef,cndend,branch}_wait. */
+static bool
+agx3_cf_non_compare_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
+                             uint16_t wait_mask, bool after_loop_backedge)
+{
+   if (wait_mask == 0 || !agx3_wait_mask_valid(enc, wait_mask))
+      return false;
+   if (agx3_is_loop_guard_push(I) || agx3_is_loop_entry_push(I))
+      return true;
+   if (I->op == AGX_OPCODE_ELSE_FCMP && I->nest == 1 &&
+       I->fcond == AGX_FCOND_EQ && !I->invert_cond && I->nr_srcs == 2 &&
+       agx3_cf_is_zero(I->src[0]) && agx3_cf_is_zero(I->src[1]))
+      return true;
+   if (I->op == AGX_OPCODE_POP_EXEC) {
+      const unsigned count = after_loop_backedge ? 2 : I->nest;
+      return count >= 1 && count <= 2;
+   }
+   if ((I->op == AGX_OPCODE_JMP_EXEC_ANY ||
+        I->op == AGX_OPCODE_JMP_EXEC_NONE ||
+        I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER) &&
+       I->target != NULL)
+      return true;
+   return false;
+}
+
+static bool
+agx3_cf_op_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
+                    uint16_t wait_mask, bool after_loop_backedge, bool g18g)
+{
+   if (agx3_cf_compare_can_wait(enc, I, wait_mask, g18g))
+      return true;
+   /* On AGX3B, cndst/cndef/cndend/b/bn carry all 6 wait bits in their fixed
+    * forms with zero extra bytes. AGX3C widens cndst/cndef/cndend from 4B to
+    * 6B/8B for general wait masks, so keep M5/G18G CF scheduling unchanged
+    * while sharing the underlying wait encoder across B/C/D. */
+   return enc == AGX_ISA_ENCODING_AGX3B &&
+          agx3_cf_non_compare_can_wait(enc, I, wait_mask, after_loop_backedge);
+}
+
 static int
 agx3_try_control_flow(struct util_dynarray *emission,
                       struct util_dynarray *fixups, enum agx_isa_encoding enc,
@@ -10715,10 +10771,14 @@ agx3_try_control_flow(struct util_dynarray *emission,
    if (I->op == AGX_OPCODE_BEGIN_CF)
       return wait_mask == 0 ? 1 : -1; /* architectural state: zero bytes */
 
+   const bool cf_wait_ok =
+      wait_mask == 0 || agx3_wait_mask_valid(enc, wait_mask);
+
    if (agx3_is_loop_guard_push(I)) {
       /* A top-level loop first opens the ordinary outer control-flow scope.
        * Slot 6 is Apple's always-true predicate, so no compare is needed. */
-      return wait_mask == 0 && agx3_emit_cnd(emission, enc, I->op, 6, false, 1)
+      return cf_wait_ok &&
+                   agx3_emit_cnd(emission, enc, I->op, 6, false, 1, wait_mask)
                 ? 1
                 : -1;
    }
@@ -10727,7 +10787,8 @@ agx3_try_control_flow(struct util_dynarray *emission,
       /* agx_push_exec(1), used before every AGX3 loop, becomes Apple's
        * unconditional TRUE-slot loop entry and opens two architectural
        * exec-mask levels. No compare is emitted. */
-      return wait_mask == 0 && agx3_emit_cnd(emission, enc, I->op, 6, false, 2)
+      return cf_wait_ok &&
+                   agx3_emit_cnd(emission, enc, I->op, 6, false, 2, wait_mask)
                 ? 1
                 : -1;
    }
@@ -10778,7 +10839,7 @@ agx3_try_control_flow(struct util_dynarray *emission,
       if (is_break_if && I->nest == 1)
          invert = !invert;
       const unsigned levels = is_break_if ? I->nest + 1 : (is_if ? 1 : 2);
-      if (!agx3_emit_cnd(emission, enc, I->op, flag_slot, invert, levels)) {
+      if (!agx3_emit_cnd(emission, enc, I->op, flag_slot, invert, levels, 0)) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
             fprintf(stderr, "AGX3 control-flow mask transition refused\n");
          return -1;
@@ -10789,25 +10850,28 @@ agx3_try_control_flow(struct util_dynarray *emission,
    if (is_else) {
       /* The only witnessed else is the canonical unconditional
        * else_fcmp(0, 0, eq, nest=1) emitted by Mesa's structurizer. */
-      if (wait_mask != 0 || I->op != AGX_OPCODE_ELSE_FCMP || I->nest != 1 ||
+      if (!cf_wait_ok || I->op != AGX_OPCODE_ELSE_FCMP || I->nest != 1 ||
           I->fcond != AGX_FCOND_EQ || I->invert_cond || I->nr_srcs != 2 ||
           !agx3_cf_is_zero(I->src[0]) || !agx3_cf_is_zero(I->src[1]))
          return -1;
-      return agx3_emit_cnd(emission, enc, I->op, 0, false, 1) ? 1 : -1;
+      return agx3_emit_cnd(emission, enc, I->op, 0, false, 1, wait_mask)
+                ? 1
+                : -1;
    }
 
    if (I->op == AGX_OPCODE_POP_EXEC) {
       /* Mesa's loop footer is jmp_exec_any + pop_exec(1), while AGX3's loop
        * entry/test opens two architectural levels and therefore pops two. */
       const unsigned count = after_loop_backedge ? 2 : I->nest;
-      return wait_mask == 0 &&
-                   agx3_emit_cnd(emission, enc, I->op, 0, false, count)
+      return cf_wait_ok &&
+                   agx3_emit_cnd(emission, enc, I->op, 0, false, count,
+                                 wait_mask)
                 ? 1
                 : -1;
    }
 
    if (is_jump) {
-      if (wait_mask != 0 || I->target == NULL)
+      if (!cf_wait_ok || I->target == NULL)
          return -1;
 
       const bool is_bn = I->op != AGX_OPCODE_JMP_EXEC_ANY;
@@ -10822,7 +10886,7 @@ agx3_try_control_flow(struct util_dynarray *emission,
 
       uint8_t bytes[AGX3_CF_MAX_LENGTH];
       uint8_t len = 0;
-      return agx3_cf_branch(enc, is_bn, bytes, &len) &&
+      return agx3_cf_branch_wait(enc, is_bn, wait_mask, bytes, &len) &&
                    agx3_append(emission, bytes, len)
                 ? 1
                 : -1;
@@ -15493,6 +15557,8 @@ enum agx3_emit_total {
    AGX3_TOTAL_JOINED_BREAKS,
    AGX3_TOTAL_LOOP_CARRIERS,
    AGX3_TOTAL_LOOP_FOLDED_STAGING_WAITS,
+   AGX3_TOTAL_FOLDED_CF_DRAINS,
+   AGX3_TOTAL_LOOP_FOLDED_CF_DRAINS,
    AGX3_TOTAL_CARRIERS,
    AGX3_TOTAL_CARRIERS_SEEN,
    AGX3_TOTAL_DRAINS,
@@ -15563,6 +15629,7 @@ struct agx3_cf_attempt {
    bool join, keep_loop_entries, join_all_break_footers;
    enum agx3_break_joins breaks;
    unsigned size, carriers, loop_carriers, loop_folded_staging_waits;
+   unsigned folded_cf_drains, loop_folded_cf_drains;
    unsigned loop_drains, drains;
    unsigned joined_arms, joined_breaks, refused_breaks, kept_loop_entries;
 };
@@ -15604,6 +15671,8 @@ agx3_cf_attempt_measure(const agx_context *ctx, unsigned size,
    a->carriers = agx3_native_stats.wait_carriers;
    a->loop_carriers = ctx->agx3_loop_carriers;
    a->loop_folded_staging_waits = ctx->agx3_loop_folded_staging_waits;
+   a->folded_cf_drains = ctx->agx3_folded_cf_drains;
+   a->loop_folded_cf_drains = ctx->agx3_loop_folded_cf_drains;
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->out && ctx->out->uses_ray_traversal) {
@@ -15614,8 +15683,9 @@ agx3_cf_attempt_measure(const agx_context *ctx, unsigned size,
 
 /* Ray-traversal compute shaders measure loop drains as well as carriers.
  * Prefer fewer loop drains because a wait attached to a branch can stall a
- * loop without a separate carrier. For other shaders the drain fields stay
- * zero.
+ * loop without a separate carrier. Folded AGX3 CF and spill-store WAR waits
+ * count alongside carriers so folding never trades joined arms or spill-free
+ * loops for extra CF drains or WAR stalls.
  */
 static bool
 agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
@@ -15623,14 +15693,26 @@ agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
 {
    if (a->loop_drains != b->loop_drains)
       return a->loop_drains < b->loop_drains;
-   const unsigned a_loop_waits = a->loop_carriers + a->loop_folded_staging_waits;
-   const unsigned b_loop_waits = b->loop_carriers + b->loop_folded_staging_waits;
+   const unsigned a_loop_waits = a->loop_carriers +
+                                 a->loop_folded_staging_waits +
+                                 a->loop_folded_cf_drains;
+   const unsigned b_loop_waits = b->loop_carriers +
+                                 b->loop_folded_staging_waits +
+                                 b->loop_folded_cf_drains;
    if (a_loop_waits != b_loop_waits)
       return a_loop_waits < b_loop_waits;
-   if (a->loop_carriers != b->loop_carriers)
-      return a->loop_carriers < b->loop_carriers;
-   if (a->carriers != b->carriers)
-      return a->carriers < b->carriers;
+   const unsigned a_loop_cf_waits =
+      a->loop_carriers + a->loop_folded_cf_drains;
+   const unsigned b_loop_cf_waits =
+      b->loop_carriers + b->loop_folded_cf_drains;
+   if (a_loop_cf_waits != b_loop_cf_waits)
+      return a_loop_cf_waits < b_loop_cf_waits;
+   if (a->loop_folded_cf_drains != b->loop_folded_cf_drains)
+      return a->loop_folded_cf_drains < b->loop_folded_cf_drains;
+   const unsigned a_waits = a->carriers + a->folded_cf_drains;
+   const unsigned b_waits = b->carriers + b->folded_cf_drains;
+   if (a_waits != b_waits)
+      return a_waits < b_waits;
    if (a->drains != b->drains)
       return a->drains < b->drains;
    return a->size < b->size;
@@ -15643,9 +15725,13 @@ agx3_cf_attempt_wins(const struct agx3_cf_attempt *a,
                      const struct agx3_cf_attempt *best, bool wins_ties)
 {
    if (a->join_all_break_footers &&
-       (a->loop_carriers + a->loop_folded_staging_waits >
-           best->loop_carriers + best->loop_folded_staging_waits ||
-        a->carriers > best->carriers || a->drains > best->drains))
+       (a->loop_carriers + a->loop_folded_staging_waits +
+           a->loop_folded_cf_drains >
+           best->loop_carriers + best->loop_folded_staging_waits +
+           best->loop_folded_cf_drains ||
+        a->carriers + a->folded_cf_drains >
+           best->carriers + best->folded_cf_drains ||
+        a->drains > best->drains))
       return false;
    return agx3_cf_attempt_better(a, best) ||
           (wins_ties && !agx3_cf_attempt_better(best, a));
@@ -15700,6 +15786,8 @@ agx3_emit_totals(const agx_context *ctx, unsigned bytes,
    total[AGX3_TOTAL_LOOP_CARRIERS] = ctx->agx3_loop_carriers;
    total[AGX3_TOTAL_LOOP_FOLDED_STAGING_WAITS] =
       ctx->agx3_loop_folded_staging_waits;
+   total[AGX3_TOTAL_FOLDED_CF_DRAINS] = ctx->agx3_folded_cf_drains;
+   total[AGX3_TOTAL_LOOP_FOLDED_CF_DRAINS] = ctx->agx3_loop_folded_cf_drains;
    total[AGX3_TOTAL_CARRIERS] = agx3_native_stats.wait_carriers;
    total[AGX3_TOTAL_CARRIERS_SEEN] = carriers_seen;
    total[AGX3_TOTAL_DRAINS] = agx3_native_stats.cf_drains;
@@ -15868,6 +15956,9 @@ agx3_emit_copy(agx_context *ctx, struct util_dynarray *emission,
    ctx->agx3_loop_carriers += AGX3_COPIED(AGX3_TOTAL_LOOP_CARRIERS);
    ctx->agx3_loop_folded_staging_waits +=
       AGX3_COPIED(AGX3_TOTAL_LOOP_FOLDED_STAGING_WAITS);
+   ctx->agx3_folded_cf_drains += AGX3_COPIED(AGX3_TOTAL_FOLDED_CF_DRAINS);
+   ctx->agx3_loop_folded_cf_drains +=
+      AGX3_COPIED(AGX3_TOTAL_LOOP_FOLDED_CF_DRAINS);
    agx3_native_stats.wait_carriers += AGX3_COPIED(AGX3_TOTAL_CARRIERS);
    agx3_native_stats.cf_drains += AGX3_COPIED(AGX3_TOTAL_DRAINS);
    agx3_native_stats.loop_cf_drains += AGX3_COPIED(AGX3_TOTAL_LOOP_DRAINS);
@@ -19115,6 +19206,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    ctx->agx3_joined_breaks = 0;
    ctx->agx3_loop_carriers = 0;
    ctx->agx3_loop_folded_staging_waits = 0;
+   ctx->agx3_folded_cf_drains = 0;
+   ctx->agx3_loop_folded_cf_drains = 0;
    unsigned carriers_seen = agx3_native_stats.wait_carriers;
    bool last_in_loop = false;
 
@@ -19668,11 +19761,19 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   res[first].wait_mask |= retire;
                   cf_outstanding = 0;
                } else if (!cf_has_pixel_prelude &&
-                          agx3_cf_compare_can_wait(enc, I, retire,
-                                                   agx_is_agx3d(&ctx->key->dev))) {
+                          agx3_cf_op_can_wait(enc, I, retire,
+                                              after_loop_backedge,
+                                              agx_is_agx3d(&ctx->key->dev))) {
+                  const bool folded_cf =
+                     !agx3_cf_compare_can_wait(enc, I, retire,
+                                               agx_is_agx3d(&ctx->key->dev));
                   cf_compare_drains = true;
                   cf_wait = retire;
                   cf_outstanding = 0;
+                  if (folded_cf) {
+                     ctx->agx3_folded_cf_drains++;
+                     ctx->agx3_loop_folded_cf_drains += loop_depth > 0;
+                  }
                   if (cf_drains[instr_index]) {
                      agx3_native_stats.cf_drains++;
                      agx3_native_stats.loop_cf_drains += loop_depth > 0;
@@ -24100,10 +24201,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * k_fence_twice, k_tgbar_tex, k_atf_tg, k_atf_dev), and on no
              * unrelated producer (k_fence_ld). G18G keeps j873's texture
              * barrier, which retires everything outstanding. */
+            const bool direct_wait = agx3_scoped_barrier_folds_wait(enc, I->imm);
             const bool m5_texture = agx3_m5_texture_barrier(enc, I->imm);
             const uint16_t image_wait =
                ctx->key->dev.emit_agx3d ? 0 :
-               m5_texture ? image_write_slots & outstanding_here :
+               (direct_wait && (m5_texture || texture_wait))
+                  ? image_write_slots & outstanding_here :
                texture_wait ? image_write_slots & outstanding_here & ~1u : 0;
             const uint16_t retire =
                wait | image_wait |
@@ -24112,7 +24215,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (!agx3_emit_scoped_barrier(emission, enc, I, retire))
                AGX3_REFUSE(I);
             const uint16_t completed =
-               retire | (texture_wait && !m5_texture ? 1u : 0);
+               retire | (texture_wait && !m5_texture &&
+                         (!direct_wait || retire == 0) ? 1u : 0);
             outstanding &= (uint16_t)~completed;
             agx3_r0_inflight &= (uint16_t)~completed;
             r0_waited = 0;
