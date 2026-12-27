@@ -39345,3 +39345,143 @@ TEST_F(AGX3PackBinary, VertexOutputAndTextureInlineStagingAcrossAgx3)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST_F(AGX3PackBinary, ShadowCompareInlineAndDirectStagingAcrossAgx3)
+{
+   /* Shadow comparison reference (src[5]) fed by ALU inline-stages directly
+    * into the shadow staging word across AGX3B, AGX3C, and AGX3D, for 2D
+    * and 2D_ARRAY shadow samples. */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool is_array : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " array=" << is_array);
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index layer = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index z = agx_preload(b, agx_register(6, AGX_SIZE_32));
+         agx_index bias = agx_preload(b, agx_register(8, AGX_SIZE_32));
+
+         agx_index su = agx_fadd(b, u, bias);
+         agx_index sv = agx_fadd(b, v, bias);
+         agx_index ref = agx_ffma(b, z, agx_uniform(0, AGX_SIZE_32), bias);
+
+         agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         s->dest[0] = dst;
+         s->dim = is_array ? AGX_DIM_2D_ARRAY : AGX_DIM_2D;
+         s->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         s->mask = 0x1;
+         s->shadow = true;
+         s->agx3_split_coords = true;
+         s->src[0] = su;
+         s->src[1] = agx_immediate(0);
+         s->src[2] = agx_immediate(0);
+         s->src[3] = agx_immediate(0);
+         s->src[4] = agx_immediate(0);
+         s->src[5] = ref;
+         s->src[6] = sv;
+         s->src[7] = is_array ? layer : agx_null();
+         agx_builder_insert(&b->cursor, s);
+         agx_instr *sp = agx_split(b, 4, dst);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_store(b, sp->dest[0], agx_uniform(4, AGX_SIZE_64),
+                          agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, 0);
+         agx_stop(b);
+
+         ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+         agx_validate(b->shader, "shadow inline stage");
+         EXPECT_TRUE(agx_is_null(s->src[5]));
+
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         agx3_native_stats = {};
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.staging_copies, 0u);
+         if (key.dev.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         util_dynarray_fini(&bin);
+      }
+   }
+
+   /* Direct uniform and immediate shadow references stage without COPY across
+    * AGX3B, AGX3C, and AGX3D. */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool is_imm : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " is_imm=" << is_imm);
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index ref = is_imm ? agx_mov_imm(b, 32, 0x3f000000u)
+                                : agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+
+         agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         s->dest[0] = dst;
+         s->dim = AGX_DIM_2D;
+         s->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         s->mask = 0x1;
+         s->shadow = true;
+         s->agx3_split_coords = true;
+         s->src[0] = u;
+         s->src[1] = agx_immediate(0);
+         s->src[2] = agx_immediate(0);
+         s->src[3] = agx_immediate(0);
+         s->src[4] = agx_immediate(0);
+         s->src[5] = ref;
+         s->src[6] = v;
+         s->src[7] = agx_null();
+         agx_builder_insert(&b->cursor, s);
+         agx_instr *sp = agx_split(b, 4, dst);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_store(b, sp->dest[0], agx_uniform(4, AGX_SIZE_64),
+                          agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, 0);
+         agx_stop(b);
+
+         ASSERT_TRUE(agx3_split_texture_coordinates(b->shader));
+         agx_dce(b->shader, false);
+         agx_validate(b->shader, "shadow direct stage");
+         EXPECT_EQ(s->src[5].type,
+                   is_imm ? AGX_INDEX_IMMEDIATE : AGX_INDEX_UNIFORM);
+
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         agx3_native_stats = {};
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         /* Live u, v stage via COPY; immediate shadow ref stages via ldimm
+          * (not a COPY), while uniform shadow ref stages directly via
+          * uniform-to-staging COPY without an intermediate GPR move. */
+         EXPECT_EQ(agx3_native_stats.staging_copies, is_imm ? 2u : 3u);
+         if (key.dev.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         util_dynarray_fini(&bin);
+      }
+   }
+}

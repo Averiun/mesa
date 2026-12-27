@@ -4390,6 +4390,20 @@ agx3_g18g_sample_coord_dest(const agx_instr *I, uint8_t slot, unsigned comp)
       return g18g_array ? g18g_array_base + AGX3_TEX_G18G_ARRAY_Y
              : (g18g_gradient || g18g_fixed_gather) ? AGX3_TEX_G18G_ARRAY_Y
                                                     : coord + 2;
+   if (comp == 3) {
+      const bool explicit_lod = I->lod_mode == AGX_LOD_MODE_LOD_MIN;
+      const bool immediate_lod =
+         explicit_lod && !I->memory_is_packed &&
+         I->src[1].type == AGX_INDEX_IMMEDIATE;
+      const bool register_bias =
+         I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+         (I->memory_is_packed || I->src[1].type != AGX_INDEX_IMMEDIATE);
+      const bool g18g_level_word =
+         (explicit_lod && !immediate_lod) || register_bias;
+      return g18g_array ? g18g_array_base + 6
+             : g18g_fixed_gather ? 6
+             : coord + (g18g_level_word ? 6 : 4);
+   }
    return coord + AGX3_TEX_G18G_Z_WORD;
 }
 
@@ -4734,12 +4748,25 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    M5_SMP_OUTSIDE(I->src[3].memory || I->src[3].abs || I->src[3].neg ||
                      I->src[4].memory || I->src[4].abs || I->src[4].neg,
                   "descriptor operand modifier");
-   M5_SMP_OUTSIDE(shadow && (!agx3_tex_plain_reg(I->src[5]) ||
+   const bool inline_shadow =
+      split && shadow && !cube && !register_offset &&
+      (inline_staged_mask & BITFIELD_BIT(3));
+   const bool direct_shadow =
+      split && shadow && !cube && !register_offset && !inline_shadow &&
+      agx3_stage_direct_src_ok(I->src[5]);
+   M5_SMP_OUTSIDE((inline_staged_mask & ~0xfu) ||
+                     ((inline_staged_mask & BITFIELD_BIT(3)) && !inline_shadow),
+                  "inline shadow staging shape");
+   M5_SMP_OUTSIDE(shadow &&
+                     (inline_shadow
+                         ? !agx_is_null(I->src[5])
+                         : (!direct_shadow &&
+                            (!agx3_tex_plain_reg(I->src[5]) ||
                              I->src[5].size != AGX_SIZE_32 ||
-                             I->src[5].value > 126),
+                             I->src[5].value > 126))),
                   "comparison reference is not a plain 32-bit register");
-   M5_SMP_OUTSIDE(shadow && agx_channels(I->src[5]) !=
-                              (register_offset ? 2 : 1),
+   M5_SMP_OUTSIDE(shadow && !inline_shadow && !direct_shadow &&
+                     agx_channels(I->src[5]) != (register_offset ? 2 : 1),
                   "comparison reference channel count");
    M5_SMP_OUTSIDE(shadow && offset && !immediate_offset && !register_offset,
                   "comparison with an unrepresentable offset");
@@ -5299,7 +5326,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          return agx3_tex_decline(I, __LINE__);
    }
 
-   if (shadow && !cube) {
+   if (shadow && !cube && !(inline_staged_mask & BITFIELD_BIT(3))) {
       const bool compare_discard = enc == AGX_ISA_ENCODING_AGX3B
                                       ? I->src[5].discard
                                       : !preserve_coords || I->src[5].discard;
@@ -5314,15 +5341,18 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
        * reference moves one word up then, as in Apple's m6-shadow-lod. */
       const bool g18g_level_word =
          g18g && ((explicit_lod && !immediate_lod) || register_bias);
-      if (!agx3_tex_stage_copy_hints(enc,
-                                     g18g_array ? g18g_array_base + 6
-                                     : g18g_fixed_gather ? 6
-                                     : g18g ? coord + (g18g_level_word ? 6 : 4)
-                                          : base + 4,
-                                     I->src[5].value,
+      const uint16_t shadow_dest =
+         g18g_array ? g18g_array_base + 6
+         : g18g_fixed_gather ? 6
+         : g18g ? coord + (g18g_level_word ? 6 : 4)
+                : base + 4;
+      const bool staged_shadow = direct_shadow
+         ? agx3_stage_direct_src(enc, shadow_dest, I->src[5], stage_slot, 0,
+                                 bytes, &len)
+         : agx3_tex_stage_copy_hints(enc, shadow_dest, I->src[5].value,
                                      stage_slot, 0, compare_cache,
-                                     compare_discard, bytes, &len) ||
-          !agx3_append(emission, bytes, len))
+                                     compare_discard, bytes, &len);
+      if (!staged_shadow || !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
    }
 
@@ -5818,6 +5848,15 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                                   cube_array ? 4 :
                                   (array || three_d || cube) ? 3 : 2) &&
        !(I->src[0].value & 3) && I->src[0].value <= max_coord);
+   const bool inline_shadow =
+      split && shadow && !published && !cube && !register_offset &&
+      !staged_offset && (inline_staged_mask & BITFIELD_BIT(3));
+   const bool direct_shadow =
+      split && shadow && !published && !cube && !register_offset &&
+      !staged_offset && !inline_shadow && agx3_stage_direct_src_ok(I->src[5]);
+   if ((inline_staged_mask & ~0xfu) ||
+       ((inline_staged_mask & BITFIELD_BIT(3)) && !inline_shadow))
+      return agx3_tex_decline(I, __LINE__);
    if (I->nr_dests != 1 || I->nr_srcs != source_count ||
        !agx3_tex_plain_reg(I->dest[0]) ||
        (I->dest[0].size != AGX_SIZE_16 &&
@@ -5855,12 +5894,16 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                  ? false
                  : staged_offset
                   ? false
-                  : (!agx3_tex_plain_reg(I->src[5]) ||
-                     I->src[5].size != AGX_SIZE_32 ||
-                     agx_channels(I->src[5]) != 1 ||
-                     I->src[5].value >
-                        (enc == AGX_ISA_ENCODING_AGX3B ? 254u : 126u) ||
-                     (offset && !immediate_offset)))
+                  : inline_shadow
+                   ? (!agx_is_null(I->src[5]) || (offset && !immediate_offset))
+                   : direct_shadow
+                    ? (offset && !immediate_offset)
+                    : (!agx3_tex_plain_reg(I->src[5]) ||
+                       I->src[5].size != AGX_SIZE_32 ||
+                       agx_channels(I->src[5]) != 1 ||
+                       I->src[5].value >
+                          (enc == AGX_ISA_ENCODING_AGX3B ? 254u : 126u) ||
+                       (offset && !immediate_offset)))
            : offset ? (!immediate_offset && !register_offset && !staged_offset)
                      : !agx_is_null(I->src[5]))) ||
        (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_ARRAY && !three_d &&
@@ -6408,16 +6451,21 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * 4 that later samples would overwrite. */
    if (shadow && !published &&
        (!cube || enc == AGX_ISA_ENCODING_AGX3C) &&
-       (!agx3_tex_stage_copy_hints(
-           enc, coord + 4, I->src[5].value, stage_slot, 0,
-           /* C names exactly one hint; with a staged offset after it the
-            * reference copy keeps the register (cache). */
-           enc == AGX_ISA_ENCODING_AGX3C
-              ? (staged_offset || !I->src[5].discard)
-              : I->src[5].cache,
-           staged_offset ? false : I->src[5].discard, bytes, &len) ||
-        !agx3_append(emission, bytes, len)))
-      return agx3_tex_decline(I, __LINE__);
+       !(inline_staged_mask & BITFIELD_BIT(3))) {
+      const bool staged_shadow = direct_shadow
+         ? agx3_stage_direct_src(enc, coord + 4, I->src[5], stage_slot, 0,
+                                 bytes, &len)
+         : agx3_tex_stage_copy_hints(
+              enc, coord + 4, I->src[5].value, stage_slot, 0,
+              /* C names exactly one hint; with a staged offset after it the
+               * reference copy keeps the register (cache). */
+              enc == AGX_ISA_ENCODING_AGX3C
+                 ? (staged_offset || !I->src[5].discard)
+                 : I->src[5].cache,
+              staged_offset ? false : I->src[5].discard, bytes, &len);
+      if (!staged_shadow || !agx3_append(emission, bytes, len))
+         return agx3_tex_decline(I, __LINE__);
+   }
 
    if (staged_component_offset) {
       if (!agx3_tex_stage_offset_2d(
@@ -21366,8 +21414,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      inline_consumer, inline_slot,
                      I->agx3_tex_coord_component);
                } else {
-                  staging_dest =
-                     inline_bank + 2 * (uint16_t)I->agx3_tex_coord_component;
+                  const unsigned comp = I->agx3_tex_coord_component;
+                  staging_dest = inline_bank + (comp == 3 ? 4u : 2u * comp);
                }
                staging_slot_id = inline_slot;
             } else {
