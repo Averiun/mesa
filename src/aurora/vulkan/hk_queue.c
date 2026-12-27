@@ -18173,6 +18173,48 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       p->lead_stamp_cs = run->detach_lead_ts ? aux_cs_buf + aux_cs_off : NULL;
       aux_cs_off += run->detach_lead_ts ? 1u : 0u;
       hk_render_pack_init(&p->cmd, &p->cs, cmds + run->first, run->count);
+      struct hk_render_pack_suffix_sync suffix_stack[64];
+      struct hk_render_pack_suffix_sync *suffix =
+         run->count <= ARRAY_SIZE(suffix_stack)
+            ? suffix_stack
+            : malloc(run->count * sizeof(*suffix));
+      if (suffix) {
+         struct hk_render_pack_suffix_sync running = {0};
+         for (unsigned j = run->count; j-- > 0;) {
+            suffix[j] = running;
+            const struct hk_cmd_buffer *src_j = cmds[run->first + j];
+            if (hk_render_pack_is_empty_bridge(src_j) ||
+                list_is_empty(&src_j->control_streams))
+               continue;
+            if (hk_render_pack_is_timestamp_only_cb(src_j, NULL)) {
+               running.carry |= hk_sync_full_kinds(HK_SYNC_STAMP);
+               running.ta_carry |= HK_SYNC_STAMP;
+               continue;
+            }
+            const struct hk_cs *post_j = NULL;
+            const struct hk_cs *item_j = NULL;
+            if (j == 0)
+               item_j = hk_render_pack_edge_streams(src_j, true, NULL, &post_j,
+                                                    NULL);
+            else if (j + 1 == run->count)
+               item_j = hk_render_pack_edge_streams(src_j, false, NULL, &post_j,
+                                                    NULL);
+            else
+               item_j = hk_render_pack_find_vdm(src_j, NULL, &post_j);
+            if (!item_j)
+               item_j = list_first_entry(&src_j->control_streams,
+                                         struct hk_cs, node);
+            running.carry |= hk_sync_full_kinds(item_j->sync.kind);
+            if (post_j && !post_j->sync.heap_reset_only)
+               running.carry |= hk_sync_full_kinds(post_j->sync.kind);
+            running.ta_carry |=
+               item_j->sync.kind |
+               (item_j->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+               (item_j->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
+               hk_sync_stream_vtx_gates(&item_j->sync);
+            running.vtx_indirect |= item_j->sync.vtx_indirect;
+         }
+      }
       uint16_t preceding = 0;
       unsigned added = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
@@ -18209,9 +18251,11 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       }
       for (unsigned m = 0; ok && m < run->count; ++m) {
          const struct hk_cmd_buffer *source = cmds[run->first + m];
+         const struct hk_render_pack_suffix_sync *m_suffix =
+            suffix ? &suffix[m] : NULL;
          if (hk_render_pack_is_empty_bridge(source)) {
-            hk_render_pack_add_empty_bridge(&p->cmd, &p->cs, source,
-                                            &preceding);
+            hk_render_pack_add_empty_bridge_suffix(&p->cmd, &p->cs, source,
+                                                   &preceding, m_suffix);
             if (n_pre || n_post) {
                hk_render_pack_add_cdm_tail(&p->cmd, source, NULL, NULL, NULL,
                                            NULL, last_cdm);
@@ -18228,7 +18272,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (list_is_empty(&source->control_streams))
             continue;
          if (hk_render_pack_is_timestamp_only_cb(source, NULL)) {
-            hk_render_pack_add_ts_cb(&p->cmd, &p->cs, source, &preceding);
+            hk_render_pack_add_ts_cb_suffix(&p->cmd, &p->cs, source, &preceding,
+                                            m_suffix);
             list_for_each_entry(const struct hk_cs, tcs,
                                 &source->control_streams, node) {
                if (!hk_render_pack_attach_stamp(
@@ -18434,9 +18479,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                 item->sync.lead_ts_defer)
                drop_lead_ts = true;
          }
-         ok = hk_render_pack_add_ex(&p->cmd, &p->cs, source, item, added == 0,
-                                    added + 1 == run->real_count, &preceding,
-                                    drop_lead_ts);
+         ok = hk_render_pack_add_ex_suffix(
+            &p->cmd, &p->cs, source, item, added == 0,
+            added + 1 == run->real_count, &preceding, drop_lead_ts, m_suffix);
          p->cs.timestamp.vtx_end = pre_vtx_end;
          p->cs.timestamp.end = pre_end;
          if (ok && item->timestamp.vtx_end.handle && !detached_this) {
@@ -18512,6 +18557,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
          }
       }
+      if (suffix != suffix_stack)
+         free(suffix);
       if (!ok) {
          run_count = 0;
          break;
