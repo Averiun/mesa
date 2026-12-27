@@ -24427,6 +24427,8 @@ hk_tier1_reopt_publish(struct hk_tier1_reopt *reopt,
       opt->lod_bias_source = orig->lod_bias_source;
       opt->long_texel_source = orig->long_texel_source;
       opt->store_window_source = orig->store_window_source;
+      opt->cover_no_physical_writes = orig->cover_no_physical_writes;
+      opt->no_physical_access = orig->no_physical_access;
       hk_api_shader_update_fast_bind(opt);
       for (unsigned i = 0; i < hk_api_num_variants(orig); i++)
          __atomic_store_n(&orig->variants[i].tier1_superseded, true,
@@ -27705,6 +27707,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   nir_shader *mesh_sw_nir_in,
                   nir_shader *mesh_flat_fs_nir_in,
                   const struct poly_passthrough_gs_key *conservative_gs,
+                  bool cover_no_physical_writes,
+                  bool no_physical_access,
                   struct hk_api_shader **shader_out)
 {
    /* Compiled for a fragment shader reading PerVertexKHR inputs; a G17P mesh
@@ -29091,6 +29095,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    obj->g17p_sample_variants = sample_variant_count;
+   obj->cover_no_physical_writes = cover_no_physical_writes;
+   obj->no_physical_access = no_physical_access;
    obj->border_emulating = border_emulating;
    obj->minmax_emulating = minmax_emulating;
    obj->min_lod_candidate_mask = min_lod_candidate_mask;
@@ -30715,6 +30721,8 @@ static bool hk_twin_prebuild_wanted(const struct hk_device *dev,
 static void hk_twin_prebuild_add(struct hk_device *dev,
                                  struct hk_api_shader *obj,
                                  const VkAllocationCallbacks *pAllocator);
+static void hk_analyze_physical_access(nir_shader *nir, bool *no_writes_out,
+                                       bool *no_access_out);
 
 VkResult
 hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
@@ -30729,8 +30737,12 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    struct hk_2d_stencil_candidate *s2d_ptr = NULL;
    struct hk_compute_opt_candidate co_cand = {0};
    struct hk_compute_opt_candidate *co_ptr = NULL;
+   bool cover_no_physical_writes = false;
+   bool no_physical_access = false;
 
    if (info && info->nir) {
+      hk_analyze_physical_access(info->nir, &cover_no_physical_writes,
+                                 &no_physical_access);
       if (hk_maybe_build_byte_stencil(dev, info->nir, info, &bs_cand))
          bs_ptr = &bs_cand;
       else if (hk_maybe_build_2d_stencil(dev, info->nir, info, &s2d_cand))
@@ -30747,7 +30759,9 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             co_ptr, NULL, NULL, false, 0u, NULL,
                                             HK_TWIN_BORDER,
                                             false, NULL, false, 0, true, true,
-                                            NULL, NULL, NULL, shader_out);
+                                            NULL, NULL, NULL,
+                                            cover_no_physical_writes,
+                                            no_physical_access, shader_out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *shader_out, allocator);
    if (bs_cand.tiled_nir)
@@ -30895,7 +30909,7 @@ hk_compile_meta_shader(struct hk_device *dev,
       dev, &info, NULL, NULL, NULL, NULL, NULL, false, false, false, NULL, NULL,
       NULL, NULL, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, false, 0u,
       NULL, HK_TWIN_BORDER, false, NULL, false, 0, true, true, NULL, NULL,
-      conservative ? gs : NULL, out);
+      conservative ? gs : NULL, false, false, out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *out, NULL);
    if (result != VK_SUCCESS || !cache)
@@ -31206,7 +31220,9 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                              src != obj->mesh_source) ||
                                                (obj->sw_vs_source != NULL &&
                                                 src != obj->sw_vs_source),
-                                            false, NULL, NULL, NULL, &shader);
+                                            false, NULL, NULL, NULL,
+                                            obj->cover_no_physical_writes,
+                                            obj->no_physical_access, &shader);
    if (result == VK_SUCCESS) {
       for (unsigned v = 0; v < hk_api_num_variants(shader); ++v) {
          if (shader->variants[v].g17p_mono_postopt_nir) {
@@ -31681,6 +31697,8 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
       hk_twin_set_sw_mesh(dev, obj, *out);
       hk_twin_set_sparse_bda_deferred(obj, twin_kind, apply_lod_bias,
                                       apply_long_texel, *out);
+      (*out)->cover_no_physical_writes = obj->cover_no_physical_writes;
+      (*out)->no_physical_access = obj->no_physical_access;
       p_atomic_set(&(*out)->prelink_pending, 1);
       return VK_SUCCESS;
    }
@@ -33110,6 +33128,8 @@ hk_create_folded_passthrough_gs(struct hk_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    obj->folded_passthrough_gs = true;
+   obj->cover_no_physical_writes = true;
+   obj->no_physical_access = true;
    obj->clip_m1_1 = hk_clip_compatible(
       dev, hk_make_feature_key(dev->dev.chip, features, state,
                                VK_SHADER_STAGE_GEOMETRY_BIT, 0));
@@ -34007,6 +34027,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    mesh_sw_nirs[i],
                                    mesh_flat_fs_nirs[i],
                                    NULL,
+                                   cover_no_physical_writes[i],
+                                   no_physical_access[i],
                                    (struct hk_api_shader **)&shaders_out[i]);
       }
       if (bs_cands[i].tiled_nir) {
@@ -34070,10 +34092,6 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
          return result;
       }
-      struct hk_api_shader *api =
-         container_of(shaders_out[i], struct hk_api_shader, vk);
-      api->cover_no_physical_writes = cover_no_physical_writes[i];
-      api->no_physical_access = no_physical_access[i];
    }
 
    if (identity_copy4) {
