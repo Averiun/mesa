@@ -2618,12 +2618,17 @@ inline_staging_consumer(const agx_context *ctx, const agx_instr *I)
       return true;
    }
 
+   if (I->op == AGX_OPCODE_ST_VARY) {
+      return ctx->stage == MESA_SHADER_VERTEX && I->nr_srcs == 2 &&
+             I->nr_dests == 0;
+   }
+
    return false;
 }
 
-/* Fuse single-use FADD/FMUL/FFMA producers directly into the staging bank of
- * split IMAGE_WRITE data components and non-published split TEXTURE_SAMPLE
- * coordinates (e.g. reg-LOD 2D_ARRAY and 3D samples). Each fused producer
+/* Fuse single-use ALU producers directly into the staging bank of split
+ * IMAGE_WRITE data/coords, non-published split TEXTURE_SAMPLE/TEXTURE_LOAD/
+ * IMAGE_LOAD coordinates, and vertex ST_VARY outputs. Each fused producer
  * targets the consumer's staging bank and slot directly, eliminating both
  * the intermediate GPR and the staging COPY without allocating an extra
  * publication resource or scoreboard slot. */
@@ -2633,7 +2638,8 @@ agx3_fuse_inline_staging(agx_context *ctx)
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
-        ctx->stage != MESA_SHADER_COMPUTE) ||
+        ctx->stage != MESA_SHADER_COMPUTE &&
+        ctx->stage != MESA_SHADER_VERTEX) ||
        ctx->is_preamble || !ctx->alloc ||
        (ctx->stage == MESA_SHADER_FRAGMENT &&
         ctx->key->fs.ignore_tib_dependencies))
@@ -2709,11 +2715,13 @@ agx3_fuse_inline_staging(agx_context *ctx)
             continue;
 
          const bool is_write = consumer->op == AGX_OPCODE_IMAGE_WRITE;
+         const bool is_vary = consumer->op == AGX_OPCODE_ST_VARY;
          const bool g18g_one = is_write && agx_is_agx3d(&ctx->key->dev) &&
                                consumer->format == AGX_FORMAT_I32 &&
                                consumer->dim == AGX_DIM_2D;
          const unsigned data_ncomps =
-            is_write
+            is_vary ? 1u
+            : is_write
                ? (consumer->agx3_split_write_data ? (g18g_one ? 1u : 4u) : 0u)
                : (consumer->dim == AGX_DIM_3D ? 3u : 2u);
          const unsigned coord_ncomps =
@@ -2738,9 +2746,10 @@ agx3_fuse_inline_staging(agx_context *ctx)
             if (is_write && c < 4 && c >= data_ncomps)
                continue;
             const unsigned s =
-               is_write ? (c < 4 ? agx3_image_write_data_src(consumer, c)
-                                 : agx3_image_write_coord_src(consumer, c - 4))
-                        : (c ? c + 5 : 0);
+               is_vary  ? 1u
+               : is_write ? (c < 4 ? agx3_image_write_data_src(consumer, c)
+                                   : agx3_image_write_coord_src(consumer, c - 4))
+                          : (c ? c + 5 : 0);
             src_slot[c] = s;
             const agx_index src = consumer->src[s];
             if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
@@ -3190,7 +3199,8 @@ agx3_sink_inline_staging_producers(agx_context *ctx)
       agx_foreach_instr_in_block(block, C) {
          if (!C->agx3_inline_stage || C->agx3_tex_coord_stage ||
              (C->op != AGX_OPCODE_TEXTURE_LOAD &&
-              C->op != AGX_OPCODE_IMAGE_LOAD))
+              C->op != AGX_OPCODE_IMAGE_LOAD &&
+              C->op != AGX_OPCODE_ST_VARY))
             continue;
 
          agx_instr *rev[4] = {NULL, NULL, NULL, NULL};

@@ -39215,3 +39215,133 @@ TEST_F(AGX3PackBinary, IcmpselInlineStagingEncodesAndTranscodesOnAgx3cAndAgx3d)
       EXPECT_FALSE(agx3_fuse_inline_staging(b->shader));
    }
 }
+
+TEST_F(AGX3PackBinary, VertexOutputAndTextureInlineStagingAcrossAgx3)
+{
+   /* Vertex ST_VARY outputs fed by CONVERT, IADD, BITOP, RCP, and FCMPSEL
+    * inline-stage directly into the UVSW staging word across AGX3B, AGX3C,
+    * and AGX3D without intermediate staging COPYs. */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool early : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " early=" << early);
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_VERTEX;
+         b->shader->early_vertex_outputs = early;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+         agx_index a = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index c = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index x = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index y = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+         agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_convert_to(b, v0, agx_immediate(AGX_CONVERT_U32_TO_F), a,
+                        AGX_ROUND_RTE);
+         agx_index v1 = agx_iadd(b, a, agx_immediate(7), 0);
+         agx_index v2 = agx_bitop(b, a, c, UTIL_LUT2(a & b));
+         agx_index v3 = agx_rcp(b, x);
+         agx_index v4 = agx_fcmpsel(b, x, y, x, y, AGX_FCOND_GT);
+
+         agx_st_vary(b, agx_immediate(0), v0);
+         agx_st_vary(b, agx_immediate(1), v1);
+         agx_st_vary(b, agx_immediate(2), v2);
+         agx_st_vary(b, agx_immediate(3), v3);
+         agx_st_vary(b, agx_immediate(4), v4);
+         agx_stop(b);
+
+         ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+         agx_validate(b->shader, "vs inline st_vary");
+
+         unsigned fused = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_ST_VARY && I->agx3_inline_stage)
+               fused++;
+         }
+         EXPECT_EQ(fused, 5u);
+
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         agx3_native_stats = {};
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.staging_copies, 0u);
+         if (key.dev.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         util_dynarray_fini(&bin);
+      }
+   }
+
+   /* Vertex TEXTURE_LOAD coordinates also inline-stage on AGX3B/3C/3D. */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index handle = agx_preload(b, agx_register(4, AGX_SIZE_64));
+      agx_index cx = agx_iadd(b, x, agx_immediate(1), 0);
+      agx_index cy = agx_iadd(b, y, agx_immediate(2), 0);
+
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *txf = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 8);
+      txf->dest[0] = dst;
+      txf->dim = AGX_DIM_2D;
+      txf->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      txf->mask = 0xf;
+      txf->agx3_split_coords = true;
+      txf->src[0] = cx;
+      txf->src[1] = agx_immediate(0);
+      txf->src[2] = agx_immediate(0);
+      txf->src[3] = handle;
+      txf->src[4] = agx_immediate(0);
+      txf->src[5] = agx_null();
+      txf->src[6] = cy;
+      txf->src[7] = agx_null();
+      agx_builder_insert(&b->cursor, txf);
+
+      agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_alloc_instr(b, AGX_OPCODE_SPLIT, 4, 1);
+      sp->dest[0] = c0;
+      sp->dest[1] = agx_null();
+      sp->dest[2] = agx_null();
+      sp->dest[3] = agx_null();
+      sp->src[0] = dst;
+      agx_builder_insert(&b->cursor, sp);
+      agx_st_vary(b, agx_immediate(0), c0);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+      agx_validate(b->shader, "vs inline txf");
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      /* Only the final ST_VARY c0 (fetched texel) stages via COPY; both
+       * texture coordinates stage inline. */
+      EXPECT_EQ(agx3_native_stats.staging_copies, 1u);
+      if (key.dev.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      util_dynarray_fini(&bin);
+   }
+}
