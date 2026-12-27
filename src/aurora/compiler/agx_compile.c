@@ -6946,7 +6946,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == 1) {
          const bool m5 =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g;
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
          bool all_scalar_regs = true;
          bool agx3_uniform_falu =
             agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble;
@@ -7123,7 +7123,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          }
       }
       const bool m5_ffma =
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g &&
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          !I->round_toward_zero;
       const bool m5_native_imm_ffma =
          m5_ffma && agx3c_native_single_imm_ffma(I);
@@ -10074,7 +10074,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                    I->src[other].type == AGX_INDEX_REGISTER) &&
                   !I->src[other].memory && agx_channels(I->src[other]) == 1) ||
                  (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                  !agx_is_agx3d(&ctx->key->dev) && !ctx->is_preamble &&
+                  !ctx->is_preamble &&
                   !I->round_toward_zero &&
                   I->src[other].type == AGX_INDEX_UNIFORM &&
                   !I->src[other].memory && !(I->src[other].value & 1) &&
