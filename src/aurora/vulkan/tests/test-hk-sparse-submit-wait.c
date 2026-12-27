@@ -149,13 +149,19 @@ run(unsigned mode)
    struct vk_device *dev = &f.dev->vk;
    vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
    dev->_lost.reported = true;
-   f.dev->dev.chip = mode == 4   ? AGX_CHIP_G17P
-                     : mode == 5 ? AGX_CHIP_G15S
-                     : mode == 6 ? AGX_CHIP_G16G
-                     : mode == 7 ? AGX_CHIP_G15G
-                     : mode == 8 ? AGX_CHIP_G18G
-                     : mode == 9 ? AGX_CHIP_G15C
-                                 : AGX_CHIP_G17C;
+   f.dev->dev.chip = mode == 4    ? AGX_CHIP_G17P
+                     : mode == 5  ? AGX_CHIP_G15S
+                     : mode == 6  ? AGX_CHIP_G16G
+                     : mode == 7  ? AGX_CHIP_G15G
+                     : mode == 8  ? AGX_CHIP_G18G
+                     : mode == 9  ? AGX_CHIP_G15C
+                     : mode == 10 ? AGX_CHIP_G13G
+                     : mode == 11 ? AGX_CHIP_G13X
+                     : mode == 12 ? AGX_CHIP_G14G
+                     : mode == 13 ? AGX_CHIP_G14X
+                     : mode == 14 ? AGX_CHIP_G13G
+                     : mode == 15 ? AGX_CHIP_G14G
+                                  : AGX_CHIP_G17C;
    f.dev->dev.ops.bo_bind = bo_bind;
    f.dev->dev.sparse_ro_offset = 1ull << 38;
    struct agx_va va = {.addr = 0x10000};
@@ -185,11 +191,12 @@ run(unsigned mode)
    thrd_t thread;
    CHECK(thrd_create(&thread, submit, &f) == thrd_success);
    await(&entered);
+   const bool lose_on_wait = mode == 1 || mode == 14 || mode == 15;
    if (mode < 2 || mode >= 4) {
       /* The bind thread is inside the completion wait, and the wait cannot
        * return until this thread lets it: nothing may be bound yet. */
       CHECK(!p_atomic_read(&binds));
-      if (mode == 0 || mode >= 4) {
+      if (!lose_on_wait) {
          set(&complete);
       } else {
          /* Lose the device, then end the bounded wait in progress: the bind
@@ -199,10 +206,10 @@ run(unsigned mode)
       }
    }
    CHECK(thrd_join(thread, NULL) == thrd_success);
-   CHECK(f.result == (mode == 1   ? VK_ERROR_DEVICE_LOST
-                      : mode == 2 ? VK_ERROR_UNKNOWN
-                                  : VK_SUCCESS));
-   CHECK(p_atomic_read(&binds) == (mode == 0 || mode >= 3));
+   CHECK(f.result == (lose_on_wait ? VK_ERROR_DEVICE_LOST
+                      : mode == 2  ? VK_ERROR_UNKNOWN
+                                   : VK_SUCCESS));
+   CHECK(p_atomic_read(&binds) == (!lose_on_wait && mode != 2));
    /* Only a bind that reached VM_BIND aliases the allocation here.
     * Even a different page can no longer rely on VA-only clear tracking.
     */
@@ -237,12 +244,12 @@ wait_under_backing_lock(void *data)
    return 0;
 }
 
-/* Verify that waiting for AGX3 sparse-bind input completion releases the
- * shared backing queue's lock so sibling logical queues sharing that kernel
- * queue (such as Async Compute sharing a compute/copy kernel queue with Copy)
- * can submit concurrently, while still re-acquiring the lock on every exit
- * path and preserving serialization when internally_synchronized or
- * AGX_DBG_1QUEUE is active. */
+/* Verify that waiting for sparse-bind input completion releases the shared
+ * backing queue's lock across every architecture so sibling logical queues
+ * sharing that kernel queue (such as Async Compute sharing a compute/copy
+ * kernel queue with Copy) can submit concurrently, while still re-acquiring
+ * the lock on every exit path and preserving serialization when
+ * internally_synchronized or AGX_DBG_1QUEUE is active. */
 static void
 run_shared_lock_case(enum agx_chip chip, unsigned case_id)
 {
@@ -337,11 +344,11 @@ main(void)
 {
    CHECK(mtx_init(&lock, mtx_plain) == thrd_success);
    CHECK(cnd_init(&cond) == thrd_success);
-   for (unsigned mode = 0; mode < 10; mode++)
+   for (unsigned mode = 0; mode < 16; mode++)
       run(mode);
    const enum agx_chip lock_chips[] = {
-      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15S, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lock_chips); i++) {
       for (unsigned case_id = 0; case_id < 4; case_id++)

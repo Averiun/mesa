@@ -85,15 +85,15 @@ struct hk_rc_sampler {
    struct agx_sampler_packed key;
 
    /* Reference count for this hardware sampler, protected by the heap mutex */
-   uint16_t refcount;
-
-   /* Index of this hardware sampler in the hardware sampler heap */
-   uint16_t index;
+   uint32_t refcount;
 
    /* Reference counts of live VkSamplers using this slot that are / are not
     * provably 1:1 pixel-copy safe (protected by the heap mutex). */
-   uint16_t copy_1to1_safe_refs;
-   uint16_t copy_1to1_unsafe_refs;
+   uint32_t copy_1to1_safe_refs;
+   uint32_t copy_1to1_unsafe_refs;
+
+   /* Index of this hardware sampler in the hardware sampler heap */
+   uint16_t index;
 
    /* A VK_EXT_descriptor_buffer capture/replay sampler uses it: the index
     * goes back to the replay pool (hk_descriptor_table_remove_replay()). */

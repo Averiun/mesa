@@ -2047,6 +2047,80 @@ agx_alu_accepts_forwarded_copy(const agx_context *ctx, const agx_instr *I,
 }
 
 static bool
+agx_mem_accepts_forwarded_copy(const agx_context *ctx, const agx_instr *I,
+                               unsigned s, unsigned dst_reg, unsigned src_reg,
+                               unsigned count)
+{
+   if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+       I->agx3_tex_coord_start || I->agx3_inline_stage)
+      return false;
+
+   const bool is_dev_load = I->op == AGX_OPCODE_DEVICE_LOAD;
+   const bool is_dev_store = I->op == AGX_OPCODE_DEVICE_STORE;
+   const bool is_loc_load = I->op == AGX_OPCODE_LOCAL_LOAD;
+   const bool is_loc_store = I->op == AGX_OPCODE_LOCAL_STORE;
+   if (!is_dev_load && !is_dev_store && !is_loc_load && !is_loc_store)
+      return false;
+
+   if (!agx_bank_compatible(ctx, src_reg, dst_reg))
+      return false;
+
+   if (is_dev_load || is_dev_store) {
+      const unsigned idx_slot = is_dev_store ? 2u : 1u;
+      if (s == idx_slot) {
+         /* Device memory register indices must be even-aligned and within the
+          * target's register file. Preserve AGX3B vertex r0 position index. */
+         const unsigned limit = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+                                   ? AGX3B_NUM_REGS
+                                   : AGX3C_NUM_REGS;
+         if ((src_reg & 1u) || src_reg >= limit)
+            return false;
+         if (is_dev_load &&
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+             ctx->stage == MESA_SHADER_VERTEX && I->mask == 3 && dst_reg == 0)
+            return false;
+      } else if (is_dev_store && s == 0) {
+         if (I->memory_is_packed || I->src[0].abs || I->src[0].neg)
+            return false;
+         if ((src_reg & 1u) && !(dst_reg & 1u))
+            return false;
+      } else {
+         return false;
+      }
+   } else {
+      if (I->src[s].abs || I->src[s].neg)
+         return false;
+      if (is_loc_store && s == 0) {
+         if (I->memory_is_packed || ((src_reg & 1u) && !(dst_reg & 1u)))
+            return false;
+      }
+   }
+
+   if (is_dev_load || is_loc_load) {
+      if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_REGISTER ||
+          I->dest[0].memory)
+         return false;
+      const unsigned dr = I->dest[0].value;
+      const unsigned dn = agx_index_size_16(I->dest[0]);
+      if (agx_regs_overlap(dr, dn, dst_reg, count) ||
+          agx_regs_overlap(dr, dn, src_reg, count))
+         return false;
+   }
+
+   agx_foreach_reg_src(I, t) {
+      if (t == s)
+         continue;
+      const unsigned r = I->src[t].value;
+      const unsigned rn = agx_index_size_16(I->src[t]);
+      if (agx_regs_overlap(r, rn, dst_reg, count) ||
+          agx_regs_overlap(r, rn, src_reg, count))
+         return false;
+   }
+
+   return true;
+}
+
+static bool
 agx_def_can_coalesce_to_copy(const agx_context *ctx, const agx_instr *P,
                              unsigned old_dst, unsigned new_dst, unsigned count)
 {
@@ -2145,10 +2219,11 @@ agx_opt_postra_dead_copies(agx_context *ctx)
          bool stack_is_store = false;
          uint32_t tps_half = 0;
          unsigned stack_count = 0;
-         const bool is_stack_store =
+         const bool is_static_stack =
             agx_is_static_scalar_stack_op(I, &stack_is_store, &tps_half,
-                                          &stack_count) &&
-            stack_is_store;
+                                          &stack_count);
+         const bool is_stack_store = is_static_stack && stack_is_store;
+         const bool is_stack_load = is_static_stack && !stack_is_store;
 
          unsigned copy_dst = 0, copy_src = 0, copy_count = 0;
          const bool is_copy =
@@ -2177,6 +2252,8 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                         e.src < 192 || e.dst >= 192)) {
                can_forward = true;
             } else if (agx_alu_accepts_forwarded_copy(ctx, I, s, e.dst, e.src,
+                                                      e.count) ||
+                       agx_mem_accepts_forwarded_copy(ctx, I, s, e.dst, e.src,
                                                       e.count)) {
                can_forward = true;
             }
@@ -2264,7 +2341,7 @@ agx_opt_postra_dead_copies(agx_context *ctx)
          /* Conservatively reset across texture/image/barrier/call/non-plain
           * ops that may clobber undeclared scratch or control-flow state. */
          const struct agx_opcode_info *info = &agx_opcodes_info[I->op];
-         if (!is_stack_store &&
+         if (!is_stack_store && !is_stack_load &&
              I->op != AGX_OPCODE_DEVICE_STORE &&
              I->op != AGX_OPCODE_LOCAL_STORE &&
              I->op != AGX_OPCODE_DEVICE_LOAD &&

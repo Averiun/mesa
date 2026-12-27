@@ -2568,6 +2568,7 @@ hk_push_binding_is_img_or_texel(VkDescriptorType type)
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
       return true;
    default:
       return false;
@@ -2578,7 +2579,72 @@ static inline bool
 hk_push_binding_is_sampler(VkDescriptorType type)
 {
    return type == VK_DESCRIPTOR_TYPE_SAMPLER ||
-          type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+          type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+          type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+}
+
+static inline bool
+hk_push_type_writes_mutable(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline uint32_t
+hk_push_write_effective_count(const VkWriteDescriptorSet *write,
+                              VkDescriptorType binding_type)
+{
+   if (write->descriptorCount == 0)
+      return 0;
+   if (binding_type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+      if (!hk_push_type_writes_mutable(write->descriptorType))
+         return 0;
+   } else if (write->descriptorType != binding_type) {
+      return 0;
+   }
+
+   switch (write->descriptorType) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return write->pImageInfo ? write->descriptorCount : 0;
+
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return write->pTexelBufferView ? write->descriptorCount : 0;
+
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      return write->pBufferInfo ? write->descriptorCount : 0;
+
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+      const VkWriteDescriptorSetAccelerationStructureKHR *write_accel =
+         vk_find_struct_const(write->pNext,
+                              WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+      if (!write_accel || !write_accel->pAccelerationStructures)
+         return 0;
+      return MIN2(write->descriptorCount,
+                  write_accel->accelerationStructureCount);
+   }
+
+   default:
+      return 0;
+   }
 }
 
 static inline bool
@@ -2616,7 +2682,8 @@ hk_push_needed_coverage(const struct hk_push_descriptor_set *push_set,
 
    const bool hash_changed =
       memcmp(push_set->layout_hash, layout->vk.blake3,
-             sizeof(push_set->layout_hash)) != 0;
+             sizeof(push_set->layout_hash)) != 0 ||
+      push_set->immutable_samplers_hash != layout->immutable_samplers_hash;
    *hash_changed_out = hash_changed;
    if (hash_changed)
       return (struct hk_push_update_coverage){0};
@@ -2683,28 +2750,23 @@ hk_push_writes_coverage(const struct hk_descriptor_set_layout *layout,
       uint64_t mask = 0;
       for (uint32_t w = 0; w < write_count; ++w) {
          const VkWriteDescriptorSet *write = &writes[w];
-         if (write->dstBinding != b || write->descriptorType != bl->type ||
-             write->descriptorCount == 0 ||
+         if (write->dstBinding != b ||
              write->dstArrayElement >= bl->array_size)
             continue;
-         if (write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-             write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
-            if (!write->pTexelBufferView)
-               continue;
-         } else {
-            if (!write->pImageInfo)
-               continue;
-         }
+         const uint32_t eff_count =
+            hk_push_write_effective_count(write, bl->type);
+         if (eff_count == 0)
+            continue;
          if (bl->array_size > 64) {
             if (write->dstArrayElement == 0 &&
-                write->descriptorCount >= bl->array_size) {
+                eff_count >= bl->array_size) {
                covered = true;
                break;
             }
             continue;
          }
          const uint32_t take =
-            MIN2(write->descriptorCount, bl->array_size - write->dstArrayElement);
+            MIN2(eff_count, bl->array_size - write->dstArrayElement);
          mask |= BITFIELD64_MASK(take) << write->dstArrayElement;
       }
       if (bl->array_size <= 64)
@@ -2769,9 +2831,15 @@ hk_push_template_coverage(const struct hk_descriptor_set_layout *layout,
       for (uint32_t i = 0; i < template->entry_count; ++i) {
          const struct vk_descriptor_template_entry *entry =
             &template->entries[i];
-         if (entry->binding != b || entry->type != bl->type ||
-             entry->array_count == 0 || entry->array_element >= bl->array_size)
+         if (entry->binding != b || entry->array_count == 0 ||
+             entry->array_element >= bl->array_size)
             continue;
+         if (bl->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+            if (!hk_push_type_writes_mutable(entry->type))
+               continue;
+         } else if (entry->type != bl->type) {
+            continue;
+         }
          if (bl->array_size > 64) {
             if (entry->array_element == 0 &&
                 entry->array_count >= bl->array_size) {
@@ -2840,6 +2908,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       push_set->has_alias_fd = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
+      push_set->immutable_samplers_hash = layout->immutable_samplers_hash;
       push_set->data_dirty = true;
    }
    if (unlikely(layout->has_minmax_immutable_sampler))
@@ -2855,6 +2924,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                 "holds %zu",
                 layout->non_variable_descriptor_buffer_size,
                 sizeof(push_set->data));
+      memset(push_set->layout_hash, 0, sizeof(push_set->layout_hash));
+      push_set->immutable_samplers_hash = 0;
       push_set->size = 0;
       hk_push_descriptor_set_reset_upload(push_set);
       return false;
@@ -2889,6 +2960,25 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
    if (push_set->gfx_att_img_count <= ARRAY_SIZE(push_set->gfx_att_imgs)) {
       memcpy(set->gfx_att_imgs, push_set->gfx_att_imgs,
              push_set->gfx_att_img_count * sizeof(push_set->gfx_att_imgs[0]));
+   }
+   if (hash_changed) {
+      if (push_set->size > 0)
+         memset(push_set->data, 0, push_set->size);
+      if (layout->has_immutable_samplers) {
+         for (uint32_t b = 0; b < layout->binding_count; b++) {
+            const struct hk_descriptor_set_binding_layout *binding =
+               &layout->binding[b];
+            if ((binding->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+                 binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
+                binding->immutable_samplers == NULL ||
+                (binding->flags &
+                 VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
+               continue;
+
+            write_sampled_image_view_desc_array(
+               set, NULL, 0, b, 0, binding->array_size, binding->type);
+         }
+      }
    }
    return true;
 }
@@ -3373,10 +3463,10 @@ hk_CreateDescriptorPool(VkDevice _device,
       /* Descriptor-set memory is never fully written: a binding the
        * application declares and never updates -- PARTIALLY_BOUND, an
        * unwritten array element, the deliberately over-allocated
-       * variable-count tail -- is still dereferenced by the shader.  On every
-       * other chip an unmapped or nonsense address read out of those bytes is
-       * absorbed by hardware soft fault; G17P halts with a GMMU reason-3
-       * fault and takes the device with it, so the bytes have to be
+       * variable-count tail -- is still dereferenced by the shader.  On AGX2
+       * an unmapped or nonsense address read out of those bytes is absorbed
+       * by hardware soft fault; AGX3 chips without soft faults halt with a
+       * GMMU fault and take the device with them, so the bytes have to be
        * predictable.  A recycled cache BO carries whatever the previous
        * owner (a command slab, an upload pool, a geometry heap) left behind,
        * which is exactly the shape of a wild descriptor address.
@@ -3389,7 +3479,7 @@ hk_CreateDescriptorPool(VkDevice _device,
        * publication or submission boundaries so GPU descriptor loads do not
        * snoop CPU L2. */
       const enum agx_bo_flags pool_flags =
-         (agx_chip_native_agx3(dev->dev.chip) ? AGX_BO_ZERO_ON_REUSE : 0) |
+         (agx_chip_agx3_path(dev->dev.chip) ? AGX_BO_ZERO_ON_REUSE : 0) |
          (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
       pool->bo =
          agx_bo_create(&dev->dev, bo_size, 0, pool_flags, "Descriptor pool");
@@ -3607,14 +3697,14 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       }
    }
 
-   /* Fresh linear native-AGX3 pool BOs are zeroed and evicted upfront by
+   /* Fresh linear AGX3 pool BOs are zeroed and evicted upfront by
     * AGX_BO_ZERO_ON_REUSE. After a non-UAB hk_ResetDescriptorPool(),
     * pool->dirty_offset records the high-water mark of recycled bytes so we
     * zero only ranges overlapping [0, dirty_offset) on demand here (keeping
     * lines L1-hot for the immediately following descriptor update) instead of
     * bulk-zeroing and evicting the whole pool at reset time. */
    uint32_t zero_len = 0;
-   if (set->size > 0 && agx_chip_native_agx3(dev->dev.chip)) {
+   if (set->size > 0 && agx_chip_agx3_path(dev->dev.chip)) {
       if (!pool->linear) {
          zero_len = set->size;
       } else if (pool->bo && pool->bo->va) {
@@ -3849,7 +3939,7 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
       const uint64_t used = MIN2(pool->linear_offset, pool->bo->size);
       const uint64_t clean_len = MAX2(used, pool->dirty_offset);
       if (bump_uab && clean_len > 0 &&
-          agx_chip_native_agx3(dev->dev.chip) && pool->mapped_ptr) {
+          agx_chip_agx3_path(dev->dev.chip) && pool->mapped_ptr) {
          /* UAB sets cannot defer allocation-time eviction into uncleaned_span
           * without racing concurrent updaters, so bulk-zero and evict linear
           * UAB pools once at reset (still deferring the fence) instead of

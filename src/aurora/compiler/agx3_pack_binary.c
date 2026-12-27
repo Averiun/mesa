@@ -30190,15 +30190,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 agx_channels(dest) != 1 || agx_channels(src) != 1 ||
                 (enc == AGX_ISA_ENCODING_AGX3B && dest.value == src.value) || src.abs || src.neg)
                AGX3_REFUSE(I);
-            /* Apple's G17P clz FT1 carries wait0 and the cached destination
-             * form (op-enable 3). The uncached/op-enable-2 combination with
-             * a discarded source exposes the internal logarithmic stage
-             * instead of the completed bit index. */
-            const uint16_t ft1_wait = enc == AGX_ISA_ENCODING_AGX3B ? wait | 1u : wait;
+            /* Use the cached destination form (f11 = 1); preserve the actual
+             * scoreboard wait mask without forcing any spurious wait bit. */
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
             if (!agx3_alu_ft1_u32(enc, dest.value, src.value,
                                   agx3_post_ra_hint(src),
-                                  true, ft1_wait, bytes, &length) ||
+                                  true, wait, bytes, &length) ||
                 !agx3_append(emission, bytes, length))
                AGX3_REFUSE(I);
             continue;

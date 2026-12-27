@@ -5020,7 +5020,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_load_vertex_id_zero_base:
       assert(stage == MESA_SHADER_COMPUTE && "only for SW VS");
-      return agx_mov_to(b, dst, agx_abs(agx_vertex_id_zero_base(b)));
+      return agx_mov_to(b, dst, agx_vertex_id_zero_base(b));
 
    case nir_intrinsic_load_vertex_id:
       /* AGX3 hardware vertex shaders read the invocation index explicitly.
@@ -5033,7 +5033,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
          return agx_get_sr_to(b, dst, AGX_SR_VERTEX_ID);
 
-      return agx_mov_to(b, dst, agx_abs(agx_vertex_id(b)));
+      return agx_mov_to(b, dst, agx_vertex_id(b));
 
    case nir_intrinsic_load_primitive_id:
       /* AGX3's tessellator hands the patch index to the post-tessellation
@@ -5044,7 +5044,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       }
 
       assert(stage == MESA_SHADER_TESS_EVAL);
-      return agx_mov_to(b, dst, agx_abs(agx_vertex_id(b)));
+      return agx_mov_to(b, dst, agx_vertex_id(b));
 
    case nir_intrinsic_load_instance_id:
       /* The matching Apple hardware-vertex witness is `0cd81006`, reading
@@ -5053,7 +5053,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
          return agx_get_sr_to(b, dst, AGX_SR_INSTANCE_ID);
 
-      return agx_mov_to(b, dst, agx_abs(agx_instance_id(b)));
+      return agx_mov_to(b, dst, agx_instance_id(b));
 
    case nir_intrinsic_load_tess_coord_xy: {
       /* On AGX3 the tessellator's position in the patch arrives as two
@@ -11133,11 +11133,23 @@ agx_nir_lowest_bit_source(nir_def *def)
  * lower_find_lsb's x & -x has at most one bit set, whose index is the number
  * of zeros below it: popcount(~x & (x - 1)).
  */
+static agx_index
+agx_zext_to_32(agx_builder *b, agx_index x)
+{
+   if (x.size == AGX_SIZE_32)
+      return x;
+   assert(x.size == AGX_SIZE_16);
+   agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, wide, x);
+   return wide;
+}
+
 static agx_instr *
 agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, nir_alu_instr *instr,
                         agx_index value)
 {
-   assert(value.size == AGX_SIZE_32 && dst.size == AGX_SIZE_32);
+   assert((value.size == AGX_SIZE_32 || value.size == AGX_SIZE_16) &&
+          dst.size == AGX_SIZE_32);
    const nir_scalar src = agx_nir_alu_src_scalar(&instr->src[0]);
    nir_block *block = instr->instr.block;
 
@@ -11148,7 +11160,8 @@ agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, nir_alu_instr *instr,
          agx_nir_is_nonzero(agx_nir_alu_src_scalar(whole), block);
       /* Another use keeps x & -x around, and its popcount(b - 1) is short. */
       const bool shared = !list_is_singular(&src.def->uses);
-      agx_index x = shared ? value : agx_alu_src_index(b, *whole);
+      agx_index x =
+         agx_zext_to_32(b, shared ? value : agx_alu_src_index(b, *whole));
 
       agx_index below = agx_iadd(b, x, agx_neg(agx_immediate(1)), 0);
       agx_index zeros = below;
@@ -11167,6 +11180,7 @@ agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, nir_alu_instr *instr,
                             AGX_ICOND_UEQ);
    }
 
+   value = agx_zext_to_32(b, value);
    agx_index top = agx_temp(b->shader, AGX_SIZE_32);
    agx_bitop_to(b, top, value, agx_g17p_ushr_imm(b, value, 1), 0x2 /* ANDC */);
 
@@ -11193,7 +11207,7 @@ agx_nir_is_bit_index(nir_scalar index, nir_block *block)
       return false;
 
    const nir_scalar x = nir_scalar_chase_alu_src(index, 0);
-   return x.def->bit_size == 32 &&
+   return (x.def->bit_size == 32 || x.def->bit_size == 16) &&
           (agx_nir_is_nonzero(x, block) ||
            (agx_nir_is_isolated_lowest_bit(x.def) &&
             agx_nir_is_nonzero(
@@ -11323,7 +11337,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_popcount_to(b, dst, s0);
    case nir_op_ufind_msb:
       if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          src_sz == 32)
+          (src_sz == 32 || src_sz == 16))
          return agx_emit_g17p_ufind_msb(b, dst, instr, s0);
       return agx_ffs_to(b, dst, s0);
    case nir_op_iand:
@@ -25976,7 +25990,11 @@ after_schedule:
           * after ourselves, else the hardware faults. */
          if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
              ctx->key->fs.inside_sample_loop) {
-            _b = agx_init_builder(ctx, agx_after_block(agx_end_block(ctx)));
+            agx_block *end_block = agx_end_block(ctx);
+            agx_instr *last = agx_last_instr(end_block);
+            _b = agx_init_builder(ctx, (last && last->op == AGX_OPCODE_STOP)
+                                          ? agx_before_instr(last)
+                                          : agx_after_block(end_block));
             agx_stack_adjust(&_b, -stack_size);
          }
       }
@@ -38298,6 +38316,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
       if (fma_reassoc) {
          post_opt_progress = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
       }
@@ -38439,6 +38458,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          bool post_fma_reassoc = false;
          NIR_PASS(post_fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
          if (post_fma_reassoc) {
+            NIR_PASS(_, nir, nir_opt_constant_folding);
             NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
          }
@@ -38464,6 +38484,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(post_fma_reassoc, nir,
                      agx_nir_reassociate_loop_invariant_fma);
             if (post_fma_reassoc) {
+               NIR_PASS(_, nir, nir_opt_constant_folding);
                NIR_PASS(_, nir, nir_opt_cse);
                NIR_PASS(_, nir, nir_opt_dce);
             }

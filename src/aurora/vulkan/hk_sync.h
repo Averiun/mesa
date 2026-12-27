@@ -1590,6 +1590,12 @@ struct hk_sync_queue {
     * Set by the submitter around hk_sync_resolve_submit_ex() and
     * hk_sync_host_flush_prefix(), zero otherwise. */
    uint64_t wait_floor[HK_SYNC_NUM_SQ];
+   /* Exact priors: highest still-unretired producer ordinals lowered from a
+    * same-queue semaphore wait (hk_sync_apply_wait_tails()). Retained until
+    * retirement so layout-transition streams (brl_transition) whose own
+    * brl_carry only tracks source-stage chains remain ordered across
+    * subsequent submissions, without stalling unrelated commands. */
+   uint64_t sem_wait_floor[HK_SYNC_NUM_SQ];
    uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail_vtx_indirect[HK_SYNC_NUM_SQ];
@@ -1838,6 +1844,12 @@ uint16_t hk_sync_chain_dst(VkPipelineStageFlags2 stages);
 /* The chain classes a second scope raises besides its kinds
  * (hk_sync_kinds_dst()). HK_SYNC_COMPUTE stands for HK_SYNC_CHAIN_COMPUTE. */
 uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
+
+/* The destination classes and chain classes that a lowered same-queue
+ * semaphore wait with the given destination stage mask raises in
+ * hk_sync_queue::tail. An unspecified mask (0) fails closed to all GPU
+ * destination and chain classes. */
+uint16_t hk_sync_wait_dst_kinds(VkPipelineStageFlags2 stages);
 
 /* Add the chains of all barriers of a dependency to the scopes that
  * hk_sync_dependency_kinds() returned, for hk_sync_barrier(). */
@@ -2349,10 +2361,27 @@ void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd, bool resumed);
 void hk_sync_resolve_end(struct hk_cmd_buffer *cmd);
 
 struct hk_image;
-/* Fold a trailing vkCmdResolveImage2 into cs's end-of-tile store_and_resolve:
- * applies pending transfer waits to cs's fragment half, records dst_image's
- * tile footprint and attachment bloom, and marks cs as transfer work for
- * subsequent dependencies. */
+/* Return whether folding a resolve writing dst_image into cs's fragment half
+ * would raise cs's existing fragment wait on the CDM subqueue (which could
+ * serialize cs's fragment pass behind an independent compute or transfer
+ * stream that only the separate resolve pass had to wait for). */
+bool hk_sync_fold_resolve_would_raise_wait(
+   struct hk_cmd_buffer *cmd, const struct hk_cs *cs, uint16_t dst_kind_mask,
+   const struct hk_sync_dep *extra_dep, const struct hk_sync_dep *extra_dep_ta,
+   const struct hk_image *dst_image, uint32_t level, uint32_t layer,
+   uint32_t width, uint32_t height);
+/* Fold a trailing vkCmdResolveImage2 or zero-draw MSAA resolve-only render pass
+ * into cs's end-of-tile store_and_resolve: applies pending dst_kind_mask waits
+ * (plus any extra incoming dependencies captured on a dropped resolve-only
+ * stream) to cs's fragment half, records dst_image's tile footprint and
+ * attachment bloom, and adds dst_kind_mask to cs's sync kinds for subsequent
+ * dependencies. */
+void hk_sync_fold_resolve_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint16_t dst_kind_mask,
+                             const struct hk_sync_dep *extra_dep,
+                             const struct hk_sync_dep *extra_dep_ta,
+                             const struct hk_image *dst_image, uint32_t level,
+                             uint32_t layer, uint32_t width, uint32_t height);
 void hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           const struct hk_image *dst_image, uint32_t level,
                           uint32_t layer, uint32_t width, uint32_t height);
@@ -2398,6 +2427,15 @@ uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
  * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
  * stream. */
 uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
+
+/* Raise persistent exact-prior queue tails (and sem_wait_floor for layout
+ * transitions) for lowered same-queue semaphore waits after retiring ordinals
+ * through `completed`. Does not clobber tail_cdm_img_bloom. Sets
+ * *stamp_raised_out when the top-of-pipe stamp tail rose on either subqueue. */
+void hk_sync_apply_wait_tails(
+   struct hk_sync_queue *q, uint64_t completed,
+   const uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
+   const uint64_t wait_any_floor[HK_SYNC_NUM_SQ], bool *stamp_raised_out);
 
 /* What the barriers of command buffers merged into one command make each
  * destination class wait for on each subqueue. */

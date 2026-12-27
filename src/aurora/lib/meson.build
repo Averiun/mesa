@@ -1022,4 +1022,20 @@ if with_tests
     link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
     c_args: [c_msvc_compat_args, '-UNDEBUG'],
     gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
+  test('asahi-agx-bo-import-unref-aba', executable('asahi-agx-bo-import-unref-aba',
+    files('tests/test-agx-bo-import-unref-aba.c'),
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
+    c_args: [c_msvc_compat_args, '-UNDEBUG'],
+    # LTO would resolve the calls before the linker applies the wrap.
+    link_args: [cc.get_supported_link_arguments('-fno-lto'),
+                '-Wl,--wrap=drmPrimeFDToHandle',
+                '-Wl,--wrap=drmPrimeHandleToFD'],
+    gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
 endif

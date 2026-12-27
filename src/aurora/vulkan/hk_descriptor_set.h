@@ -142,11 +142,11 @@ struct hk_descriptor_pool {
 
    /* Pools without VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT allocate
     * monotonically from linear_offset and reset to 0 on vkResetDescriptorPool.
-    * On native AGX3, dirty_offset tracks the high-water mark of bytes dirtied
+    * On AGX3 chips, dirty_offset tracks the high-water mark of bytes dirtied
     * by earlier allocation cycles so non-UAB hk_ResetDescriptorPool() can stay
     * O(1) and hk_descriptor_set_create() zeroes only recycled ranges
     * [0, dirty_offset) on demand, keeping lines L1-hot for the immediately
-    * following descriptor writes. On native AGX3, bytes in
+    * following descriptor writes. On AGX3 chips, bytes in
     * [MAX2(dirty_offset, linear_offset), bo->size) remain zero and evicted
     * (from AGX_BO_ZERO_ON_REUSE or a prior bulk UAB reset). */
    bool linear;
@@ -335,6 +335,7 @@ hk_descriptor_set_flush_uncleaned(struct hk_descriptor_set *set)
 
 struct hk_push_descriptor_set {
    blake3_hash layout_hash;
+   uint64_t immutable_samplers_hash;
    VkDescriptorSetLayoutCreateFlags layout_flags;
    /* Bytes of data the last update's layout uses */
    uint32_t size;
