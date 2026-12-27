@@ -532,6 +532,23 @@ agx_batch_init(struct agx_context *ctx,
    agx_pool_init(&batch->pipeline_pool, dev, "Batch executable low VA pool",
                  AGX_BO_LOW_VA | AGX_BO_EXEC, true);
 
+   if (!batch->stage_uniforms) {
+      if (ctx->stage_uniforms_cache) {
+         batch->stage_uniforms = ctx->stage_uniforms_cache;
+         ctx->stage_uniforms_cache = NULL;
+         memset(batch->stage_uniforms, 0,
+                MESA_SHADER_STAGES * sizeof(*batch->stage_uniforms));
+      } else {
+         batch->stage_uniforms =
+            calloc(MESA_SHADER_STAGES, sizeof(*batch->stage_uniforms));
+      }
+   } else {
+      memset(batch->stage_uniforms, 0,
+             MESA_SHADER_STAGES * sizeof(*batch->stage_uniforms));
+   }
+   if (!batch->stage_uniforms)
+      batch->pool.failed = true;
+
    /* Reuse storage across batches; both allocations are context-owned. */
    if (!batch->bo_list.set) {
       batch->bo_list.set = _mesa_pointer_set_create(ctx);
@@ -828,6 +845,14 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
 
    if (!(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC))) {
       agx_batch_print_stats(dev, batch);
+   }
+
+   if (batch->stage_uniforms) {
+      if (!ctx->stage_uniforms_cache)
+         ctx->stage_uniforms_cache = batch->stage_uniforms;
+      else
+         free(batch->stage_uniforms);
+      batch->stage_uniforms = NULL;
    }
 
    util_unreference_framebuffer_state(&batch->key);

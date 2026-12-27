@@ -927,7 +927,7 @@ struct agx_batch {
    struct agx_draw_uniforms vs_root;
    bool vs_root_valid;
    unsigned uploaded_attribs;
-   struct agx_stage_uniforms stage_uniforms[MESA_SHADER_STAGES];
+   struct agx_stage_uniforms *stage_uniforms;
 
    /* Heap descriptor if dynamic allocation is required */
    uint64_t heap;
@@ -1440,6 +1440,8 @@ struct agx_context {
    } sib;
 
    struct agx_batch *batch;
+   /* Single cached stage_uniforms array reused across batches while active. */
+   struct agx_stage_uniforms *stage_uniforms_cache;
    struct agx_bo *timestamps;
    uint32_t timestamp_handle;
    bool uses_timestamp_queries;

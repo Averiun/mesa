@@ -9407,6 +9407,10 @@ static void
 agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
                     mesa_shader_stage stage)
 {
+   if (unlikely(!batch->stage_uniforms)) {
+      batch->pool.failed = true;
+      return;
+   }
    struct agx_context *ctx = batch->ctx;
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
 
@@ -10334,6 +10338,11 @@ agx_upload_stage_table(struct agx_batch *batch,
 {
    struct agx_context *ctx = batch->ctx;
    const mesa_shader_stage stage = cs->stage;
+   if (unlikely(!batch->stage_uniforms)) {
+      batch->pool.failed = true;
+      batch->uniforms.tables[AGX_SYSVAL_STAGE(stage)] = 0;
+      return;
+   }
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
    const size_t full_size =
       agx_stage_uniforms_size(agx_device(ctx->base.screen)->chip);
@@ -10656,6 +10665,8 @@ agx_graphics_tps_frame(const struct agx_device *dev,
 static uint64_t
 agx_g17p_resource_pair_va(struct agx_batch *batch, mesa_shader_stage stage)
 {
+   if (unlikely(!batch->stage_uniforms))
+      return 0;
    const uint64_t texture_base = batch->stage_uniforms[stage].texture_base;
    const uint64_t samplers = batch->samplers[stage];
    if (!texture_base || !samplers)
@@ -10724,7 +10735,7 @@ agx_g17p_collect_graphics_uniform_ranges(
        stage == MESA_SHADER_FRAGMENT)
       return false;
    if (resource_pair) {
-      if (!batch->stage_uniforms[stage].texture_base ||
+      if (!batch->stage_uniforms || !batch->stage_uniforms[stage].texture_base ||
           !batch->samplers[stage] ||
           (batch->ctx->stage[stage].custom_borders &&
            !cs->g17p_custom_border_emulation))
@@ -11262,7 +11273,7 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
        stage == MESA_SHADER_FRAGMENT)
       return 0;
    if (resource_pair) {
-      if (!batch->stage_uniforms[stage].texture_base)
+      if (!batch->stage_uniforms || !batch->stage_uniforms[stage].texture_base)
          AGX3_PROGRAM_REFUSE("no texture table is uploaded for the stage");
       if (!batch->samplers[stage])
          AGX3_PROGRAM_REFUSE("no sampler table is uploaded for the stage");
@@ -11784,7 +11795,7 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
        stage != MESA_SHADER_GEOMETRY)
       AGX3_PROGRAM_REFUSE("textures without the resource prefix");
    if (resource_pair) {
-      if (!batch->stage_uniforms[stage].texture_base ||
+      if (!batch->stage_uniforms || !batch->stage_uniforms[stage].texture_base ||
           !batch->samplers[stage] ||
           (batch->ctx->stage[stage].custom_borders &&
            !cs->g17p_custom_border_emulation))
@@ -12070,7 +12081,7 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
    mesa_shader_stage stage = cs->stage;
 
-   if (batch->texture_count[stage]) {
+   if (batch->texture_count[stage] && batch->stage_uniforms) {
       agx_usc_pack(&b, TEXTURE, cfg) {
          cfg.start = 0;
          cfg.count =
@@ -24958,6 +24969,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
       if (resource_pair) {
          if (!agx_g18_compute_resources(dev) ||
              !cs->g17p_texture_resources ||
+             !batch->stage_uniforms ||
              !batch->stage_uniforms[stage].texture_base ||
              (!cs->g17p_storage_write &&
                (!batch->samplers[stage] ||
@@ -25110,6 +25122,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
       if (resource_pair) {
          if (!cs->g17p_texture_resources ||
+             !batch->stage_uniforms ||
              !batch->stage_uniforms[stage].texture_base ||
              !batch->samplers[stage] ||
              (batch->ctx->stage[stage].custom_borders &&
@@ -25185,6 +25198,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
       if (resource_pair) {
          if (!cs->g17p_texture_resources ||
+             !batch->stage_uniforms ||
              !batch->stage_uniforms[stage].texture_base ||
              !batch->samplers[stage] ||
              batch->ctx->stage[stage].custom_borders)

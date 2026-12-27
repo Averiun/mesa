@@ -3993,6 +3993,13 @@ agx_destroy_context(struct pipe_context *pctx)
    for (unsigned i = 0; i < LIBAGX_NUM_PROGRAMS; ++i)
       agx_g17p_compute_templates_free(&ctx->g17p_precomp_templates[i]);
 
+   free(ctx->stage_uniforms_cache);
+   ctx->stage_uniforms_cache = NULL;
+   for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
+      free(ctx->batches.slots[i].stage_uniforms);
+      ctx->batches.slots[i].stage_uniforms = NULL;
+   }
+
    if (ctx->submit_quarantined) {
       slab_destroy_child(&ctx->transfer_pool);
       slab_destroy_child(&ctx->transfer_pool_unsync);
