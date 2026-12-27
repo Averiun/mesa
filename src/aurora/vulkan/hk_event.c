@@ -1042,8 +1042,9 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
       cs->overlap_precomp_end = NULL;
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
       const bool flush_mem =
-         hk_cmd_alias_scope(cmd) ||
-         (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0) ||
+         hk_cmd_alias_scope(cmd) || cs->has_unflushed_sparse_xfer_dst ||
+         (dev->host_alias.dynamic &&
+          p_atomic_read(&dev->ro_shadow_live) != 0) ||
          (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
       if (!flush_mem) {
          hk_cdm_note_alias_site_flags(

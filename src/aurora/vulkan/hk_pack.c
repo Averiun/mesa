@@ -135,17 +135,17 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
     * for a copied stream. */
    return cs && cs->type == HK_CS_CDM && cs->compute_pair &&
           cs->stats.cmds == 1 && cs->stats.calls == 1 &&
-          cs->pack_dispatches == 1 && !cs->stream_linked &&
-          !cs->calls_stream && !cs->sib_indirect &&
-          !cs->uses_global_atomics && !cs->imm_writes.size &&
-          !cs->pending_indirect.size &&
+          cs->pack_dispatches == 1 && !cs->stream_linked && !cs->calls_stream &&
+          !cs->sib_indirect && !cs->uses_global_atomics &&
+          !cs->imm_writes.size && !cs->pending_indirect.size &&
           !cs->query_access && !cs->query_access_untracked &&
           !cs->query_access_ranges.size && !cs->imm_write_query_untracked &&
           !cs->imm_write_query_ranges.size && !cs->query_reset_pending &&
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
-          !cs->g17p_timestamp_query && !cs->gen1_native_rq &&
-          !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
-          !cs->cdm_barrier_split && !cs->reads_ro_shadow;
+          !cs->g17p_timestamp_query && !cs->gen1_native_rq && !cs->as_build &&
+          cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
+          !cs->cdm_barrier_split && !cs->reads_ro_shadow &&
+          !cs->sparse_xfer_dst_end_flush;
 }
 
 /* Conservative instruction count per query thread for libagx_reset_query_struct
@@ -276,15 +276,17 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
    if ((cs->uses_global_atomics && !atomics) || cs->calls_stream ||
        cs->stream_linked || cs->sib_indirect ||
        ((cs->query_access || cs->query_access_untracked ||
-         cs->query_access_ranges.size) && !query_reset) ||
+         cs->query_access_ranges.size) &&
+        !query_reset) ||
        cs->imm_write_query_untracked || cs->imm_write_query_ranges.size ||
        cs->query_reset_pending || cs->timestamp.start.handle ||
-       cs->timestamp.end.handle ||
-       (cs->g17p_timestamp_query && !query_reset) ||
+       cs->timestamp.end.handle || (cs->g17p_timestamp_query && !query_reset) ||
        cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
        cs->pending_indirect.size ||
-       (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
-       cs->g18_dispatch_sealed || cs->cdm_barrier_split || cs->reads_ro_shadow)
+       (agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+        cs->has_indirect_groups) ||
+       cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
+       cs->reads_ro_shadow || cs->sparse_xfer_dst_end_flush)
       return NULL;
 
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);

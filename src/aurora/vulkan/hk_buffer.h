@@ -432,6 +432,17 @@ hk_buffer_reads_ro_shadow(const struct hk_device *dev,
    return buffer && buffer->va && !hk_buffer_single_va_sparse(dev, buffer);
 }
 
+/* True when global-store transfers to @buffer may write unmapped pages on a
+ * soft-fault chip (hk_sparse_buffer_unmapped()), leaving dirty GPU cache lines
+ * that must be evicted through the MMU via a memory-scoped CDM flush before
+ * later reads observe the buffer. */
+static inline bool
+hk_buffer_sparse_unmapped_dst(const struct hk_device *dev,
+                              const struct hk_buffer *buffer)
+{
+   return buffer && buffer->sparse_map && hk_sparse_buffer_unmapped(&dev->dev);
+}
+
 VkResult hk_buffer_ensure_ro_shadow(struct hk_device *dev,
                                     struct hk_buffer *buffer);
 VkResult hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,

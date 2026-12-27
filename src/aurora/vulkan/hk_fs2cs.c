@@ -869,6 +869,7 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
       !agx_cdm_ordering_memory_scope(&dev->dev) &&
       !HK_PERF(dev, FULLCDMBARRIER) && !open_cs->pending_indirect.size &&
+      !open_cs->has_unflushed_sparse_xfer_dst &&
       open_cs->current == open_cs->weak_barrier_end;
    if (war_weak_order) {
       /* Pure WAR (earlier shader texture read -> this pass's disjoint PBE
@@ -892,10 +893,13 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
        open_cs->pending_gfx_visibility_flush ||
        open_cs->pending_image_write_flush ||
+       (open_cs->pending_xfer_visibility_flush &&
+        open_cs->has_unflushed_sparse_xfer_dst) ||
        (open_cs->pending_att_flush && !att_deferred)) {
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, open_cs);
       const bool flush_mem =
          alias_scope || open_cs->pending_gfx_visibility_alias ||
+         open_cs->has_unflushed_sparse_xfer_dst ||
          (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
       if (unlikely(open_cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, open_cs);

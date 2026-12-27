@@ -3624,6 +3624,18 @@ struct hk_cs {
     * dispatches under weak ordering when live_linear_image_buffer_aliases == 0. */
    bool has_unflushed_xfer_buffer_only;
 
+   /* AGX3 CDM: set whenever a transfer in this CDM stream wrote to a sparse
+    * residency buffer on a soft-fault unmapped chip
+    * (hk_buffer_sparse_unmapped_dst()). Cleared ONLY by a memory-scoped CDM
+    * flush (0x6000157c / 0x600215fe) so dirty GPU cache lines written to
+    * unmapped pages are evicted through the MMU at the next consumer barrier
+    * or stream close without per-command drains or software dst bitmaps. */
+   bool has_unflushed_sparse_xfer_dst;
+   /* Sticky per-stream flag set when hk_cdm_end_stream_flush() emitted a
+    * memory-scoped flush for has_unflushed_sparse_xfer_dst, keeping submit
+    * packing (hk_pack_run_member()) from stripping FLUSH_MEMORY across CBs. */
+   bool sparse_xfer_dst_end_flush;
+
    /* AGX3 CDM: sticky deferred visibility obligation from a TRANSFER_WRITE ->
     * non-TRANSFER barrier recorded while this stream holds transfer writes.
     * Skipped by subsequent independent CopyBufferToImage uploads and flushed
@@ -4104,6 +4116,10 @@ struct hk_cs {
    /* True if queued imm_writes must execute in strict submission order
     * (e.g. VK_AMD_buffer_marker writes across distinct addresses). */
    bool imm_writes_ordered;
+   /* True if any queued imm_write targets a sparse residency buffer on a
+    * soft-fault unmapped chip; transferred to has_unflushed_sparse_xfer_dst
+    * when hk_dispatch_imm_writes() emits the write launch. */
+   bool imm_writes_sparse_dst;
    bool imm_write_query_untracked;
 
    /* Guards for the latched PPP / VDM / render-resource / OQ-pending caches
@@ -5411,6 +5427,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_opt_img_alias_flush =
          a->current != a->memory_flush_end &&
          (a->pending_opt_img_alias_flush || b->pending_opt_img_alias_flush);
+      a->has_unflushed_sparse_xfer_dst =
+         a->current != a->memory_flush_end &&
+         (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->sparse_xfer_dst_end_flush =
+         a->current == a->memory_flush_end && b->sparse_xfer_dst_end_flush;
       a->pending_indirect_geom_word = NULL;
       if (a->current == a->strong_flush_end)
          a->fs2cs_flushed = true;
@@ -5465,6 +5486,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_opt_img_alias_flush =
          a->current != a->memory_flush_end &&
          (a->pending_opt_img_alias_flush || b->pending_opt_img_alias_flush);
+      a->has_unflushed_sparse_xfer_dst =
+         a->current != a->memory_flush_end &&
+         (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->sparse_xfer_dst_end_flush =
+         a->current == a->memory_flush_end && b->sparse_xfer_dst_end_flush;
       a->pending_indirect_geom_word = NULL;
       if (a->current == a->strong_flush_end)
          a->fs2cs_flushed = true;
@@ -6696,6 +6722,11 @@ struct hk_cmd_buffer {
        * on both sealed G18G dispatches and open CDM/VDM streams. */
       bool sparse_ro_xfer_write;
 
+      /* Scoped around imm_writes / query-copy dispatches targeting a sparse
+       * residency buffer on a soft-fault unmapped chip so sealing G18G
+       * launches emit FLUSH_MEMORY inline. */
+      bool sparse_xfer_dst_recording;
+
       /* Stores of earlier renders' shaders that a use of the same memory
        * through another address does not see yet (enum hk_render_stores).
        * Only where a flush can make them visible
@@ -7553,6 +7584,9 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool xfer_img_write = !cmd->sync.xfer_dst.img_bloom_known ||
                                cmd->sync.xfer_dst.img_bloom != 0;
    cs->has_unflushed_xfer_write = true;
+   if (cmd->sync.xfer_dst.sparse_unmapped_dst &&
+       !cmd->state.imm_write_recording)
+      cs->has_unflushed_sparse_xfer_dst = true;
    if (xfer_img_write) {
       cs->has_unflushed_xfer_image_write = true;
       cs->has_unflushed_xfer_buffer_only = false;
@@ -10517,6 +10551,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
+   cs->imm_writes_sparse_dst = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->oq_pending_extra);
@@ -10569,6 +10604,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
+   cs->imm_writes_sparse_dst = false;
    hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->oq_pending_extra);
@@ -12307,7 +12343,8 @@ hk_g18_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
        (!cmd->state.xfer_upload_recording || cs->pending_xfer_chain ||
         hk_cmd_alias_scope(cmd))) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      const bool flush_mem = hk_cmd_alias_scope(cmd);
+      const bool flush_mem =
+         hk_cmd_alias_scope(cmd) || cs->has_unflushed_sparse_xfer_dst;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (cs->current == cs->strong_flush_end) {
