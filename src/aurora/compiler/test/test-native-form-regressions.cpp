@@ -11030,15 +11030,20 @@ TEST(NativeForms, Agx3cSelectKeepsExplicitCompareModifiers)
                                       agx_immediate(0), AGX_FCOND_LT);
       agx_instr *cmp = agx_fcmp_to(b, agx_temp(b->shader, AGX_SIZE_16),
                                    x, abs_y, AGX_FCOND_LT, false);
+      agx_instr *brk = agx_break_if_fcmp(b, x, abs_y, 1, 0, AGX_FCOND_LT, NULL);
       agx_unit_test(b, sel->dest[0]);
       agx_unit_test(b, cmp->dest[0]);
 
       agx_optimizer_forward(b->shader);
-      const bool skip_fold = key.dev.encoding == AGX_ISA_ENCODING_AGX3C;
-      EXPECT_EQ(sel->src[1].neg, !skip_fold);
-      EXPECT_EQ(sel->src[1].value, skip_fold ? neg_y.value : y.value);
-      EXPECT_EQ(cmp->src[1].abs, !skip_fold);
-      EXPECT_EQ(cmp->src[1].value, skip_fold ? abs_y.value : y.value);
+      /* FCMPSEL and FCMP carry native comparand .abs/.neg on both AGX3B and
+       * AGX3C/AGX3D; BREAK_IF_FCMP is not folded by agx_optimizer_fmov on any
+       * target. */
+      EXPECT_TRUE(sel->src[1].neg);
+      EXPECT_EQ(sel->src[1].value, y.value);
+      EXPECT_TRUE(cmp->src[1].abs);
+      EXPECT_EQ(cmp->src[1].value, y.value);
+      EXPECT_FALSE(brk->src[1].abs);
+      EXPECT_EQ(brk->src[1].value, abs_y.value);
       ralloc_free(mem);
    }
 }
@@ -11924,13 +11929,13 @@ TEST(NativeForms, Agx3bFcmpselKeepsAbsAndImmediateSelectsOnG16G)
       }
    }
 
-   /* 3. Negative control: AGX3C still materializes .abs on FCMPSEL comparands. */
-   {
+   /* 3. AGX3C (G17S / G18G) also keeps .abs on FCMPSEL comparands natively. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G17S;
+      agx_device_key_set_target(&key.dev, chip);
       b->shader->key = &key;
 
       agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
@@ -11939,7 +11944,7 @@ TEST(NativeForms, Agx3bFcmpselKeepsAbsAndImmediateSelectsOnG16G)
          agx_immediate(0), agx_immediate(1), AGX_FCOND_LT);
       agx_unit_test(b, sel->dest[0]);
       agx_materialize_agx3_alu_constants(b->shader);
-      EXPECT_FALSE(sel->src[0].abs);
+      EXPECT_TRUE(sel->src[0].abs);
       ralloc_free(mem);
    }
 }
@@ -12854,8 +12859,9 @@ TEST(NativeForms, AGX3CNegatedCompareMirroring)
          agx_lower_m5_alu_operands(b->shader);
          EXPECT_EQ(sel->fcond, mode == 0 ? AGX_FCOND_GTN : AGX_FCOND_LT);
          EXPECT_EQ(sel->src[1].value, 0x30u);
-         EXPECT_FALSE(sel->src[0].neg);
-         EXPECT_NE(sel->src[0].value, a.value); /* materialized via fmov */
+         EXPECT_TRUE(sel->src[0].neg);
+         EXPECT_EQ(sel->src[0].abs, mode == 1);
+         EXPECT_EQ(sel->src[0].value, a.value); /* kept native, not mirrored */
          ralloc_free(mem);
       }
    }

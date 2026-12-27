@@ -1213,10 +1213,11 @@ bool agx3_alu_sqrt_step_mod(enum agx_isa_encoding enc, uint16_t dest,
 /*
  * G17G 32-bit float compare-select: two registers encode as 14-byte `fseli32`
  * (ep4, f77=76), and one register plus one minifloat encodes as 16-byte
- * `fself32` (ep4, f85=74); two selected immediates are refused. Comparands
- * carry no abs/neg; f11 is the destination-cache hint. Forms that read the
- * uniform file take the shortest endpoint that holds their fields, as the
- * native compiler does.
+ * `fself32` (ep4, f85=74); two selected immediates are refused. Register
+ * comparands carry .abs/.neg (f28/f29/f45/f46 on fseli32/fseli16,
+ * f30/f31/f47/f48 on fself32); f11 is the destination-cache hint. Forms that
+ * read the uniform file take the shortest endpoint that holds their fields, as
+ * the native compiler does.
  */
 struct agx3_fsel32_gpu1_desc {
    uint16_t dest;
@@ -1228,6 +1229,8 @@ struct agx3_fsel32_gpu1_desc {
 
    uint16_t cmp0; /* 32-bit register, first comparand */
    bool cmp0_16;
+   bool cmp0_abs;
+   bool cmp0_neg;
    enum agx3_alu_hint cmp0_hint;
    /* cmp0 names a uniform: an aligned 32-bit one, or a 16-bit one with
     * cmp0_16. See the encoder for the shapes it is admitted in. */
@@ -1235,6 +1238,8 @@ struct agx3_fsel32_gpu1_desc {
 
    bool cmp1_immediate; /* the second comparand is an 8-bit minifloat */
    uint16_t cmp1;       /* 32-bit register, or the minifloat */
+   bool cmp1_abs;
+   bool cmp1_neg;
    enum agx3_alu_hint cmp1_hint;
    /* The second comparand is a 16-bit register, widened by the comparison
     * (f41 = 1). `fseli16` only; see agx3_alu_fcmp_select16_gpu1(). */
