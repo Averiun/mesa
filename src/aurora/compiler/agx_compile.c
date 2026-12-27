@@ -14987,14 +14987,197 @@ agx_fold_shared_offsets(nir_shader *nir)
 }
 
 static bool
+scalar_depends_on(nir_scalar s, nir_scalar target, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_equal(s, target))
+      return true;
+   if (depth == 0 || !nir_scalar_is_alu(s))
+      return false;
+
+   nir_alu_instr *alu = nir_scalar_as_alu(s);
+   switch (alu->op) {
+   case nir_op_pack_64_2x32:
+      return scalar_depends_on(
+                nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]),
+                target, depth - 1) ||
+             scalar_depends_on(
+                nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[1]),
+                target, depth - 1);
+   case nir_op_unpack_64_2x32:
+      return scalar_depends_on(
+         nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]), target,
+         depth - 1);
+   case nir_op_ubitfield_extract:
+      return scalar_depends_on(nir_scalar_chase_alu_src(s, 0), target,
+                               depth - 1);
+   case nir_op_bcsel:
+      return scalar_depends_on(nir_scalar_chase_alu_src(s, 1), target,
+                               depth - 1) ||
+             scalar_depends_on(nir_scalar_chase_alu_src(s, 2), target,
+                               depth - 1);
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_imadshl_agx:
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_u2u64:
+   case nir_op_u2u32:
+   case nir_op_i2i64:
+   case nir_op_i2i32:
+   case nir_op_pack_64_2x32_split:
+   case nir_op_unpack_64_2x32_split_x:
+   case nir_op_unpack_64_2x32_split_y: {
+      unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < num_srcs; i++) {
+         if (scalar_depends_on(nir_scalar_chase_alu_src(s, i), target,
+                               depth - 1))
+            return true;
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static void
+push_guard_scalar(nir_scalar x, nir_scalar *out, unsigned *count, unsigned max)
+{
+   x = nir_scalar_chase_movs(x);
+   if (*count < max)
+      out[(*count)++] = x;
+
+   /* Also track the underlying word when the guard tests a shifted/masked
+    * slice (e.g. map_page = sparse >> 4). */
+   while (nir_scalar_is_alu(x) && *count < max) {
+      nir_op op = nir_scalar_alu_op(x);
+      if ((op == nir_op_ushr || op == nir_op_iand) &&
+          nir_scalar_is_const(nir_scalar_chase_alu_src(x, 1))) {
+         x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+         out[(*count)++] = x;
+      } else if (op == nir_op_ubitfield_extract || op == nir_op_u2u32 ||
+                 op == nir_op_u2u64) {
+         x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+         out[(*count)++] = x;
+      } else {
+         break;
+      }
+   }
+}
+
+static void
+collect_nonzero_guards(nir_scalar cond, bool in_then, nir_scalar *out,
+                       unsigned *count, unsigned max, unsigned depth)
+{
+   if (depth == 0 || *count >= max)
+      return;
+
+   cond = nir_scalar_chase_movs(cond);
+   while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
+      cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+      in_then = !in_then;
+   }
+   if (!nir_scalar_is_alu(cond))
+      return;
+
+   nir_op op = nir_scalar_alu_op(cond);
+   if ((in_then && op == nir_op_iand) || (!in_then && op == nir_op_ior)) {
+      collect_nonzero_guards(nir_scalar_chase_alu_src(cond, 0), in_then, out,
+                             count, max, depth - 1);
+      collect_nonzero_guards(nir_scalar_chase_alu_src(cond, 1), in_then, out,
+                             count, max, depth - 1);
+      return;
+   }
+
+   if ((in_then && op == nir_op_ine) || (!in_then && op == nir_op_ieq)) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+      if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0)
+         push_guard_scalar(s0, out, count, max);
+      else if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0)
+         push_guard_scalar(s1, out, count, max);
+   } else if ((in_then && op == nir_op_uge) || (!in_then && op == nir_op_ult)) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+      if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) > 0)
+         push_guard_scalar(s0, out, count, max);
+   } else if ((in_then && op == nir_op_ult) || (!in_then && op == nir_op_uge)) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+      if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0)
+         push_guard_scalar(s1, out, count, max);
+   }
+}
+
+static bool
+load_guarded_by_dont_flatten_null_check(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_constant_bounded:
+   case nir_intrinsic_load_global_constant_offset:
+   case nir_intrinsic_load_agx:
+   case nir_intrinsic_load_constant_agx:
+      break;
+   default:
+      return false;
+   }
+
+   if (intr->src[0].ssa->bit_size != 64)
+      return false;
+
+   nir_scalar addr = nir_get_scalar(intr->src[0].ssa, 0);
+   const nir_cf_node *child = &intr->instr.block->cf_node;
+   for (const nir_cf_node *parent = child->parent; parent;
+        child = parent, parent = parent->parent) {
+      if (parent->type != nir_cf_node_if)
+         continue;
+
+      const nir_if *nif = nir_cf_node_as_if(parent);
+      if (nif->control != nir_selection_control_dont_flatten)
+         continue;
+
+      bool in_then = false;
+      foreach_list_typed(nir_cf_node, n, node, &nif->then_list) {
+         if (n == child) {
+            in_then = true;
+            break;
+         }
+      }
+
+      nir_scalar guards[8];
+      unsigned num_guards = 0;
+      collect_nonzero_guards(nir_get_scalar(nif->condition.ssa, 0), in_then,
+                             guards, &num_guards, ARRAY_SIZE(guards), 4);
+      for (unsigned i = 0; i < num_guards; i++) {
+         if (scalar_depends_on(addr, guards[i], 12))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
 set_speculate(nir_builder *b, nir_instr *instr, UNUSED void *_)
 {
    if (instr->type == nir_instr_type_intrinsic &&
        nir_intrinsic_has_access(nir_instr_as_intrinsic(instr))) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      /* Do not speculate loads whose address is derived from a value guarded
+       * non-zero by an enclosing dont_flatten branch (such as sparse-residency
+       * map lookups where map_page == 0 produces VA 0x0). Unrelated loads and
+       * textures inside application `[branch]` / DontFlatten regions remain
+       * speculatable so uniform descriptor/UBO reads still hoist to preambles. */
       if (intr->intrinsic == nir_intrinsic_load_global_predicated_agx ||
           (nir_intrinsic_access(intr) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) ||
+          load_guarded_by_dont_flatten_null_check(intr))
          return false;
       nir_intrinsic_set_access(
          intr, ACCESS_CAN_SPECULATE | nir_intrinsic_access(intr));
