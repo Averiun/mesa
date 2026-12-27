@@ -2413,6 +2413,15 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+  test('hk_fs_epilog_uniform_fallback', executable('hk_fs_epilog_uniform_fallback_test',
+    files('tests/test-hk-fs-epilog-uniform-fallback.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_fs_mono_prelink', executable('hk_fs_mono_prelink_test',
     files('tests/test-hk-fs-mono-prelink.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

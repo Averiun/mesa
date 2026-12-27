@@ -8608,7 +8608,8 @@ hk_g17p_graphics_uniform_ranges(
             .size_halfs = 2 * linked->host_unif.n_out,
             .address = root_ptr + hk_root_descriptor_offset(host_unif),
          };
-      } else if (hk_cmd_uses_blend_constant(cmd)) {
+      } else if (!(linked && linked->g17p_blend_const_from_root) &&
+                 hk_cmd_uses_blend_constant(cmd)) {
          /* The non-monolithic blend epilog reads the four constants from
           * the base selected by its linked key. It is half4 for the standard
           * ABI and moves beyond the main shader footprint when HAL200 native
@@ -13874,7 +13875,8 @@ hk_lazy_twin_dgc_fs_ioto_prepare(
          .size_halfs = 2 * linked->host_unif.n_out,
          .address = twin_base_root + hk_root_descriptor_offset(host_unif),
       };
-   } else if (site->fs.uses_blend_constant) {
+   } else if (!linked->g17p_blend_const_from_root &&
+              site->fs.uses_blend_constant) {
       const uint16_t blend_base = linked->g17p_blend_constant_base
                                      ? linked->g17p_blend_constant_base
                                      : AGX_ABI_FUNI_BLEND_R;
@@ -15281,6 +15283,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
    if (!agx_chip_agx3_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_FRAGMENT || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || !hk_cmd_uses_blend_constant(cmd) ||
+       (linked && linked->g17p_blend_const_from_root) ||
        !hk_root_blend_const_only_dirty(desc))
       return 0;
 
@@ -15573,7 +15576,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
             .size_halfs = 2 * linked->host_unif.n_out,
             .address = root_ptr + hk_root_descriptor_offset(host_unif),
          };
-      } else if (site->fs.uses_blend_constant) {
+      } else if (!linked->g17p_blend_const_from_root &&
+                 site->fs.uses_blend_constant) {
          const uint16_t blend_base = linked->g17p_blend_constant_base
                                         ? linked->g17p_blend_constant_base
                                         : AGX_ABI_FUNI_BLEND_R;
