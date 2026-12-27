@@ -119,7 +119,12 @@ if host_machine.system() == 'windows'
   if wddm_contract_dir == ''
     kmd_uapi_core_dir = meson.get_external_property('ntagx_kmd_uapi_core', '')
     if kmd_uapi_core_dir != ''
-      wddm_contract_dir = kmd_uapi_core_dir / '..' / '..' / '..' / 'AppleAgxWddm' / 'core'
+      # Newer Glass trees keep kmd_uapi.h alongside the WDDM contract.
+      if fs.is_file(kmd_uapi_core_dir / 'agxw_contract.c')
+        wddm_contract_dir = kmd_uapi_core_dir
+      else
+        wddm_contract_dir = kmd_uapi_core_dir / '..' / '..' / '..' / 'AppleAgxWddm' / 'core'
+      endif
     endif
   endif
   if wddm_contract_dir == ''
