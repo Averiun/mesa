@@ -8524,6 +8524,7 @@ hk_emit_fused_compute_dispatch_agx2(struct hk_device *dev, struct hk_cs *cs,
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
+   cs->sync.cdm_pure_opt_img_poisoned = true;
    cs->stats.calls++;
    cs->stats.flushes++;
    cs->pack_dispatches++;
@@ -9031,6 +9032,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
+   cs->sync.cdm_pure_opt_img_poisoned = true;
    cs->stats.calls++;
    if (is_g18)
       cs->stats.flushes++;
@@ -10656,7 +10658,18 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       hk_root_mark_dirty(desc);
    }
    cs->last_agx2_cdm_launch = NULL;
+   const uint32_t cmds_before = cs->stats.cmds;
    hk_dispatch_with_local_size(cmd, cs, selected, grid, local_size);
+   const uint32_t cmds_added = cs->stats.cmds - cmds_before;
+   if (!cmd->in_meta && !cmd->m5_rt_capture && !invocation_stat &&
+       !selected->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr &&
+       selected->info.writes_optimal_images_only &&
+       selected->info.writes_img_dims != 0) {
+      cs->sync.cdm_pure_opt_img_cmds += cmds_added;
+      cs->sync.cdm_write_img_dims |= selected->info.writes_img_dims;
+   } else if (cmds_added > 0) {
+      cs->sync.cdm_pure_opt_img_poisoned = true;
+   }
    cmd->state.cs.lazy_unsplit_local[0] = 0;
    cmd->state.cs.lazy_unsplit_local[1] = 0;
    cmd->state.cs.lazy_unsplit_local[2] = 0;
@@ -10878,6 +10891,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          fast->uses_storage_images =
             hk_shader_uses_storage_images(s) || s->b.info.uses_ray_traversal;
          fast->writes_external_memory = s->info.writes_external_memory;
+         fast->writes_optimal_images_only = s->info.writes_optimal_images_only;
+         fast->writes_img_dims = s->info.writes_img_dims;
 
          /* Precompute workgroup coalescing parameters for grid-varying fast
           * dispatches. */
@@ -12135,6 +12150,13 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                              ? UINT64_MAX : cs->pack_static_work + work;
    cs->pack_dispatches++;
    cs->stats.cmds++;
+   if (!cmd->m5_rt_capture && fast->writes_optimal_images_only &&
+       fast->writes_img_dims != 0) {
+      cs->sync.cdm_pure_opt_img_cmds++;
+      cs->sync.cdm_write_img_dims |= fast->writes_img_dims;
+   } else {
+      cs->sync.cdm_pure_opt_img_poisoned = true;
+   }
    cs->stats.calls++;
    if (unlikely(!fast->api_shader || !fast->api_shader->no_physical_access)) {
       hk_cs_note_bda_access(cmd, cs,

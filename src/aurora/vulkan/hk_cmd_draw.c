@@ -9760,6 +9760,7 @@ retry_eval:
             render->cr.color_compressed_mask |= BITFIELD_BIT(i);
 
          render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
+         render->att_img_dims |= hk_image_type_att_dims(image->image_type);
          if (!img->swapchain_memory) {
             if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
                has_alias_bit = true;
@@ -10002,6 +10003,8 @@ retry_eval:
                         v->vk.base_array_layer, layers);
                }
                render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
+               render->att_img_dims |=
+                  hk_image_type_att_dims(image->image_type);
                if (!img->swapchain_memory) {
                   if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
                      has_alias_bit = true;
@@ -10356,6 +10359,8 @@ retry_eval:
          }
          hk_merge_render_iview(render, view, true);
          render->att_bloom |= hk_image_att_bloom_cmd(cmd, view->vk.image);
+         render->att_img_dims |=
+            hk_image_type_att_dims(view->vk.image->image_type);
          if (!image->swapchain_memory) {
             if (view->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
                zs_has_alias_bit = true;
@@ -10393,6 +10398,8 @@ retry_eval:
          }
          hk_merge_render_iview(render, view, true);
          render->att_bloom |= hk_image_att_bloom_cmd(cmd, view->vk.image);
+         render->att_img_dims |=
+            hk_image_type_att_dims(view->vk.image->image_type);
          if (!image->swapchain_memory) {
             if (view->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
                zs_has_alias_bit = true;
@@ -10580,6 +10587,7 @@ retry_eval:
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
          render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
+         render->att_img_dims |= hk_image_type_att_dims(image->image_type);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
@@ -12940,6 +12948,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    render->g17p_zls_written = 0;
    render->m5_attachments_reach_memory = false;
    render->att_bloom = 0;
+   render->att_img_dims = 0;
    render->m5_attachments_alias_image = false;
    {
       const struct hk_image_view *views[2 * HK_MAX_RTS + 4] = {
@@ -12961,6 +12970,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
          render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
+         render->att_img_dims |= hk_image_type_att_dims(image->image_type);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
