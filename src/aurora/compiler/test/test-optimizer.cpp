@@ -4546,6 +4546,65 @@ TEST_F(Optimizer, SaturatingIaddDoesNotNegateImmediate)
    });
 }
 
+TEST_F(Optimizer, Agx3dSaturatingSubImmediateFolding)
+{
+   /* AGX3D folds small non-negative subtrahends into saturating 32-bit IADD:
+    * 0..255 for unsigned usub_sat and 0..127 for signed isub_sat. Signed 128
+    * and non-AGX3D targets keep the constant in a register. */
+   const struct {
+      enum agx_chip chip;
+      bool is_unsigned;
+      uint32_t imm;
+      bool expect_fold;
+   } cases[] = {
+      {AGX_CHIP_G18G, true, 7u, true},
+      {AGX_CHIP_G18G, true, 255u, true},
+      {AGX_CHIP_G18G, true, 256u, false},
+      {AGX_CHIP_G18G, false, 127u, true},
+      {AGX_CHIP_G18G, false, 128u, false},
+      {AGX_CHIP_G17G, true, 7u, false},
+      {AGX_CHIP_G17P, true, 7u, false},
+   };
+
+   for (const auto &c : cases) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, c.chip);
+      struct agx_shader_info out_info = {};
+      b->shader->key = &key;
+      b->shader->out = &out_info;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+      agx_index k = agx_mov_imm(b, 32, c.imm);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index s0 = c.is_unsigned ? agx_abs(x) : x;
+      agx_index s1 = agx_neg(c.is_unsigned ? agx_abs(k) : k);
+      agx_instr *I = agx_iadd_to(b, out, s0, s1, 0);
+      I->saturate = true;
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+
+      bool found_sat = false;
+      agx_foreach_instr_global(b->shader, ins) {
+         if (ins->op != AGX_OPCODE_IADD || !ins->saturate)
+            continue;
+         found_sat = true;
+         EXPECT_TRUE(ins->src[1].neg);
+         if (c.expect_fold) {
+            EXPECT_EQ(ins->src[1].type, AGX_INDEX_IMMEDIATE);
+            EXPECT_EQ(ins->src[1].value, c.imm);
+         } else {
+            EXPECT_NE(ins->src[1].type, AGX_INDEX_IMMEDIATE);
+         }
+      }
+      EXPECT_TRUE(found_sat);
+   }
+}
+
 TEST_F(Optimizer, Mov64DoesNotInlineImmediate)
 {
    /* 64-bit moves are lowered post-RA by agx_lower_64bit_postra(), which
