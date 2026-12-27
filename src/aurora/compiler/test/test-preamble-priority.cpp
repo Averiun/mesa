@@ -476,6 +476,103 @@ TEST_F(PreamblePriority, FragmentHandleRelocationPacksSaturated500AndSwapFallbac
    }
 }
 
+/* Compaction during handle relocation must only shrink *allocated_inout when
+ * the preamble saturated the uniform file (allocated >= max_allocated). When
+ * headroom below the limit was already reserved for promoted constants, keep
+ * *allocated_inout intact so dead-export holes do not expand high-uniform
+ * constant promotion past the preamble allocator's budget. */
+TEST_F(PreamblePriority, RelocateLowPreservesNonSaturatedReserveAndShrinksSaturated)
+{
+   /* 1. Non-saturated compute preamble (480 < 512) with a 10-half hole from
+    *    removed exports keeps allocated == 480 while relocating the handle. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "reloc_nonsat_reserve");
+      nir_function *pre = nir_function_create(b.shader, "preamble");
+      nir_function_impl *pre_impl = nir_function_impl_create(pre);
+      b.impl->preamble = pre;
+
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      /* Populate [8, 466) and leave [466, 476) as a 10-half dead-export hole
+       * before the 4-half texture handle at [476, 480). */
+      for (int base = 8; base < 466; base += 2) {
+         nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      nir_store_preamble(&pb, nir_imm_int64(&pb, 0x1234), .base = 476,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *hdl = nir_bindless_image_agx(&b, nir_imm_int(&b, 0),
+                                            .desc_set = 476);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_ivec2(&b, 0, 0));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, hdl);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      consume(&b, &tex->def);
+
+      unsigned allocated = 480;
+      EXPECT_TRUE(agx_nir_place_preamble_handles_low(
+         b.shader, 8, allocated, &allocated, AGX_NUM_UNIFORMS, false, false,
+         true, true, true));
+      EXPECT_EQ(allocated, 480u);
+      unsigned new_base =
+         nir_intrinsic_desc_set(nir_instr_as_intrinsic(nir_def_instr(hdl)));
+      EXPECT_LE(new_base, 252u);
+      EXPECT_EQ(new_base & 3u, 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Saturated fragment preamble (500 == AGX3B_FRAGMENT_PREAMBLE_LIMIT)
+    *    with a 4-half hole reclaims the hole (500 -> 496) so rodata is not
+    *    starved to 0 bytes. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "reloc_sat_reclaim");
+      nir_function *pre = nir_function_create(b.shader, "preamble");
+      nir_function_impl *pre_impl = nir_function_impl_create(pre);
+      b.impl->preamble = pre;
+
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      for (int base = 8; base < 492; base += 2) {
+         nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      nir_store_preamble(&pb, nir_imm_int64(&pb, 0x5678), .base = 496,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *hdl = nir_bindless_image_agx(&b, nir_imm_int(&b, 0),
+                                            .desc_set = 496);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_ivec2(&b, 0, 0));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, hdl);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      consume(&b, &tex->def);
+
+      unsigned allocated = 500;
+      EXPECT_TRUE(agx_nir_place_preamble_handles_low(
+         b.shader, 8, allocated, &allocated, AGX3B_FRAGMENT_PREAMBLE_LIMIT,
+         false, false, true, true, false));
+      EXPECT_EQ(allocated, 496u);
+      unsigned new_base =
+         nir_intrinsic_desc_set(nir_instr_as_intrinsic(nir_def_instr(hdl)));
+      EXPECT_LE(new_base, 252u);
+      EXPECT_EQ(new_base & 3u, 0u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(PreamblePriority, FragmentRespectsMaxGeneralUniformCapOnAGX3B)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
