@@ -10481,7 +10481,8 @@ check_ts_aliases:
    uint64_t submit_flushed_cdm_ord = 0;
    const bool sib_rewrite = sib_remap || sib_target != 0;
    const bool agx3_note_cdm_cover =
-      sib_target == 0 && agx_chip_agx3_path(dev->dev.chip) &&
+      sib_target == 0 &&
+      (agx_chip_agx3_path(dev->dev.chip) || dev->dev.aurora_v2 != NULL) &&
       !queue->sync.serialize && queue->sync.exact_prior;
    /* flush_sstt runs with vdm_barrier = BARRIER_NONE / prior_vdm = 0, so it
     * does not cover prior renders and must not advance ta_cdm_cover. */
@@ -11095,23 +11096,25 @@ check_ts_aliases:
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
                sync->ta_split;
 
-            /* Native HAL200: a render whose vertex half depends on less
-             * compute work than its fragment half (image-only producers
-             * ordered by image barriers, fragment-only destinations) goes as
-             * a staged render: the kernel orders its tiling kick after the
-             * narrower prefixes alone, so its vertex work overlaps compute
-             * work that only its fragment half waits for. Every other render
-             * keeps the forms below, which the kernel can publish directly.
+            /* Native AGX3 (Classic/HAL200) and AGX2 on drm/aurora: a render
+             * whose vertex half depends on less compute work than its fragment
+             * half (image-only producers ordered by image barriers,
+             * fragment-only destinations) goes as a staged render: the kernel
+             * orders its tiling kick after the narrower prefixes alone, so its
+             * vertex work overlaps compute work that only its fragment half
+             * waits for. Every other render keeps the forms below, which the
+             * kernel can publish directly.
              */
+            const bool non_hal300_staged_cap =
+               agx_chip_native_agx3(dev->dev.chip) ||
+               (dev->dev.aurora_v2 != NULL &&
+                !agx_chip_hal300_path(dev->dev.chip));
             bool g17p_staged =
-               agx_chip_native_agx3(dev->dev.chip) &&
+               non_hal300_staged_cap &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-               sync->ta_split &&
-               (sync->barrier_ta[HK_SYNC_CDM] !=
-                   sync->barrier[HK_SYNC_CDM] ||
-                ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
+               cdm_stage_split;
 
             /* The render's vertex half depends on no earlier render while its
              * fragment half does (hk_sync: every render dependency targets
@@ -11167,7 +11170,8 @@ check_ts_aliases:
             const bool partial_ordered =
                queue->sync.load_hazard_frag || g17p_no_overflow;
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
-            if (agx_chip_agx3_path(dev->dev.chip) &&
+            if ((agx_chip_agx3_path(dev->dev.chip) ||
+                 dev->dev.aurora_v2 != NULL) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -11192,7 +11196,7 @@ check_ts_aliases:
                };
                if (hk_drm_agx3_resolve_tiling_prefix(
                       dev->dev.params.features,
-                      agx_chip_native_agx3(dev->dev.chip), sync->ta_split,
+                      non_hal300_staged_cap, sync->ta_split,
                       cdm_stage_split, partial_ordered,
                       queue->sync.load_hazard_frag,
                       queue->sync.ta_waits_previous, cs->m5_vertex_tps,

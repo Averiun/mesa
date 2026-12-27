@@ -6013,10 +6013,11 @@ test_all_graphics_indirect_scope(void)
    }
 }
 
-/* U1/U2: single-die AGX3 chips (native AGX3B and single-die M5) keep
- * compute streams split so later barriers do not retroactively stall earlier
- * compute behind a render or delay a graphics consumer behind independent
- * post-barrier compute, while pure compute ALL->ALL chains stay coalesced. */
+/* U1/U2: single-die AGX3 chips (native AGX3B, single-die M5, G18G) and AGX2
+ * on drm/aurora keep compute streams split so later barriers do not
+ * retroactively stall earlier compute behind a render or delay a graphics
+ * consumer behind independent post-barrier compute, while pure compute
+ * ALL->ALL chains stay coalesced. */
 static void
 test_cdm_overlap_splits(void)
 {
@@ -6222,17 +6223,44 @@ test_cdm_overlap_splits(void)
 
    T("at least one chip tests CDM overlap splits", tested > 0);
 
-   /* Multi-die G17D does not enable compute overlap splits. */
-   const enum agx_chip excluded[] = {AGX_CHIP_G17D};
-   for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
-      struct hk_cmd_buffer *cmd = timestamp_cmd(excluded[i], true);
+   /* Multi-die G17D and legacy drm/asahi AGX2 (aurora_v2 == NULL) keep
+    * compute streams coalesced (no extra CDM split). */
+   {
+      const struct {
+         enum agx_chip chip;
+         bool ts;
+         const char *label;
+      } excluded[] = {
+         {AGX_CHIP_G17D, true,
+          "multi-die G17D keeps C1 open (no extra CDM split)"},
+         {AGX_CHIP_G14G, false,
+          "legacy drm/asahi AGX2 keeps C1 open (no extra CDM split)"},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
+         struct hk_cmd_buffer *cmd =
+            timestamp_cmd(excluded[i].chip, excluded[i].ts);
+         struct hk_cs *c1 = add(cmd, true);
+         cmd->current_cs.cs = c1;
+         c1->stats.cmds = 1;
+         hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+         hk_sync_check_cs(cmd);
+         T(excluded[i].label, cmd->current_cs.cs == c1);
+      }
+   }
+
+   /* drm/aurora AGX2 (aurora_v2 != NULL) enables CDM overlap splits (U1/U2). */
+   {
+      static int dummy_aurora_v2;
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G14G, true);
+      hk_cmd_buffer_device(cmd)->dev.aurora_v2 =
+         (struct agx_aurora_v2_state *)&dummy_aurora_v2;
       struct hk_cs *c1 = add(cmd, true);
       cmd->current_cs.cs = c1;
       c1->stats.cmds = 1;
       hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
       hk_sync_check_cs(cmd);
-      T("multi-die G17D keeps C1 open (no extra CDM split)",
-        cmd->current_cs.cs == c1);
+      T("drm/aurora AGX2 closes C1 after COMPUTE->GFX barrier",
+        cmd->current_cs.cs == NULL);
    }
 }
 
@@ -21838,6 +21866,91 @@ test_xfer_render_ta_split(void)
    }
 }
 
+/* AGX2 on drm/aurora (aurora_v2 != NULL) enables hk_sync_image_class(),
+ * fragment-only / image-class TA splitting, and non-HAL300 staged tiling
+ * prefixes, while legacy drm/asahi AGX2 (aurora_v2 == NULL) keeps legacy
+ * behavior untouched. */
+static void
+test_agx2_aurora_v2_overlap(void)
+{
+   static int dummy_aurora_v2;
+   const enum agx_chip agx2_chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   const VkMemoryBarrier2 comp_to_frag = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo comp_to_frag_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &comp_to_frag,
+   };
+   const VkMemoryBarrier2 r2r_att_to_frag = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo r2r_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &r2r_att_to_frag,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2_chips); ++i) {
+      /* Legacy drm/asahi AGX2 keeps image_class disabled. */
+      struct hk_cmd_buffer *legacy = timestamp_cmd(agx2_chips[i], false);
+      T("legacy drm/asahi AGX2 disables hk_sync_image_class",
+        !hk_sync_image_class(legacy));
+
+      /* drm/aurora AGX2 enables image_class and splits TA from FRAG on both
+       * Compute -> Fragment and Render -> Render image barriers. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(agx2_chips[i], true);
+      hk_cmd_buffer_device(cmd)->dev.aurora_v2 =
+         (struct agx_aurora_v2_state *)&dummy_aurora_v2;
+      T("drm/aurora AGX2 enables hk_sync_image_class",
+        hk_sync_image_class(cmd));
+
+      struct hk_cs *c0 = add(cmd, true);
+      hk_sync_pipeline_barrier_info(cmd, &comp_to_frag_dep,
+                                    hk_sync_image_class(cmd));
+      struct hk_cs *r0 = add(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &r2r_dep, hk_sync_image_class(cmd));
+      struct hk_cs *r1 = add(cmd, false);
+      T("drm/aurora AGX2 resolves", submit(q, cmd));
+      T("drm/aurora AGX2 splits TA from FRAG on Compute->Fragment",
+        r0->sync.dep[HK_SYNC_CDM].cut == c0 &&
+        r0->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        r0->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r0->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r0->sync.resolved.ta_split);
+      T("drm/aurora AGX2 splits TA from FRAG on Render->Render image barrier",
+        r1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r1->sync.resolved.ta_split);
+   }
+
+   /* Non-HAL300 staged tiling prefix helper allows AGX2 drm/aurora to emit
+    * g17p_staged when vertex < whole and !ta_waits_prev. */
+   struct hk_drm_tiling_prefix_state st = {0};
+   uint64_t ta_cover = 0, ta_cover_at = 0, ta_waited = 0;
+   const uint64_t feats = DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+                          DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   hk_drm_agx3_resolve_tiling_prefix(
+      feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+      /*cdm_stage_split=*/false, /*partial_ordered=*/false,
+      /*load_hazard_frag=*/false, /*ta_waits_prev=*/false,
+      /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+      /*vertex=*/1, /*ta_cdm=*/0, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+      &st, &ta_cover, &ta_cover_at, &ta_waited);
+   T("non-HAL300 staged tiling prefix upgrades partial TA split to g17p_staged",
+     st.g17p_staged && ta_cover == 1 && ta_cover_at == 3);
+}
+
 int
 main(void)
 {
@@ -23928,6 +24041,7 @@ main(void)
    test_mixed_stage_image_barrier_bloom_narrowing();
    test_vulkan_stage_access_narrowing();
    test_xfer_render_ta_split();
+   test_agx2_aurora_v2_overlap();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

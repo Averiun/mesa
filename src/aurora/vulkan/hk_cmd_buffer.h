@@ -11617,12 +11617,14 @@ hk_sync_before(const struct hk_cs *a, const struct hk_cs *b)
 }
 
 /* Whether image barriers of the command buffer order only the vertex work
- * that reads images (hk_sync.h, HK_SYNC_GFX_IMG). */
+ * that reads images (hk_sync.h, HK_SYNC_GFX_IMG). Enabled on all AGX3-path
+ * chips and on AGX2 running on drm/aurora (where queues run non-serialized
+ * with exact prior ordinals and stage prefixes). */
 static inline bool
 hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
-   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   return agx_chip_agx3_path(chip);
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return agx_chip_agx3_path(dev->dev.chip) || dev->dev.aurora_v2 != NULL;
 }
 
 /* Check whether any bound pre-rasterization stage reads images or writes

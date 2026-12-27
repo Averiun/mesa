@@ -5472,17 +5472,18 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cmd_buffer_end_compute(cmd);
 
       hk_cmd_buffer_end_graphics(cmd);
-      /* On serialized AGX2 queues, the submit wire header preserves full
-       * prefix ordering on both engines; record the barrier's exact stage
-       * classes so queue->sync.stage_overlap can keep fragment-only
-       * dependencies out of the tiling prefix. G18G records the dependency
-       * like the native chips below. Any other chip here keeps the
+      /* G18G and AGX2 on drm/aurora (hk_sync_image_class() == true) record the
+       * full per-barrier dependency graph like the native AGX3 chips below. On
+       * legacy serialized drm/asahi AGX2 queues, the submit wire header
+       * preserves full prefix ordering on both engines; record the barrier's
+       * exact stage classes so queue->sync.stage_overlap can keep fragment-only
+       * dependencies out of the tiling prefix. Any other chip here keeps the
        * conservative HK_SYNC_ALL barrier. */
       uint16_t init_dst;
       hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
-      if (agx_chip_is_agx3d(dev->dev.chip)) {
+      if (hk_sync_image_class(cmd)) {
          hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                        hk_sync_image_class(cmd));
       } else if (agx_chip_command_stream_generation(dev->dev.chip) ==

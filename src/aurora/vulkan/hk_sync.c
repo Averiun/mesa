@@ -3050,8 +3050,7 @@ sync_narrow_vtx_buf_dep(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                     HK_SYNC_QRESET)) == HK_SYNC_COMPUTE &&
       (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior);
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if ((from_renders || through_compute) && dev &&
-       agx_chip_agx3_path(dev->dev.chip)) {
+   if ((from_renders || through_compute) && dev && hk_sync_image_class(cmd)) {
       dep[HK_SYNC_VDM].cut = memory_cut(dep[HK_SYNC_VDM].cut);
       dep[HK_SYNC_VDM].prior = hk_sync_vertex_prior(dep[HK_SYNC_VDM].prior);
       if (dep[HK_SYNC_VDM].prior & HK_SYNC_XFER)
@@ -3243,8 +3242,7 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
       (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior);
    const uint16_t vtx_gate_kinds =
       HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB | HK_SYNC_GFX_VTX_UBO;
-   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   const bool agx3_path = agx_chip_agx3_path(chip);
+   const bool agx3_path = hk_sync_image_class(cmd);
    if ((from_renders || through_compute) &&
        (dst_kinds & (HK_SYNC_GFX | vtx_gate_kinds)) &&
        agx3_path) {
@@ -6983,7 +6981,11 @@ cdm_waits_for_render_prior(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
 static bool
 cdm_overlap_split_enabled(struct hk_cmd_buffer *cmd)
 {
-   return agx_chip_is_agx3_single_die(hk_cmd_buffer_device(cmd)->dev.chip);
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return dev && (agx_chip_is_agx3_single_die(dev->dev.chip) ||
+                  (dev->dev.aurora_v2 != NULL &&
+                   agx_chip_command_stream_generation(dev->dev.chip) ==
+                      AGX_CS_GENERATION_AGX2));
 }
 
 /* Whether a requirement on the render subqueue would make the work a compute
