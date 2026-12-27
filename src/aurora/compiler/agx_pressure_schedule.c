@@ -472,9 +472,11 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
       if (dep == AGX_SCHEDULE_CLASS_COVERAGE || barrier)
          serialize(node, &coverage);
 
-      /* Make sure externally visible side effects happen before a discard */
+      /* Make sure externally visible side effects are ordered with discards so
+       * neither prior stores move below a discard nor subsequent stores/atomics
+       * hoist above it. */
       if (discards)
-         add_dep(node, memory_store[SCHED_MEM_DEVICE]);
+         serialize(node, &memory_store[SCHED_MEM_DEVICE]);
 
       /* Keep texture reads below the discard or depth/stencil emit they follow:
        * fragments that end there must not pay for them. choose_instr() hoists

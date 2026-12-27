@@ -472,10 +472,11 @@ instrs_equal(const void *_i1, const void *_i2)
 }
 
 /* The source of I that must die at I, or -1. Besides an unpacked LOD, an
- * accumulating matmad16_agx3 writes its result over its accumulator, which
- * agx_lower_agx3_matrix_sources() copies for each one: merging two of those
- * copies leaves the first matmad16 nothing it may overwrite, and RA refuses
- * the shader. */
+ * accumulating matmad16_agx3 writes its result over its accumulator (copied by
+ * agx_lower_agx3_matrix_sources()), and an AGX3B returning device atomic writes
+ * its result over its value operand (privatized by
+ * agx_lower_agx3b_atomic_returns()): merging two of those operands leaves the
+ * first consumer nothing it may overwrite, and RA/packing refuses the shader. */
 static int
 src_must_die(const agx_context *ctx, const agx_instr *I)
 {
@@ -485,6 +486,10 @@ src_must_die(const agx_context *ctx, const agx_instr *I)
        !(I->matrix_type & AGX3_MATRIX_ZERO_ACCUM) &&
        I->src[2].type == AGX_INDEX_NORMAL)
       return 2;
+   if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       I->op == AGX_OPCODE_ATOMIC && I->nr_dests == 1 &&
+       !agx_is_null(I->dest[0]) && I->src[0].type == AGX_INDEX_NORMAL)
+      return 0;
    return -1;
 }
 
@@ -800,6 +805,15 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
             BITSET_SET(pinned, I->src[s].value);
          }
       }
+   } else if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_ATOMIC && I->nr_dests == 1 &&
+             !agx_is_null(I->dest[0]) && I->src[0].type == AGX_INDEX_NORMAL) {
+            if (!pinned)
+               pinned = BITSET_CALLOC(ctx->alloc);
+            BITSET_SET(pinned, I->src[0].value);
+         }
+      }
    }
 
    uint8_t stack_sizes[1024];
@@ -937,15 +951,36 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
          }
 
          if (found) {
-            if (require_overlap) {
+            if (!require_overlap) {
+               if (pinned && (instr->op == AGX_OPCODE_COLLECT ||
+                              instr->op == AGX_OPCODE_MOV)) {
+                  bool a_pinned = false, b_pinned = false;
+                  agx_foreach_ssa_dest(instr, d) {
+                     a_pinned |= BITSET_TEST(pinned, match->dest[d].value);
+                     b_pinned |= BITSET_TEST(pinned, instr->dest[d].value);
+                  }
+                  if (a_pinned || b_pinned) {
+                     if (!negated_match && a_pinned && !b_pinned) {
+                        instr->shift_amount_zero_or_16 |=
+                           match->shift_amount_zero_or_16;
+                        entry->key = instr;
+                     }
+                     continue;
+                  }
+               }
+            } else {
                bool safe = true;
+               bool b_pinned = false;
                unsigned min_ext_from = position;
                agx_foreach_ssa_dest(instr, d) {
                   const unsigned a = match->dest[d].value;
                   const unsigned b = instr->dest[d].value;
-                  if (pinned &&
-                      (BITSET_TEST(pinned, a) || BITSET_TEST(pinned, b)))
-                     safe = false;
+                  if (pinned) {
+                     if (BITSET_TEST(pinned, b))
+                        b_pinned = true;
+                     if (BITSET_TEST(pinned, a) || BITSET_TEST(pinned, b))
+                        safe = false;
+                  }
                   if (has_live_out)
                      safe &= !u_sparse_bitset_test(&block->live_out, b);
 
@@ -975,10 +1010,12 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                }
                if (!safe) {
                   if (!negated_match) {
-                     instr->shift_amount_zero_or_16 |=
-                        match->shift_amount_zero_or_16;
-                     entry->key = instr;
-                  } else {
+                     if (!b_pinned) {
+                        instr->shift_amount_zero_or_16 |=
+                           match->shift_amount_zero_or_16;
+                        entry->key = instr;
+                     }
+                  } else if (!b_pinned) {
                      _mesa_set_add(instr_set, instr);
                   }
                   continue;
