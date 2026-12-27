@@ -8706,7 +8706,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_render_res
-                      ? sizeof(struct drm_asahi_cmd_render_g18)
+                      ? sizeof(struct agx_drm_cmd_render_g18_staged)
                       : sizeof(struct drm_asahi_cmd_render_staged));
                if (unlikely(cs->fused_copy != NULL))
                   has_fused_copy_candidates = true;
@@ -10481,7 +10481,8 @@ check_ts_aliases:
    uint64_t submit_flushed_cdm_ord = 0;
    const bool sib_rewrite = sib_remap || sib_target != 0;
    const bool agx3_note_cdm_cover =
-      sib_target == 0 && agx_chip_agx3_path(dev->dev.chip) &&
+      sib_target == 0 &&
+      (agx_chip_agx3_path(dev->dev.chip) || dev->dev.aurora_v2 != NULL) &&
       !queue->sync.serialize && queue->sync.exact_prior;
    /* flush_sstt runs with vdm_barrier = BARRIER_NONE / prior_vdm = 0, so it
     * does not cover prior renders and must not advance ta_cdm_cover. */
@@ -11070,18 +11071,21 @@ check_ts_aliases:
                (sync->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
                 sync->prior[HK_SYNC_VDM] != 0);
 
-            /* HAL300 (M5 and G18G without G18_RESOURCES scratch payload): the
+            /* HAL300/HAL400 (M5 and G18G; on drm/aurora G18G scratch renders
+             * also carry stage prefixes in agx_drm_cmd_render_g18_staged): the
              * vertex half's own render and compute prefixes, when they are
              * narrower than the whole render's, so its tiling can overlap the
              * fragment/compute work only its fragment half depends on.
              * Supersedes the single-subqueue forms below. */
+            const bool g18_staged_cap =
+               !g18_render_scratch || dev->dev.aurora_v2 != NULL;
             const bool cdm_stage_split =
                sync->ta_split &&
                (sync->barrier_ta[HK_SYNC_CDM] != sync->barrier[HK_SYNC_CDM] ||
                 sync->prior_ta[HK_SYNC_CDM] != sync->prior[HK_SYNC_CDM] ||
                 ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
             bool m5_staged_v2 =
-               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               agx_chip_hal300_path(dev->dev.chip) && g18_staged_cap &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                !m5_frag_barriers_only &&
                (dev->dev.params.features &
@@ -11089,29 +11093,31 @@ check_ts_aliases:
                sync->ta_split;
             bool stage_prefixes =
                !m5_staged_v2 && !m5_frag_barriers_only &&
-               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               agx_chip_hal300_path(dev->dev.chip) && g18_staged_cap &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
                sync->ta_split;
 
-            /* Native HAL200: a render whose vertex half depends on less
-             * compute work than its fragment half (image-only producers
-             * ordered by image barriers, fragment-only destinations) goes as
-             * a staged render: the kernel orders its tiling kick after the
-             * narrower prefixes alone, so its vertex work overlaps compute
-             * work that only its fragment half waits for. Every other render
-             * keeps the forms below, which the kernel can publish directly.
+            /* Native AGX3 (Classic/HAL200) and AGX2 on drm/aurora: a render
+             * whose vertex half depends on less compute work than its fragment
+             * half (image-only producers ordered by image barriers,
+             * fragment-only destinations) goes as a staged render: the kernel
+             * orders its tiling kick after the narrower prefixes alone, so its
+             * vertex work overlaps compute work that only its fragment half
+             * waits for. Every other render keeps the forms below, which the
+             * kernel can publish directly.
              */
+            const bool non_hal300_staged_cap =
+               agx_chip_native_agx3(dev->dev.chip) ||
+               (dev->dev.aurora_v2 != NULL &&
+                !agx_chip_hal300_path(dev->dev.chip));
             bool g17p_staged =
-               agx_chip_native_agx3(dev->dev.chip) &&
+               non_hal300_staged_cap &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-               sync->ta_split &&
-               (sync->barrier_ta[HK_SYNC_CDM] !=
-                   sync->barrier[HK_SYNC_CDM] ||
-                ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
+               cdm_stage_split;
 
             /* The render's vertex half depends on no earlier render while its
              * fragment half does (hk_sync: every render dependency targets
@@ -11167,7 +11173,8 @@ check_ts_aliases:
             const bool partial_ordered =
                queue->sync.load_hazard_frag || g17p_no_overflow;
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
-            if (agx_chip_agx3_path(dev->dev.chip) &&
+            if ((agx_chip_agx3_path(dev->dev.chip) ||
+                 dev->dev.aurora_v2 != NULL) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -11192,7 +11199,7 @@ check_ts_aliases:
                };
                if (hk_drm_agx3_resolve_tiling_prefix(
                       dev->dev.params.features,
-                      agx_chip_native_agx3(dev->dev.chip), sync->ta_split,
+                      non_hal300_staged_cap, sync->ta_split,
                       cdm_stage_split, partial_ordered,
                       queue->sync.load_hazard_frag,
                       queue->sync.ta_waits_previous, cs->m5_vertex_tps,
@@ -11250,11 +11257,15 @@ check_ts_aliases:
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_with_ray_query) == 448);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
+            STATIC_ASSERT(sizeof(struct agx_drm_cmd_render_g18_staged) == 560);
             if (g18_render_scratch) {
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
                 * accept the 528-byte payload carrying the versioned resource
                 * suffix, preserving exact prior ordinals when
-                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised. */
+                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised.
+                * On drm/aurora, staged G18 scratch renders append the 32-byte
+                * stage-prefix block (560 bytes total) so tiling overlap stays
+                * active on scratch-bearing renders too. */
                struct drm_asahi_g18_render_resources g18_res =
                   cs->g18_render_resources;
                g18_res.version = 1u;
@@ -11279,24 +11290,52 @@ check_ts_aliases:
                      g18_res.tile_staging_16[t] = 0u;
                   }
                }
-               struct drm_asahi_cmd_render_g18 g18_cmd;
                struct drm_asahi_cmd_header g18_header = header;
-               if (!hk_drm_render_command_g18_pack_priors(
-                      dev->dev.params.features, &cmd.legacy,
-                      queue->sync.exact_prior ? cmd.prior_vdm : 0,
-                      queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
-                      &g18_cmd, &g18_header.size)) {
-                  assert(!"G18 graphics scratch render pack failed");
-                  hk_queue_reset_submit_payload(queue);
-                  hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
-                  free(syncs_heap);
-                  return vk_device_set_lost(
-                     &dev->vk,
-                     "Borealis G18 graphics scratch render pack failed");
+               if (m5_staged_v2 || stage_prefixes) {
+                  const struct drm_asahi_render_stage_prefixes sp = {
+                     .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
+                     .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
+                     .ta_vdm_barrier = ta_vdm_barrier,
+                     .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
+                  };
+                  struct agx_drm_cmd_render_g18_staged g18_staged_cmd;
+                  if (!hk_drm_render_command_g18_pack_staged(
+                         dev->dev.params.features, &cmd.legacy,
+                         queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                         queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
+                         &sp, &g18_staged_cmd, &g18_header.size)) {
+                     assert(!"G18 staged graphics scratch render pack failed");
+                     hk_queue_reset_submit_payload(queue);
+                     hk_cmd_pending_end(dev, pending, queue,
+                                        VK_ERROR_DEVICE_LOST);
+                     free(syncs_heap);
+                     return vk_device_set_lost(
+                        &dev->vk,
+                        "Borealis G18 staged graphics scratch render pack failed");
+                  }
+                  util_dynarray_append(payload, g18_header);
+                  util_dynarray_append_array(payload, uint8_t, &g18_staged_cmd,
+                                             g18_header.size);
+               } else {
+                  struct drm_asahi_cmd_render_g18 g18_cmd;
+                  if (!hk_drm_render_command_g18_pack_priors(
+                         dev->dev.params.features, &cmd.legacy,
+                         queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                         queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
+                         &g18_cmd, &g18_header.size)) {
+                     assert(!"G18 graphics scratch render pack failed");
+                     hk_queue_reset_submit_payload(queue);
+                     hk_cmd_pending_end(dev, pending, queue,
+                                        VK_ERROR_DEVICE_LOST);
+                     free(syncs_heap);
+                     return vk_device_set_lost(
+                        &dev->vk,
+                        "Borealis G18 graphics scratch render pack failed");
+                  }
+                  util_dynarray_append(payload, g18_header);
+                  util_dynarray_append_array(payload, uint8_t, &g18_cmd,
+                                             g18_header.size);
                }
-               util_dynarray_append(payload, g18_header);
-               util_dynarray_append_array(payload, uint8_t, &g18_cmd,
-                                          g18_header.size);
                nr_vdm++;
                continue;
             }

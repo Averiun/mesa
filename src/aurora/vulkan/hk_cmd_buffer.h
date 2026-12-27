@@ -11731,12 +11731,14 @@ hk_sync_before(const struct hk_cs *a, const struct hk_cs *b)
 }
 
 /* Whether image barriers of the command buffer order only the vertex work
- * that reads images (hk_sync.h, HK_SYNC_GFX_IMG). */
+ * that reads images (hk_sync.h, HK_SYNC_GFX_IMG). Enabled on all AGX3-path
+ * chips and on AGX2 running on drm/aurora (where queues run non-serialized
+ * with exact prior ordinals and stage prefixes). */
 static inline bool
 hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
-   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   return agx_chip_agx3_path(chip);
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return agx_chip_agx3_path(dev->dev.chip) || dev->dev.aurora_v2 != NULL;
 }
 
 /* Check whether any bound pre-rasterization stage reads images or writes
@@ -12085,7 +12087,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            (cs->sync.vtx_vb_def_gen != cmd->sync.def_buf_barrier_gen ||
             (cmd->sync.def_buf_barrier_vb_mask & ~cs->sync.vtx_vb_def_mask))))
          hk_sync_vertex_vb(cmd, cs);
-   } else if ((indexed || hw_vs->info.vs.attribs_read != 0) &&
+   } else if ((indexed || (!cmd->in_meta && hw_vs->info.vs.attribs_read != 0)) &&
               (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch ||
                hk_sync_vtx_vb_ranges_need_check(cmd, cs, indexed))) {
       hk_sync_vertex_vb_ranges(cmd, cs, indexed);
