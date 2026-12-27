@@ -146,6 +146,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_log_sqrt.c',
   'agx_nir_opt_sink_varyings.c',
   'agx_nir_opt_sqrt_threshold_guards.c',
+  'agx_nir_opt_narrow_widening_phis.c',
   'agx_lower_64bit.c',
   'agx_lower_divergent_shuffle.c',
   'agx_lower_parallel_copy.c',
@@ -1812,6 +1813,19 @@ if with_tests
       include_directories : [inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_narrow_widening_phis',
+    executable(
+      'agx_nir_opt_narrow_widening_phis_test',
+      files('test/test-narrow-widening-phis.cpp', '../lib/agx_chip.c'),
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler, libagx3_compose],
     ),
     suite : ['asahi'],
   )

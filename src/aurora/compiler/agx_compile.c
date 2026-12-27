@@ -16492,6 +16492,15 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
    NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
    NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   if ((agx3b || m5) && !nir->info.internal) {
+      bool narrowed_int = false;
+      NIR_PASS(narrowed_int, nir, agx_nir_opt_narrow_widening_phis, false);
+      if (narrowed_int) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    /* Fragment shaders rarely pack more than their pixel coordinates. That saves
     * one instruction, but moves the registers of everything after it, and some
     * large shaders then need more of them. */
@@ -18570,6 +18579,15 @@ pre_preamble:
       bool opt_tex16 = false;
       NIR_PASS(opt_tex16, nir, agx_nir_opt_16bit_tex_returns, agx3b, m5);
       if (opt_tex16) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+   if ((agx3b || m5) && !nir->info.internal) {
+      bool narrowed = false;
+      NIR_PASS(narrowed, nir, agx_nir_opt_narrow_widening_phis, true);
+      if (narrowed) {
          late_progress = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
