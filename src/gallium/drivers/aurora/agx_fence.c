@@ -49,9 +49,7 @@ agx_syncobj_wait_eintr(int fd, uint32_t *handles, unsigned count,
 static void
 agx_fence_mark_context_fault(struct agx_context *ctx)
 {
-   const bool first_fault = !p_atomic_xchg(&ctx->any_faults, true);
-   if (first_fault && ctx->reset.reset)
-      ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+   agx_context_mark_reset(ctx, PIPE_GUILTY_CONTEXT_RESET);
 }
 
 int

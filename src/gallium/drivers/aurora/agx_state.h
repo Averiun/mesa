@@ -1599,6 +1599,8 @@ struct agx_context {
    unsigned g17p_precomp_templates_generated;
 
    bool any_faults;
+   /* Atomic enum pipe_reset_status (PIPE_NO_RESET == 0). */
+   uint32_t reset_status;
    bool submit_quarantined;
 
    /* Work since the previous Gallium flush, including hazard-driven submits. */
@@ -2658,6 +2660,8 @@ struct agx_batch *agx_get_compute_batch_with_cdm_space(struct agx_context *ctx,
 void agx_flush_kept_compute_batches(struct agx_context *ctx,
                                     const char *reason);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);
+void agx_context_mark_reset(struct agx_context *ctx,
+                            enum pipe_reset_status status);
 void agx_batch_retire_faulted(struct agx_context *ctx,
                               struct agx_batch *batch);
 void agx_batch_drop_alloc_failed(struct agx_context *ctx,

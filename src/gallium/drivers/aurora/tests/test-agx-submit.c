@@ -63,12 +63,31 @@ __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout)
    return __real_poll(fds, nfds, timeout);
 }
 
+static struct {
+   bool active;
+   bool hold_prior;
+   uint32_t prior_syncobj;
+   uint32_t unsent_syncobj;
+   struct agx_batch *prior_batch;
+   struct agx_bo *prior_probe;
+   uint32_t probe_handle;
+   bool probe_closed;
+   unsigned drain_waits;
+   bool saw_unsent_wait;
+} refusal_drain;
+
 int __real_drmIoctl(int fd, unsigned long request, void *arg);
 int __wrap_drmIoctl(int fd, unsigned long request, void *arg);
 
 int
 __wrap_drmIoctl(int fd, unsigned long request, void *arg)
 {
+   if (refusal_drain.active && request == DRM_IOCTL_GEM_CLOSE &&
+       refusal_drain.probe_handle) {
+      const struct drm_gem_close *close_arg = arg;
+      if (close_arg->handle == refusal_drain.probe_handle)
+         refusal_drain.probe_closed = true;
+   }
    if (request == SYNC_IOC_FILE_INFO && shared_sync_info_mock) {
       struct sync_file_info *info = arg;
       info->status = shared_sync_info_status;
@@ -180,6 +199,29 @@ __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
             &g18_indirect_state.steps[g18_indirect_state.step_next++];
          if (st->dst && st->count)
             memcpy(st->dst, st->values, st->count * sizeof(uint32_t));
+      }
+   }
+   if (refusal_drain.active) {
+      if (refusal_drain.unsent_syncobj) {
+         for (unsigned i = 0; i < count; ++i) {
+            if (handles[i] == refusal_drain.unsent_syncobj)
+               refusal_drain.saw_unsent_wait = true;
+         }
+      }
+      if (refusal_drain.hold_prior) {
+         if (timeout == 0)
+            return -ETIME;
+         CHECK(count == 1 && handles[0] == refusal_drain.prior_syncobj);
+         CHECK((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0);
+         CHECK(timeout > 0);
+         CHECK(agx_batch_is_submitted(refusal_drain.prior_batch));
+         CHECK(refusal_drain.prior_probe->refcnt == 1);
+         CHECK(!refusal_drain.probe_closed);
+         refusal_drain.drain_waits++;
+         refusal_drain.hold_prior = false;
+         if (first)
+            *first = 0;
+         return 0;
       }
    }
    /* Keep submitted batches in flight for the driver's retirement poll. */
@@ -2356,22 +2398,41 @@ run_sibling_checks(struct pipe_screen *screen)
 }
 
 /* A SUBMIT the kernel refuses with ENOMEM or ENOSPC, injected here. With
- * DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED the driver gives back its BO
- * cache and sends the same submission again; refused twice, it drops the batch
- * and the context stays usable: no reset, the next batch submits and a fence
- * still exports. Without the bit, or with another errno, the context is reset
- * as before. */
+ * DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED the driver waits for this
+ * context's own in-flight work, gives back its BO cache, and sends the same
+ * submission again; refused twice, it drops the batch, keeps ctx->any_faults
+ * false so non-robust callers stay usable, and reports
+ * PIPE_UNKNOWN_CONTEXT_RESET so robust callers know deferred work was lost.
+ * Without the bit, or with another errno, the context faults with
+ * PIPE_GUILTY_CONTEXT_RESET as before. */
 static struct {
    unsigned calls, refuse;
    int error;
    uint32_t sizes[2], hashes[2];
+   bool verify_drained_before_retry;
+   bool saw_drained_on_retry;
 } refusal;
 static unsigned refusal_resets;
+static enum pipe_reset_status refusal_last_reset;
 
 static int
 refusing_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                 struct agx_submit_virt *virt)
 {
+   if (refusal.verify_drained_before_retry && refusal.calls == 1) {
+      CHECK(refusal_drain.drain_waits == 1);
+      CHECK(!refusal_drain.saw_unsent_wait);
+      CHECK(!agx_batch_is_submitted(refusal_drain.prior_batch));
+      CHECK(refusal_drain.probe_closed);
+      simple_mtx_lock(&dev->bo_cache.lock);
+      const bool cache_empty = list_is_empty(&dev->bo_cache.lru);
+      simple_mtx_unlock(&dev->bo_cache.lock);
+      CHECK(cache_empty);
+      refusal.saw_drained_on_retry = true;
+      /* Once the retry succeeds, the batch is submitted and post-submit
+       * agx_reap_completed_batches() is expected to poll its syncobj. */
+      refusal_drain.unsent_syncobj = 0;
+   }
    if (refusal.calls < ARRAY_SIZE(refusal.sizes)) {
       const uint8_t *data = (const void *)(uintptr_t)submit->cmdbuf;
       uint32_t hash = 2166136261u;
@@ -2391,13 +2452,14 @@ refusing_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 static void
 count_reset(void *data, enum pipe_reset_status status)
 {
-   CHECK(status == PIPE_GUILTY_CONTEXT_RESET);
+   refusal_last_reset = status;
    refusal_resets++;
 }
 
 static void
 refusal_case(struct pipe_screen *screen, bool feature, int error,
-             unsigned refuse, unsigned expect_calls, bool expect_reset)
+             unsigned refuse, unsigned expect_calls, bool expect_fault,
+             enum pipe_reset_status expect_status)
 {
    struct agx_device *dev = agx_device(screen);
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
@@ -2413,6 +2475,7 @@ refusal_case(struct pipe_screen *screen, bool feature, int error,
       dev->params.features &= ~DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
    memset(&refusal, 0, sizeof(refusal));
    refusal_resets = 0;
+   refusal_last_reset = PIPE_NO_RESET;
    refusal.refuse = refuse;
    refusal.error = error;
 
@@ -2423,20 +2486,221 @@ refusal_case(struct pipe_screen *screen, bool feature, int error,
    if (expect_calls == 2)
       CHECK(refusal.sizes[1] == refusal.sizes[0] &&
             refusal.hashes[1] == refusal.hashes[0]);
-   CHECK(ctx->any_faults == expect_reset);
-   CHECK(refusal_resets == expect_reset);
+   CHECK(ctx->any_faults == expect_fault);
+   CHECK(pctx->get_device_reset_status(pctx) == expect_status);
+   CHECK(refusal_resets == (expect_status != PIPE_NO_RESET));
+   CHECK(refusal_last_reset == expect_status);
 
-   if (!expect_reset) {
+   if (!expect_fault) {
       agx_batch_submit(ctx, agx_get_batch(ctx), &c, &r);
       CHECK(refusal.calls == expect_calls + 1 && !ctx->any_faults);
+      CHECK(pctx->get_device_reset_status(pctx) == expect_status);
       struct pipe_fence_handle *fence = NULL;
       pctx->flush(pctx, &fence, 0);
       CHECK(fence);
       screen->fence_reference(screen, &fence, NULL);
    }
 
+   /* A repeated untouched refusal on an already-reset context must not fire
+    * the callback again or downgrade PIPE_GUILTY_CONTEXT_RESET. */
+   if (feature && expect_status == PIPE_UNKNOWN_CONTEXT_RESET) {
+      refusal.calls = 0;
+      refusal.refuse = 2;
+      refusal.error = ENOMEM;
+      agx_batch_submit(ctx, agx_get_batch(ctx), &c, &r);
+      CHECK(refusal.calls == 2);
+      CHECK(!ctx->any_faults);
+      CHECK(refusal_resets == 1);
+      CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+   } else if (feature && expect_status == PIPE_GUILTY_CONTEXT_RESET) {
+      refusal.calls = 0;
+      refusal.refuse = 2;
+      refusal.error = ENOMEM;
+      agx_batch_submit(ctx, agx_get_batch(ctx), &c, &r);
+      CHECK(ctx->any_faults);
+      CHECK(refusal_resets == 1);
+      CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+      CHECK(refusal_last_reset == PIPE_GUILTY_CONTEXT_RESET);
+   }
+
    agx_sync_all(ctx, "refusal test retirement");
    dev->params.features = saved;
+   pctx->destroy(pctx);
+}
+
+static void
+refusal_drain_retry_case(struct pipe_screen *screen, int error)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   pctx->set_device_reset_callback(
+      pctx, &(struct pipe_device_reset_callback){.reset = count_reset});
+   const uint64_t saved = dev->params.features;
+   dev->params.features |= DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
+
+   /* Submit a prior batch and keep it in flight, holding a probe BO. */
+   agx_bo_cache_evict_all(dev);
+   memset(&refusal, 0, sizeof(refusal));
+   memset(&refusal_drain, 0, sizeof(refusal_drain));
+   refusal_resets = 0;
+   refusal_last_reset = PIPE_NO_RESET;
+
+   struct agx_batch *prior = agx_get_batch(ctx);
+   const uint32_t orig_prior_syncobj = prior->syncobj;
+   prior->syncobj = 1001;
+   struct agx_bo *probe = agx_bo_create(
+      dev, 4 * 1024 * 1024, 0x4000, AGX_BO_READONLY | AGX_BO_WRITEBACK,
+      "refusal drain probe");
+   CHECK(probe);
+   const uint32_t probe_handle = probe->handle;
+   agx_batch_add_bo(prior, probe);
+   agx_bo_unreference(dev, probe);
+   CHECK(probe->refcnt == 1);
+
+   refusal_drain.active = true;
+   refusal_drain.hold_prior = true;
+   refusal_drain.prior_syncobj = prior->syncobj;
+   refusal_drain.prior_batch = prior;
+   refusal_drain.prior_probe = probe;
+   refusal_drain.probe_handle = probe_handle;
+
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, prior, NULL, &r);
+   CHECK(agx_batch_is_submitted(prior));
+   CHECK(!refusal_drain.probe_closed);
+
+   /* Now submit a second batch whose first ioctl returns untouched
+    * ENOMEM/ENOSPC. The retry must first wait for prior's syncobj (never the
+    * unsent batch's), retire prior, evict the BO cache (closing probe), and
+    * then retry and succeed cleanly with PIPE_NO_RESET. */
+   struct agx_batch *next = agx_get_batch(ctx);
+   CHECK(next != prior);
+   const uint32_t orig_next_syncobj = next->syncobj;
+   next->syncobj = 1002;
+   refusal_drain.unsent_syncobj = next->syncobj;
+
+   memset(&refusal, 0, sizeof(refusal));
+   refusal.refuse = 1;
+   refusal.error = error;
+   refusal.verify_drained_before_retry = true;
+   agx_batch_submit(ctx, next, NULL, &r);
+
+   CHECK(refusal.calls == 2);
+   CHECK(refusal.saw_drained_on_retry);
+   CHECK(refusal_drain.drain_waits == 1);
+   CHECK(!refusal_drain.saw_unsent_wait);
+   CHECK(!agx_batch_is_submitted(prior));
+   CHECK(refusal_drain.probe_closed);
+   CHECK(!ctx->any_faults);
+   CHECK(refusal_resets == 0);
+   CHECK(refusal_last_reset == PIPE_NO_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+
+   refusal_drain.active = false;
+   agx_sync_all(ctx, "refusal drain retry retirement");
+   prior->syncobj = orig_prior_syncobj;
+   next->syncobj = orig_next_syncobj;
+   dev->params.features = saved;
+   pctx->destroy(pctx);
+}
+
+static void
+refusal_pending_case(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   pctx->set_device_reset_callback(
+      pctx, &(struct pipe_device_reset_callback){.reset = count_reset});
+   const uint64_t saved = dev->params.features;
+   dev->params.features |= DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
+
+   memset(&refusal, 0, sizeof(refusal));
+   refusal_resets = 0;
+   refusal_last_reset = PIPE_NO_RESET;
+   refusal.refuse = 2;
+   refusal.error = ENOMEM;
+
+   /* Queue two coalesced batches into ctx->pending and submit them together. */
+   struct drm_asahi_cmd_render r = {0};
+   struct agx_batch *b1 = agx_get_batch(ctx);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   struct agx_batch *b2 = agx_get_batch(ctx);
+   agx_batch_queue_or_submit(ctx, b2, NULL, &r);
+   CHECK(ctx->pending.batches.size > 0);
+
+   agx_submit_pending(ctx);
+   CHECK(refusal.calls == 2);
+   CHECK(!agx_batch_is_submitted(b1) && !agx_batch_is_submitted(b2));
+   CHECK(!ctx->any_faults);
+   CHECK(refusal_resets == 1);
+   CHECK(refusal_last_reset == PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+
+   /* Subsequent work still submits if a non-robust caller continues. */
+   agx_batch_submit(ctx, agx_get_batch(ctx), NULL, &r);
+   CHECK(refusal.calls == 3 && !ctx->any_faults);
+   CHECK(refusal_resets == 1);
+
+   agx_sync_all(ctx, "refusal pending retirement");
+   dev->params.features = saved;
+   pctx->destroy(pctx);
+}
+
+static void
+refusal_alloc_failed_case(struct pipe_screen *screen)
+{
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   pctx->set_device_reset_callback(
+      pctx, &(struct pipe_device_reset_callback){.reset = count_reset});
+   memset(&refusal, 0, sizeof(refusal));
+   refusal_resets = 0;
+   refusal_last_reset = PIPE_NO_RESET;
+
+   struct agx_batch *b = agx_get_batch(ctx);
+   b->pool.failed = true;
+   agx_batch_drop_alloc_failed(ctx, b);
+   CHECK(!ctx->any_faults);
+   CHECK(refusal_resets == 1);
+   CHECK(refusal_last_reset == PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+
+   /* Subsequent batch remains usable if caller continues, and a second
+    * alloc-failed drop does not re-fire the callback. */
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, agx_get_batch(ctx), NULL, &r);
+   CHECK(refusal.calls == 1 && !ctx->any_faults);
+
+   struct agx_batch *b2 = agx_get_batch(ctx);
+   b2->pool.failed = true;
+   agx_batch_drop_alloc_failed(ctx, b2);
+   CHECK(!ctx->any_faults && refusal_resets == 1);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+
+   /* A prior PIPE_GUILTY_CONTEXT_RESET is never downgraded by
+    * agx_batch_drop_alloc_failed(). */
+   agx_context_mark_reset(ctx, PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(ctx->any_faults);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(refusal_last_reset == PIPE_GUILTY_CONTEXT_RESET);
+   const unsigned resets_after_guilty = refusal_resets;
+
+   struct agx_batch *b3 = agx_get_batch(ctx);
+   b3->pool.failed = true;
+   agx_batch_drop_alloc_failed(ctx, b3);
+   CHECK(ctx->any_faults);
+   CHECK(refusal_resets == resets_after_guilty);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+
+   agx_sync_all(ctx, "alloc failed refusal retirement");
    pctx->destroy(pctx);
 }
 
@@ -2447,16 +2711,35 @@ run_refusal_checks(struct pipe_screen *screen)
    int (*saved)(struct agx_device *, struct drm_asahi_submit *,
                 struct agx_submit_virt *) = dev->ops.submit;
    const uint32_t saved_max = dev->params.max_commands_per_submission;
+   const uint64_t saved_features = dev->params.features;
    dev->params.max_commands_per_submission = 64;
    dev->ops.submit = refusing_submit;
 
-   refusal_case(screen, true, ENOSPC, 1, 2, false);  /* retried, accepted */
-   refusal_case(screen, true, ENOMEM, 2, 2, false);  /* retried, dropped */
-   refusal_case(screen, false, ENOSPC, 1, 1, true);  /* no contract */
-   refusal_case(screen, true, EIO, 1, 1, true);      /* not a refusal */
+   refusal_case(screen, true, ENOSPC, 1, 2, false, PIPE_NO_RESET);
+   refusal_case(screen, true, ENOMEM, 2, 2, false, PIPE_UNKNOWN_CONTEXT_RESET);
+   refusal_case(screen, false, ENOSPC, 1, 1, true, PIPE_GUILTY_CONTEXT_RESET);
+   refusal_case(screen, true, EIO, 1, 1, true, PIPE_GUILTY_CONTEXT_RESET);
+   refusal_case(screen, true, 524, 1, 1, false, PIPE_NO_RESET);
+
+   /* G17 EINVAL refusal keeps PIPE_NO_RESET semantics intact. */
+   if (agx_m5_render_resources(dev))
+      refusal_case(screen, true, EINVAL, 1, 1, false, PIPE_NO_RESET);
+
+   /* Untouched ENOMEM/ENOSPC waits for prior in-flight batches and evicts the
+    * BO cache before retrying. */
+   refusal_drain_retry_case(screen, ENOMEM);
+   refusal_drain_retry_case(screen, ENOSPC);
+
+   /* Coalesced pending batches hitting repeated untouched ENOMEM. */
+   refusal_pending_case(screen);
+
+   /* agx_batch_drop_alloc_failed() reports PIPE_UNKNOWN_CONTEXT_RESET without
+    * poisoning ctx->any_faults or downgrading PIPE_GUILTY_CONTEXT_RESET. */
+   refusal_alloc_failed_case(screen);
 
    dev->ops.submit = saved;
    dev->params.max_commands_per_submission = saved_max;
+   dev->params.features = saved_features;
 }
 
 static struct {

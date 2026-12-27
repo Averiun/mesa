@@ -668,6 +668,8 @@ test_geometry_heap_progressive_growth_and_oom(struct pipe_screen *screen)
    CHECK(b_fail->heap_rsrc == NULL);
    CHECK(ctx->heap_batch_refs == 0);
    agx_batch_drop_alloc_failed(ctx, b_fail);
+   CHECK(!p_atomic_read(&ctx->any_faults));
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
 
    pctx->destroy(pctx);
    dev->total_ram_B = saved_ram_B;

@@ -4218,8 +4218,10 @@ asahi_get_device_reset_status(struct pipe_context *pipe)
 {
    struct agx_context *ctx = agx_context(pipe);
 
-   return p_atomic_read(&ctx->any_faults) ? PIPE_GUILTY_CONTEXT_RESET
-                                          : PIPE_NO_RESET;
+   if (p_atomic_read(&ctx->any_faults))
+      return PIPE_GUILTY_CONTEXT_RESET;
+
+   return (enum pipe_reset_status)p_atomic_read(&ctx->reset_status);
 }
 
 static void
