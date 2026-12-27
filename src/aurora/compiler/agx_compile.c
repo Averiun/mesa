@@ -22729,15 +22729,14 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
        !ctx->key->fs.ignore_tib_dependencies &&
        list_length(&ctx->blocks) > 1 && !tail)
       return agx3_order_g18_1x_interlock_tile_ops(ctx);
-   /* Mandatory M5 inline sample-shaded spilling programs compile as complete
-    * primary shaders (secondary=false, no_stop=false, g17p_emrt=true) and need
-    * the same multi-block resident-partition ordering as secondary eMRT
-    * epilogs. */
-   const bool m5_inline_emrt =
+   /* Inline spilling programs (M5 inline sample shading and monolithic
+    * root-blend eMRT fallback) compile as complete primary shaders
+    * (secondary=false, no_stop=false, g17p_emrt=true) and need the same
+    * multi-block resident-partition ordering as secondary eMRT epilogs. */
+   const bool mono_inline_emrt =
       ctx->key->g17p_emrt && !ctx->key->secondary && !ctx->key->no_stop &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !ctx->key->dev.emit_agx3d && ctx->key->fs.nr_samples > 1;
-   if (ctx->key->g17p_emrt && (ctx->key->secondary || m5_inline_emrt) &&
+      agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d;
+   if (ctx->key->g17p_emrt && (ctx->key->secondary || mono_inline_emrt) &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->fs.nr_samples >= 1 &&
        list_length(&ctx->blocks) > 1 && !tail) {
