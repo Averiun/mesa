@@ -1111,20 +1111,13 @@ agx_bo_import(struct agx_device *dev, int fd)
          goto error;
       }
    } else {
-      /* bo->refcnt == 0 can happen if the BO
-       * was being released but agx_bo_import() acquired the
-       * lock before agx_bo_unreference(). In that case, refcnt
-       * is 0 and we can't use agx_bo_reference() directly, we
-       * have to re-initialize the refcnt().
-       * Note that agx_bo_unreference() checks
-       * refcnt value just after acquiring the lock to
-       * make sure the object is not freed if agx_bo_import()
-       * acquired it in the meantime.
+      /* agx_bo_unreference() only transitions a shareable BO's refcnt from
+       * 1 -> 0 while holding bo_map_lock (and clears the slot before
+       * releasing the lock when freeing an AGX_BO_SHARED BO), so any live
+       * entry found here must still have refcnt > 0.
        */
-      if (p_atomic_read(&bo->refcnt) == 0)
-         p_atomic_set(&bo->refcnt, 1);
-      else
-         agx_bo_reference(bo);
+      assert(p_atomic_read(&bo->refcnt) > 0);
+      agx_bo_reference(bo);
 
       /* If this bo came back to us via import, it had better
        * been marked shared to begin with.
@@ -1217,7 +1210,7 @@ agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo)
       }
    }
 
-   bo->flags |= AGX_BO_SHARED;
+   p_atomic_set(&bo->flags, (enum agx_bo_flags)(bo->flags | AGX_BO_SHARED));
    success = true;
    goto out;
 
