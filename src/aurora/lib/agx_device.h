@@ -314,6 +314,8 @@ struct agx_device {
    simple_mtx_t bo_mmap_lock;
    /* Exclusive upper bound for every loop over bo_map. */
    uint32_t max_handle;
+   /* Timestamp of last periodic BO dump, protected by bo_map_lock. */
+   time_t bo_dump_last_time;
 
    struct {
       simple_mtx_t lock;

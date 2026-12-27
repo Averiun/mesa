@@ -2556,7 +2556,7 @@ agx_g18_indirect_empty(struct agx_batch *batch,
    if (!map)
       return ENOMEM;
 
-   const bool shared = bo->flags & AGX_BO_SHARED;
+   const bool shared = agx_bo_is_shared(bo);
    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
    if (shared && (bo->prime_fd < 0 ||
                   drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync)))
@@ -2982,7 +2982,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    AGX_BATCH_FOREACH_BO(batch, entry) {
       struct agx_bo *bo = *entry;
 
-      if (bo->flags & AGX_BO_SHARED) {
+      if (agx_bo_is_shared(bo)) {
          const bool written = agx_batch_bo_is_written(batch, bo);
          batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64 " (%s)",
                      bo->va->addr, written ? "rw" : "ro");
@@ -4144,7 +4144,7 @@ agx_submit_pending(struct agx_context *ctx)
       AGX_BATCH_FOREACH_BO(batch, entry) {
          struct agx_bo *bo = *entry;
 
-         if (bo->flags & AGX_BO_SHARED) {
+         if (agx_bo_is_shared(bo)) {
             bool seen = false;
             for (unsigned s = 0; s < shared_bo_count; ++s) {
                if (shared_bos[s].bo == bo) {
@@ -4546,7 +4546,7 @@ agx_can_queue_batch(const struct agx_device *dev, const struct agx_batch *batch,
       if (writer && agx_bo_writer_queue(writer) != ctx->queue_id)
          return false;
 
-      if (bo->flags & AGX_BO_SHARED) {
+      if (agx_bo_is_shared(bo)) {
          /* A shared batch closes its submission immediately so trailing
           * private passes cannot delay its dma-buf release fence. When nothing
           * is queued ahead of it, submit directly via agx_batch_submit() to

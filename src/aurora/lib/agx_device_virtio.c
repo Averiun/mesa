@@ -98,10 +98,11 @@ agx_virtio_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       return NULL;
    }
 
+   const uint32_t uapi_handle = vdrm_handle_to_res_id(dev->vdrm, handle);
+
    simple_mtx_lock(&dev->bo_map_lock);
    bo = agx_lookup_bo(dev, handle);
    agx_include_bo_handle(dev, handle);
-   simple_mtx_unlock(&dev->bo_map_lock);
 
    /* Fresh handle */
    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
@@ -113,11 +114,14 @@ agx_virtio_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->handle = handle;
    bo->prime_fd = -1;
    bo->va = va;
-   bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, handle);
+   bo->uapi_handle = uapi_handle;
+   simple_mtx_unlock(&dev->bo_map_lock);
 
    if (agx_va_needs_zero_guard(dev, bo->va) &&
        agx_va_bind_zero_guard(dev, bo->va, false)) {
+      simple_mtx_lock(&dev->bo_map_lock);
       agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
       return NULL;
    }
    return bo;

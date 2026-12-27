@@ -19657,7 +19657,7 @@ agx_draw_without_restart(struct agx_batch *batch,
    /* Out of memory, there is no heap or descriptor to draw from. The batch is
     * dropped. */
    if (unlikely(agx_batch_alloc_failed(batch)))
-      return;
+      goto out;
 
    /* Unroll the index buffer for each draw */
    libagx_unroll_restart_struct(batch, agx_1d(1024 * indirect->draw_count),
@@ -19682,6 +19682,9 @@ agx_draw_without_restart(struct agx_batch *batch,
    ctx->base.draw_vbo(&ctx->base, &new_info, drawid_offset, &new_indirect, NULL,
                       1);
    ctx->active_draw_without_restart = false;
+
+out:
+   pipe_resource_reference(&indirect_synthesized.buffer, NULL);
 }
 
 static bool
@@ -24636,7 +24639,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
          ib = batch->geom_index;
-         ib_extent = index_rsrc.bo->size - (batch->geom_index - ib);
+         assert(ib >= index_rsrc.bo->va->addr &&
+                ib - index_rsrc.bo->va->addr <= index_rsrc.bo->size);
+         ib_extent = index_rsrc.bo->size - (ib - index_rsrc.bo->va->addr);
       } else if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED &&
                  agx_chip_hal300_path(agx_device(ctx->base.screen)->chip) &&
                  agx_vdm_index_list_direct_is_hal300_inline(
