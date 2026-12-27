@@ -1957,6 +1957,10 @@ bool agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
                                            const struct agx_shader_info *cand);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
+bool agx3_early_vertex_outputs_better(unsigned regfile,
+                                      const struct agx_shader_info *orig,
+                                      const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
