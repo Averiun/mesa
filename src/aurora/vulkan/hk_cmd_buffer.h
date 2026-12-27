@@ -3248,6 +3248,7 @@ struct hk_zclear_layer {
    /* The background depth or stencil word that equals what every texel holds. */
    uint32_t value;
    uint32_t width_px, height_px;
+   uint32_t layer;
    enum pipe_format format;
    /* The memory object the layer is bound to. */
    struct hk_device_memory *mem;
@@ -3257,6 +3258,17 @@ struct hk_zclear_layer {
     * that takes the layer from an earlier command buffer, since its own
     * command buffer began. */
    bool exposed;
+   /* The image was cleared in a non-aliased layout that hides it from storage
+    * descriptors (hk_clear_layout_hides_storage()) and no barrier has exposed
+    * it since. On a pass entry (HK_ZCLEAR_USE_ENTRY), true when the
+    * attachment layout itself hides storage and no barrier earlier in the
+    * pass's CB exposed it. */
+   bool layout_hidden;
+   /* A shader ran while layout_hidden was true. */
+   bool hidden_shader;
+   /* Snapshot of dev->image_va_alias_gen when layout_hidden was established. */
+   bool alias_gen_valid;
+   uint64_t alias_gen;
 };
 
 enum hk_zclear_use {
@@ -3273,6 +3285,10 @@ struct hk_zclear_aspect {
    uint8_t use;
    /* The decision for the submission being built (hk_zclear_resolve()). */
    bool start_from_value;
+   /* True when the resolved layer is proven layout-hidden from storage
+    * descriptors with matching image_va_alias_gen, allowing bypass of
+    * cs->m5_shader_writes_memory. */
+   bool hidden_intact;
    uint32_t value;
    struct hk_zclear_layer layer;
 };
@@ -3295,6 +3311,9 @@ struct hk_zclear_state {
    bool enabled;
    /* Some recorded work may have written anything. */
    bool wrote_unknown;
+   /* Monotonic counter incremented whenever an unknown write (write_all or
+    * range overflow) occurs during this recording. */
+   uint32_t wrote_unknown_gen;
    /* An application's compute shader was dispatched. */
    bool wrote_shader;
    bool has_passes;
@@ -3872,6 +3891,34 @@ struct hk_cs {
     * (hk_m5_pass_merge_begin()); its draws may not share the stream's
     * committed sample locations (hk_flush_gfx_state()). */
    bool m5_continued_pass;
+   /* Intra-CB pass merge preserved the initial stream's depth/stencil ZLS
+    * load setup (no depth/stencil added or superset upgrade), so zclear
+    * remains valid despite m5_continued_pass. */
+   bool zclear_continued_ok;
+   /* Cross-CB render pack member exposed a cclear attachment to storage
+    * descriptors, disabling chosen_hidden bypass of m5_shader_writes_memory. */
+   bool cclear_hidden_blocked;
+
+   /* Submit-time dead clear VDM stripping metadata.
+    * eot_stored_mask: bitmask of RT slots stored by this VDM's EOT program.
+    * eot_full_stored_mask: subset whose renderArea covered the full attachment
+    * extent (origin 0,0 and width/height == mip-0 attachment extent). */
+   uint8_t eot_stored_mask;
+   uint8_t eot_full_stored_mask;
+   bool area_origin_zero;
+   bool has_conditional_render;
+   /* True when single-draw sub-rect depth cover elided ZLS z_load while
+    * relying on !PROCESS_EMPTY_TILES to preserve uncovered tiles. */
+   bool subrect_z_elided;
+   /* Recording-time barrier/unknown-write watermarks snapshotted when this VDM
+    * began (so post-pass barriers in the same CB do not taint it). */
+   uint8_t att_only_expose_mark;
+   uint32_t att_only_expose_gen;
+   uint32_t zclear_unknown_gen;
+   /* Non-NULL when this standalone/coalesced zero-draw clear VDM is eligible
+    * for submit-time stripping if every plane it stores is wholly overwritten
+    * before being read. Owned by cmd->cclear.dead_clears. */
+   struct hk_dead_clear_info *dead_clear;
 
    /* Keep allocation spans intact for pass packing. */
    uint64_t target_start, target_size;
@@ -6702,6 +6749,7 @@ struct hk_cmd_buffer {
          /* True if an application compute shader was dispatched after this
           * deferred clear was recorded. */
          bool zclear_exposed;
+         bool zclear_hidden_shader;
          /* Separate color-clear shader exposure tracking: shaders dispatched
           * while layout_hidden is true record cclear_hidden_shader instead of
           * cclear_exposed, validated at submit against cclear_alias_gen. */
@@ -6798,6 +6846,13 @@ struct hk_cmd_buffer {
       VkImageAspectFlags saved_render_pack_zls_elided_aspects;
       bool saved_g17p_pass_ends;
       bool saved_m5_continued_pass;
+      bool saved_zclear_continued_ok;
+      struct hk_dead_clear_info *saved_dead_clear;
+      uint8_t saved_eot_stored_mask;
+      uint8_t saved_eot_full_stored_mask;
+      bool saved_area_origin_zero;
+      bool saved_has_conditional_render;
+      bool saved_subrect_z_elided;
       bool saved_m5_ordered;
       bool saved_m5_non_local_src;
       bool saved_m5_color_att_src;
@@ -7855,19 +7910,38 @@ void hk_zclear_write_image(struct hk_cmd_buffer *cmd,
 void hk_zclear_write_layers(struct hk_cmd_buffer *cmd,
                             const struct hk_image *image, unsigned plane,
                             unsigned first, unsigned count);
+void hk_zclear_set_ex(struct hk_cmd_buffer *cmd, const struct hk_image *image,
+                      unsigned plane, unsigned first, unsigned count,
+                      uint32_t value, bool layout_hidden);
 void hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
                    unsigned plane, unsigned first, unsigned count,
                    uint32_t value);
+void hk_zclear_note_clear_ex(struct hk_cmd_buffer *cmd,
+                             const struct hk_image *image, unsigned plane,
+                             unsigned first, unsigned count, uint32_t value,
+                             bool exposed, bool layout_hidden,
+                             bool hidden_shader, uint64_t alias_gen,
+                             bool alias_gen_valid);
 void hk_zclear_note_clear(struct hk_cmd_buffer *cmd,
                           const struct hk_image *image, unsigned plane,
                           unsigned first, unsigned count, uint32_t value,
                           bool exposed);
+void hk_zclear_note_clear_aspect_ex(struct hk_cmd_buffer *cmd,
+                                    const struct hk_image *image,
+                                    VkImageAspectFlags aspect, unsigned first,
+                                    unsigned count,
+                                    const VkClearDepthStencilValue *value,
+                                    bool exposed, bool layout_hidden,
+                                    bool hidden_shader, uint64_t alias_gen,
+                                    bool alias_gen_valid);
 void hk_zclear_note_clear_aspect(struct hk_cmd_buffer *cmd,
                                  const struct hk_image *image,
                                  VkImageAspectFlags aspect, unsigned first,
                                  unsigned count,
                                  const VkClearDepthStencilValue *value,
                                  bool exposed);
+bool hk_zclear_describe_layer(const struct hk_image *image, unsigned plane,
+                              unsigned layer, struct hk_zclear_layer *out);
 void hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info);
 void hk_zclear_resolve_mode(struct hk_device *dev,
@@ -7883,6 +7957,7 @@ hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)
    struct hk_zclear_state *z = &cmd->zclear;
    if (!z->enabled)
       return;
+   z->wrote_unknown_gen++;
    /* Unknown pre-graphics work runs ahead of the open render pass: do not
     * let that pass skip its depth/stencil or colour load. */
    if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx) {
@@ -7902,8 +7977,8 @@ hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)
    z->layer_count = 0;
 }
 
-/* An application's compute shader is dispatched: it may write whatever
- * buffer or storage image it is given. */
+/* An application's compute or graphics shader with memory writes is recorded:
+ * it may write whatever buffer or storage image it is given. */
 static inline void
 hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
 {
@@ -7913,8 +7988,12 @@ hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
    if (!z->wrote_shader)
       hk_zclear_stat_inc(HK_ZCLEAR_STAT_SHADER);
    z->wrote_shader = true;
-   for (unsigned i = 0; i < z->layer_count; ++i)
-      z->layers[i].exposed = true;
+   for (unsigned i = 0; i < z->layer_count; ++i) {
+      if (z->layers[i].layout_hidden)
+         z->layers[i].hidden_shader = true;
+      else
+         z->layers[i].exposed = true;
+   }
    for (unsigned i = 0; i < cmd->cclear.layer_count; ++i) {
       if (cmd->cclear.layers[i].layout_hidden)
          cmd->cclear.layers[i].hidden_shader = true;
@@ -7924,11 +8003,13 @@ hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
    if (unlikely(cmd->state.deferred_clear_count)) {
       for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
          struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
-         e->zclear_exposed = true;
-         if (e->layout_hidden)
+         if (e->layout_hidden) {
+            e->zclear_hidden_shader = true;
             e->cclear_hidden_shader = true;
-         else
+         } else {
+            e->zclear_exposed = true;
             e->cclear_exposed = true;
+         }
       }
    }
 }
@@ -7956,8 +8037,9 @@ hk_zclear_stream_starts_depth(const struct hk_cs *cs)
 {
    const struct hk_zclear_aspect *a = &cs->zclear.depth;
    return a->use && a->start_from_value && cs->g17p_pass_begins &&
-          (!cs->m5_continued_pass || cs->render_pack_members > 0) &&
-          !cs->m5_shader_writes_memory &&
+          (!cs->m5_continued_pass || cs->render_pack_members > 0 ||
+           cs->zclear_continued_ok) &&
+          (!cs->m5_shader_writes_memory || a->hidden_intact) &&
           cs->cr.depth.buffer == a->layer.data.lo &&
           (a->layer.compressed
               ? (cs->cr.depth.meta != 0 &&
@@ -7973,8 +8055,9 @@ hk_zclear_stream_starts_stencil(const struct hk_cs *cs)
 {
    const struct hk_zclear_aspect *a = &cs->zclear.stencil;
    return a->use && a->start_from_value && cs->g17p_pass_begins &&
-          (!cs->m5_continued_pass || cs->render_pack_members > 0) &&
-          !cs->m5_shader_writes_memory &&
+          (!cs->m5_continued_pass || cs->render_pack_members > 0 ||
+           cs->zclear_continued_ok) &&
+          (!cs->m5_shader_writes_memory || a->hidden_intact) &&
           cs->cr.stencil.buffer == a->layer.data.lo &&
           (a->layer.compressed
               ? (cs->cr.stencil.meta != 0 &&
@@ -9070,6 +9153,9 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    cs->chunk = root;
    cs->current = root.cpu;
    cs->end = root.cpu + initial_size;
+   cs->att_only_expose_mark = cmd->cclear.att_only_expose_count;
+   cs->att_only_expose_gen = cmd->cclear.att_only_expose_all_gen;
+   cs->zclear_unknown_gen = cmd->zclear.wrote_unknown_gen;
    if (compute)
       hk_cs_put_host_write_flush(dev, cs);
    list_inithead(&cs->node);
@@ -10153,6 +10239,37 @@ hk_cs_has_query_access(const struct hk_cs *cs)
                  cs->imm_write_query_untracked);
 }
 
+static inline bool
+hk_dead_clear_cs_eligible(const struct hk_cs *cs)
+{
+   if (!cs || cs->type != HK_CS_VDM || cs->stats.cmds != 0 ||
+       !cs->g17p_pass_begins || !cs->g17p_pass_ends ||
+       cs->m5_continued_pass || cs->has_conditional_render ||
+       cs->tib.nr_samples > 1 || cs->cr.layers != 1 ||
+       !cs->area_origin_zero || !cs->cr.whole_attachments)
+      return false;
+   if (cs->timestamp.start.handle || cs->timestamp.end.handle ||
+       cs->timestamp.vtx_end.handle || hk_cs_end_alias_count(cs) != 0)
+      return false;
+   if (cs->oq_stamp[0].handle || cs->oq_stamp[1].handle ||
+       cs->oq_stamp[2].handle || cs->oq_stamp[3].handle ||
+       cs->oq_pending_count || cs->oq_stamps.size ||
+       cs->oq_pending_extra.size)
+      return false;
+   if (hk_cs_has_query_access(cs) || cs->g17p_timestamp_query ||
+       cs->imm_writes.size || cs->has_host_flush)
+      return false;
+   if (cs->sync.brl_transition || cs->sync.alias_image_render ||
+       cs->sync.heap_slot || cs->sync.lead_ts_defer ||
+       cs->m5_shader_writes_memory ||
+       (cs->sync.kind & (HK_SYNC_GFX_MEM | HK_SYNC_STAMP)))
+      return false;
+   if (cs->fused_copy || cs->calls_stream || cs->as_build ||
+       cs->alias_sites || cs->sparse_sites)
+      return false;
+   return true;
+}
+
 static inline void
 hk_cmd_note_query_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         uint32_t handle, uint64_t start_B, uint64_t size_B)
@@ -10257,6 +10374,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    cs->rt_global_stack_bo = NULL;
    free(cs->fused_copy);
    cs->fused_copy = NULL;
+   cs->dead_clear = NULL;
    list_add(&cs->node, &pool->free_cs);
    pool->num_free_cs++;
 }

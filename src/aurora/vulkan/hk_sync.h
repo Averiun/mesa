@@ -2339,6 +2339,40 @@ struct hk_sync_cdm_remap {
    uint64_t vdm;
 };
 
+/* For each old VDM prefix, the surviving prefix length and the absolute
+ * prior-submit VDM and CDM dependencies inherited from stripped dead clears. */
+struct hk_sync_vdm_remap {
+   uint32_t index;
+   uint64_t prior;
+   uint64_t cdm;
+};
+
+/* Snapshot of pre-resolve queue VDM ordinals so stripping a leading dead clear
+ * VDM (mapped prefix 0) never drops unretired pre-submit VDM ordinals. */
+struct hk_sync_vdm_pre_state {
+   uint64_t last_abs[HK_SYNC_NUM_KINDS];
+   uint64_t tail[HK_SYNC_NUM_KINDS];
+   uint64_t tail_vtx_indirect;
+   uint64_t tail_buf_mem_linear_img;
+   uint64_t heap_slot[HK_HEAP_SLOTS];
+   uint64_t recent_vdm_att_evicted;
+};
+
+static inline void
+hk_sync_capture_vdm_pre_state(const struct hk_sync_queue *q,
+                              struct hk_sync_vdm_pre_state *out)
+{
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      out->last_abs[k] = q->last_absolute[k][HK_SYNC_VDM];
+      out->tail[k] = q->tail[k][HK_SYNC_VDM];
+   }
+   out->tail_vtx_indirect = q->tail_vtx_indirect[HK_SYNC_VDM];
+   out->tail_buf_mem_linear_img = q->tail_buf_mem_linear_img[HK_SYNC_VDM];
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+      out->heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_VDM];
+   out->recent_vdm_att_evicted = q->recent_vdm_att_evicted;
+}
+
 bool hk_sync_prepare_host_qcopies(struct hk_queue *queue, unsigned stream_count,
                                   uint32_t cdm_count);
 
@@ -2375,6 +2409,24 @@ unsigned hk_sync_strip_fused_copy_vdms(
    unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
    uint32_t *sq_vdm_count, struct hk_sync_resolved *resolved,
    unsigned stream_count, const bool *strip_vdm_mask, uint32_t *vdm_map);
+
+/* Strip standalone/coalesced zero-draw dead clear VDM streams marked in
+ * strip_vdm_mask[] from an exact-prior submission after
+ * hk_sync_resolve_submit_ex() / hk_sync_strip_fused_copy_vdms(). Remaps
+ * surviving VDM barriers/priors (including TA-split deps), propagates
+ * transitive prior-submit VDM and CDM dependencies from stripped VDMs,
+ * updates queue->sync VDM/CDM ordinals (clamping against pre_vdm when a
+ * leading VDM is stripped so unretired pre-submit VDM ordinals are never
+ * dropped), zeroes stripped entries in recent_vdm_att, and updates
+ * *sq_vdm_count. The caller supplies *sq_vdm_count + 1 entries in vdm_map[].
+ * Returns the number of stripped VDM streams. */
+unsigned hk_sync_strip_dead_clear_vdms(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t *sq_vdm_count, struct hk_sync_resolved *resolved,
+   unsigned stream_count, const bool *strip_vdm_mask,
+   struct hk_sync_vdm_remap *vdm_map,
+   const struct hk_sync_vdm_pre_state *pre_vdm);
 
 /* Per-stream absorbed end timestamps attached at submit time: up to 1 primary
  * end-timestamp slot (ts.end / ts_frag.end) plus 8 kernel end-timestamp copy

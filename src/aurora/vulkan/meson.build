@@ -2096,6 +2096,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_dead_clear_vdm', executable('hk_dead_clear_vdm_test',
+    files('tests/test-hk-dead-clear-vdm.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
   test('hk_frag_depth_clamp', executable('hk_frag_depth_clamp_test',
     files('tests/test-hk-frag-depth-clamp.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

@@ -1166,6 +1166,7 @@ static_assert(HK_MAX_RTS * sizeof(VkClearColorValue) +
 #define HK_DEV_ATT_HAS_RESOLVE           (1u << 3)
 #define HK_DEV_ATT_RESOLVE_PBE_VALID     (1u << 4)
 #define HK_DEV_ATT_RESOLVE_SKIP_TRANSFER (1u << 5)
+#define HK_DEV_ATT_INCOMPLETE_AREA       (1u << 6)
 
 #define HK_DEV_PASS_LAYERED              (1u << 0)
 #define HK_DEV_PASS_INCOMPLETE_AREA      (1u << 1)
@@ -1348,6 +1349,39 @@ hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
    return r->va;
 }
 
+static inline bool
+hk_render_att_area_complete(const struct hk_rendering_state *render,
+                            const struct hk_attachment *att,
+                            bool incomplete_render_area)
+{
+   if (!incomplete_render_area)
+      return true;
+   if (!att || !att->iview)
+      return false;
+   if (render->area.offset.x != 0 || render->area.offset.y != 0)
+      return false;
+   if (render->view_mask &&
+       render->view_mask != BITFIELD64_MASK(render->cr.layers))
+      return false;
+   const struct hk_image_view *iv = att->iview;
+   const unsigned level = iv->vk.base_mip_level;
+   if (render->area.extent.width !=
+          u_minify(iv->vk.image->extent.width, level) ||
+       render->area.extent.height !=
+          u_minify(iv->vk.image->extent.height, level))
+      return false;
+   if (att->resolve_iview) {
+      const struct hk_image_view *rv = att->resolve_iview;
+      const unsigned rlevel = rv->vk.base_mip_level;
+      if (render->area.extent.width !=
+             u_minify(rv->vk.image->extent.width, rlevel) ||
+          render->area.extent.height !=
+             u_minify(rv->vk.image->extent.height, rlevel))
+         return false;
+   }
+   return true;
+}
+
 /* Fill the value key of a render pass whose BG/EOT programs depend only on
  * the pass layout, attachment ops/clear values, and view descriptors. On AGX3B
  * this covers single-RT, MRT > 1, mixed-MRT, spilled-MRT, and full-area MSAA
@@ -1450,9 +1484,14 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
          dev, iview, layered, render->color_att[i].g17p_uncompressed_eot);
       da->background = *hk_bg_load_texture_desc(iview, layered, raw32);
 
+      const bool att_incomplete =
+         incomplete_render_area &&
+         !hk_render_att_area_complete(render, &render->color_att[i],
+                                      incomplete_render_area);
       uint32_t aflags = HK_DEV_ATT_PRESENT |
                         (eot_valid ? HK_DEV_ATT_EOT_PBE_VALID : 0u) |
-                        (raw32 ? HK_DEV_ATT_RAW32 : 0u);
+                        (raw32 ? HK_DEV_ATT_RAW32 : 0u) |
+                        (att_incomplete ? HK_DEV_ATT_INCOMPLETE_AREA : 0u);
       if (has_resolve) {
          const bool res_valid = layered
             ? resolve->planes[0].layered_eot_pbe_valid
@@ -2254,6 +2293,11 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
       cache_key.attachments[i].load_op = att->loadOp;
       cache_key.attachments[i].store_op = att->storeOp;
       uint32_t att_flags = vk_get_rendering_attachment_flags(att);
+      if (incomplete_render_area &&
+          !hk_render_att_area_complete(&cmd->state.gfx.render,
+                                       &cmd->state.gfx.render.color_att[i],
+                                       incomplete_render_area))
+         att_flags |= BITFIELD_BIT(29);
       if (cmd->state.gfx.render.color_att[i].g17p_uncompressed_eot)
          att_flags |= BITFIELD_BIT(30);
       if (cmd->state.gfx.render.color_att[i].g17p_uncompressed_resolve_eot)
@@ -2444,12 +2488,14 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * agx_chip_zclear_depth_load() relies on this hook running on every slow
     * draw; hk_m5_note_render_resources() does the same on the chips that do
     * not come here. */
-   if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
-                gfx->shaders[MESA_SHADER_MESH] ||
+   if (unlikely(gfx->xfb_enabled || gfx->shaders[MESA_SHADER_MESH] ||
                 gfx->shaders[MESA_SHADER_TESS_CTRL] ||
                 gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-                gfx->shaders[MESA_SHADER_GEOMETRY]))
+                gfx->shaders[MESA_SHADER_GEOMETRY])) {
       hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SHADER);
+   } else if (unlikely(cs->m5_shader_writes_memory)) {
+      hk_zclear_write_shader(cmd);
+   }
    const bool v2 = dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
    const uint32_t vertex = linked_vs
       ? MAX2(linked_vs->b.scratch_size, linked_vs->b.agx3_spectpr_scratch_size)
@@ -2601,12 +2647,14 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
-      if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
-                   gfx->shaders[MESA_SHADER_MESH] ||
+      if (unlikely(gfx->xfb_enabled || gfx->shaders[MESA_SHADER_MESH] ||
                    gfx->shaders[MESA_SHADER_TESS_CTRL] ||
                    gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-                   gfx->shaders[MESA_SHADER_GEOMETRY]))
+                   gfx->shaders[MESA_SHADER_GEOMETRY])) {
          hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SHADER);
+      } else if (unlikely(cs->m5_shader_writes_memory)) {
+         hk_zclear_write_shader(cmd);
+      }
       return;
    }
    if (agx_chip_is_agx3d(dev->dev.chip)) {
@@ -2614,12 +2662,14 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
-      if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
-                   gfx->shaders[MESA_SHADER_MESH] ||
+      if (unlikely(gfx->xfb_enabled || gfx->shaders[MESA_SHADER_MESH] ||
                    gfx->shaders[MESA_SHADER_TESS_CTRL] ||
                    gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-                   gfx->shaders[MESA_SHADER_GEOMETRY]))
+                   gfx->shaders[MESA_SHADER_GEOMETRY])) {
          hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SHADER);
+      } else if (unlikely(cs->m5_shader_writes_memory)) {
+         hk_zclear_write_shader(cmd);
+      }
       return;
    }
    if (!agx_chip_g17_m5(dev->dev.chip)) {
@@ -3862,16 +3912,22 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       } else {
          bool load = att_info->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
          bool clear = att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         const bool att_incomplete =
+            incomplete_render_area &&
+            !hk_render_att_area_complete(render, &render->color_att[i],
+                                         incomplete_render_area);
 
          /* The background program used for partial renders must always load
           * whatever was stored in the mid-frame end-of-tile program.
           */
          load |= partial_render;
 
-         /* With an incomplete render area, we're forced to load back tiles and
-          * then use the 3D pipe for the clear.
+         /* With an incomplete render area on this attachment, we're forced to
+          * load back tiles and then use the 3D pipe for the clear. Attachments
+          * whose own mip extent matches render->area at offset (0,0) are fully
+          * covered by the clamped tile walk and can fast-clear directly.
           */
-         load |= incomplete_render_area;
+         load |= att_incomplete;
 
          /* Don't read back spilled render targets, they're already in memory */
          load &= !key.tib.spilled[i];
@@ -3904,7 +3960,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          /* Don't apply clears for spilled render targets when we clear the
           * render area explicitly after.
           */
-         if (key.tib.spilled[i] && incomplete_render_area)
+         if (key.tib.spilled[i] && att_incomplete)
             continue;
 
          if (load)
@@ -4143,8 +4199,10 @@ hk_note_initial_transition(struct hk_cmd_buffer *cmd,
       hk_g17p_storage_cmd_note_initial_transition(
          cmd, img, att->iview->vk.base_mip_level,
          att->iview->vk.base_array_layer, layers, att->layout);
-      if (!hk_g17p_storage_layout_hides_storage(att->layout))
+      if (!hk_clear_layout_hides_storage(att->layout))
          hk_cclear_note_image_exposed(cmd, img);
+      else if (!hk_clear_layout_att_only(att->layout, img->vk.aspects))
+         hk_cclear_note_image_non_att_use(cmd, img);
    }
 }
 
@@ -4242,7 +4300,7 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
                     struct ail_layout *z_layout, struct ail_layout *s_layout,
                     const VkRenderingAttachmentInfo *z,
                     const VkRenderingAttachmentInfo *s,
-                    bool incomplete_render_area, bool partial_render)
+                    bool incomplete_z, bool incomplete_s, bool partial_render)
 {
    struct agx_zls zls = {0};
 
@@ -4255,8 +4313,7 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
                     z->resolveMode != VK_RESOLVE_MODE_NONE || partial_render ||
                     true;
 
-      zls.z_load = hk_zls_attachment_loads(z) || partial_render ||
-                   incomplete_render_area;
+      zls.z_load = hk_zls_attachment_loads(z) || partial_render || incomplete_z;
    }
 
    if (s) {
@@ -4270,8 +4327,7 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
                     s->resolveMode != VK_RESOLVE_MODE_NONE || partial_render ||
                     true;
 
-      zls.s_load = hk_zls_attachment_loads(s) || partial_render ||
-                   incomplete_render_area;
+      zls.s_load = hk_zls_attachment_loads(s) || partial_render || incomplete_s;
    }
 
    agx_pack_zls_control(packed, z_layout, s_layout, &zls);
@@ -6637,22 +6693,21 @@ hk_pack_zls_control_final(struct agx_zls_control_packed *packed,
                           struct ail_layout *s_layout,
                           const VkRenderingAttachmentInfo *z,
                           const VkRenderingAttachmentInfo *s,
-                          bool incomplete_render_area, bool later_stream)
+                          bool incomplete_z, bool incomplete_s,
+                          bool later_stream)
 {
    struct agx_zls zls = {0};
 
    if (z) {
       zls.z_store = z->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
                     z->resolveMode != VK_RESOLVE_MODE_NONE;
-      zls.z_load = hk_zls_attachment_loads(z) || later_stream ||
-                   incomplete_render_area;
+      zls.z_load = hk_zls_attachment_loads(z) || later_stream || incomplete_z;
    }
 
    if (s) {
       zls.s_store = s->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
                     s->resolveMode != VK_RESOLVE_MODE_NONE;
-      zls.s_load = hk_zls_attachment_loads(s) || later_stream ||
-                   incomplete_render_area;
+      zls.s_load = hk_zls_attachment_loads(s) || later_stream || incomplete_s;
    }
 
    agx_pack_zls_control(packed, z_layout, s_layout, &zls);
@@ -8066,6 +8121,13 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
          dc.saved_render_pack_zls_elided_aspects;
       prev_cs->g17p_pass_ends = dc.saved_g17p_pass_ends;
       prev_cs->m5_continued_pass = dc.saved_m5_continued_pass;
+      prev_cs->zclear_continued_ok = dc.saved_zclear_continued_ok;
+      prev_cs->dead_clear = dc.saved_dead_clear;
+      prev_cs->eot_stored_mask = dc.saved_eot_stored_mask;
+      prev_cs->eot_full_stored_mask = dc.saved_eot_full_stored_mask;
+      prev_cs->area_origin_zero = dc.saved_area_origin_zero;
+      prev_cs->has_conditional_render = dc.saved_has_conditional_render;
+      prev_cs->subrect_z_elided = dc.saved_subrect_z_elided;
       prev_cs->m5_ordered = dc.saved_m5_ordered;
       prev_cs->m5_non_local_src = dc.saved_m5_non_local_src;
       prev_cs->m5_color_att_src = dc.saved_m5_color_att_src;
@@ -9497,6 +9559,13 @@ retry_eval:
          cs->render_pack_zls_elided_aspects;
       dc->saved_g17p_pass_ends = cs->g17p_pass_ends;
       dc->saved_m5_continued_pass = cs->m5_continued_pass;
+      dc->saved_zclear_continued_ok = cs->zclear_continued_ok;
+      dc->saved_dead_clear = cs->dead_clear;
+      dc->saved_eot_stored_mask = cs->eot_stored_mask;
+      dc->saved_eot_full_stored_mask = cs->eot_full_stored_mask;
+      dc->saved_area_origin_zero = cs->area_origin_zero;
+      dc->saved_has_conditional_render = cs->has_conditional_render;
+      dc->saved_subrect_z_elided = cs->subrect_z_elided;
       dc->saved_m5_ordered = cs->m5_ordered;
       dc->saved_m5_non_local_src = cs->m5_non_local_src;
       dc->saved_m5_color_att_src = cs->m5_color_att_src;
@@ -9568,8 +9637,14 @@ retry_eval:
    cs->render_pack_zls_elided_store = 0;
    cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(prev);
    cs->render_pack_zls_elided_aspects = 0;
+   const bool was_continued = cs->m5_continued_pass;
    cs->g17p_pass_ends = false;
    cs->m5_continued_pass = true;
+   cs->dead_clear = NULL;
+   cs->zclear_continued_ok =
+      (!was_continued || cs->zclear_continued_ok) &&
+      !depth_added && !stencil_added && !superset_upgrade &&
+      hk_zclear_pass_has_use(&cs->zclear);
    if (color_added || superset_upgrade || deferred_color_mask ||
        subset.active_depth != prev->active_depth ||
        subset.active_stencil != prev->active_stencil)
@@ -10413,12 +10488,21 @@ retry_eval:
          s_layout = &s_img->planes[s_plane].layout;
       }
       const bool incomplete_render_area = !render->cr.whole_attachments;
+      const bool incomplete_z =
+         incomplete_render_area &&
+         !hk_render_att_area_complete(render, &render->depth_att,
+                                      incomplete_render_area);
+      const bool incomplete_s =
+         incomplete_render_area &&
+         !hk_render_att_area_complete(render, &render->stencil_att,
+                                      incomplete_render_area);
       if (depth_added || stencil_added) {
          hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout,
-                             attach_z, attach_s, incomplete_render_area, false);
+                             attach_z, attach_s, incomplete_z, incomplete_s,
+                             false);
          hk_pack_zls_control(&render->cr.zls_control_partial, z_layout,
-                             s_layout, attach_z, attach_s,
-                             incomplete_render_area, true);
+                             s_layout, attach_z, attach_s, incomplete_z,
+                             incomplete_s, true);
          cs->cr.zls_control = render->cr.zls_control;
          cs->cr.zls_control_partial = render->cr.zls_control_partial;
          cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
@@ -10441,11 +10525,11 @@ retry_eval:
       }
       if (render->zls_precise) {
          hk_pack_zls_control_final(&render->zls_control_only, z_layout,
-                                   s_layout, attach_z, attach_s,
-                                   incomplete_render_area, false);
+                                   s_layout, attach_z, attach_s, incomplete_z,
+                                   incomplete_s, false);
          hk_pack_zls_control_final(&render->zls_control_last, z_layout,
-                                   s_layout, attach_z, attach_s,
-                                   incomplete_render_area, true);
+                                   s_layout, attach_z, attach_s, incomplete_z,
+                                   incomplete_s, true);
       }
       if (z_layout && !hk_g17p_zls_attachment_elidable(attach_z)) {
          render->g17p_zls_elide_store_mask &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -12153,13 +12237,17 @@ hk_agx2_color_resolve_mask(const struct hk_device *dev,
  * last filled with, for the submission to choose (hk_cclear.h). */
 static void
 hk_build_value_backgrounds(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                           const VkRenderingInfo *info)
+                           const VkRenderingInfo *info,
+                           bool incomplete_render_area)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_cclear_state *c = &cmd->cclear;
 
-   if (!render->cr.whole_attachments || render->cr.layers > 1 ||
+   const bool sparse_view_mask =
+      render->view_mask &&
+      render->view_mask != BITFIELD64_MASK(render->cr.layers);
+   if (sparse_view_mask || render->cr.layers > 1 ||
        render->tilebuffer.nr_samples != 1 ||
        agx_tilebuffer_spills(&render->tilebuffer))
       return;
@@ -12167,11 +12255,14 @@ hk_build_value_backgrounds(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint8_t rt[HK_CCLEAR_ATTACHMENTS], count = 0;
    struct hk_cclear_layer layers[HK_CCLEAR_ATTACHMENTS];
    for (unsigned i = 0; i < c->pending_count; ++i) {
+      const unsigned r = c->pending_rt[i];
       /* A layout transition may have discarded what the pass was to load. */
-      if (info->pColorAttachments[c->pending_rt[i]].loadOp !=
-          VK_ATTACHMENT_LOAD_OP_LOAD)
+      if (info->pColorAttachments[r].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD)
          continue;
-      rt[count] = c->pending_rt[i];
+      if (!hk_render_att_area_complete(render, &render->color_att[r],
+                                       incomplete_render_area))
+         continue;
+      rt[count] = r;
       layers[count++] = c->pending[i];
    }
    if (!count)
@@ -12199,8 +12290,8 @@ hk_build_value_backgrounds(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          atts[rt[i]].clearValue.color = layers[i].value;
       }
 
-      pass->programs[p] =
-         hk_build_bg_eot(cmd, &value_info, false, false, false, NULL);
+      pass->programs[p] = hk_build_bg_eot(cmd, &value_info, false, false,
+                                          incomplete_render_area, NULL);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_bg_note_api_ops(cmd, &pass->programs[p], info->pColorAttachments,
@@ -12818,11 +12909,21 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             attach_s->clearValue.depthStencil.stencil & 0xff;
    }
 
+   const bool att_incomplete_z =
+      incomplete_render_area &&
+      !hk_render_att_area_complete(render, &render->depth_att,
+                                   incomplete_render_area);
+   const bool att_incomplete_s =
+      incomplete_render_area &&
+      !hk_render_att_area_complete(render, &render->stencil_att,
+                                   incomplete_render_area);
+
    hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, false);
+                       attach_s, att_incomplete_z, att_incomplete_s, false);
 
    hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
-                       attach_z, attach_s, incomplete_render_area, true);
+                       attach_z, attach_s, att_incomplete_z, att_incomplete_s,
+                       true);
 
    /* Per-aspect ZLS elision (untouched plane removal and read-only store
     * elision) is safe across all agx3_path chips (including G18G) and
@@ -12920,10 +13021,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    if (render->zls_precise) {
       hk_pack_zls_control_final(&render->zls_control_only, z_layout,
                                 s_layout, attach_z, attach_s,
-                                incomplete_render_area, false);
+                                att_incomplete_z, att_incomplete_s, false);
       hk_pack_zls_control_final(&render->zls_control_last, z_layout,
                                 s_layout, attach_z, attach_s,
-                                incomplete_render_area, true);
+                                att_incomplete_z, att_incomplete_s, true);
    }
 
    /* A single-stream pass that stores depth and/or stencil may learn later
@@ -13007,6 +13108,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    cs->cr.zls_control = render->cr.zls_control;
    cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
    cs->g17p_pass_begins = true;
+   cs->area_origin_zero =
+      render->area.offset.x == 0 && render->area.offset.y == 0;
+   cs->has_conditional_render = cmd->state.conditional.active;
    cs->reorder_fence_epoch = cmd->state.reorder_fence_epoch;
    if (!cmd->in_meta && cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
        hk_pass_merge_supported(dev->dev.chip) &&
@@ -13027,13 +13131,21 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       cs->intra_pack_valid = false;
    }
    cs->stale_atts = hk_render_cleared_atts(render);
+   const bool sparse_view_mask =
+      render->view_mask &&
+      render->view_mask != BITFIELD64_MASK(render->cr.layers);
    if (unlikely(hk_zclear_pass_has_use(&cmd->zclear.pending)) &&
-       !incomplete_render_area && render->cr.whole_attachments) {
-      cs->zclear = cmd->zclear.pending;
-      cmd->zclear.has_passes = true;
+       !sparse_view_mask) {
+      if (cmd->zclear.pending.depth.use && !att_incomplete_z)
+         cs->zclear.depth = cmd->zclear.pending.depth;
+      if (cmd->zclear.pending.stencil.use && !att_incomplete_s)
+         cs->zclear.stencil = cmd->zclear.pending.stencil;
+      if (hk_zclear_pass_has_use(&cs->zclear))
+         cmd->zclear.has_passes = true;
    }
-   if (unlikely(cmd->cclear.pending_count) && !incomplete_render_area)
-      hk_build_value_backgrounds(cmd, cs, pRenderingInfo);
+   if (unlikely(cmd->cclear.pending_count) && !sparse_view_mask)
+      hk_build_value_backgrounds(cmd, cs, pRenderingInfo,
+                                 incomplete_render_area);
    cs->bg_live_mask = render->bg_live_mask;
    cs->bg_clear_fill_rt = render->bg_clear_fill_rt;
    render->zls_first_cs = cs;
@@ -13407,20 +13519,36 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       (clear_spills ||
        (agx_chip_uncovered_tile_ms_defect(dev->dev.chip) &&
         wide_ms_cleared_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE));
-   if (clear_spills && !incomplete_render_area && !clear_wide_multisample) {
+   uint32_t draw_color_clear_count = 0;
+   if (incomplete_render_area || clear_spills || clear_wide_multisample) {
       unsigned selected = 0;
       for (unsigned i = 0; i < clear_count; ++i) {
-         if (clear_att[i].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
-             render->tilebuffer.spilled[clear_att[i].colorAttachment])
-            clear_att[selected++] = clear_att[i];
+         VkClearAttachment ca = clear_att[i];
+         if (ca.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+            const unsigned rt = ca.colorAttachment;
+            const bool att_incomplete =
+               incomplete_render_area &&
+               !hk_render_att_area_complete(render, &render->color_att[rt],
+                                            incomplete_render_area);
+            if (att_incomplete || clear_wide_multisample ||
+                (clear_spills && render->tilebuffer.spilled[rt])) {
+               clear_att[selected++] = ca;
+               draw_color_clear_count++;
+            }
+         } else {
+            VkImageAspectFlags need = 0;
+            if ((ca.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && att_incomplete_z)
+               need |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if ((ca.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                att_incomplete_s)
+               need |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (need) {
+               ca.aspectMask = need;
+               clear_att[selected++] = ca;
+            }
+         }
       }
       clear_count = selected;
-   } else if (clear_wide_multisample && !incomplete_render_area &&
-              clear_count > color_clear_count) {
-      /* The uncovered-tile MSAA defect affects only colour tilebuffer bytes
-       * beyond byte 8. Hardware ZLS clears and stores depth/stencil in every
-       * tile the clear draw touches, so the draw doesn't have to write them. */
-      clear_count = color_clear_count;
    }
    /* Only the pass's last end-of-tile program resolves in the tile. If the
     * tiler heap runs out during the pass, the hardware stores the samples of
@@ -13465,7 +13593,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          cs->cr.process_empty_tiles = tile_resolve;
       }
 
-      if (clear_count == 1 && color_clear_count == 1 &&
+      if (clear_count == 1 && draw_color_clear_count == 1 &&
           incomplete_render_area && !clear_spills && !clear_wide_multisample &&
           hk_fs2cs_try_defer_begin_clear(cmd, &clear_att[0], &clear_rect)) {
          render->tile_clears = 0;
@@ -14157,6 +14285,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    }
 
    if (subrect_z_elided) {
+      if (cs)
+         cs->subrect_z_elided = true;
       continuable = false;
       rpack_refusal = "subrect depth cover";
       if (cmd->render_pack.head_stream == cs) {
@@ -14183,6 +14313,45 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       ~render->g17p_zls_written;
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
+
+   if (cs) {
+      cs->has_conditional_render |= cmd->state.conditional.active;
+      if (render->area.offset.x != 0 || render->area.offset.y != 0)
+         cs->area_origin_zero = false;
+      if (shrunk_unused_tib) {
+         cs->eot_stored_mask = 0;
+         cs->eot_full_stored_mask = 0;
+      } else if (!suspending_pass) {
+         uint8_t stored = cs->m5_continued_pass ? cs->eot_stored_mask : 0;
+         uint8_t full_stored =
+            cs->m5_continued_pass ? cs->eot_full_stored_mask : 0;
+         for (unsigned i = 0; i < render->color_att_count; ++i) {
+            const struct hk_attachment *att = &render->color_att[i];
+            if (!att->iview)
+               continue;
+            const uint8_t bit = BITFIELD_BIT(i);
+            const bool is_stored =
+               !(cs->render_pack_elided & bit) &&
+               att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+               att->resolve_mode == VK_RESOLVE_MODE_NONE;
+            if (is_stored) {
+               stored |= bit;
+               if (render->area.offset.x == 0 && render->area.offset.y == 0 &&
+                   render->area.extent.width == att->iview->vk.extent.width &&
+                   render->area.extent.height == att->iview->vk.extent.height) {
+                  full_stored |= bit;
+               } else {
+                  full_stored &= ~bit;
+               }
+            } else {
+               stored &= ~bit;
+               full_stored &= ~bit;
+            }
+         }
+         cs->eot_stored_mask = stored;
+         cs->eot_full_stored_mask = full_stored;
+      }
+   }
 
    /* The last stream may have ended already, with no draw after it. */
    const struct hk_cs *last = cs ? cs : cmd->sync.pass_tile_last;
@@ -14736,6 +14905,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
     * feed downstream zclear/cclear load elision. */
    struct empty_color_clear {
       struct hk_image *image;
+      uint32_t layer;
       enum pipe_format format;
       VkClearColorValue value;
       bool layout_hidden;
@@ -14746,6 +14916,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       VkImageAspectFlags aspect;
       uint32_t layer;
       VkClearDepthStencilValue value;
+      bool layout_hidden;
    } empty_zs_clears[2];
    unsigned empty_zs_clear_count = 0;
    if (cmd->zclear.enabled && cs && cs->stats.cmds == 0 &&
@@ -14763,7 +14934,6 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
              att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
              att->resolve_mode != VK_RESOLVE_MODE_NONE ||
              att->iview->vk.base_mip_level != 0 ||
-             att->iview->vk.base_array_layer != 0 ||
              att->iview->vk.layer_count != 1)
             continue;
          struct hk_image *img =
@@ -14773,9 +14943,10 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          empty_color_clears[empty_color_clear_count++] =
             (struct empty_color_clear){
                .image = img,
+               .layer = att->iview->vk.base_array_layer,
                .format = hk_format_to_pipe_format(att->vk_format),
                .value = cv,
-               .layout_hidden = hk_g17p_storage_layout_hides_storage(att->layout),
+               .layout_hidden = hk_clear_layout_hides_storage(att->layout),
             };
       }
       if (render->depth_att.clear && render->depth_att.iview &&
@@ -14790,6 +14961,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
             .layer = render->depth_att.iview->vk.base_array_layer,
             .value.depth = uif(render->depth_att.clear_colour[0]),
+            .layout_hidden =
+               hk_clear_layout_hides_storage(render->depth_att.layout),
          };
       }
       if (render->stencil_att.clear && render->stencil_att.iview &&
@@ -14804,8 +14977,117 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             .aspect = VK_IMAGE_ASPECT_STENCIL_BIT,
             .layer = render->stencil_att.iview->vk.base_array_layer,
             .value.stencil = render->stencil_att.clear_colour[1],
+            .layout_hidden =
+               hk_clear_layout_hides_storage(render->stencil_att.layout),
          };
       }
+   }
+
+   /* Snapshot stored planes of an eligible empty whole-attachment clear VDM
+    * so submit-time selection can strip it when later VDM(s) overwrite every
+    * plane before any read or non-attachment layout transition. */
+   struct hk_dead_clear_plane dead_clear_planes[HK_DEAD_CLEAR_MAX_PLANES];
+   unsigned dead_clear_plane_count = 0;
+   bool dead_clear_cand = false;
+   if (cmd->zclear.enabled && cs && !cmd->in_meta &&
+       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !cmd->state.coalescing_clear_vdm && !need_resolve && !had_aux_cs &&
+       !had_aux_cdm && !cmd->state.conditional.active &&
+       !cmd->state.oq_pending_render && !render->view_mask &&
+       !(render->flags &
+         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) &&
+       !vk_command_buffer_has_error(&cmd->vk) &&
+       hk_dead_clear_cs_eligible(cs)) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zc);
+      bool ok = true;
+      for (unsigned i = 0; i < render->color_att_count && ok; ++i) {
+         const struct hk_attachment *att = &render->color_att[i];
+         if (!att->iview || (cs->render_pack_elided & BITFIELD_BIT(i)) ||
+             att->store_op != VK_ATTACHMENT_STORE_OP_STORE)
+            continue;
+         if (!att->clear || att->resolve_mode != VK_RESOLVE_MODE_NONE ||
+             att->iview->vk.base_mip_level != 0 ||
+             att->iview->vk.layer_count != 1 ||
+             att->iview->vk.extent.width != render->area.extent.width ||
+             att->iview->vk.extent.height != render->area.extent.height ||
+             !hk_clear_layout_att_only(att->layout,
+                                       VK_IMAGE_ASPECT_COLOR_BIT) ||
+             dead_clear_plane_count >= HK_DEAD_CLEAR_MAX_PLANES) {
+            ok = false;
+            break;
+         }
+         const struct hk_image *img =
+            container_of(att->iview->vk.image, struct hk_image, vk);
+         VkClearColorValue cv;
+         memcpy(cv.uint32, att->clear_colour, sizeof(cv.uint32));
+         if (!hk_dead_clear_plane_init_color(
+                dev, img, att->iview->vk.base_array_layer,
+                hk_format_to_pipe_format(att->vk_format), &cv, 0, false,
+                &dead_clear_planes[dead_clear_plane_count])) {
+            ok = false;
+            break;
+         }
+         dead_clear_plane_count++;
+      }
+      if (ok && zc.z_store) {
+         const struct hk_attachment *att = &render->depth_att;
+         if (!att->clear || !att->iview ||
+             att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+             att->resolve_mode != VK_RESOLVE_MODE_NONE ||
+             att->iview->vk.base_mip_level != 0 ||
+             att->iview->vk.layer_count != 1 ||
+             att->iview->vk.extent.width != render->area.extent.width ||
+             att->iview->vk.extent.height != render->area.extent.height ||
+             !hk_clear_layout_att_only(att->layout,
+                                       VK_IMAGE_ASPECT_DEPTH_BIT) ||
+             dead_clear_plane_count >= HK_DEAD_CLEAR_MAX_PLANES) {
+            ok = false;
+         } else {
+            const struct hk_image *img =
+               container_of(att->iview->vk.image, struct hk_image, vk);
+            const VkClearDepthStencilValue ds = {
+               .depth = uif(att->clear_colour[0]),
+            };
+            if (!hk_dead_clear_plane_init_zs(
+                   dev, img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                   att->iview->vk.base_array_layer, &ds, 0, false,
+                   &dead_clear_planes[dead_clear_plane_count]))
+               ok = false;
+            else
+               dead_clear_plane_count++;
+         }
+      }
+      if (ok && zc.s_store) {
+         const struct hk_attachment *att = &render->stencil_att;
+         if (!att->clear || !att->iview ||
+             att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+             att->resolve_mode != VK_RESOLVE_MODE_NONE ||
+             att->iview->vk.base_mip_level != 0 ||
+             att->iview->vk.layer_count != 1 ||
+             att->iview->vk.extent.width != render->area.extent.width ||
+             att->iview->vk.extent.height != render->area.extent.height ||
+             !hk_clear_layout_att_only(att->layout,
+                                       VK_IMAGE_ASPECT_STENCIL_BIT) ||
+             dead_clear_plane_count >= HK_DEAD_CLEAR_MAX_PLANES) {
+            ok = false;
+         } else {
+            const struct hk_image *img =
+               container_of(att->iview->vk.image, struct hk_image, vk);
+            const VkClearDepthStencilValue ds = {
+               .stencil = att->clear_colour[1],
+            };
+            if (!hk_dead_clear_plane_init_zs(
+                   dev, img, VK_IMAGE_ASPECT_STENCIL_BIT,
+                   att->iview->vk.base_array_layer, &ds, 0, false,
+                   &dead_clear_planes[dead_clear_plane_count]))
+               ok = false;
+            else
+               dead_clear_plane_count++;
+         }
+      }
+      if (ok && dead_clear_plane_count > 0)
+         dead_clear_cand = true;
    }
 
    /* color_att[] sits at the tail of struct hk_rendering_state and active
@@ -14860,20 +15142,35 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    const bool cs_deferred = cmd->state.deferred_clear_count != 0;
    const bool cs_owns_deferred =
       cs_alive && hk_deferred_clears_owned_by_vdm(cmd, cs);
+   if (cs_alive && dead_clear_cand) {
+      struct hk_dead_clear_info *dc = hk_dead_clear_add(cmd);
+      if (dc) {
+         dc->plane_count = dead_clear_plane_count;
+         dc->att_only_expose_mark = cmd->cclear.att_only_expose_count;
+         dc->att_only_expose_gen = cmd->cclear.att_only_expose_all_gen;
+         dc->zclear_unknown_gen = cmd->zclear.wrote_unknown_gen;
+         memcpy(dc->planes, dead_clear_planes,
+                dead_clear_plane_count * sizeof(dead_clear_planes[0]));
+         cs->dead_clear = dc;
+      }
+   }
    if (cs_alive && !cs_owns_deferred &&
        (empty_color_clear_count || empty_zs_clear_count)) {
       for (unsigned i = 0; i < empty_color_clear_count; ++i) {
-         hk_cclear_note_clear_ex(cmd, empty_color_clears[i].image,
-                                 empty_color_clears[i].format,
-                                 &empty_color_clears[i].value, false,
-                                 empty_color_clears[i].layout_hidden, false, 0,
-                                 false);
+         hk_cclear_note_clear_layer_ex(cmd, empty_color_clears[i].image,
+                                       empty_color_clears[i].layer,
+                                       empty_color_clears[i].format,
+                                       &empty_color_clears[i].value, false,
+                                       empty_color_clears[i].layout_hidden,
+                                       false, 0, false);
       }
       for (unsigned i = 0; i < empty_zs_clear_count; ++i) {
-         hk_zclear_note_clear_aspect(cmd, empty_zs_clears[i].image,
-                                     empty_zs_clears[i].aspect,
-                                     empty_zs_clears[i].layer, 1,
-                                     &empty_zs_clears[i].value, false);
+         hk_zclear_note_clear_aspect_ex(cmd, empty_zs_clears[i].image,
+                                        empty_zs_clears[i].aspect,
+                                        empty_zs_clears[i].layer, 1,
+                                        &empty_zs_clears[i].value, false,
+                                        empty_zs_clears[i].layout_hidden,
+                                        false, 0, false);
       }
    }
    const bool cs_kept_deferred =
@@ -43517,6 +43814,8 @@ hk_CmdBeginConditionalRenderingEXT(
    conditional->inverted =
       pConditionalRenderingBegin->flags &
       VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+   if (cmd->current_cs.gfx)
+      cmd->current_cs.gfx->has_conditional_render = true;
 
    if (!conditional->address)
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

@@ -65,6 +65,7 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/os_time.h"
+#include "util/set.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
@@ -1249,7 +1250,8 @@ static bool
 asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
                           const struct hk_bg_eot *bg, bool cover_elide_z_load,
                           const struct hk_bg_eot *eot,
-                          bool force_process_empty_tiles, bool has_extra_att,
+                          bool force_process_empty_tiles,
+                          bool force_split_empty_tiles, bool has_extra_att,
                           struct drm_asahi_cmd_render *c)
 {
    memset(c, 0, sizeof(*c));
@@ -1438,7 +1440,7 @@ asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
    c->isp_oclqry_base = dev->occlusion_queries.bo->va->addr;
 
    const bool split_empty_tiles =
-      cs->cr.split_empty_tiles &&
+      (cs->cr.split_empty_tiles || force_split_empty_tiles) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
    if (split_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
@@ -1516,7 +1518,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
                        struct drm_asahi_cmd_render *c)
 {
    return asahi_fill_vdm_command_ex(dev, cs, bg, cover_elide_z_load,
-                                    &cs->cr.eot.main, false, false, c);
+                                    &cs->cr.eot.main, false, false, false, c);
 }
 
 static void
@@ -1794,6 +1796,467 @@ hk_queue_select_fused_copy_vdms(
    }
 
    return fused_count;
+}
+
+#define HK_DEAD_CLEAR_MAX_ACTIVE 32u
+
+struct hk_dead_clear_cand {
+   unsigned prod_idx;
+   const struct hk_dead_clear_info *dc;
+   uint16_t remaining_mask;
+   unsigned consumer_count;
+   unsigned consumers[HK_DEAD_CLEAR_MAX_PLANES];
+};
+
+static inline bool
+hk_dead_clear_va_overlaps(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo,
+                          uint64_t b_hi)
+{
+   return a_hi > a_lo && b_hi > b_lo && a_lo < b_hi && b_lo < a_hi;
+}
+
+static inline bool
+hk_dead_clear_plane_overlaps_span(const struct hk_dead_clear_plane *p,
+                                  uint64_t lo, uint64_t hi)
+{
+   return hk_dead_clear_va_overlaps(p->lo, p->hi, lo, hi) ||
+          hk_dead_clear_va_overlaps(p->meta_lo, p->meta_hi, lo, hi);
+}
+
+static bool
+hk_dead_clear_att_set_overlaps_plane(const struct hk_drm_attachment_set *set,
+                                     const struct hk_dead_clear_plane *p)
+{
+   for (unsigned i = 0; i < set->count; ++i) {
+      const uint64_t lo = set->list[i].pointer;
+      const uint64_t sz = set->list[i].size;
+      const uint64_t hi = (sz && lo <= UINT64_MAX - sz) ? lo + sz : UINT64_MAX;
+      if (hk_dead_clear_plane_overlaps_span(p, lo, hi))
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_dead_clear_plane_recorded(const struct hk_dead_clear_plane *p)
+{
+   if (!p->mem)
+      return false;
+   const uint64_t base = hk_device_memory_addr(p->mem);
+   if (p->lo < base ||
+       !hk_device_memory_writes_are_recorded(p->mem, p->lo - base,
+                                             p->hi - base, false))
+      return false;
+   if (p->meta_lo < p->meta_hi &&
+       (p->meta_lo < base ||
+        !hk_device_memory_writes_are_recorded(p->mem, p->meta_lo - base,
+                                              p->meta_hi - base, false)))
+      return false;
+   return true;
+}
+
+static void
+hk_dead_clear_cand_drop(struct hk_dead_clear_cand *active,
+                        unsigned *active_count, unsigned idx)
+{
+   assert(idx < *active_count);
+   (*active_count)--;
+   if (idx < *active_count)
+      active[idx] = active[*active_count];
+}
+
+static void
+hk_dead_clear_cancel_ranges(struct hk_dead_clear_cand *active,
+                            unsigned *active_count,
+                            const struct hk_cclear_range *ranges,
+                            unsigned start, unsigned end)
+{
+   if (start >= end || *active_count == 0)
+      return;
+   const unsigned count = end - start;
+   for (unsigned ci = *active_count; ci-- > 0;) {
+      const struct hk_dead_clear_cand *c = &active[ci];
+      bool hit = false;
+      u_foreach_bit(pi, c->remaining_mask) {
+         const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
+         if (hk_cclear_ranges_overlap(ranges + start, count, p->lo, p->hi,
+                                      p->meta_lo, p->meta_hi)) {
+            hit = true;
+            break;
+         }
+      }
+      if (hit)
+         hk_dead_clear_cand_drop(active, active_count, ci);
+   }
+}
+
+static bool
+hk_dead_clear_plane_matches_consumer(const struct hk_cs *cs,
+                                     const struct AGX_ZLS_CONTROL *zc,
+                                     uint32_t eff_w, uint32_t eff_h,
+                                     const struct hk_dead_clear_plane *p)
+{
+   if (eff_w < p->width || eff_h < p->height || cs->cr.width != p->width ||
+       cs->cr.height != p->height)
+      return false;
+
+   if (p->kind == HK_DEAD_CLEAR_COLOR) {
+      if (!cs->cclear || !cs->cclear->chosen ||
+          hk_cclear_background(cs) != cs->cclear->chosen)
+         return false;
+      for (unsigned k = 0; k < cs->cclear->count; ++k) {
+         const uint8_t rt_bit = BITFIELD_BIT(cs->cclear->rt[k]);
+         if (!(cs->cclear->chosen_rts & rt_bit) ||
+             !(cs->eot_full_stored_mask & rt_bit))
+            continue;
+         const struct hk_cclear_layer *l = &cs->cclear->layers[k];
+         if (l->lo == p->lo && l->hi == p->hi && l->meta_lo == p->meta_lo &&
+             l->meta_hi == p->meta_hi && l->layer == p->layer &&
+             l->width == p->width && l->height == p->height &&
+             l->format == p->format && l->compressed == p->compressed &&
+             memcmp(&l->value, &p->value.color, sizeof(p->value.color)) == 0)
+            return true;
+      }
+      return false;
+   }
+
+   if (cs->cr.zls_width != p->width || cs->cr.zls_height != p->height)
+      return false;
+
+   if (p->kind == HK_DEAD_CLEAR_DEPTH) {
+      if (!zc->z_store || zc->z_resolve)
+         return false;
+      if (cs->cr.depth.buffer != p->lo)
+         return false;
+      if (p->compressed
+             ? (cs->cr.depth.meta == 0 ||
+                (p->meta_lo != 0 && cs->cr.depth.meta != p->meta_lo))
+             : cs->cr.depth.meta != 0)
+         return false;
+      if (!zc->z_load)
+         return !cs->subrect_z_elided;
+      if (!hk_zclear_stream_starts_depth(cs))
+         return false;
+      const struct hk_zclear_aspect *za = &cs->zclear.depth;
+      return za->layer.data.lo == p->lo && za->layer.data.hi == p->hi &&
+             za->layer.meta.lo == p->meta_lo &&
+             za->layer.meta.hi == p->meta_hi && za->layer.layer == p->layer &&
+             za->layer.format == p->format &&
+             za->layer.compressed == p->compressed &&
+             za->value == p->value.zs_word;
+   }
+
+   if (p->kind == HK_DEAD_CLEAR_STENCIL) {
+      if (!zc->s_store || zc->s_resolve)
+         return false;
+      if (cs->cr.stencil.buffer != p->lo)
+         return false;
+      if (p->compressed
+             ? (cs->cr.stencil.meta == 0 ||
+                (p->meta_lo != 0 && cs->cr.stencil.meta != p->meta_lo))
+             : cs->cr.stencil.meta != 0)
+         return false;
+      if (!zc->s_load)
+         return true;
+      if (!hk_zclear_stream_starts_stencil(cs))
+         return false;
+      const struct hk_zclear_aspect *sa = &cs->zclear.stencil;
+      return sa->layer.data.lo == p->lo && sa->layer.data.hi == p->hi &&
+             sa->layer.meta.lo == p->meta_lo &&
+             sa->layer.meta.hi == p->meta_hi && sa->layer.layer == p->layer &&
+             sa->layer.format == p->format &&
+             sa->layer.compressed == p->compressed &&
+             (sa->value & 0xffu) == (p->value.zs_word & 0xffu);
+   }
+
+   return false;
+}
+
+static bool
+hk_dead_clear_vdm_touches_plane(const struct hk_cs *cs, bool has_frag_atts,
+                                bool is_fused_prod,
+                                const struct hk_dead_clear_plane *p)
+{
+   if (has_frag_atts) {
+      if (hk_dead_clear_att_set_overlaps_plane(&cs->fragment_attachments, p))
+         return true;
+   } else if (cs->sync.att_bloom != 0) {
+      if (cs->sync.att_bloom == UINT64_MAX || !p->att_bloom ||
+          (cs->sync.att_bloom & p->att_bloom) != 0)
+         return true;
+   }
+   if (cs->cr.depth.buffer && cs->cr.depth.buffer >= p->lo &&
+       cs->cr.depth.buffer < p->hi)
+      return true;
+   if (cs->cr.depth.meta && p->meta_hi > p->meta_lo &&
+       cs->cr.depth.meta >= p->meta_lo && cs->cr.depth.meta < p->meta_hi)
+      return true;
+   if (cs->cr.stencil.buffer && cs->cr.stencil.buffer >= p->lo &&
+       cs->cr.stencil.buffer < p->hi)
+      return true;
+   if (cs->cr.stencil.meta && p->meta_hi > p->meta_lo &&
+       cs->cr.stencil.meta >= p->meta_lo && cs->cr.stencil.meta < p->meta_hi)
+      return true;
+   if (is_fused_prod && cs->fused_copy && cs->fused_copy->dst_attachment.size) {
+      const uint64_t lo = cs->fused_copy->dst_attachment.pointer;
+      const uint64_t sz = cs->fused_copy->dst_attachment.size;
+      const uint64_t hi = lo <= UINT64_MAX - sz ? lo + sz : UINT64_MAX;
+      if (hk_dead_clear_plane_overlaps_span(p, lo, hi))
+         return true;
+   }
+   return false;
+}
+
+unsigned
+hk_queue_select_dead_clear_vdms(struct hk_device *dev,
+                                const struct vk_queue_submit *submit,
+                                const struct hk_cs *uts_cs,
+                                bool clear_bindings_ready,
+                                unsigned stripped_total,
+                                const bool *combined_strip_mask,
+                                unsigned fused_vdm_stripped,
+                                const bool *fused_prod_mask,
+                                const bool *fused_vdm_mask,
+                                unsigned stream_count,
+                                bool *dead_clear_vdm_mask,
+                                bool *dead_clear_pet_mask)
+{
+   if (!dead_clear_vdm_mask || !dead_clear_pet_mask || !stream_count)
+      return 0;
+
+   memset(dead_clear_vdm_mask, 0, stream_count * sizeof(*dead_clear_vdm_mask));
+   memset(dead_clear_pet_mask, 0, stream_count * sizeof(*dead_clear_pet_mask));
+
+   if (!dev || !submit || !clear_bindings_ready ||
+       !submit->command_buffer_count)
+      return 0;
+
+   const unsigned n_cbs = submit->command_buffer_count;
+   if (n_cbs <= 128) {
+      for (unsigned i = 0; i < n_cbs; ++i) {
+         for (unsigned j = i + 1; j < n_cbs; ++j) {
+            if (submit->command_buffers[i] == submit->command_buffers[j])
+               return 0;
+         }
+      }
+   } else {
+      struct set *seen = _mesa_pointer_set_create(NULL);
+      if (!seen)
+         return 0;
+      for (unsigned i = 0; i < n_cbs; ++i) {
+         bool found = false;
+         _mesa_set_search_or_add(seen, submit->command_buffers[i], &found);
+         if (found) {
+            _mesa_set_destroy(seen, NULL);
+            return 0;
+         }
+      }
+      _mesa_set_destroy(seen, NULL);
+   }
+
+   const uint64_t alias_gen =
+      __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+   const bool has_frag_atts = agx_uses_fragment_attachments(&dev->dev);
+   const bool has_comp_atts = agx_chip_uses_attachment_hints(dev->dev.chip);
+   const bool has_split_empty_tiles =
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) != 0;
+
+   struct hk_dead_clear_cand active[HK_DEAD_CLEAR_MAX_ACTIVE];
+   unsigned active_count = 0;
+   unsigned stream_idx = 0;
+   unsigned stripped_count = 0;
+
+   for (unsigned i = 0; i < n_cbs; ++i) {
+      const struct hk_cmd_buffer *cmdbuf =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (cmdbuf->state.uses_events || cmdbuf->qcopy_had_untracked_host_xfer) {
+         active_count = 0;
+         list_for_each_entry(const struct hk_cs, cs, &cmdbuf->control_streams,
+                             node) {
+            (void)cs;
+            stream_idx++;
+         }
+         continue;
+      }
+
+      const struct hk_cclear_state *cc = &cmdbuf->cclear;
+      const bool alias_att_bloom_stale =
+         !has_frag_atts && cmdbuf->sync.used_alias_att_bloom &&
+         cmdbuf->sync.alias_att_bloom_gen != alias_gen;
+      uint8_t cb_expose_pos = 0;
+      uint32_t cb_expose_gen = 0;
+      uint32_t cb_unknown_gen = 0;
+
+      list_for_each_entry(const struct hk_cs, cs, &cmdbuf->control_streams,
+                          node) {
+         const unsigned cur_idx = stream_idx++;
+         assert(cur_idx < stream_count);
+
+         const uint8_t cs_mark =
+            MIN2(cs->att_only_expose_mark, cc->att_only_expose_count);
+         if (cs->att_only_expose_gen > cb_expose_gen ||
+             cs->zclear_unknown_gen > cb_unknown_gen) {
+            active_count = 0;
+            cb_expose_gen = MAX2(cb_expose_gen, cs->att_only_expose_gen);
+            cb_unknown_gen = MAX2(cb_unknown_gen, cs->zclear_unknown_gen);
+            cb_expose_pos = MAX2(cb_expose_pos, cs_mark);
+         } else if (cs_mark > cb_expose_pos) {
+            hk_dead_clear_cancel_ranges(active, &active_count,
+                                        cc->att_only_expose_ranges,
+                                        cb_expose_pos, cs_mark);
+            cb_expose_pos = cs_mark;
+         }
+
+         if ((stripped_total && combined_strip_mask[cur_idx]) ||
+             (fused_vdm_stripped && fused_vdm_mask[cur_idx]))
+            continue;
+
+         if (cs->type == HK_CS_CDM) {
+            if (active_count > 0) {
+               if (has_comp_atts && !cs->compute_attachments.complete) {
+                  active_count = 0;
+               } else if (cs->compute_attachments.count > 0) {
+                  for (unsigned ci = active_count; ci-- > 0;) {
+                     const struct hk_dead_clear_cand *c = &active[ci];
+                     bool hit = false;
+                     u_foreach_bit(pi, c->remaining_mask) {
+                        if (hk_dead_clear_att_set_overlaps_plane(
+                               &cs->compute_attachments, &c->dc->planes[pi])) {
+                           hit = true;
+                           break;
+                        }
+                     }
+                     if (hit)
+                        hk_dead_clear_cand_drop(active, &active_count, ci);
+                  }
+               }
+            }
+            continue;
+         }
+
+         const bool is_fused_prod =
+            fused_vdm_stripped && fused_prod_mask && fused_prod_mask[cur_idx];
+
+         if (active_count > 0) {
+            const bool vdm_atts_unknown =
+               has_frag_atts ? !cs->fragment_attachments.complete
+                             : (alias_att_bloom_stale ||
+                                cs->sync.att_bloom == UINT64_MAX);
+            if (vdm_atts_unknown) {
+               active_count = 0;
+            } else {
+               uint32_t eff_w = 0, eff_h = 0, eff_layers = 0;
+               hk_vdm_render_bounds(&dev->dev, cs, &eff_w, &eff_h, &eff_layers);
+               const bool consumer_ok =
+                  !is_fused_prod && cs->stats.cmds > 0 && !cs->dead_clear &&
+                  cs->g17p_pass_begins && cs->g17p_pass_ends &&
+                  !cs->has_conditional_render && !cs->subrect_z_elided &&
+                  cs->tib.nr_samples <= 1 &&
+                  cs->cr.layers == 1 && eff_layers == 1 &&
+                  cs->area_origin_zero && !cs->cover_draw.bg.usc &&
+                  !cs->cover_draw.depth &&
+                  (has_split_empty_tiles ||
+                   cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES);
+               agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zc);
+
+               for (unsigned ci = active_count; ci-- > 0;) {
+                  struct hk_dead_clear_cand *c = &active[ci];
+                  uint16_t consumed = 0;
+                  if (consumer_ok) {
+                     u_foreach_bit(pi, c->remaining_mask) {
+                        if (hk_dead_clear_plane_matches_consumer(
+                               cs, &zc, eff_w, eff_h, &c->dc->planes[pi]))
+                           consumed |= BITFIELD_BIT(pi);
+                     }
+                  }
+
+                  const uint16_t left_mask = c->remaining_mask & ~consumed;
+                  bool conflict = false;
+                  u_foreach_bit(pi, left_mask) {
+                     if (hk_dead_clear_vdm_touches_plane(cs, has_frag_atts,
+                                                         is_fused_prod,
+                                                         &c->dc->planes[pi])) {
+                        conflict = true;
+                        break;
+                     }
+                  }
+                  if (conflict) {
+                     hk_dead_clear_cand_drop(active, &active_count, ci);
+                     continue;
+                  }
+
+                  if (!consumed)
+                     continue;
+
+                  c->remaining_mask = left_mask;
+                  assert(c->consumer_count < ARRAY_SIZE(c->consumers));
+                  c->consumers[c->consumer_count++] = cur_idx;
+                  if (c->remaining_mask == 0) {
+                     dead_clear_vdm_mask[c->prod_idx] = true;
+                     for (unsigned k = 0; k < c->consumer_count; ++k)
+                        dead_clear_pet_mask[c->consumers[k]] = true;
+                     stripped_count++;
+                     hk_dead_clear_cand_drop(active, &active_count, ci);
+                  }
+               }
+            }
+         }
+
+         if (cs->dead_clear && !is_fused_prod && cs != uts_cs &&
+             !dead_clear_pet_mask[cur_idx] && hk_dead_clear_cs_eligible(cs)) {
+            const struct hk_dead_clear_info *dc = cs->dead_clear;
+            const uint8_t dc_mark =
+               MIN2(dc->att_only_expose_mark, cc->att_only_expose_count);
+            if (dc->att_only_expose_gen > cb_expose_gen ||
+                dc->zclear_unknown_gen > cb_unknown_gen) {
+               active_count = 0;
+               cb_expose_gen = MAX2(cb_expose_gen, dc->att_only_expose_gen);
+               cb_unknown_gen = MAX2(cb_unknown_gen, dc->zclear_unknown_gen);
+               cb_expose_pos = MAX2(cb_expose_pos, dc_mark);
+            } else if (dc_mark > cb_expose_pos) {
+               hk_dead_clear_cancel_ranges(active, &active_count,
+                                           cc->att_only_expose_ranges,
+                                           cb_expose_pos, dc_mark);
+               cb_expose_pos = dc_mark;
+            }
+
+            bool intact =
+               dc->plane_count > 0 && dc->plane_count <= HK_DEAD_CLEAR_MAX_PLANES;
+            for (unsigned pi = 0; pi < dc->plane_count && intact; ++pi) {
+               const struct hk_dead_clear_plane *p = &dc->planes[pi];
+               if (!p->alias_gen_valid || p->alias_gen != alias_gen ||
+                   !hk_dead_clear_plane_recorded(p)) {
+                  intact = false;
+               }
+            }
+            if (intact) {
+               if (active_count == HK_DEAD_CLEAR_MAX_ACTIVE) {
+                  memmove(&active[0], &active[1],
+                          (HK_DEAD_CLEAR_MAX_ACTIVE - 1) * sizeof(active[0]));
+                  active_count--;
+               }
+               active[active_count++] = (struct hk_dead_clear_cand){
+                  .prod_idx = cur_idx,
+                  .dc = dc,
+                  .remaining_mask =
+                     (uint16_t)BITFIELD_MASK(dc->plane_count),
+                  .consumer_count = 0,
+               };
+            }
+         }
+      }
+
+      if (cc->att_only_expose_all_gen > cb_expose_gen ||
+          cmdbuf->zclear.wrote_unknown_gen > cb_unknown_gen) {
+         active_count = 0;
+      } else if (cc->att_only_expose_count > cb_expose_pos) {
+         hk_dead_clear_cancel_ranges(active, &active_count,
+                                     cc->att_only_expose_ranges, cb_expose_pos,
+                                     cc->att_only_expose_count);
+      }
+   }
+
+   return stripped_count;
 }
 
 /* Batch ordered control streams into a single kernel SUBMIT ioctl across
@@ -7468,6 +7931,9 @@ hk_queue_materialize_ts_aliases(
                scs->current = (uint8_t *)carrier_cpu + carrier_len;
                scs->end = scs->current;
                scs->timestamp.end = *hk_cs_end_alias_get(src_cs, a);
+               scs->att_only_expose_mark = dst_cs->att_only_expose_mark;
+               scs->att_only_expose_gen = dst_cs->att_only_expose_gen;
+               scs->zclear_unknown_gen = dst_cs->zclear_unknown_gen;
                scs->sync.seq = ++seq;
                scs->sync.submit_slot = submit_slot++;
                scs->sync.kind = HK_SYNC_STAMP;
@@ -7796,6 +8262,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool has_host_qreset_candidates = false;
    bool has_ts_alias_candidates = false;
    bool has_fused_copy_candidates = false;
+   bool has_dead_clear_candidates = false;
    uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
@@ -7919,6 +8386,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          }
       }
       any_sync_epoch |= cmdbuf->sync.epoch != 0;
+      if (unlikely(cmdbuf->cclear.dead_clears != NULL))
+         has_dead_clear_candidates = true;
       if (same_submit) {
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
@@ -7931,6 +8400,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       for (unsigned i = 0; i < original->command_buffer_count; ++i) {
          const struct hk_cmd_buffer *cmdbuf =
             (const struct hk_cmd_buffer *)original->command_buffers[i];
+         if (unlikely(cmdbuf->cclear.dead_clears != NULL))
+            has_dead_clear_candidates = true;
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
          any_oq_ends |= cmdbuf->oq_ends.size != 0;
@@ -8728,8 +9199,38 @@ check_ts_aliases:
       }
    }
 
+   unsigned dead_clear_vdm_stripped = 0;
+   bool *dead_clear_vdm_mask = NULL;
+   bool *dead_clear_pet_mask = NULL;
+   if (unlikely(has_dead_clear_candidates) && queue->sync.exact_prior &&
+       !queue->sync.serialize && !dev->dev.is_virtio &&
+       queue->clear_bindings_ready && resolved_count >= 2 &&
+       sq_count[HK_SYNC_VDM] >= 2) {
+      const bool dc_masks_ok =
+         util_dynarray_resize(&queue->dead_clear_vdm_mask, bool,
+                              resolved_count) &&
+         util_dynarray_resize(&queue->dead_clear_pet_mask, bool,
+                              resolved_count) &&
+         util_dynarray_resize(&queue->dead_clear_vdm_remap,
+                              struct hk_sync_vdm_remap,
+                              sq_count[HK_SYNC_VDM] + 1) &&
+         (!(stripped_total || fused_vdm_stripped) ||
+          util_dynarray_resize(&queue->dead_clear_skip_mask, bool,
+                               resolved_count));
+      if (dc_masks_ok) {
+         dead_clear_vdm_mask = queue->dead_clear_vdm_mask.data;
+         dead_clear_pet_mask = queue->dead_clear_pet_mask.data;
+         dead_clear_vdm_stripped = hk_queue_select_dead_clear_vdms(
+            dev, submit, uts_cs, queue->clear_bindings_ready, stripped_total,
+            combined_strip_mask, fused_vdm_stripped, fused_prod_mask,
+            fused_vdm_mask, resolved_count, dead_clear_vdm_mask,
+            dead_clear_pet_mask);
+      }
+   }
+
    const unsigned post_strip_command_count =
-      command_count - stripped_total - fused_vdm_stripped;
+      command_count - stripped_total - fused_vdm_stripped -
+      dead_clear_vdm_stripped;
 
    /* Resolved sync fields, one entry per stream occurrence: a
     * simultaneous-use command buffer may occur more than once, and sibling
@@ -8739,8 +9240,10 @@ check_ts_aliases:
     * sync_resolved storage because another queue can submit the same command
     * buffer concurrently. */
    const unsigned remaining_streams =
-      resolved_count > stripped_total + fused_vdm_stripped
-         ? resolved_count - stripped_total - fused_vdm_stripped
+      resolved_count >
+            stripped_total + fused_vdm_stripped + dead_clear_vdm_stripped
+         ? resolved_count - stripped_total - fused_vdm_stripped -
+              dead_clear_vdm_stripped
          : 0;
    const uint64_t remaining_cdm =
       recorded_sq_count[HK_SYNC_CDM] > stripped_total
@@ -8759,7 +9262,8 @@ check_ts_aliases:
    const bool need_resolved =
       resolved_count &&
       (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
-       stripped_total > 0 || fused_vdm_stripped > 0 || can_absorb_bare_cdm ||
+       stripped_total > 0 || fused_vdm_stripped > 0 ||
+       dead_clear_vdm_stripped > 0 || can_absorb_bare_cdm ||
        (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
         VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
    if (need_resolved && !stripped_total &&
@@ -9305,6 +9809,9 @@ check_ts_aliases:
    struct hk_sync_cdm_pre_state pre_cdm;
    if (resolve && can_absorb_bare_cdm)
       hk_sync_capture_cdm_pre_state(&queue->sync, &pre_cdm);
+   struct hk_sync_vdm_pre_state pre_vdm;
+   if (resolve && dead_clear_vdm_stripped > 0)
+      hk_sync_capture_vdm_pre_state(&queue->sync, &pre_vdm);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
@@ -9348,6 +9855,26 @@ check_ts_aliases:
       }
       if (unlikely(anatomy)) {
          hk_frame_anatomy_note(dev, "dual_store_copy fused=%u", removed_vdm);
+      }
+   }
+   if (sync_ok && resolve && dead_clear_vdm_stripped > 0) {
+      const unsigned removed_dead_clear = hk_sync_strip_dead_clear_vdms(
+         &queue->sync, cmds, submit->command_buffer_count, prior_base,
+         &sq_count[HK_SYNC_VDM], queue->sync_resolved.data, resolved_count,
+         dead_clear_vdm_mask, queue->dead_clear_vdm_remap.data, &pre_vdm);
+      assert(removed_dead_clear == dead_clear_vdm_stripped);
+      if (effective_skip_mask) {
+         bool *merged_skip = queue->dead_clear_skip_mask.data;
+         for (unsigned si = 0; si < resolved_count; ++si)
+            merged_skip[si] =
+               effective_skip_mask[si] || dead_clear_vdm_mask[si];
+         effective_skip_mask = merged_skip;
+      } else {
+         effective_skip_mask = dead_clear_vdm_mask;
+      }
+      if (unlikely(anatomy)) {
+         hk_frame_anatomy_note(dev, "dead_clear_vdm stripped=%u",
+                               removed_dead_clear);
       }
    }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
@@ -9435,7 +9962,8 @@ check_ts_aliases:
    const bool sib_remap = queue->sib.count > 1 && queue->sib.used;
    bool sib_earlier = false;
    if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_total &&
-       !fused_vdm_stripped && !absorbed_cdm && !unlikely(anatomy) &&
+       !fused_vdm_stripped && !dead_clear_vdm_stripped && !absorbed_cdm &&
+       !unlikely(anatomy) &&
        !extra_bo_count &&
        !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
@@ -9585,6 +10113,8 @@ check_ts_aliases:
          if (stripped_total && combined_strip_mask[cur_stream_idx])
             continue;
          if (fused_vdm_stripped && fused_vdm_mask[cur_stream_idx])
+            continue;
+         if (dead_clear_vdm_stripped && dead_clear_vdm_mask[cur_stream_idx])
             continue;
          if (absorbed_cdm && absorbed_mask[cur_stream_idx]) {
             /* Pending until this submission retires, whichever command's
@@ -10002,8 +10532,11 @@ check_ts_aliases:
             if (bg == &cs->cr.bg.main)
                bg = hk_cclear_background(cs);
             const bool cover_elide_z_load = cover_hit && cs->cover_draw.depth;
+            const bool dead_clear_pet =
+               dead_clear_vdm_stripped && dead_clear_pet_mask[cur_stream_idx];
             if (!asahi_fill_vdm_command_ex(
-                   dev, cs, bg, cover_elide_z_load, eot, fuse_copy,
+                   dev, cs, bg, cover_elide_z_load, eot,
+                   fuse_copy || dead_clear_pet, dead_clear_pet,
                    fc != NULL && fc->dst_attachment.size != 0, &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
@@ -15024,12 +15557,29 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       bool run_has_empty = false;
       for (unsigned m = 0; m < pr->count; ++m) {
          const unsigned idx = pr->first + m;
+         const struct hk_cmd_buffer *source =
+            (const void *)submit->command_buffers[idx];
+         cmd->state.uses_events |= source->state.uses_events;
+         cmd->qcopy_had_untracked_host_xfer |=
+            source->qcopy_had_untracked_host_xfer;
+         if (source->zclear.wrote_unknown_gen != 0)
+            cmd->zclear.wrote_unknown_gen++;
+         if (source->cclear.att_only_expose_all_gen != 0)
+            cmd->cclear.att_only_expose_all_gen++;
+         for (uint8_t r_exp = 0; r_exp < source->cclear.att_only_expose_count;
+              ++r_exp) {
+            if (cmd->cclear.att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
+               cmd->cclear.att_only_expose_all_gen++;
+               break;
+            }
+            cmd->cclear
+               .att_only_expose_ranges[cmd->cclear.att_only_expose_count++] =
+               source->cclear.att_only_expose_ranges[r_exp];
+         }
          if (members[idx].empty) {
             run_has_empty = true;
             continue;
          }
-         const struct hk_cmd_buffer *source =
-            (const void *)submit->command_buffers[idx];
          cs->sync.kind |= list_first_entry(&source->control_streams,
                                            struct hk_cs, node)->sync.kind;
          if (!plans[idx].is_self_copy)
@@ -17538,6 +18088,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          list_inithead(&p->cmd.control_streams);
          uint32_t seq = 0;
          for (unsigned j = 0; j < n_pre; ++j) {
+            p->pre_cs[j].att_only_expose_mark = p->cs.att_only_expose_mark;
+            p->pre_cs[j].att_only_expose_gen = p->cs.att_only_expose_gen;
+            p->pre_cs[j].zclear_unknown_gen = p->cs.zclear_unknown_gen;
             p->pre_cs[j].sync.seq = ++seq;
             list_addtail(&p->pre_cs[j].node, &p->cmd.control_streams);
             u_foreach_bit(k, p->pre_cs[j].sync.kind)
@@ -17558,6 +18111,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             lcs->current = (uint8_t *)carrier_cpu + carrier_len;
             lcs->end = lcs->current;
             lcs->timestamp.end = lead_req;
+            lcs->att_only_expose_mark = p->cs.att_only_expose_mark;
+            lcs->att_only_expose_gen = p->cs.att_only_expose_gen;
+            lcs->zclear_unknown_gen = p->cs.zclear_unknown_gen;
             lcs->sync.seq = ++seq;
             lcs->sync.kind = HK_SYNC_STAMP;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -17579,6 +18135,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             p->cs.sync.dep[HK_SYNC_CDM].cut = p->lead_stamp_cs;
          list_addtail(&p->cs.node, &p->cmd.control_streams);
          for (unsigned j = 0; j < n_post; ++j) {
+            p->post_cs[j].att_only_expose_mark = p->cs.att_only_expose_mark;
+            p->post_cs[j].att_only_expose_gen = p->cs.att_only_expose_gen;
+            p->post_cs[j].zclear_unknown_gen = p->cs.zclear_unknown_gen;
             p->post_cs[j].sync.seq = ++seq;
             hk_render_pack_bind_post_cuts(&p->post_cs[j], &p->cs, p->pre_cs,
                                           n_pre);
@@ -17603,6 +18162,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                scs->current = (uint8_t *)carrier_cpu + carrier_len;
                scs->end = scs->current;
                scs->timestamp.end = overflow_reqs[j];
+               scs->att_only_expose_mark = p->cs.att_only_expose_mark;
+               scs->att_only_expose_gen = p->cs.att_only_expose_gen;
+               scs->zclear_unknown_gen = p->cs.zclear_unknown_gen;
                scs->sync.seq = ++seq;
                scs->sync.kind = HK_SYNC_STAMP;
                scs->sync.dep[HK_SYNC_VDM].cut = &p->cs;
@@ -18487,6 +19049,18 @@ hk_queue_trim_scratch(struct hk_queue *queue)
       util_dynarray_fini(&queue->fused_skip_mask);
    if (unlikely(queue->fused_vdm_remap.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
       util_dynarray_fini(&queue->fused_vdm_remap);
+   if (unlikely(queue->dead_clear_vdm_mask.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->dead_clear_vdm_mask);
+   if (unlikely(queue->dead_clear_pet_mask.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->dead_clear_pet_mask);
+   if (unlikely(queue->dead_clear_skip_mask.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->dead_clear_skip_mask);
+   if (unlikely(queue->dead_clear_vdm_remap.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->dead_clear_vdm_remap);
 }
 
 static VkResult
@@ -20071,6 +20645,10 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->fused_prod_mask);
    util_dynarray_fini(&queue->fused_skip_mask);
    util_dynarray_fini(&queue->fused_vdm_remap);
+   util_dynarray_fini(&queue->dead_clear_vdm_mask);
+   util_dynarray_fini(&queue->dead_clear_pet_mask);
+   util_dynarray_fini(&queue->dead_clear_skip_mask);
+   util_dynarray_fini(&queue->dead_clear_vdm_remap);
    util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
    hk_queue_rpack_free_packets(queue);
