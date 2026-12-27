@@ -7434,12 +7434,11 @@ agx3c_apply_f16_sign_mods(agx_builder *b, agx_index src)
    return src;
 }
 
-/* AGX3 HMUL encodes register/minifloat (unsaturated, plain operands only) and
- * register/register (optional .abs on AGX3B and M5 including saturating,
- * unsaturated-only .abs on G18G; never .neg). Fold modifiers into minifloat
- * immediates, materialize immediates that cannot stay inline, and lower any
- * .neg (or saturating G18G .abs) to exact binary16 sign-bit ops while keeping
- * supported .abs modifiers native. */
+/* AGX3B HMUL encodes register/minifloat (unsaturated, plain operands only) and
+ * register/register (optional .abs including saturating; never .neg).
+ * AGX3C (M5 and G18G) encodes all .abs/.neg/.saturate combinations on both
+ * register/register and register/minifloat HMUL natively, so only two-immediate
+ * products need materialization there. */
 static bool
 agx3_legalize_hmul(agx_context *ctx, agx_instr *I)
 {
@@ -7447,20 +7446,21 @@ agx3_legalize_hmul(agx_context *ctx, agx_instr *I)
        I->dest[0].size != AGX_SIZE_16)
       return false;
 
-   const bool g18g = ctx->key->dev.emit_agx3d;
+   const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
    bool progress = false;
 
-   /* Lower register modifiers that no HMUL form encodes (.neg on any AGX3,
-    * and saturating .abs on G18G) first, so an unsaturated register/minifloat
-    * HMUL whose only modifier was .neg keeps its inline minifloat. */
-   for (unsigned s = 0; s < 2; ++s) {
-      if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
-          I->src[s].size != AGX_SIZE_16)
-         continue;
-      if (I->src[s].neg || (g18g && I->saturate && I->src[s].abs)) {
-         I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
-         progress = true;
+   /* On AGX3B, lower register .neg before immediate legalization so an
+    * unsaturated register/minifloat HMUL keeps its inline minifloat. */
+   if (!agx3c) {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
+             I->src[s].size != AGX_SIZE_16)
+            continue;
+         if (I->src[s].neg) {
+            I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
+            progress = true;
+         }
       }
    }
 
@@ -7478,8 +7478,8 @@ agx3_legalize_hmul(agx_context *ctx, agx_instr *I)
          progress = true;
       }
       const agx_index other = I->src[s ^ 1];
-      if (I->saturate || other.type == AGX_INDEX_IMMEDIATE ||
-          other.abs || other.neg) {
+      if (other.type == AGX_INDEX_IMMEDIATE ||
+          (!agx3c && (I->saturate || other.abs || other.neg))) {
          I->src[s] = agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
          progress = true;
       }
@@ -7773,9 +7773,10 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
          continue;
       }
 
-      /* HADD: fold minifloat sign mods; materialize unsupported immediates
-       * (two-imm, src.abs with imm, sat with non-negzero imm or sat+neg+imm);
-       * strip register modifiers not encoded by HADD (G18G abs, M5 sat+neg). */
+      /* HADD on AGX3C (M5 and G18G) encodes all .abs/.neg/.saturate
+       * combinations natively on both register/register and register/minifloat
+       * forms; fold immediate modifiers and materialize only two-immediate
+       * sums. */
       if (I->op == AGX_OPCODE_HADD && I->nr_srcs == 2 &&
           I->dest[0].size == AGX_SIZE_16) {
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -7799,40 +7800,13 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
                agx3c_materialize_minifloat(&b, I->src[0], AGX_SIZE_16);
             progress = true;
          }
-         if ((I->src[0].type == AGX_INDEX_IMMEDIATE) !=
-             (I->src[1].type == AGX_INDEX_IMMEDIATE)) {
-            const unsigned imm_s = I->src[0].type == AGX_INDEX_IMMEDIATE ? 0 : 1;
-            const unsigned reg_s = imm_s ^ 1;
-            if (I->src[reg_s].abs ||
-                (I->saturate &&
-                 (I->src[reg_s].neg || !agx3c_is_negzero_imm(I->src[imm_s])))) {
-               I->src[imm_s] =
-                  agx3c_materialize_minifloat(&b, I->src[imm_s], AGX_SIZE_16);
-               progress = true;
-            } else if (I->saturate && imm_s == 0 && g18g) {
-               agx_index tmp = I->src[0];
-               I->src[0] = I->src[1];
-               I->src[1] = tmp;
-               progress = true;
-            }
-         }
-         if (I->src[0].type != AGX_INDEX_IMMEDIATE &&
-             I->src[1].type != AGX_INDEX_IMMEDIATE) {
-            for (unsigned s = 0; s < 2; ++s) {
-               if (I->src[s].size != AGX_SIZE_16)
-                  continue;
-               if ((g18g && I->src[s].abs) ||
-                   (!g18g && I->saturate && I->src[s].neg)) {
-                  I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
-                  progress = true;
-               }
-            }
-         }
          continue;
       }
 
-      /* HFMA: only addend (src[2]) may be a minifloat, and only when unsat and
-       * multiplicands have no modifiers. Register sources cannot carry .abs. */
+      /* HFMA on AGX3C (M5 and G18G) encodes all .abs/.neg/.saturate
+       * combinations natively with up to one immediate multiplicand and an
+       * optional immediate addend; materialize only when both multiplicands
+       * are immediates. */
       if (I->op == AGX_OPCODE_HFMA && I->nr_srcs == 3 &&
           I->dest[0].size == AGX_SIZE_16) {
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -7850,33 +7824,17 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
                }
             }
          }
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
-               I->src[s] =
-                  agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
-               progress = true;
-            }
-         }
-         if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
-             (I->saturate || I->src[0].abs || I->src[0].neg || I->src[1].abs ||
-              I->src[1].neg)) {
-            I->src[2] =
-               agx3c_materialize_minifloat(&b, I->src[2], AGX_SIZE_16);
+         if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+             I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            I->src[0] =
+               agx3c_materialize_minifloat(&b, I->src[0], AGX_SIZE_16);
             progress = true;
-         }
-         for (unsigned s = 0; s < 3; ++s) {
-            if (I->src[s].type != AGX_INDEX_IMMEDIATE &&
-                I->src[s].size == AGX_SIZE_16 && I->src[s].abs) {
-               I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
-               progress = true;
-            }
          }
          continue;
       }
 
-      /* HMUL encodes register/minifloat (unsat, plain) and register/register
-       * (optional abs on M5 including saturating, unsat-only abs on G18G;
-       * no neg). */
+      /* HMUL encodes register/minifloat and register/register natively with
+       * all .abs/.neg/.saturate modifiers on AGX3C (M5 and G18G). */
       if (I->op == AGX_OPCODE_HMUL) {
          progress |= agx3_legalize_hmul(ctx, I);
          continue;
@@ -9462,7 +9420,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          continue;
       }
 
-      if (half_fsel || half_round || half_add) {
+      if (half_fsel || half_round ||
+          (half_add && enc != AGX_ISA_ENCODING_AGX3C)) {
          const unsigned source_count = half_fsel ? 4 : half_add ? 2 : 1;
          for (unsigned s = 0; s < source_count; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
@@ -9499,6 +9458,10 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          if (half_add && I->src[0].size == AGX_SIZE_16 &&
              I->src[1].size == AGX_SIZE_16)
             I->op = AGX_OPCODE_HADD;
+      } else if (half_add && enc == AGX_ISA_ENCODING_AGX3C &&
+                 I->src[0].size == AGX_SIZE_16 &&
+                 I->src[1].size == AGX_SIZE_16) {
+         I->op = AGX_OPCODE_HADD;
       }
 
       /* frexp's full-precision path compares zero against fabs(x) and
@@ -10132,65 +10095,102 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
 
-      /* Native half FMA can carry a minifloat addend, but both multiplier
-       * inputs are registers. Constant propagation commonly produces
-       * clamp-like x * 0.5h + 0.5h; materialize only multiplier constants and
-       * preserve the fused immediate-addend form. */
+      /* Native half FMA can carry a minifloat addend, and on AGX3C (M5 and
+       * G18G) also carries one minifloat multiplicand plus all .abs/.neg/
+       * .saturate modifiers natively. On AGX3B, materialize multiplier
+       * constants, materialize addend constants beside negated multiplicands,
+       * and lower .abs explicitly. */
       if (I->op == AGX_OPCODE_HFMA && I->nr_srcs == 3) {
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
-               continue;
+         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+            for (unsigned s = 0; s < 3; ++s) {
+               if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
+                  if (I->src[s].abs) {
+                     I->src[s].value &= 0x7f;
+                     I->src[s].abs = false;
+                  }
+                  if (I->src[s].neg) {
+                     I->src[s].value ^= 0x80;
+                     I->src[s].neg = false;
+                  }
+               }
+            }
+            if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+                I->src[1].type == AGX_INDEX_IMMEDIATE) {
+               I->src[0] =
+                  agx3c_materialize_minifloat(&b, I->src[0], AGX_SIZE_16);
+            }
+         } else {
+            for (unsigned s = 0; s < 2; ++s) {
+               if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+                  continue;
 
-            float value = agx_minifloat_decode(I->src[s].value);
-            if (I->src[s].abs)
-               value = fabsf(value);
-            if (I->src[s].neg)
-               value = -value;
-            I->src[s] = agx_mov_imm(&b, 16, _mesa_float_to_half(value));
-         }
+               float value = agx_minifloat_decode(I->src[s].value);
+               if (I->src[s].abs)
+                  value = fabsf(value);
+               if (I->src[s].neg)
+                  value = -value;
+               I->src[s] = agx_mov_imm(&b, 16, _mesa_float_to_half(value));
+            }
 
-         /* The immediate-addend form has no grounded multiplier-negate bit.
-          * When either multiplicand is negated, load the addend as an exact
-          * half so the general register FMA can carry the witnessed product
-          * sign. This is refract's fused 1.0h - x*x operation. */
-         if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
-             (I->src[0].neg || I->src[1].neg || I->src[2].abs ||
-              I->src[2].neg)) {
-            float value = agx_minifloat_decode(I->src[2].value);
-            if (I->src[2].abs)
-               value = fabsf(value);
-            if (I->src[2].neg)
-               value = -value;
-            I->src[2] =
-               agx_mov_imm(&b, 16, _mesa_float_to_half(value));
-         }
+            /* The immediate-addend form has no grounded multiplier-negate bit
+             * on AGX3B. When either multiplicand is negated, load the addend as
+             * an exact half so the general register FMA can carry the witnessed
+             * product sign. */
+            if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
+                (I->src[0].neg || I->src[1].neg || I->src[2].abs ||
+                 I->src[2].neg)) {
+               float value = agx_minifloat_decode(I->src[2].value);
+               if (I->src[2].abs)
+                  value = fabsf(value);
+               if (I->src[2].neg)
+                  value = -value;
+               I->src[2] =
+                  agx_mov_imm(&b, 16, _mesa_float_to_half(value));
+            }
 
-         /* The grounded half FMA carries negate but not absolute modifiers.
-          * Clear a register's sign bit explicitly, preserving a following
-          * negate as -abs(x), before register allocation. */
-         for (unsigned s = 0; s < 3; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE || !I->src[s].abs)
-               continue;
+            /* AGX3B half FMA carries negate but not absolute modifiers. */
+            for (unsigned s = 0; s < 3; ++s) {
+               if (I->src[s].type == AGX_INDEX_IMMEDIATE || !I->src[s].abs)
+                  continue;
 
-            const bool negate = I->src[s].neg;
-            agx_index source = I->src[s];
-            source.abs = false;
-            source.neg = false;
-            agx_index mask = agx_mov_imm(&b, 16, UINT16_C(0x7fff));
-            agx_index absolute = agx_temp(ctx, AGX_SIZE_16);
-            agx_bitop_to(&b, absolute, source, mask, 0x8 /* AND */);
-            absolute.neg = negate;
-            I->src[s] = absolute;
+               const bool negate = I->src[s].neg;
+               agx_index source = I->src[s];
+               source.abs = false;
+               source.neg = false;
+               agx_index mask = agx_mov_imm(&b, 16, UINT16_C(0x7fff));
+               agx_index absolute = agx_temp(ctx, AGX_SIZE_16);
+               agx_bitop_to(&b, absolute, source, mask, 0x8 /* AND */);
+               absolute.neg = negate;
+               I->src[s] = absolute;
+            }
          }
       }
 
-      /* Only saturation through -0.0h and 1.0h - x have grounded immediate
-       * half-add forms on AGX3B (plus general unsaturated minifloats on M5).
-       * Fold immediate modifiers, lower disallowed register sign modifiers
-       * (any .abs, any saturating .neg on AGX3B, and saturating .neg beside
-       * -0.0h on AGX3C), and materialize every remaining immediate operand. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      /* AGX3C (M5 and G18G) encodes register/register and register/minifloat
+       * HADD with all .abs/.neg/.saturate modifiers natively; only two-
+       * immediate sums need materialization. On AGX3B, only saturation
+       * through -0.0h and 1.0h - x have grounded immediate half-add forms. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
           I->op == AGX_OPCODE_HADD && I->nr_srcs == 2) {
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+               continue;
+            if (I->src[s].abs) {
+               I->src[s].value &= 0x7f;
+               I->src[s].abs = false;
+            }
+            if (I->src[s].neg) {
+               I->src[s].value ^= 0x80;
+               I->src[s].neg = false;
+            }
+         }
+         if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+             I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            I->src[0] =
+               agx3c_materialize_minifloat(&b, I->src[0], AGX_SIZE_16);
+         }
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                 I->op == AGX_OPCODE_HADD && I->nr_srcs == 2) {
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type != AGX_INDEX_IMMEDIATE)
                continue;
@@ -10209,17 +10209,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                 I->src[s].size != AGX_SIZE_16)
                continue;
 
-            /* Neither saturating -0.0h nor any AGX3B saturating HADD/HFMA form
-             * encodes a negated register source. Lowering .neg via exact
-             * binary16 XOR before immediate materialization keeps clamp(-x, 0,
-             * 1) in native hadd.sat r, #-0.0 and keeps saturating AGX3B
-             * subtractions in native saturating HADD instead of unencodable
-             * saturating HFMA. */
-            const bool lower_neg =
-               I->saturate &&
-               (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-                (I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE &&
-                 I->src[s ^ 1].value == UINT8_C(0x80)));
+            const bool lower_neg = I->saturate;
 
             if (lower_neg && (I->src[s].abs || I->src[s].neg)) {
                I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
@@ -10240,7 +10230,6 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
              ((I->saturate && I->src[0].value == UINT8_C(0x80) &&
                !I->src[1].abs && !I->src[1].neg) ||
               (!I->saturate &&
-               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                I->src[0].value == UINT8_C(0x30) && I->src[1].neg &&
                !I->src[1].abs))) {
             const agx_index tmp = I->src[0];
@@ -10258,28 +10247,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             I->src[0].size == AGX_SIZE_16 && I->src[0].neg && !I->src[0].abs &&
             I->src[1].type == AGX_INDEX_IMMEDIATE &&
             I->src[1].value == UINT8_C(0x30);
-         const bool m5_minifloat =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !I->saturate && I->nr_dests == 1 &&
-            I->dest[0].size == AGX_SIZE_16 && agx_channels(I->dest[0]) == 1 &&
-            ((I->src[0].type == AGX_INDEX_IMMEDIATE &&
-              I->src[0].size == AGX_SIZE_16 &&
-              !I->src[0].abs && !I->src[0].neg &&
-              I->src[0].value <= UINT8_MAX &&
-              (I->src[1].type == AGX_INDEX_NORMAL ||
-               I->src[1].type == AGX_INDEX_REGISTER) &&
-              I->src[1].size == AGX_SIZE_16 &&
-              agx_channels(I->src[1]) == 1 && !I->src[1].abs) ||
-             (I->src[1].type == AGX_INDEX_IMMEDIATE &&
-              I->src[1].size == AGX_SIZE_16 &&
-              !I->src[1].abs && !I->src[1].neg &&
-              I->src[1].value <= UINT8_MAX &&
-              (I->src[0].type == AGX_INDEX_NORMAL ||
-               I->src[0].type == AGX_INDEX_REGISTER) &&
-              I->src[0].size == AGX_SIZE_16 &&
-              agx_channels(I->src[0]) == 1 && !I->src[0].abs));
 
-         if (!saturate_negzero && !one_minus && !m5_minifloat) {
+         if (!saturate_negzero && !one_minus) {
             for (unsigned s = 0; s < 2; ++s) {
                if (I->src[s].type != AGX_INDEX_IMMEDIATE)
                   continue;
@@ -10290,15 +10259,12 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
 
-      /* The recovered register-register half add has no grounded negate
+      /* AGX3B's recovered register-register half add has no grounded negate
        * field. Preserve signed sums through the witnessed FMA form:
        * a - b = fma(a, 1.0h, -b), while -a - b uses both grounded FMA sign
-       * bits. Do this after materializing constants so terrain's 0.5h - x
-       * shape reaches the same register FMA path. AGX3B has no saturating
-       * HFMA encoding, so saturating AGX3B HADD negates are lowered above. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_HADD && I->nr_srcs == 2 &&
-          (!I->saturate || ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       * bits. AGX3C (M5 and G18G) encodes f16add negates natively. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_HADD && I->nr_srcs == 2 && !I->saturate &&
           (I->src[0].neg || I->src[1].neg) && !I->src[0].abs &&
           !I->src[1].abs && I->src[0].type != AGX_INDEX_IMMEDIATE &&
           I->src[1].type != AGX_INDEX_IMMEDIATE) {

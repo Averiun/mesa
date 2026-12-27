@@ -28859,7 +28859,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_HMUL &&
-             I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
+             I->nr_dests == 1 && I->nr_srcs == 2 &&
+             (!I->saturate || enc == AGX_ISA_ENCODING_AGX3C) &&
              ((agx3_src_is_register(I->src[0]) &&
                I->src[1].type == AGX_INDEX_IMMEDIATE) ||
               (I->src[0].type == AGX_INDEX_IMMEDIATE &&
@@ -28873,13 +28874,25 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (!agx3_src_is_register(dst) || dst.memory ||
                 dst.size != AGX_SIZE_16 || agx_channels(dst) != 1 ||
                 src.memory || src.size != AGX_SIZE_16 ||
-                agx_channels(src) != 1 || src.abs || src.neg || src.kill ||
-                (src.cache && src.discard) || imm.memory || imm.abs ||
-                imm.neg ||
-                !agx3_alu_hmul_minifloat(
-                   enc, dst.value, src.value, imm.value,
-                   agx3_post_ra_hint(src), dst.cache, wait, bytes, &len) ||
-                !agx3_append(emission, bytes, len))
+                agx_channels(src) != 1 || src.kill ||
+                (src.cache && src.discard) || imm.memory ||
+                imm.value > UINT8_MAX ||
+                (enc == AGX_ISA_ENCODING_AGX3B &&
+                 (src.abs || src.neg || imm.abs || imm.neg)))
+               AGX3_REFUSE(I);
+            uint8_t val = imm.value;
+            if (imm.abs)
+               val &= 0x7f;
+            if (imm.neg ^ src.neg)
+               val ^= 0x80;
+            const bool encoded = enc == AGX_ISA_ENCODING_AGX3C
+               ? agx3_alu_hmul_minifloat_mod_m5(
+                    dst.value, src.value, val, src.abs, false, I->saturate,
+                    agx3_post_ra_hint(src), dst.cache, wait, bytes, &len)
+               : agx3_alu_hmul_minifloat(
+                    enc, dst.value, src.value, val,
+                    agx3_post_ra_hint(src), dst.cache, wait, bytes, &len);
+            if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
          }
@@ -28945,7 +28958,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          /* A saturating half multiply is the same instruction with G17P's
           * f14 set, which moves it to the two-byte-longer ep2 point, e.g.
-          * clamp(texture(tex, uv) * vcolor, 0.0, 1.0) -> fmul.sat on halves. */
+          * clamp(texture(tex, uv) * vcolor, 0.0, 1.0) -> fmul.sat on halves.
+          * AGX3C (M5 and G18G) encodes all .abs/.neg/.saturate combinations
+          * natively on f16mul. */
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_HMUL && I->nr_dests == 1 && I->nr_srcs == 2) {
             uint16_t src[2]; enum agx3_alu_hint hints[2];
@@ -28956,16 +28971,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             for (unsigned i=0;i<2;i++) {
                agx_index x=I->src[i];
                if (!agx3_src_is_register(x) || x.memory || x.size != AGX_SIZE_16 ||
-                   agx_channels(x) != 1 || x.neg || x.kill ||
+                   agx_channels(x) != 1 ||
+                   (x.neg && enc != AGX_ISA_ENCODING_AGX3C) || x.kill ||
                    (x.cache && x.discard))
                   AGX3_REFUSE(I);
                src[i]=x.value; hints[i]=agx3_post_ra_hint(x);
             }
             uint8_t bytes[AGX3_ALU_MAX_LENGTH],len;
             const bool src_abs[2] = {I->src[0].abs, I->src[1].abs};
+            const bool src_neg[2] = {I->src[0].neg, I->src[1].neg};
             /* An absolute source selects ep3, which also carries f14, so a
              * saturate folded onto |a| * b keeps that form. */
-            bool encoded = (src_abs[0] || src_abs[1])
+            bool encoded = enc == AGX_ISA_ENCODING_AGX3C
+               ? agx3_alu_hmul_mod_m5(dst.value, src, hints, src_abs, src_neg,
+                                      dst.cache, I->saturate, wait, bytes, &len)
+               : (src_abs[0] || src_abs[1])
                ? agx3_alu_hmul_abs(enc, dst.value, src, hints, src_abs,
                                    I->saturate, dst.cache, wait, bytes, &len)
                : I->saturate
@@ -28975,12 +28995,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                     bytes,&len);
 
             /* The compact multiply does not cover every pair of odd half
-             * registers.  The grounded three-source FMA does, and an exact
-             * multiply is the fused product plus negative zero: it preserves
-             * both the product rounding and signed zero.  Use this only when
-             * the ordinary non-saturating instruction cannot encode the
-             * assigned registers. */
-            if (!encoded && !I->saturate && !src_abs[0] && !src_abs[1]) {
+             * registers on AGX3B. The grounded three-source FMA does, and an
+             * exact multiply is the fused product plus negative zero: it
+             * preserves both the product rounding and signed zero. */
+            if (!encoded && enc == AGX_ISA_ENCODING_AGX3B && !I->saturate &&
+                !src_abs[0] && !src_abs[1]) {
                encoded = agx3_alu_hfma_addend_minifloat(
                   enc, dst.value, src, UINT8_C(0x80), hints, dst.cache,
                   wait, bytes, &len);
@@ -28993,30 +29012,36 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          if (enc == AGX_ISA_ENCODING_AGX3C && I->op == AGX_OPCODE_HADD &&
              I->nr_dests == 1 && I->nr_srcs == 2 &&
-             !(I->saturate && ctx->key->dev.emit_agx3d) &&
-             agx3_half_reg(I->dest[0]) && agx_channels(I->dest[0]) == 1) {
+             agx3_half_reg(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
+             (I->src[0].type == AGX_INDEX_IMMEDIATE ||
+              I->src[1].type == AGX_INDEX_IMMEDIATE)) {
             const bool swap = I->src[0].type == AGX_INDEX_IMMEDIATE;
             const agx_index src = I->src[swap ? 1 : 0], imm = I->src[swap ? 0 : 1];
-            /* The only witnessed saturating form is the fsat lowering, an
-             * add of minifloat negative zero to a plain source. G18G uses
-             * the native short form below. */
-            if (agx3_half_reg(src) && agx_channels(src) == 1 && !src.abs &&
-                !src.kill && !(src.cache && src.discard) &&
-                imm.type == AGX_INDEX_IMMEDIATE && imm.value <= UINT8_MAX &&
-                !imm.abs && !imm.neg && !imm.memory &&
-                (!I->saturate || (!src.neg && imm.value == UINT8_C(0x80)))) {
-               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-               if (!agx3_alu_hadd_minifloat(enc, I->dest[0].value, src.value,
-                      imm.value, src.neg, I->saturate,
-                      agx3_post_ra_hint(src), I->dest[0].cache, wait, bytes,
-                      &len) ||
-                   !agx3_append(emission, bytes, len))
-                  AGX3_REFUSE(I);
-               continue;
-            }
+            if (!agx3_half_reg(src) || agx_channels(src) != 1 || src.kill ||
+                (src.cache && src.discard) ||
+                imm.type != AGX_INDEX_IMMEDIATE || imm.value > UINT8_MAX ||
+                imm.memory)
+               AGX3_REFUSE(I);
+            uint8_t val = imm.value;
+            if (imm.abs)
+               val &= 0x7f;
+            if (imm.neg)
+               val ^= 0x80;
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+            const bool encoded = val == UINT8_C(0x80)
+               ? agx3_alu_half_add_negzero_m5(
+                    I->dest[0].value, src.value, src.abs, src.neg, I->saturate,
+                    agx3_post_ra_hint(src), I->dest[0].cache, wait, bytes, &len)
+               : agx3_alu_hadd_minifloat_mod_m5(
+                    I->dest[0].value, src.value, val, src.abs, src.neg,
+                    I->saturate, agx3_post_ra_hint(src), I->dest[0].cache, wait,
+                    bytes, &len);
+            if (!encoded || !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
+            continue;
          }
 
-         if ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d) &&
+         if (enc == AGX_ISA_ENCODING_AGX3B &&
              I->op == AGX_OPCODE_HADD &&
              I->nr_dests == 1 && I->nr_srcs == 2 && I->saturate &&
              I->src[1].type == AGX_INDEX_IMMEDIATE) {
@@ -29035,33 +29060,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 !agx3_alu_hadd_saturate_negzero(
                    enc, dst.value, src.value, agx3_post_ra_hint(src),
                    dst.cache, wait, bytes, &len) ||
-                !agx3_append(emission, bytes, len))
-               AGX3_REFUSE(I);
-            continue;
-         }
-
-         /* G18G: a half register plus a minifloat in either operand. */
-         if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
-             I->op == AGX_OPCODE_HADD &&
-             I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
-             (I->src[0].type == AGX_INDEX_IMMEDIATE ||
-              I->src[1].type == AGX_INDEX_IMMEDIATE)) {
-            const unsigned immediate = I->src[0].type == AGX_INDEX_IMMEDIATE ? 0 : 1;
-            const agx_index dst = I->dest[0];
-            const agx_index src = I->src[1 - immediate];
-            const agx_index imm = I->src[immediate];
-            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-            if (!agx3_src_is_register(dst) || dst.memory ||
-                dst.size != AGX_SIZE_16 || agx_channels(dst) != 1 ||
-                !agx3_src_is_register(src) || src.memory ||
-                src.size != AGX_SIZE_16 || agx_channels(src) != 1 || src.abs ||
-                src.kill || (src.cache && src.discard) ||
-                imm.memory || imm.abs || imm.neg || imm.kill || imm.cache ||
-                imm.discard || imm.size != AGX_SIZE_16 ||
-                agx_channels(imm) != 1 ||
-                !agx3_alu_hadd_minifloat(enc, dst.value, src.value, imm.value, src.neg,
-                                       false, agx3_post_ra_hint(src), dst.cache, wait,
-                                       bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
@@ -29096,7 +29094,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->nr_dests == 1 && I->nr_srcs == 2) {
             uint16_t src[2];
             enum agx3_alu_hint hints[2];
-            unsigned neg_mask = 0;
             agx_index dst = I->dest[0];
             if (!agx3_src_is_register(dst) || dst.memory ||
                 dst.size != AGX_SIZE_16 || agx_channels(dst) != 1)
@@ -29105,34 +29102,23 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx_index x = I->src[i];
                if (!agx3_src_is_register(x) || x.memory ||
                    x.size != AGX_SIZE_16 || agx_channels(x) != 1 ||
-                   (x.abs && (enc != AGX_ISA_ENCODING_AGX3C ||
-                              ctx->key->dev.emit_agx3d)) ||
-                   (x.neg && (enc != AGX_ISA_ENCODING_AGX3C ||
-                              (I->saturate && !ctx->key->dev.emit_agx3d))) ||
+                   (x.abs && enc != AGX_ISA_ENCODING_AGX3C) ||
+                   (x.neg && enc != AGX_ISA_ENCODING_AGX3C) ||
                    x.kill || (x.cache && x.discard))
                   AGX3_REFUSE(I);
                src[i] = x.value;
                hints[i] = agx3_post_ra_hint(x);
-               neg_mask |= x.neg << i;
             }
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
             const bool src_neg[] = {I->src[0].neg, I->src[1].neg};
             const bool src_abs[] = {I->src[0].abs, I->src[1].abs};
-            const bool encoded =
-               ctx->key->dev.emit_agx3d && neg_mask
-               ? agx3_alu_hadd_neg(enc, dst.value, src, hints,
-                                   neg_mask, I->saturate, dst.cache,
-                                   wait, bytes, &len)
-               : enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d
+            const bool encoded = enc == AGX_ISA_ENCODING_AGX3C
                ? agx3_alu_hadd_mod_m5(dst.value, src, hints, src_abs, src_neg,
-                                       dst.cache, I->saturate, wait, bytes, &len)
-               : !I->saturate && (src_neg[0] || src_neg[1])
-               ? agx3_alu_hadd_signed(enc, dst.value, src, hints, src_neg,
-                                       dst.cache, wait, bytes, &len)
+                                      dst.cache, I->saturate, wait, bytes, &len)
                : I->saturate ? agx3_alu_hadd_saturate(enc, dst.value, src, hints,
-                                                    dst.cache, wait, bytes, &len)
-                           : agx3_alu_hadd(enc, dst.value, src, hints,
-                                           dst.cache, wait, bytes, &len);
+                                                      dst.cache, wait, bytes, &len)
+                             : agx3_alu_hadd(enc, dst.value, src, hints,
+                                             dst.cache, wait, bytes, &len);
             if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
@@ -29142,80 +29128,146 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->op == AGX_OPCODE_HFMA &&
              I->nr_dests == 1 && I->nr_srcs == 3 &&
              (!I->saturate || enc == AGX_ISA_ENCODING_AGX3C)) {
+            const agx_index dst = I->dest[0];
+            if (!agx3_src_is_register(dst) || dst.memory ||
+                dst.size != AGX_SIZE_16 || agx_channels(dst) != 1)
+               AGX3_REFUSE(I);
+
+            const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+            const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
             const bool immediate_addend =
                I->src[2].type == AGX_INDEX_IMMEDIATE;
-            if (immediate_addend) {
-               if (I->saturate)
+
+            if (enc == AGX_ISA_ENCODING_AGX3C && (imm0 || imm1)) {
+               if (imm0 && imm1)
                   AGX3_REFUSE(I);
-               const agx_index dst = I->dest[0];
+               const agx_index reg = I->src[imm0 ? 1 : 0];
+               const agx_index mul = I->src[imm0 ? 0 : 1];
+               if (!agx3_src_is_register(reg) || reg.memory ||
+                   reg.size != AGX_SIZE_16 || agx_channels(reg) != 1 ||
+                   reg.kill || (reg.cache && reg.discard) ||
+                   mul.memory || mul.value > UINT8_MAX)
+                  AGX3_REFUSE(I);
+               uint8_t mul_val = mul.value;
+               if (mul.abs)
+                  mul_val &= 0x7f;
+               if (mul.neg ^ reg.neg)
+                  mul_val ^= 0x80;
+
+               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+               bool encoded = false;
+               if (immediate_addend) {
+                  const agx_index add = I->src[2];
+                  if (add.memory || add.value > UINT8_MAX)
+                     AGX3_REFUSE(I);
+                  uint8_t add_val = add.value;
+                  if (add.abs)
+                     add_val &= 0x7f;
+                  if (add.neg)
+                     add_val ^= 0x80;
+                  encoded = agx3_alu_hfma_immediates_mod_m5(
+                     dst.value, reg.value, mul_val, add_val, reg.abs,
+                     I->saturate, agx3_post_ra_hint(reg), dst.cache, wait,
+                     bytes, &len);
+               } else {
+                  const agx_index add = I->src[2];
+                  if (!agx3_src_is_register(add) || add.memory ||
+                      add.size != AGX_SIZE_16 || agx_channels(add) != 1 ||
+                      add.kill || (add.cache && add.discard))
+                     AGX3_REFUSE(I);
+                  encoded = agx3_alu_hfma_mul_minifloat_mod_m5(
+                     dst.value, reg.value, mul_val, add.value, reg.abs,
+                     add.abs, add.neg, I->saturate, agx3_post_ra_hint(reg),
+                     agx3_post_ra_hint(add), dst.cache, wait, bytes, &len);
+               }
+               if (!encoded || !agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+               continue;
+            }
+
+            if (immediate_addend) {
                const agx_index addend = I->src[2];
                uint16_t src[2];
                enum agx3_alu_hint hints[2];
 
-               if (!agx3_src_is_register(dst) || dst.memory ||
-                   dst.size != AGX_SIZE_16 || agx_channels(dst) != 1 ||
-                   addend.memory || addend.abs || addend.neg || addend.kill ||
-                   addend.cache || addend.discard ||
-                   addend.size != AGX_SIZE_16 || agx_channels(addend) != 1 ||
-                   addend.value > UINT8_MAX)
+               if (addend.memory || addend.value > UINT8_MAX ||
+                   (enc == AGX_ISA_ENCODING_AGX3B &&
+                    (I->saturate || addend.abs || addend.neg || addend.kill ||
+                     addend.cache || addend.discard ||
+                     addend.size != AGX_SIZE_16 || agx_channels(addend) != 1)))
                   AGX3_REFUSE(I);
 
                for (unsigned i = 0; i < 2; ++i) {
                   const agx_index x = I->src[i];
                   if (!agx3_src_is_register(x) || x.memory ||
-                      x.size != AGX_SIZE_16 || agx_channels(x) != 1 || x.abs ||
-                      x.neg || x.kill || (x.cache && x.discard))
+                      x.size != AGX_SIZE_16 || agx_channels(x) != 1 ||
+                      x.kill || (x.cache && x.discard) ||
+                      (enc == AGX_ISA_ENCODING_AGX3B && (x.abs || x.neg)))
                      AGX3_REFUSE(I);
                   src[i] = x.value;
                   hints[i] = agx3_post_ra_hint(x);
                }
 
+               uint8_t add_val = addend.value;
+               if (addend.abs)
+                  add_val &= 0x7f;
+               if (addend.neg)
+                  add_val ^= 0x80;
+               const bool src_abs[2] = {I->src[0].abs, I->src[1].abs};
+               const bool src_neg[2] = {I->src[0].neg, I->src[1].neg};
                uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-               if (!agx3_alu_hfma_addend_minifloat(
-                      enc, dst.value, src, addend.value, hints, dst.cache,
-                      wait, bytes, &len) ||
-                   !agx3_append(emission, bytes, len))
+               const bool encoded = enc == AGX_ISA_ENCODING_AGX3C
+                  ? agx3_alu_hfma_addend_minifloat_mod_m5(
+                       dst.value, src, add_val, hints, src_abs, src_neg,
+                       I->saturate, dst.cache, wait, bytes, &len)
+                  : agx3_alu_hfma_addend_minifloat(
+                       enc, dst.value, src, add_val, hints, dst.cache,
+                       wait, bytes, &len);
+               if (!encoded || !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
                continue;
             }
 
             uint16_t src[3];
             enum agx3_alu_hint hints[3];
-            agx_index dst = I->dest[0];
-            if (!agx3_src_is_register(dst) || dst.memory ||
-                dst.size != AGX_SIZE_16 || agx_channels(dst) != 1)
-               AGX3_REFUSE(I);
             for (unsigned i = 0; i < 3; ++i) {
                agx_index x = I->src[i];
                if (!agx3_src_is_register(x) || x.memory ||
-                   x.size != AGX_SIZE_16 || agx_channels(x) != 1 || x.abs ||
-                   x.kill ||
+                   x.size != AGX_SIZE_16 || agx_channels(x) != 1 ||
+                   (x.abs && enc != AGX_ISA_ENCODING_AGX3C) || x.kill ||
                    (x.cache && x.discard))
                   AGX3_REFUSE(I);
                src[i] = x.value;
                hints[i] = agx3_post_ra_hint(x);
             }
-            const bool product_neg = I->src[0].neg != I->src[1].neg;
-            if (product_neg && I->src[0].neg) {
-               const uint16_t swap_src = src[0];
-               src[0] = src[1];
-               src[1] = swap_src;
-               const enum agx3_alu_hint swap_hint = hints[0];
-               hints[0] = hints[1];
-               hints[1] = swap_hint;
-            }
-
-            /* Carry one producer in ep3's selector or several producers in
-             * the extended endpoint's independent wait mask. */
 
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-            const bool encoded = I->saturate
-               ? agx3_alu_hfma_saturate_m5(dst.value, src, hints, product_neg,
-                                          I->src[2].neg, dst.cache, wait, bytes, &len)
-               : agx3_alu_hfma(enc, dst.value, src, hints, product_neg,
-                               I->src[2].neg, dst.cache, wait, bytes, &len);
-            if (!encoded ||
-                !agx3_append(emission, bytes, len))
+            bool encoded;
+            if (enc == AGX_ISA_ENCODING_AGX3C) {
+               const bool src_abs[3] = {
+                  I->src[0].abs, I->src[1].abs, I->src[2].abs,
+               };
+               const bool src_neg[3] = {
+                  I->src[0].neg, I->src[1].neg, I->src[2].neg,
+               };
+               encoded = agx3_alu_hfma_mod_m5(dst.value, src, hints, src_abs,
+                                              src_neg, dst.cache, I->saturate,
+                                              wait, bytes, &len);
+            } else {
+               const bool product_neg = I->src[0].neg != I->src[1].neg;
+               if (product_neg && I->src[0].neg) {
+                  const uint16_t swap_src = src[0];
+                  src[0] = src[1];
+                  src[1] = swap_src;
+                  const enum agx3_alu_hint swap_hint = hints[0];
+                  hints[0] = hints[1];
+                  hints[1] = swap_hint;
+               }
+               encoded = agx3_alu_hfma(enc, dst.value, src, hints, product_neg,
+                                       I->src[2].neg, dst.cache, wait, bytes,
+                                       &len);
+            }
+            if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
          }
