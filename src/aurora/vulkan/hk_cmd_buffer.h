@@ -8676,6 +8676,11 @@ hk_copy_pending_drain(struct hk_cmd_buffer *cmd)
 /* A dependency that only orders transfer commands among themselves keeps
  * the queued copies open (hk_cmd_meta.c). */
 bool hk_copy_pending_barrier_keeps(const VkDependencyInfo *dep);
+
+/* A dependency with no conflict against queued tiled uploads keeps them open
+ * so consecutive per-texture upload sequences batch into one dispatch. */
+bool hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
+                                           const VkDependencyInfo *dep);
 #define hk_flush_deferred_clears(cmd) hk_flush_deferred_clears_why(cmd, __func__)
 
 /* As hk_flush_deferred_clears(), for the deferred clears a render pass that
@@ -11897,6 +11902,41 @@ bool hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
 /* hk_device::cdm_host_write_flush. */
 uint32_t hk_cdm_host_write_flush_word(const struct hk_device *dev);
 
+/* Whether no live linear shader image can alias a VkBuffer (and, without
+ * dynamic alias patching, no descriptor feature could bind one post-record). */
+static inline bool
+hk_cmd_no_linear_image_alias(const struct hk_device *dev)
+{
+   return (dev->host_alias.dynamic
+              ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
+              : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
+          (dev->host_alias.dynamic ||
+           !(dev->vk.enabled_features
+                .descriptorBindingSampledImageUpdateAfterBind ||
+             dev->vk.enabled_features
+                .descriptorBindingStorageImageUpdateAfterBind ||
+             dev->vk.enabled_extensions.EXT_descriptor_buffer));
+}
+
+/* Ensure space before hk_cdm_visibility_flush() / hk_cdm_cache_flush() /
+ * hk_cdm_publish_flush() without rolling over to a new chunk when the flush
+ * upgrades or elides the trailing barrier record in place. */
+static inline void
+hk_cdm_ensure_flush_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool agx2 =
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+      AGX_CS_GENERATION_AGX2;
+   if (cs->current &&
+       (cs->current == cs->strong_flush_end ||
+        (!agx2 && cs->current == cs->weak_barrier_end)))
+      return;
+   hk_ensure_cs_has_space(cmd, cs,
+                          agx2 ? AGX_CDM_BARRIER_LENGTH
+                               : AGX3_CDM_BARRIER_SIZE);
+}
+
 /* Whether hk_cdm_visibility_flush(dev, cs, memory) would record anything. */
 bool hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                     const struct hk_cs *cs, bool memory);
@@ -11921,7 +11961,7 @@ hk_g18_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (cs->current == cs->strong_flush_end) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, flush_mem);
          if (!flush_mem && cs->current != cs->memory_flush_end)
             hk_cdm_note_alias_site(cmd, cs);
@@ -12205,7 +12245,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * 0x60001560); without it, tessellated draws of the render CTS fail
        * on the M5 Ultra (G17D). */
       if (s->info.stage != MESA_SHADER_COMPUTE) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_cache_flush(dev, cs);
       }
       return;

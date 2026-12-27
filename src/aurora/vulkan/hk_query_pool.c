@@ -257,7 +257,7 @@ hk_query_flush_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_cmd_alias_scope(cmd) || hk_cdm_visible_completion(dev) ||
       agx_chip_indirect_geometry_flush(dev->dev.chip);
    if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_cdm_visibility_flush(dev, cs, need_mem);
@@ -365,7 +365,7 @@ hk_cmd_write_as_properties_batch(
                return;
             }
             if (!pre_flushed) {
-               hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+               hk_cdm_ensure_flush_space(cmd, cs);
                if (vk_command_buffer_has_error(&cmd->vk)) {
                   cmd->state.xfer_global_store_recording = was_global_store;
                   return;
@@ -395,7 +395,7 @@ hk_cmd_write_as_properties_batch(
             uint32_t kind = 0;
             hk_as_property_kind(w->query_type, &kind);
             if (!pre_flushed) {
-               hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+               hk_cdm_ensure_flush_space(cmd, cs);
                if (vk_command_buffer_has_error(&cmd->vk)) {
                   cmd->state.xfer_global_store_recording = was_global_store;
                   return;
@@ -701,7 +701,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                hk_cdm_visible_completion(dev) ||
                agx_chip_indirect_geometry_flush(dev->dev.chip);
             if (hk_cdm_visibility_flush_needed(dev, dst, need_mem)) {
-               hk_ensure_cs_has_space(cmd, dst, AGX3_CDM_BARRIER_SIZE);
+               hk_cdm_ensure_flush_space(cmd, dst);
                if (!vk_command_buffer_has_error(&cmd->vk))
                   hk_cdm_visibility_flush(dev, dst, need_mem);
             }
@@ -746,7 +746,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             hk_cdm_visible_completion(dev) ||
             agx_chip_indirect_geometry_flush(dev->dev.chip);
          if (hk_cdm_visibility_flush_needed(dev, dst, need_mem)) {
-            hk_ensure_cs_has_space(cmd, dst, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_ensure_flush_space(cmd, dst);
             if (!vk_command_buffer_has_error(&cmd->vk))
                hk_cdm_visibility_flush(dev, dst, need_mem);
          }
@@ -1316,7 +1316,7 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
        * resets can omit this dependency. */
       const bool need_mem = hk_cmd_alias_scope(cmd);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
          hk_cdm_visibility_flush(dev, cs, need_mem);
@@ -4150,7 +4150,7 @@ hk_flush_sparse_residency_write(struct hk_cmd_buffer *cmd)
        !hk_cdm_visibility_flush_needed(dev, cs, true))
       return;
 
-   hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+   hk_cdm_ensure_flush_space(cmd, cs);
    if (!vk_command_buffer_has_error(&cmd->vk))
       hk_cdm_visibility_flush(dev, cs, true);
 }
@@ -4293,7 +4293,9 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       if (!cs)
          return;
       const bool need_mem = hk_cmd_alias_scope(cmd);
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
       hk_cdm_visibility_flush(dev, cs, need_mem);
       if (!need_mem)
          hk_cdm_note_alias_site(cmd, cs);
@@ -4320,10 +4322,14 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
       if (!cs)
          return;
+      const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
+                        AGX_CS_GENERATION_AGX2;
       const bool need_mem = hk_cmd_alias_scope(cmd);
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
       hk_cdm_visibility_flush(dev, cs, need_mem);
-      if (!need_mem)
+      if (!agx2 && !need_mem)
          hk_cdm_note_alias_site(cmd, cs);
 
       struct libagx_copy_query_args info = {
@@ -4605,10 +4611,16 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
          goto out;
       }
 
+      const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
+                        AGX_CS_GENERATION_AGX2;
       const bool need_mem = hk_cmd_alias_scope(cmd);
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
+      if (vk_command_buffer_has_error(&cmd->vk)) {
+         cmd->sync.kind_override = 0;
+         goto out;
+      }
       hk_cdm_visibility_flush(dev, cs, need_mem);
-      if (!need_mem)
+      if (!agx2 && !need_mem)
          hk_cdm_note_alias_site(cmd, cs);
       cs->overlap_precomp_end = NULL;
 

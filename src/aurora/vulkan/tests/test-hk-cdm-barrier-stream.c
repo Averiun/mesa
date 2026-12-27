@@ -13871,16 +13871,41 @@ test_agx3_compute_to_xfer_weak_and_precomp_global_mem(void)
       }
    }
 
-   /* Negative barrier controls: cdm_stream_has_images, BLIT/RESOLVE dst,
-    * G17D, and FULLCDMBARRIER all flush strongly. */
+   /* Negative & optimal-image barrier controls: texel-buffer writers,
+    * live linear-image buffer aliases, BLIT/RESOLVE dst, G17D, and
+    * FULLCDMBARRIER all flush strongly, whereas optimal-only image writers
+    * with no linear alias defer the PBE flush via pending_image_write_flush. */
    {
       struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17P, 16, 2, 0);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, true, false);
+      emit_native_launch(&f);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(!f.cmd.state.cs.cdm_stream_optimal_images_only);
+      record_memory_barrier(&f, comp, sw, copy, xr);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+
+      alias_copy_fixture_init(&f, AGX_CHIP_G17P, 16, 2, 0);
+      p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cmd.state.cs.cdm_stream_optimal_images_only);
+      record_memory_barrier(&f, comp, sw, copy, xr);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+
       alias_copy_fixture_init(&f, AGX_CHIP_G17P, 16, 2, 0);
       hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
       emit_native_launch(&f);
       assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cmd.state.cs.cdm_stream_optimal_images_only);
       record_memory_barrier(&f, comp, sw, copy, xr);
-      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_image_write_flush);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(f.cmd.linear_img_deferred_ro_tex);
       alias_copy_fixture_fini(&f);
 
       const VkPipelineStageFlags2 bad_dsts[] = {
@@ -15373,6 +15398,536 @@ test_ro_shadow_merge_and_selective_sites(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* Interleaved optimal-image compute + pure-buffer coherent global-store
+ * transfers stay deferred on single-die AGX3 (G15S/G16G/G17P/G17S) while
+ * failing closed on every image/texel/alias/meta/dual-die/stream-close hazard;
+ * BY_REGION_BIT keeps tiled_upload_pending open; and hk_cdm_ensure_flush_space
+ * preserves in-place upgrades at chunk boundaries across AGX3/G18G and AGX2. */
+static void
+test_agx3_optimal_image_interleaved_buffer_xfer_and_flush_space(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 xfer = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   const VkPipelineStageFlags2 att =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_WRITE_BIT;
+   const VkAccessFlags2 sr = VK_ACCESS_2_SHADER_READ_BIT;
+   const VkAccessFlags2 ssr = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   const VkAccessFlags2 xr = VK_ACCESS_2_TRANSFER_READ_BIT;
+   const VkAccessFlags2 xw = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+   struct hk_shader pure_ssbo_shader = {0};
+   pure_ssbo_shader.info.stage = MESA_SHADER_COMPUTE;
+
+   struct hk_shader ro_tex_shader = {0};
+   ro_tex_shader.info.stage = MESA_SHADER_COMPUTE;
+   ro_tex_shader.info.reads_images = true;
+
+   struct hk_image opt_img = {0};
+   opt_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   opt_img.vk.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+   /* A. Happy path across G15S, G16G, G17P, G17S:
+    *    optimal-image CS -> COMPUTE->COPY (BY_REGION + GENERAL->SRV) ->
+    *    pure-buffer meta copy -> TRANSFER->COMPUTE (BY_REGION + ATT->SRV) ->
+    *    pure-SSBO CS -> COMPUTE->COMPUTE -> late alias patch -> image-read CS. */
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      const unsigned gen = alias_copy_chips[c].gen;
+      const unsigned clusters = alias_copy_chips[c].clusters;
+      struct fixture f;
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      /* 1. Optimal-only image writer. */
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cmd.state.cs.cdm_stream_optimal_images_only);
+      uint32_t *w1 = (uint32_t *)f.cs.current - 1;
+
+      /* 2. COMPUTE -> COPY barrier batched with GENERAL -> SRV & BY_REGION. */
+      const VkMemoryBarrier2 c2x_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = comp,
+         .srcAccessMask = sw,
+         .dstStageMask = copy,
+         .dstAccessMask = xr,
+      };
+      const VkImageMemoryBarrier2 c2x_ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = comp,
+         .srcAccessMask = sw,
+         .dstStageMask = comp,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&opt_img),
+      };
+      const VkDependencyInfo c2x_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &c2x_mb,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &c2x_ib,
+      };
+      hk_CmdPipelineBarrier2(cb, &c2x_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_image_write_flush);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(f.cmd.linear_img_deferred_ro_tex);
+
+      /* 3. Pure-buffer global-store meta copy (in_meta + xfer_depth=1 +
+       *    img_bloom_known + img_bloom==0) preserves deferred image flush. */
+      f.cmd.in_meta = true;
+      f.cmd.state.xfer_global_store_recording = true;
+      hk_sync_xfer_begin_dst_bloom(&f.cmd, 0x10000, 0x20000, false, 0);
+      assert(!hk_agx3_shader_accesses_images_for_cdm(&f.cmd, &pure_ssbo_shader,
+                                                    NULL));
+      assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_ssbo_shader,
+                                                      NULL));
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false, true);
+      emit_native_launch(&f);
+      hk_sync_xfer_end(&f.cmd);
+      f.cmd.state.xfer_global_store_recording = false;
+      f.cmd.in_meta = false;
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.has_unflushed_xfer_write);
+      assert(!f.cs.has_unflushed_xfer_image_write);
+      assert(f.cs.pending_image_write_flush);
+      uint32_t *w2 = (uint32_t *)f.cs.current - 1;
+
+      /* 4. Coherent transfer barrier (TRANSFER -> COMPUTE) batched with
+       *    COLOR_ATTACHMENT_OPTIMAL -> SRV & BY_REGION stays deferred. */
+      const VkMemoryBarrier2 x2c_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = xfer,
+         .srcAccessMask = xw,
+         .dstStageMask = comp,
+         .dstAccessMask = ssr,
+      };
+      const VkImageMemoryBarrier2 x2c_ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = att,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = comp,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&opt_img),
+      };
+      const VkDependencyInfo x2c_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &x2c_mb,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &x2c_ib,
+      };
+      f.cmd.linear_img_deferred_ro_tex = false;
+      hk_CmdPipelineBarrier2(cb, &x2c_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.pending_xfer_requires_global_store);
+      assert(f.cs.pending_image_write_flush);
+      assert(f.cmd.linear_img_deferred_ro_tex);
+
+      /* 5. Pure-SSBO compute dispatch skips BOTH pending flushes. */
+      assert(hk_agx3_shader_is_pure_ssbo_for_xfer(&f.cmd, &f.cs,
+                                                  &pure_ssbo_shader, NULL));
+      assert(!hk_agx3_shader_accesses_images_for_cdm(&f.cmd, &pure_ssbo_shader,
+                                                    NULL));
+      f.cmd.linear_img_deferred_ro_tex = false;
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false, false);
+      emit_native_launch(&f);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.pending_image_write_flush);
+      assert(f.cmd.linear_img_deferred_ro_tex);
+
+      /* 6. Follow-on COMPUTE -> COMPUTE barrier skips xfer_blocks_weak. */
+      record_memory_barrier(&f, comp, sw, comp, sr);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_image_write_flush);
+
+      /* 7. Image-reading compute dispatch flushes EVERYTHING in one barrier. */
+      assert(hk_agx3_shader_accesses_images_for_cdm(&f.cmd, &ro_tex_shader,
+                                                    NULL));
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, true, false, false, false);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_image_write_flush);
+      assert(!f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.pending_xfer_requires_global_store);
+      assert(!f.cs.has_unflushed_xfer_write);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(!f.cmd.state.cs.cdm_stream_optimal_images_only);
+
+      /* Late linear-image alias creation patches the recorded weak sites. */
+      hk_cmd_buffer_patch_alias_sites(&f.cmd);
+      assert(*w1 == f.dev.host_alias.flush_word);
+      assert(*w2 == f.dev.host_alias.flush_word);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* B. Every hazard boundary MUST fail closed with a strong flush. */
+   /* B1. Non-transfer meta (xfer_depth==0), image-targeting meta (img_bloom!=0),
+    *     and unknown img_bloom (!img_bloom_known) all flush pending_image_write. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      record_memory_barrier(&f, comp, sw, copy, xr);
+      assert(f.cs.stats.flushes == 0 && f.cs.pending_image_write_flush);
+
+      f.cmd.in_meta = true;
+      f.cmd.state.xfer_global_store_recording = true;
+      if (mode == 1) {
+         hk_sync_xfer_begin_dst_bloom(&f.cmd, 0x10000, 0x20000, false, 1);
+      } else if (mode == 2) {
+         f.cmd.sync.xfer_depth = 1;
+         f.cmd.sync.xfer_dst.img_bloom_known = false;
+      }
+      assert(hk_agx3_shader_accesses_images_for_cdm(&f.cmd, &pure_ssbo_shader,
+                                                   NULL));
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false, false);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_image_write_flush);
+      if (mode == 1)
+         hk_sync_xfer_end(&f.cmd);
+      else if (mode == 2)
+         f.cmd.sync.xfer_depth = 0;
+      f.cmd.state.xfer_global_store_recording = false;
+      f.cmd.in_meta = false;
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* B2. Pure-global precomp (LIBAGX_COPY_UINT) flushes when xfer_targets_image
+    *     is true (e.g. sparse/raw-addr buffer or image transfer). */
+   {
+      const uint64_t dummy_args[4] = {0x40000000ull, 0x40001000ull, 32, 0};
+      struct precomp_barrier_fixture pf;
+      precomp_barrier_fixture_init(&pf, AGX_CHIP_G17S, 17, 0);
+      pf.base.dev.bg_eot.precomp[LIBAGX_COPY_UINT] = &pf.prog;
+      seed_weak_pending_ssbo(&pf.base);
+      pf.base.cs.pending_image_write_flush = true;
+      pf.base.cmd.state.cs.cdm_stream_has_images = true;
+      pf.base.cmd.state.cs.cdm_stream_optimal_images_only = true;
+      hk_sync_xfer_begin_dst_bloom(&pf.base.cmd, 0x10000, 0x20000, true,
+                                   UINT64_MAX);
+      hk_dispatch_precomp_m5(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                             LIBAGX_COPY_UINT, dummy_args, sizeof(dummy_args));
+      hk_sync_xfer_end(&pf.base.cmd);
+      assert(pf.base.cs.stats.flushes == 1);
+      assert(!pf.base.cs.pending_image_write_flush);
+      precomp_barrier_fixture_fini(&pf);
+   }
+
+   /* B3. Image-write transfer (has_unflushed_xfer_image_write), tiled upload
+    *     (has_unflushed_tiled_upload), live linear-image alias, and VA alias
+    *     all force strong flush on TRANSFER -> COMPUTE in an optimal-image stream. */
+   for (unsigned hazard = 0; hazard < 4; ++hazard) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17P, 16, 2, hazard == 3 ? 1 : 0);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      f.cs.has_unflushed_xfer_write = true;
+      if (hazard == 0)
+         f.cs.has_unflushed_xfer_image_write = true;
+      else if (hazard == 1)
+         f.cs.has_unflushed_tiled_upload = true;
+      else if (hazard == 2)
+         p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
+
+      const VkMemoryBarrier2 x2c_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = xfer,
+         .srcAccessMask = xw,
+         .dstStageMask = comp,
+         .dstAccessMask = ssr,
+      };
+      const VkDependencyInfo x2c_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &x2c_mb,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &x2c_dep);
+      /* Transfer-image/tiled hazards defer only to non-compute or flush before
+       * pure-SSBO dispatch; either way pure-SSBO dispatch MUST flush. */
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false, false);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* B4. Coherent-xfer barrier with TRANSFER_DST_OPTIMAL, UNDEFINED, or
+    *     COPY/TRANSFER_WRITE image barrier is rejected by the coherent-xfer
+    *     path in an optimal-image stream (flushing immediately, or for pure
+    *     COPY->COMPUTE deferrable_xfer_visibility, refusing
+    *     pending_xfer_requires_global_store and flushing on the next pure-SSBO
+    *     compute launch). */
+   for (unsigned bad = 0; bad < 4; ++bad) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17P, 16, 2, 0);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      f.cs.has_unflushed_xfer_write = true;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = xfer,
+         .srcAccessMask = xw,
+         .dstStageMask = comp,
+         .dstAccessMask = ssr,
+      };
+      VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = bad == 3 ? copy : (bad == 2 ? (copy | comp) : comp),
+         .srcAccessMask = bad == 3 ? xw : (bad == 2 ? (xw | sw) : sw),
+         .dstStageMask = comp,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = bad == 0 ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                    : bad == 1 ? VK_IMAGE_LAYOUT_UNDEFINED
+                               : VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&opt_img),
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+      if (bad == 3) {
+         assert(!f.cs.pending_xfer_requires_global_store);
+         assert(f.cs.pending_xfer_visibility_flush);
+         hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false,
+                                       false);
+         assert(f.cs.stats.flushes == 1);
+      } else {
+         assert(f.cs.stats.flushes == 1);
+      }
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* B5. MEMORY_READ + descriptor-buffer / RT SBT launch flushes, and stream
+    *     close flushes deferred pending_image_write_flush + pending_xfer. */
+   for (unsigned consumer = 0; consumer < 3; ++consumer) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      f.cs.has_unflushed_xfer_write = true;
+
+      const VkMemoryBarrier2 mr_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = xfer,
+         .srcAccessMask = xw,
+         .dstStageMask = comp,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      };
+      const VkDependencyInfo mr_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mr_mb,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &mr_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_memory_read_flush);
+      assert(f.cs.pending_image_write_flush);
+
+      if (consumer == 0) {
+         f.cmd.state.cs.descriptors.buffer_active = 1;
+         hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false, false);
+      } else if (consumer == 1) {
+         f.cmd.state.cs.descriptors.root.cs.trace_rays_addr = 0x10000;
+         hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false, false);
+      } else {
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      }
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_image_write_flush);
+      assert(!f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.pending_memory_read_flush);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* C. VK_DEPENDENCY_BY_REGION_BIT keeps tiled_upload_pending open across
+    *    G17P, G17S, and G18G while VIEW_LOCAL_BIT drains it. */
+   {
+      const struct {
+         enum agx_chip chip;
+         unsigned gen;
+      } tu_chips[] = {
+         {AGX_CHIP_G17P, 16},
+         {AGX_CHIP_G17S, 17},
+         {AGX_CHIP_G18G, 18},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(tu_chips); ++i) {
+         struct fixture f;
+         fixture_init(&f, tu_chips[i].chip, tu_chips[i].gen, 0);
+         f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+         f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+         list_inithead(&f.cmd.control_streams);
+         list_addtail(&f.cs.node, &f.cmd.control_streams);
+         f.cs.current = f.stream + 64;
+         f.cs.stats.cmds = 1;
+         f.cs.strong_flush_end = f.cs.current;
+
+         f.cmd.tiled_upload_pending.count = 1;
+         f.cmd.tiled_upload_pending.groups = 4;
+         f.cmd.tiled_upload_pending.block_B = 16;
+         f.cmd.tiled_upload_pending.single_address_ok = true;
+
+         const VkImageMemoryBarrier2 undef_ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .srcAccessMask = 0,
+            .dstStageMask = copy,
+            .dstAccessMask = xw,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = hk_image_to_handle(&opt_img),
+         };
+         VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &undef_ib,
+         };
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+         assert(f.cmd.tiled_upload_pending.count == 1);
+
+         dep.dependencyFlags = VK_DEPENDENCY_VIEW_LOCAL_BIT;
+         assert(!hk_tiled_upload_pending_barrier_keeps(&f.cmd, &dep));
+         dep.dependencyFlags = VK_DEPENDENCY_DEVICE_GROUP_BIT;
+         assert(!hk_tiled_upload_pending_barrier_keeps(&f.cmd, &dep));
+         f.cmd.tiled_upload_pending.count = 0;
+      }
+   }
+
+   /* D. hk_cdm_ensure_flush_space() skips chunk rollover when upgrading or
+    *    eliding a trailing barrier in place at the exact chunk boundary across
+    *    G15S, G16G, G17P, G17S, G18G, and AGX2. */
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, alias_copy_chips[c].chip,
+                              alias_copy_chips[c].gen,
+                              alias_copy_chips[c].clusters, 0);
+      emit_native_launch(&f);
+      /* Position cs.end only 4 bytes past cs.current (far below the 0x800
+       * rollover slack of hk_ensure_cs_has_space). */
+      f.cs.end = (uint32_t *)((uint8_t *)f.cs.current + AGX3_CDM_BARRIER_SIZE);
+      void *before = f.cs.current;
+      uint32_t *word =
+         (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+      assert(*word == WEAK_RECORD);
+
+      hk_cdm_ensure_flush_space(&f.cmd, &f.cs);
+      assert(!f.cs.stream_linked);
+      assert(f.cs.current == before);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(!f.cs.stream_linked);
+      assert(f.cs.current == before);
+      assert(f.cs.strong_flush_end == before);
+      assert(*word != WEAK_RECORD);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* D2. G18G memory-scope upgrade in hk_g18_prepare_cdm_launch() at chunk
+    *     boundary upgrades 0x60001560 -> 0x6000157c in place without rollover. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      p_atomic_set(&f.dev.alias_live, 1);
+      f.cs.current = f.stream + 64;
+      f.cs.end = (uint32_t *)((uint8_t *)f.cs.current + AGX3_CDM_BARRIER_SIZE);
+      f.cs.stats.cmds = 1;
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+      f.cs.pending_att_flush = true;
+      uint32_t *word =
+         (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+      *word = 0x60001560u;
+      void *before = f.cs.current;
+
+      hk_g18_prepare_cdm_launch(&f.cmd, &f.cs);
+      assert(!f.cs.stream_linked);
+      assert(f.cs.current == before);
+      assert(f.cs.strong_flush_end == before);
+      assert(f.cs.memory_flush_end == before);
+      assert(!f.cs.pending_att_flush);
+      assert(*word == 0x6000157cu);
+   }
+
+   /* D3. AGX2 hk_cdm_flush_deferred_att() emits barrier without recording an
+    *     alias site, and both emit and fast-path strong flush clear all pending
+    *     flags without chunk rollover at strong_flush_end. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      f.dev.host_alias.dynamic = true;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.cs.current = f.stream + 64;
+      f.cs.stats.cmds = 1;
+      f.cs.pending_att_flush = true;
+      f.cs.pending_image_write_flush = true;
+      f.cs.pending_indirect_arg_flush = true;
+      f.cs.pending_memory_read_flush = true;
+      f.cs.unflushed_cut = true;
+      f.cs.unflushed_avail = true;
+
+      hk_cdm_flush_deferred_att(&f.cmd, &f.cs);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.alias_sites == 0);
+      assert(!f.cs.pending_att_flush);
+      assert(!f.cs.pending_image_write_flush);
+      assert(!f.cs.pending_indirect_arg_flush);
+      assert(!f.cs.pending_memory_read_flush);
+      assert(!f.cs.unflushed_cut);
+      assert(!f.cs.unflushed_avail);
+
+      /* Fast-path at strong_flush_end at chunk boundary clears pending flags
+       * without rolling over or emitting a duplicate barrier. */
+      f.cs.end = (uint32_t *)((uint8_t *)f.cs.current + AGX_CDM_BARRIER_LENGTH);
+      void *before = f.cs.current;
+      f.cs.pending_att_flush = true;
+      f.cs.pending_image_write_flush = true;
+      f.cs.pending_indirect_arg_flush = true;
+      f.cs.pending_memory_read_flush = true;
+      f.cs.unflushed_cut = true;
+      f.cs.unflushed_avail = true;
+      hk_cdm_ensure_flush_space(&f.cmd, &f.cs);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(!f.cs.stream_linked);
+      assert(f.cs.current == before);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_att_flush);
+      assert(!f.cs.pending_image_write_flush);
+      assert(!f.cs.pending_indirect_arg_flush);
+      assert(!f.cs.pending_memory_read_flush);
+      assert(!f.cs.unflushed_cut);
+      assert(!f.cs.unflushed_avail);
+      util_dynarray_fini(&f.cmd.alias_sites);
+   }
+}
+
 int
 main(void)
 {
@@ -15460,6 +16015,7 @@ main(void)
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
    test_ro_shadow_merge_and_selective_sites();
+   test_agx3_optimal_image_interleaved_buffer_xfer_and_flush_space();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

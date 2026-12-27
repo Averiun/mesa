@@ -1037,17 +1037,18 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                   bool pure_ssbo)
 {
    assert(cs->type == HK_CS_CDM);
-   assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
-          "caller must ensure space");
 
    switch (agx_chip_command_stream_generation(dev->dev.chip)) {
    case AGX_CS_GENERATION_AGX2:
       cs->cdm_flush_pending = false;
       if (cs->current == cs->strong_flush_end) {
          cs->pending_ssbo_image_flush = false;
+         cs->pending_image_write_flush = false;
          cs->pending_gfx_visibility_flush = false;
          cs->pending_gfx_visibility_alias = false;
          cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
+         cs->pending_indirect_arg_flush = false;
+         cs->pending_memory_read_flush = false;
          cs->has_unflushed_xfer_write = false;
          cs->has_unflushed_tiled_upload = false;
          cs->has_unflushed_xfer_image_write = false;
@@ -1056,11 +1057,15 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_xfer_chain = false;
          cs->pending_xfer_reaches = 0;
          cs->pending_xfer_one_address = false;
+         cs->pending_att_flush = false;
+         cs->unflushed_cut = false;
+         cs->unflushed_avail = false;
          cs->pending_robust_index_flush = false;
          cs->pending_indirect_vdm_flush = false;
          cs->pending_dgc_prep_flush = false;
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
          cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          hk_cdm_forget_fs2cs_passes(cs);
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1074,6 +1079,9 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       }
 
       {
+         assert((uint8_t *)cs->current + AGX_CDM_BARRIER_LENGTH <
+                   (uint8_t *)cs->end &&
+                "caller must ensure space");
          /* The only Borealis AGX2 barrier-word path: pure compute-to-compute
           * SSBO dependencies inside an open stream derive 0x170 from the
           * device's measured 0x1ff default word (dropping bit 3 USC cache
@@ -1095,9 +1103,12 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
              mask == AGX_CDM_BARRIER_FULL_WORD) {
             cs->strong_flush_end = cs->current;
             cs->pending_ssbo_image_flush = false;
+            cs->pending_image_write_flush = false;
             cs->pending_gfx_visibility_flush = false;
             cs->pending_gfx_visibility_alias = false;
             cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
+            cs->pending_indirect_arg_flush = false;
+            cs->pending_memory_read_flush = false;
             cs->has_unflushed_xfer_write = false;
             cs->has_unflushed_tiled_upload = false;
             cs->has_unflushed_xfer_image_write = false;
@@ -1106,11 +1117,15 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             cs->pending_xfer_chain = false;
             cs->pending_xfer_reaches = 0;
             cs->pending_xfer_one_address = false;
+            cs->pending_att_flush = false;
+            cs->unflushed_cut = false;
+            cs->unflushed_avail = false;
             cs->pending_robust_index_flush = false;
             cs->pending_indirect_vdm_flush = false;
             cs->pending_dgc_prep_flush = false;
             cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
             cs->app_dispatch_end = NULL;
+            cs->overlap_precomp_end = NULL;
             hk_cdm_forget_fs2cs_passes(cs);
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1248,6 +1263,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          return;
       }
 
+      assert((uint8_t *)cs->current + sizeof(packed) < (uint8_t *)cs->end &&
+             "caller must ensure space");
       const bool at_stream_start = cs->current == cs->start;
       memcpy(cs->current, packed, sizeof(packed));
       cs->current = (uint32_t *)((uint8_t *)cs->current + sizeof(packed));
@@ -1358,6 +1375,8 @@ hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!dev->host_alias.dynamic || !word ||
+       agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2 ||
        ((uintptr_t)word & (sizeof(*word) - 1)))
       return;
 
@@ -1392,7 +1411,9 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              uint32_t flags)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!dev->host_alias.dynamic || cs->stats.cmds == 0)
+   if (!dev->host_alias.dynamic || cs->stats.cmds == 0 ||
+       agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2)
       return;
 
    /* The record just before current: the strong flush or the last
@@ -1487,7 +1508,7 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* No record to write later: give the dependency memory scope now. */
-   hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+   hk_cdm_ensure_flush_space(cmd, cs);
    hk_cdm_visibility_flush(dev, cs, true);
 }
 
@@ -1597,7 +1618,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if ((robust_flush_pending || indirect_vdm_flush_pending ||
            dgc_prep_flush_pending || pre_gfx_overlap_pending || need_mem) &&
           hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       return;
@@ -1612,7 +1633,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if ((alias_scope || gfx_vis_alias || cs->pre_gfx_writes_preamble ||
         ssbo_image_flush || hk_cs_has_unflushed_fs2cs(dev, cs)) &&
        hk_cdm_visibility_flush_needed(dev, cs, flush_mem_scope)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, flush_mem_scope);
    }
 
@@ -1629,14 +1650,16 @@ hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2;
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, alias_scope);
    }
-   if (!alias_scope)
+   if (!agx2 && !alias_scope)
       hk_cdm_note_alias_site(cmd, cs);
    cs->pending_att_flush = false;
 }
@@ -1659,9 +1682,7 @@ hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, cs,
-                             agx2 ? AGX_CDM_BARRIER_LENGTH
-                                  : AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, alias_scope);
    }
    if (!agx2 && !alias_scope)
@@ -2012,7 +2033,7 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
             const bool flush_mem =
                alias_scope || chains_cdm_host ||
                cs->pending_gfx_visibility_alias;
-            hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_ensure_flush_space(cmd, cs);
             hk_cdm_visibility_flush(dev, cs, flush_mem);
             if (!flush_mem && cs->current != cs->memory_flush_end)
                hk_cdm_note_alias_site(cmd, cs);
@@ -3153,7 +3174,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * before the K mode-2 launches. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (agx_chip_indirect_geometry_flush(dev->dev.chip)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+      hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_cdm_visibility_flush(dev, cs, true);
@@ -3425,7 +3446,11 @@ hk_agx3_shader_accesses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                        const struct hk_shader *s,
                                        const struct hk_linked_shader *linked)
 {
-   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+   const bool pure_buffer_xfer_meta =
+      cmd->state.xfer_global_store_recording && cmd->sync.xfer_depth > 0 &&
+      cmd->sync.xfer_dst.img_bloom_known && cmd->sync.xfer_dst.img_bloom == 0;
+   const bool meta_blocks = cmd->in_meta && !pure_buffer_xfer_meta;
+   if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
        s->info.writes_images || s->info.reads_images ||
        s->b.info.texture_state_count != 0 ||
@@ -3494,7 +3519,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cur_overlap_class != HK_PRE_GFX_OVERLAP_VDM;
    if (flush_robust) {
       if (hk_cdm_visibility_flush_needed(dev, cs, false)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, false);
       }
       cs->pending_robust_index_flush = false;
@@ -3505,7 +3530,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (flush_indirect_vdm) {
       const bool need_mem = hk_cdm_visible_completion(dev);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       cs->pending_indirect_vdm_flush = false;
@@ -3515,7 +3540,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (flush_dgc_prep) {
       const bool need_mem = hk_cdm_visible_completion(dev);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       cs->pending_dgc_prep_flush = false;
@@ -3528,7 +3553,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool need_mem =
          hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       if (!need_mem && pending_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP)
@@ -3549,7 +3574,14 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !needs_flush && !writes_images &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) &&
-      !cmd->state.cs.cdm_stream_has_images;
+      (!cmd->state.cs.cdm_stream_has_images ||
+       (cmd->state.cs.cdm_stream_optimal_images_only &&
+        !cs->has_unflushed_xfer_image_write &&
+        !cs->has_unflushed_tiled_upload &&
+        hk_cmd_no_linear_image_alias(dev)));
+   if (pure_ssbo_xfer_can_skip && cmd->state.cs.cdm_stream_has_images &&
+       dev->host_alias.dynamic)
+      cmd->linear_img_deferred_ro_tex = true;
    const bool xfer_can_skip =
       (one_address || !cs->pending_xfer_one_address) &&
       ((cmd->state.xfer_upload_recording &&
@@ -3562,10 +3594,9 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_xfer_visibility_flush && !xfer_can_skip;
    const bool meta_blocks_image_defer =
       cmd->in_meta &&
-      (!cmd->state.xfer_global_store_recording ||
-       (cmd->sync.xfer_depth &&
-        (!cmd->sync.xfer_dst.img_bloom_known ||
-         cmd->sync.xfer_dst.img_bloom != 0)));
+      !(cmd->state.xfer_global_store_recording && cmd->sync.xfer_depth > 0 &&
+        cmd->sync.xfer_dst.img_bloom_known &&
+        cmd->sync.xfer_dst.img_bloom == 0);
    const bool flush_image_write =
       cs->pending_image_write_flush &&
       (needs_flush || writes_images || meta_blocks_image_defer);
@@ -3574,7 +3605,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         cs->pending_ssbo_image_flush))) {
       const bool flush_mem = alias_scope || cs->pending_gfx_visibility_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, flush_mem);
       }
       if (!flush_mem)
@@ -3715,7 +3746,7 @@ hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
    }
 
    if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_cdm_visibility_flush(dev, cs, true);
@@ -3878,18 +3909,12 @@ hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
       (!cmd->sync.xfer_dst.img_bloom_known ||
        cmd->sync.xfer_dst.img_bloom != 0);
    const bool pure_global =
-      hk_precomp_is_pure_global_mem(idx, prog) ||
-      (cmd->state.xfer_global_store_recording && !xfer_targets_image &&
-       prog && !prog->info.uses_txf &&
-       (idx == LIBAGX_COPY_UINT4 || idx == LIBAGX_FILL_UINT4));
-   const bool no_linear_image_alias =
-      (dev->host_alias.dynamic
-          ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
-          : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
-      (dev->host_alias.dynamic ||
-       !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
-         dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
-         dev->vk.enabled_extensions.EXT_descriptor_buffer));
+      !xfer_targets_image &&
+      (hk_precomp_is_pure_global_mem(idx, prog) ||
+       (cmd->state.xfer_global_store_recording &&
+        prog && !prog->info.uses_txf &&
+        (idx == LIBAGX_COPY_UINT4 || idx == LIBAGX_FILL_UINT4)));
+   const bool no_linear_image_alias = hk_cmd_no_linear_image_alias(dev);
    const bool images_ok =
       !cmd->state.cs.cdm_stream_has_images ||
       (cmd->state.cs.cdm_stream_optimal_images_only && no_linear_image_alias);
@@ -12388,7 +12413,7 @@ hk_dispatch_indirect_prepare_ro_shadow(struct hk_cmd_buffer *cmd,
        * preceding stream ends with FLUSH_MEMORY (dev->ro_shadow_live > 0). */
       hk_cmd_buffer_end_compute(cmd);
    } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, true);
    }
 }

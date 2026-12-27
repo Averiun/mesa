@@ -5799,7 +5799,7 @@ hk_1to1_rgba8_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
             if (prev_cs) {
                const bool alias_scope = hk_cmd_alias_scope(cmd);
                if (hk_cdm_visibility_flush_needed(dev, prev_cs, alias_scope)) {
-                  hk_ensure_cs_has_space(cmd, prev_cs, AGX3_CDM_BARRIER_SIZE);
+                  hk_cdm_ensure_flush_space(cmd, prev_cs);
                   if (!vk_command_buffer_has_error(&cmd->vk))
                      hk_cdm_visibility_flush(dev, prev_cs, alias_scope);
                }
@@ -14900,7 +14900,7 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
          } else {
             const bool alias_scope = hk_cmd_alias_scope(cmd);
             if (hk_cdm_visibility_flush_needed(dev, cdm, alias_scope)) {
-               hk_ensure_cs_has_space(cmd, cdm, AGX3_CDM_BARRIER_SIZE);
+               hk_cdm_ensure_flush_space(cmd, cdm);
                if (!vk_command_buffer_has_error(&cmd->vk))
                   hk_cdm_visibility_flush(dev, cdm, alias_scope);
             }
@@ -15332,7 +15332,7 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
       struct hk_cs *cs = cmd->current_cs.cs;
       if (cs && !cs->g18_dispatch_sealed &&
           hk_cdm_visibility_flush_needed(dev, cs, true)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          if (!vk_command_buffer_has_error(&cmd->vk))
             hk_cdm_visibility_flush(dev, cs, true);
       }
