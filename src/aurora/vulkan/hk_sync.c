@@ -8348,10 +8348,13 @@ cdm_ro_img_reuse_check(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
 
    /* Only the kinds of work matter here. cs takes the whole requirement over
     * if it is reused, with the stages it chains from
-    * (hk_sync_replace_render_into_cs_ex()). */
+    * (hk_sync_replace_render_into_cs_ex()). Explicit COMPUTE -> graphics
+    * read-only image barriers (has_gfx_exec) match fs2cs_dep_covered_by_cs():
+    * prior-submission bits refer strictly to earlier submissions and are
+    * safely unioned onto cs in hk_sync_replace_render_into_cs_ex(). */
    const uint16_t missing =
       ~cs->sync.dep[HK_SYNC_CDM].prior & ~HK_SYNC_CHAIN_STAGES;
-   if (read_bloom == UINT64_MAX) {
+   if (read_bloom == UINT64_MAX && !st->cdm_ro_img_barrier_exec_count) {
       if ((mask_max_cdm && hk_sync_before(cs, mask_max_cdm)) ||
           (mask_prior & missing)) {
          *blocked_out = true;
@@ -8364,10 +8367,11 @@ cdm_ro_img_reuse_check(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
 
    for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
       const struct hk_sync_cdm_ro_img_barrier *e = &st->cdm_ro_img_barriers[i];
-      if (!(e->pending_stages & stage_mask) || !(read_bloom & e->img_bloom))
+      if (!(e->pending_stages & stage_mask) ||
+          (read_bloom != UINT64_MAX && !(read_bloom & e->img_bloom)))
          continue;
       if ((e->cdm_cut && hk_sync_before(cs, e->cdm_cut)) ||
-          (e->cdm_prior & missing)) {
+          (!e->has_gfx_exec && (e->cdm_prior & missing))) {
          *blocked_out = true;
          return;
       }

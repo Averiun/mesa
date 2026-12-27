@@ -22606,6 +22606,82 @@ test_general_cdm_ro_and_att_vdm_narrowing(void)
       T("M2 2d: cross-CB carry orders CB2 render after CB1 VTX-only exec barrier",
         r_cb2->sync.resolved.prior[HK_SYNC_CDM] == 1);
    }
+
+   /* 2e. Pillar M2 FS2CS coalescing: an explicit COMPUTE -> FRAG read-only
+    * image barrier deferred onto the first CDM stream c1 (dep[CDM].prior == 0)
+    * still allows FS2CS coalescing into c1 with overlaps=true (matching
+    * fs2cs_dep_covered_by_cs()), and hk_sync_replace_render_into_cs_ex()
+    * propagates prior-submission compute waits onto c1 without a self-wait. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cmd_buffer *cb = timestamp_cmd(AGX_CHIP_G17P, true);
+      ((struct hk_device *)cb0->vk.base.device)->load_hazard_frag = false;
+      ((struct hk_device *)cb->vk.base.device)->load_hazard_frag = false;
+      cb->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+
+      add(cb0, true);
+      struct hk_cs *c1 = add(cb, true);
+      cb->current_cs.cs = c1;
+      c1->stats.cmds = 1;
+      c1->sync.cdm_img_access_cmds = 1;
+      c1->sync.cdm_img_access_bloom = bloom_a;
+
+      const VkImageMemoryBarrier2 ib_f = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_f = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib_f,
+      };
+      hk_sync_pipeline_barrier_info(cb, &dep_f, true);
+
+      hk_sync_begin_rendering(cb, false);
+      hk_sync_pass_footprint_va_layout(cb, &img_c, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, va_c, va_c + 0x10000);
+      hk_sync_pass_footprints_done(cb);
+      struct hk_cs *vdm = test_alloc(sizeof(*vdm));
+      vdm->type = HK_CS_VDM;
+      list_addtail(&vdm->node, &cb->control_streams);
+      cb->current_cs.gfx = vdm;
+      hk_sync_stream_created(cb, vdm, &cb->current_cs.gfx, false);
+
+      bool ov_a = false, ov_all = false;
+      const bool ok_a = hk_sync_can_reuse_fs2cs_cs_bloom_ex(
+         cb, vdm, c1, bloom_a, HK_SYNC_CDM_RO_STAGE_FRAG, false, &ov_a);
+      const bool ok_all = hk_sync_can_reuse_fs2cs_cs_bloom_ex(
+         cb, vdm, c1, UINT64_MAX, HK_SYNC_CDM_RO_STAGE_FRAG, false, &ov_all);
+      T("M2 2e: explicit COMPUTE->FRAG deferred barrier admits FS2CS reuse into c1",
+        c1->sync.dep[HK_SYNC_CDM].prior == 0 && ok_a && ov_a && ok_all &&
+           ov_all);
+
+      hk_sync_pass_fill(cb, &img_c, 0, 0, 1);
+      hk_sync_replace_render_into_cs_ex(cb, vdm, c1, HK_SYNC_GFX, bloom_a,
+                                        HK_SYNC_CDM_RO_STAGE_FRAG);
+      hk_sync_forget_stream(cb, vdm);
+      list_del(&vdm->node);
+      cb->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cb, false);
+
+      T("M2 2e: replace_render_into_cs_ex unions cdm_prior onto c1 without self-wait",
+        c1->sync.dep[HK_SYNC_CDM].cut == NULL &&
+           (c1->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE) != 0);
+      struct hk_cmd_buffer *cbs[2] = {cb0, cb};
+      T("M2 2e: submit resolves coalesced c1 waiting on prior compute",
+        hk_sync_resolve_submit(q, cbs, 2, false, false, 0, NULL) &&
+           c1->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+   }
 }
 
 int
