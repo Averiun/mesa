@@ -8630,6 +8630,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool has_ts_alias_candidates = false;
    bool has_fused_copy_candidates = false;
    bool has_dead_clear_candidates = false;
+   bool has_bare_cdm_candidates = false;
    uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
@@ -8668,6 +8669,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             has_host_qreset_candidates = true;
          if (unlikely(s->has_fused_copy))
             has_fused_copy_candidates = true;
+         if (unlikely(s->has_bare_cdm_carrier))
+            has_bare_cdm_candidates = true;
          if (unlikely(check_render_rq)) {
             if (s->has_vertex_rq)
                render_rq |= HK_RENDER_RQ_VERTEX;
@@ -8733,6 +8736,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                   has_host_qreset_candidates = true;
                if (unlikely(cs->scratch.cs.main || cs->scratch.cs.preamble))
                   need_cs_scratch = true;
+               if (unlikely(hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs) ||
+                            hk_cs_is_launch_stamp_carrier(cs)))
+                  has_bare_cdm_candidates = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_compute_res
@@ -9057,6 +9063,7 @@ check_ts_aliases:
          qreset_mask = qreset_mask_stack;
          combined_strip_mask = strip_mask;
          submit = &mat_submit;
+         has_bare_cdm_candidates = true;
          if (unlikely(!hk_sync_submit_stream_count_fits(recorded_sq_count))) {
             free(strip_mask_heap);
             *untouched = !bound;
@@ -9618,30 +9625,37 @@ check_ts_aliases:
          ? recorded_sq_count[HK_SYNC_CDM] - stripped_total
          : 0;
    bool can_absorb_bare_cdm =
-      queue->sync.exact_prior && !queue->sync.serialize &&
-      !dev->dev.is_virtio && remaining_streams >= 2 && remaining_cdm >= 1 &&
-      post_strip_command_count <= max_commands_per_submit(dev);
+      has_bare_cdm_candidates && queue->sync.exact_prior &&
+      !queue->sync.serialize && !dev->dev.is_virtio &&
+      remaining_streams >= 2 && remaining_cdm >= 1;
    if (can_absorb_bare_cdm &&
        (!util_dynarray_resize(&queue->absorb_mask, bool, resolved_count) ||
         !util_dynarray_resize(&queue->absorb_ts, struct hk_sync_absorbed_ts,
                               resolved_count))) {
       can_absorb_bare_cdm = false;
    }
-   const bool need_resolved =
+   const bool base_need_resolved =
       resolved_count &&
       (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
        stripped_total > 0 || fused_vdm_stripped > 0 ||
-       dead_clear_vdm_stripped > 0 || can_absorb_bare_cdm ||
+       dead_clear_vdm_stripped > 0 ||
        (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
         VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
+   bool need_resolved =
+      base_need_resolved || (resolved_count && can_absorb_bare_cdm);
    if (need_resolved && !stripped_total &&
        !util_dynarray_resize(&queue->sync_resolved, struct hk_sync_resolved,
                              resolved_count)) {
-      if (host_job)
-         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
-      free(strip_mask_heap);
-      *untouched = !bound;
-      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (!base_need_resolved) {
+         can_absorb_bare_cdm = false;
+         need_resolved = false;
+      } else {
+         if (host_job)
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+         free(strip_mask_heap);
+         *untouched = !bound;
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
 
    /* Reuse the per-queue ioctl payload buffer across submissions and pre-size
@@ -9812,7 +9826,7 @@ check_ts_aliases:
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
    };
 
-   const uint64_t point_count = chunk_timelines
+   uint64_t point_count = chunk_timelines
       ? 1 + (post_strip_command_count - 1) / max_commands_per_submit(dev) : 1;
    if (queue->drm.timeline_value > UINT64_MAX - point_count) {
       hk_queue_reset_submit_payload(queue);
@@ -10071,28 +10085,10 @@ check_ts_aliases:
       .timeline_value = queue->drm.timeline_value,
    };
 
-   if (unlikely(any_oq_ends)) {
-      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
-         hk_query_note_submit(
-            (struct hk_cmd_buffer *)original->command_buffers[i], queue,
-            queue->drm.timeline_value);
-      }
-   }
-
    /* Track the producer render point ahead of any lowered same-queue wait. */
    if (wait_any_floor[HK_SYNC_VDM]) {
       queue->drm.wait_floor_render_point =
          MAX2(queue->drm.wait_floor_render_point, wait_vdm_point);
-   }
-
-   /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
-    * host vkGetQueryPoolResults: block host timestamp-reset elision across
-    * the device until this submission retires. */
-   if (unlikely(any_uses_events)) {
-      hk_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
-      hk_event_note_submit(dev, queue, original->command_buffers,
-                           original->command_buffer_count,
-                           queue->drm.timeline_value);
    }
 
    /* Opt-in frame anatomy profiler (HK_FRAME_ANATOMY): NULL unless enabled
@@ -10244,6 +10240,9 @@ check_ts_aliases:
    unsigned emitted_command_count = post_strip_command_count;
    bool tail_raised = false;
    bool wait_stamp_raised = false;
+   const bool event_pre_chained =
+      !queue->sync.exact_prior ||
+      queue->sync.tail[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM] != 0;
    if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    if (resolve && has_wait_tail) {
@@ -10321,6 +10320,15 @@ check_ts_aliases:
       }
    }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
+      bool has_stamp_redirects = false;
+      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+         const struct hk_cmd_buffer *orig_cmd =
+            (const struct hk_cmd_buffer *)original->command_buffers[i];
+         if (unlikely(orig_cmd->has_stamp_redirects)) {
+            has_stamp_redirects = true;
+            break;
+         }
+      }
       const struct hk_sync_absorb_opts absorb_opts = {
          .allow_vdm_absorb = true,
          .render_ts_copies =
@@ -10335,7 +10343,7 @@ check_ts_aliases:
          .multi_channel_cdm =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
-         .redirect_stamps = true,
+         .redirect_stamps = has_stamp_redirects,
          .skip_mask = effective_skip_mask,
          .pre_cdm = &pre_cdm,
       };
@@ -10348,7 +10356,24 @@ check_ts_aliases:
          hk_sync_write_stamp_redirects(
             (struct hk_cmd_buffer *const *)original->command_buffers,
             original->command_buffer_count, false);
+         assert(emitted_command_count > absorbed_cdm);
          emitted_command_count -= absorbed_cdm;
+         if (chunk_timelines) {
+            const unsigned max_cmds = max_commands_per_submit(dev);
+            const uint64_t new_point_count =
+               emitted_command_count > max_cmds
+                  ? 1 + (emitted_command_count - 1) / max_cmds
+                  : 1;
+            if (new_point_count != point_count) {
+               const uint64_t old_point = queue->drm.timeline_value;
+               point_count = new_point_count;
+               queue->drm.timeline_value = first_chunk_point + point_count - 1;
+               hk_sync_rewrite_submit_point(&queue->sync, old_point,
+                                            queue->drm.timeline_value);
+               syncs[wait_count + kernel_signal_count].timeline_value =
+                  queue->drm.timeline_value;
+            }
+         }
          if (unlikely(anatomy)) {
             hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
             hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
@@ -10392,6 +10417,22 @@ check_ts_aliases:
       free(strip_mask_heap);
       free(syncs_heap);
       return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
+   }
+
+   /* Record occlusion-query and event retirement against the final timeline
+    * value after bare-CDM absorption may have reduced the chunk count. */
+   if (unlikely(any_oq_ends)) {
+      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+         hk_query_note_submit(
+            (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+            queue->drm.timeline_value);
+      }
+   }
+   if (unlikely(any_uses_events)) {
+      hk_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
+      hk_event_note_submit(dev, queue, original->command_buffers,
+                           original->command_buffer_count,
+                           queue->drm.timeline_value, event_pre_chained);
    }
 
    /* Sibling kernel queues (hk_queue::sib): an eligible submission takes the
@@ -11655,7 +11696,7 @@ check_ts_aliases:
    bool refused = false;
    const bool target_async = sib_target ? queue->sib.async_submit[sib_target]
                                         : queue->drm.async_submit;
-   if (post_strip_command_count <= max_commands_per_submit(dev)) {
+   if (emitted_command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
       assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
@@ -11697,7 +11738,7 @@ check_ts_aliases:
       }
    } else {
       result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
-                                   post_strip_command_count,
+                                   emitted_command_count,
                                    queue->drm.virt_ring_idx, kq_base,
                                    chunk_timelines, first_chunk_point, anatomy,
                                    pending, target_async,

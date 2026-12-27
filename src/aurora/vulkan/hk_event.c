@@ -595,7 +595,7 @@ hk_event_look(struct hk_device *dev, struct hk_event *event)
 void
 hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_command_buffer *const *cmds, unsigned count,
-                     uint64_t point)
+                     uint64_t point, bool pre_chained)
 {
    /* The latest point with a render ahead of the command buffer, and the
     * latest with one that compute work waits for. A queue without exact priors
@@ -604,8 +604,7 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
    const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
    uint64_t earlier = queue->drm.last_sq_point[HK_SYNC_VDM];
    uint64_t waited = queue->drm.wait_floor_render_point;
-   bool chained = !queue->sync.exact_prior ||
-                  queue->sync.tail[compute][HK_SYNC_VDM];
+   bool chained = pre_chained;
 
    /* The latest with a compute command that keeps its writes from the CPU. All
     * of them count, whatever their stage: barriers can have taken any into the

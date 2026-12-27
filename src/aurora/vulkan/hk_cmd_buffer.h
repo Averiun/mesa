@@ -7212,6 +7212,7 @@ struct hk_cmd_buffer {
       bool has_tail_vdm_edge;
       bool has_single_stream;
       bool has_fused_copy;
+      bool has_bare_cdm_carrier;
       /* Geometry heap slots the streams use (hk_sync_heap_slots()). */
       uint8_t heap_slots;
    } submit_summary;
