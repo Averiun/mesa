@@ -31407,7 +31407,7 @@ TEST_F(AGX3PackBinary, StageCacheDoesNotOverlapLivePublication)
 
       agx_block *block = agx_start_block(b->shader);
       EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3B, block, array0,
-                                          true),
+                                          true, false),
                 nullptr);
       EXPECT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
    }

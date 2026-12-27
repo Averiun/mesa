@@ -15935,3 +15935,129 @@ TEST(NativeForms, AGX3CFP16AluModifiersAndMinifloats)
       }
    }
 }
+
+/* G18G (AGX3D) rotated 8-half stage cache:
+ *  - mode 0: two 3D TEXTURE_LOADs sharing identical split coords reuse the
+ *            same staged block (3 staging copies instead of 6);
+ *  - mode 1: two 2D TEXTURE_LOADs sharing identical split coords and register
+ *            LOD reuse the same staged block (3 staging copies instead of 6);
+ *  - mode 2: two 3D TEXTURE_SAMPLEs sharing identical split coords reuse the
+ *            same staged block (3 staging copies instead of 6);
+ *  - mode 3: two 2D TEXTURE_LOADs separated by an inline-staged 2D
+ *            TEXTURE_LOAD in a disjoint slot/bank reuse the first fetch's
+ *            staged block across the inline-staged fetch. */
+TEST(NativeForms, G18GStageCacheReuses3DRegLodAndCrossesInline)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 48;
+
+      agx_index x = agx_register(0, AGX_SIZE_32);
+      agx_index y = agx_register(2, AGX_SIZE_32);
+      agx_index z = agx_register(4, AGX_SIZE_32);
+      agx_index lod = agx_register(6, AGX_SIZE_16);
+      agx_index t0 = agx_uniform(0, AGX_SIZE_64);
+      agx_index t1 = agx_uniform(4, AGX_SIZE_64);
+      agx_index s0 = agx_uniform(8, AGX_SIZE_64);
+      agx_index d0 = agx_register(16, AGX_SIZE_32);
+      agx_index d1 = agx_register(24, AGX_SIZE_32);
+      d0.channels_m1 = 3;
+      d1.channels_m1 = 3;
+
+      auto emit_split_fetch = [&](agx_index dst, agx_index cx, agx_index cy,
+                                  agx_index cz, agx_index lv, agx_index tex,
+                                  enum agx_dim dim, bool inline_stage) {
+         agx_instr *I = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 8);
+         I->dest[0] = dst;
+         I->src[0] = cx;
+         I->src[1] = lv;
+         I->src[2] = agx_zero();
+         I->src[3] = tex;
+         I->src[4] = agx_zero();
+         I->src[5] = agx_null();
+         I->src[6] = cy;
+         I->src[7] = cz;
+         I->dim = dim;
+         I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+         I->mask = 0xf;
+         I->agx3_split_coords = true;
+         I->agx3_inline_stage = inline_stage;
+         agx_builder_insert(&b->cursor, I);
+         return I;
+      };
+
+      if (mode == 0) {
+         emit_split_fetch(d0, x, y, z, agx_zero(), t0, AGX_DIM_3D, false);
+         emit_split_fetch(d1, x, y, z, agx_zero(), t1, AGX_DIM_3D, false);
+      } else if (mode == 1) {
+         emit_split_fetch(d0, x, y, agx_null(), lod, t0, AGX_DIM_2D, false);
+         emit_split_fetch(d1, x, y, agx_null(), lod, t1, AGX_DIM_2D, false);
+      } else if (mode == 2) {
+         for (unsigned i = 0; i < 2; ++i) {
+            agx_instr *I = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+            I->dest[0] = i == 0 ? d0 : d1;
+            I->src[0] = x;
+            I->src[1] = agx_zero();
+            I->src[2] = agx_zero();
+            I->src[3] = i == 0 ? t0 : t1;
+            I->src[4] = s0;
+            I->src[5] = agx_null();
+            I->src[6] = y;
+            I->src[7] = z;
+            I->dim = AGX_DIM_3D;
+            I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+            I->mask = 0xf;
+            I->agx3_split_coords = true;
+            agx_builder_insert(&b->cursor, I);
+         }
+      } else {
+         emit_split_fetch(d0, x, y, agx_null(), agx_zero(), t0, AGX_DIM_2D,
+                          false);
+         agx_instr *px =
+            agx_iadd_to(b, agx_null(), x, agx_immediate(1), 0);
+         px->dest[0].size = AGX_SIZE_32;
+         px->agx3_inline_stage = true;
+         px->agx3_tex_coord_stage = true;
+         px->agx3_tex_coord_start = true;
+         px->agx3_tex_coord_component = 0;
+         agx_index d_mid = agx_register(32, AGX_SIZE_32);
+         d_mid.channels_m1 = 3;
+         emit_split_fetch(d_mid, agx_null(), y, agx_null(), agx_zero(), t0,
+                          AGX_DIM_2D, true);
+         emit_split_fetch(d1, x, y, agx_null(), agx_zero(), t1, AGX_DIM_2D,
+                          false);
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << agx3_last_pack_refusal();
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+
+      if (mode == 0 || mode == 2) {
+         /* 3D pair: 3 coords staged once (instead of 6). */
+         EXPECT_EQ(agx3_native_stats.staging_copies, 3u);
+      } else if (mode == 1) {
+         /* 2D + reg LOD pair: 2 coord COPYs + 1 PACK_SMPIR staged once
+          * (instead of 4 COPYs + 2 PACK_SMPIRs). */
+         EXPECT_EQ(agx3_native_stats.staging_copies, 2u);
+      } else {
+         /* First 2D fetch stages 2 coords; middle inline fetch stages 1 (y);
+          * third 2D fetch reuses first fetch's bank (0 copies) => 3 total
+          * instead of 5. */
+         EXPECT_EQ(agx3_native_stats.staging_copies, 3u);
+      }
+      ralloc_free(mem);
+   }
+}
