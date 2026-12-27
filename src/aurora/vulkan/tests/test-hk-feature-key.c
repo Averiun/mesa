@@ -370,6 +370,50 @@ main(void)
       struct vk_features pf_f = {.rayQuery = true,
                                  .rayTracingPositionFetch = true};
       blake3_hash h0, h1, h2, h3;
+
+      /* Graphics state hash separates multiview (view_mask == 0 vs != 0) for
+       * depth-only / pre-rasterization GPL mesh pipelines. */
+      struct vk_multiview_state mv_off = {.view_mask = 0};
+      struct vk_multiview_state mv_on = {.view_mask = 0x3};
+      struct vk_graphics_pipeline_state st_off = {.mv = &mv_off};
+      struct vk_graphics_pipeline_state st_on = {.mv = &mv_on};
+      hk_hash_graphics_state_with_hints(&pdev->vk, &st_off, &base_f,
+                                        VK_SHADER_STAGE_MESH_BIT_EXT,
+                                        no_query | no_image, h0);
+      hk_hash_graphics_state_with_hints(&pdev->vk, &st_on, &base_f,
+                                        VK_SHADER_STAGE_MESH_BIT_EXT,
+                                        no_query | no_image, h1);
+      CHECK(memcmp(h0, h1, sizeof(h0)));
+      hk_hash_graphics_state_with_hints(
+         &pdev->vk, &st_off, &base_f,
+         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT,
+         no_query | no_image, h2);
+      hk_hash_graphics_state_with_hints(
+         &pdev->vk, &st_on, &base_f,
+         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT,
+         no_query | no_image, h3);
+      CHECK(memcmp(h2, h3, sizeof(h2)));
+
+      /* Descriptor set layout hash distinguishes UPDATE_AFTER_BIND_POOL_BIT. */
+      struct hk_descriptor_set_layout *lay_static =
+         calloc(1, sizeof(*lay_static) + sizeof(lay_static->binding[0]));
+      struct hk_descriptor_set_layout *lay_uab =
+         calloc(1, sizeof(*lay_uab) + sizeof(lay_uab->binding[0]));
+      CHECK(lay_static && lay_uab);
+      lay_static->binding_count = lay_uab->binding_count = 1;
+      lay_static->binding[0].type = lay_uab->binding[0].type =
+         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      lay_static->binding[0].array_size = lay_uab->binding[0].array_size = 1;
+      lay_static->binding[0].stride = lay_uab->binding[0].stride = 32;
+      lay_uab->vk.flags =
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+      hk_descriptor_set_layout_hash(lay_static);
+      hk_descriptor_set_layout_hash(lay_uab);
+      CHECK(memcmp(lay_static->vk.blake3, lay_uab->vk.blake3,
+                   sizeof(lay_static->vk.blake3)));
+      free(lay_uab);
+      free(lay_static);
+
       hk_hash_graphics_state_with_hints(&pdev->vk, NULL, &base_f,
                                         VK_SHADER_STAGE_VERTEX_BIT,
                                         no_query | no_image, h0);

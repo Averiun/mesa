@@ -7,6 +7,7 @@
 #include "poly/geometry.h"
 #include "agx_pack.h"
 #include "libagx_dgc.h"
+#include "generated_commands.h"
 #include "trace_rays.h"
 
 /*
@@ -951,6 +952,109 @@ libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
                                 topology, restart_index, job->draw_state_offset,
                                 job->render_state_emitted != 0,
                                 job->empty_draw_jump);
+   }
+}
+
+/*
+ * Direct GPU-authored VDM emission for DGC indexed draws with an index-buffer
+ * token (MESA_VK_DGC_IB). Native in-bounds U8/U16/U32 index buffers bind
+ * directly in the hardware Index List with zero geometry-heap allocation and
+ * zero widening copies; null/out-of-bounds/invalid tokens use the zero page or
+ * fall back to libagx_resolve_robust_index() zero-padding on partial overread.
+ *
+ * `cmd` is zeroed for a sequence past `*sequenceCount`, in which case `token`
+ * may be garbage and must not be read.
+ */
+KERNEL(32)
+libagx_dgc_draw_indexed(global uint32_t *vdm, global struct poly_heap *heap,
+                        constant uint32_t *token,
+                        constant VkDrawIndexedIndirectCommand *cmd,
+                        uint32_t dxgi, uint32_t restart, enum agx_chip chip,
+                        enum agx_primitive topology,
+                        uint32_t draw_state_context_offset,
+                        uint32_t render_state_emitted,
+                        uint64_t empty_draw_jump)
+{
+   uint tid = get_sub_group_local_id();
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+
+   struct agx_draw draw;
+   uint32_t restart_index = 0xffffffffu;
+
+   if (counts.x == 0u || counts.y == 0u) {
+      draw = agx_draw_indexed(0u, 0u, 0u, 0, 0u, AGX_ZERO_PAGE_ADDRESS, 4u,
+                              AGX_INDEX_SIZE_U32, restart != 0u);
+   } else {
+      uint64_t address = 0u;
+      uint32_t size_B = 0u;
+      uint32_t index_B = 4u;
+      bool misaligned = false;
+      libagx_dgc_index_token_info(token, dxgi != 0u, &address, &size_B,
+                                  &index_B, &misaligned);
+      enum agx_index_size index_size =
+         index_B == 1u   ? AGX_INDEX_SIZE_U8
+         : index_B == 2u ? AGX_INDEX_SIZE_U16
+                         : AGX_INDEX_SIZE_U32;
+
+      if (misaligned) {
+         uint first_index = cmd->firstIndex;
+         uint in_size_el =
+            agx_robust_index_available(first_index, size_B, index_size);
+         draw = agx_draw_indexed(counts.x, counts.y, 0u, 0, 0u,
+                                 AGX_ZERO_PAGE_ADDRESS, 4u, index_size,
+                                 restart != 0u);
+         if (in_size_el != 0u) {
+            uint out_size_el =
+               counts.x <= in_size_el
+                  ? counts.x
+                  : agx_robust_index_clamped_count(counts.x, in_size_el,
+                                                   topology);
+            uint padded_offs = 0xffffffffu;
+            if (tid == 0u && heap) {
+               padded_offs =
+                  libagx_alloc_index_copy(heap, out_size_el, index_size);
+               if (padded_offs == 0xffffffffu &&
+                   topology == AGX_PRIMITIVE_POINTS && counts.x > in_size_el) {
+                  out_size_el = agx_robust_index_clamped_count(
+                     out_size_el, in_size_el, AGX_PRIMITIVE_TRIANGLES);
+                  padded_offs =
+                     libagx_alloc_index_copy(heap, out_size_el, index_size);
+               }
+            }
+            padded_offs = sub_group_broadcast(padded_offs, 0);
+            out_size_el = sub_group_broadcast(out_size_el, 0);
+            if (padded_offs == 0xffffffffu) {
+               draw.b.count[0] = 0u;
+            } else {
+               uint copy_el = min(in_size_el, out_size_el);
+               uint in_size_B = agx_indices_to_B(copy_el, index_size);
+               uint out_size_B = agx_indices_to_B(out_size_el, index_size);
+               global uchar *padded = heap->base + padded_offs;
+               constant void *in_buf =
+                  (constant void *)(address +
+                                    ((uint64_t)first_index << index_size));
+               draw.b.count[0] = out_size_el;
+               draw.index_buffer = (uintptr_t)padded;
+               draw.index_buffer_range_B = out_size_B;
+               agx_robust_index_copy(padded, in_buf, in_size_B, out_size_B,
+                                     tid);
+            }
+         }
+      } else {
+         draw = libagx_resolve_robust_index(heap, cmd, counts, address, size_B,
+                                            0u, restart != 0u, topology,
+                                            index_size, tid);
+      }
+      restart_index = agx_primitive_restart_index(index_size);
+   }
+
+   if (tid == 0u) {
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
+      agx_vdm_draw_dgc_indexed(vdm, chip, draw, topology, restart_index,
+                               draw_state_context_offset,
+                               render_state_emitted != 0u, empty_draw_jump,
+                               restart != 0u);
    }
 }
 

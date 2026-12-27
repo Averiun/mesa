@@ -1177,6 +1177,8 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
    upload_count = 0;
    desc_address = 0;
    prologs_checked = 0;
+   const uint32_t pre_flushes_before =
+      cmd->current_cs.pre_gfx ? cmd->current_cs.pre_gfx->stats.flushes : 0;
    execute(t, cb, commands);
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool gpu_built = !t->only && pre && pre->dgc_vdm_pending.wg_count > 0;
@@ -1191,6 +1193,23 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
    if (gpu_built) {
       CHECK(generated == 1);
       verify_gpu_vdm_batch(t, cmd, pre, bound, count, warm);
+   }
+   if (t->ib) {
+      CHECK(cmd->current_cs.gfx != NULL);
+      CHECK(cmd->current_cs.gfx->stats.robust_index_draws >= SEQUENCES * views);
+      CHECK(pre != NULL);
+      /* libagx_dgc_draw_indexed() is pure global memory: it must not mark
+       * pending_image_write_flush or emit spurious image-write CDM flushes
+       * between sequences on AGX3/M5 (only the per-sequence dgc_prep flush
+       * from queued root patching may fire). */
+      CHECK(!pre->pending_image_write_flush);
+      if (!t->counted && !t->push && !t->index && !t->tint && !t->vb &&
+          (agx_chip_native_agx3(dev->dev.chip) ||
+           agx_chip_g17_m5(dev->dev.chip)) &&
+          agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) {
+         CHECK(pre->stats.flushes == pre_flushes_before + SEQUENCES * views);
+         CHECK(pre->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_VDM);
+      }
    }
 
    /* The state is what it was: the root of a draw behind them is. */
