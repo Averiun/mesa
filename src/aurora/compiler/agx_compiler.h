@@ -1069,7 +1069,11 @@ typedef struct {
 
    /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
     * register halves, e.g. current occupancy tier ceiling minus 4) for
-    * spill-free dense sampled compute non-loop blocks (0 disables the trial). */
+    * spill-free dense sampled compute non-loop blocks (0 disables the trial).
+    * AGX_DENSE_CAP_AGX3B_SUBPEAK enables trial-gated sub-peak overlap recovery
+    * for high-pressure and spilling AGX3B fragment shaders without altering
+    * trial[0] or standard unflagged dense-sample trials. */
+#define AGX_DENSE_CAP_AGX3B_SUBPEAK (1u << 30)
    unsigned m5_dense_sample_cap;
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
