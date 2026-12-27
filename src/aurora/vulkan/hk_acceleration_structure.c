@@ -4691,11 +4691,13 @@ hk_gen1_as_copy_threads(uint64_t pieces)
 /* Moves the image at image (serialized: inside a serialized blob) by delta
  * slots relative to its traversal base, then restores the instance-record
  * slots the node scan cannot tell apart from nodes, from source. bytes bounds
- * the image. Nothing is recorded for delta 0. */
+ * the image. final_barrier is the trailing barrier on the restore launch.
+ * Nothing is recorded for delta 0. */
 static void
 hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
                   uint64_t bytes, uint32_t delta, uint64_t source,
-                  bool source_serialized, uint64_t metadata)
+                  bool source_serialized, uint64_t metadata,
+                  enum agx_barrier final_barrier)
 {
    if (!delta)
       return;
@@ -4709,7 +4711,7 @@ hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
                          hk_gen1_as_chain_barrier(cmd), image, serialized,
                          delta, slots, slot_threads);
    libagx_gen1_as_restore_records(cmd, agx_1d(record_threads),
-                                  AGX_BARRIER_ALL, image, serialized, source,
+                                  final_barrier, image, serialized, source,
                                   source_serialized, metadata, records,
                                   record_threads);
    cmd->state.xfer_global_store_recording = was_xfer;
@@ -4771,7 +4773,8 @@ hk_CmdCopyAccelerationStructureKHR(
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
                       0, 0, dst->size, src->size, threads);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
-                     hk_as_native_va(src), false, src_metadata);
+                     hk_as_native_va(src), false, src_metadata,
+                     AGX_BARRIER_ALL);
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
@@ -4874,7 +4877,8 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
       metadata, uuid, src->size);
    /* Serialized images are stored relative to their own first slot. */
    hk_gen1_as_rebase(cmd, info->dst.deviceAddress, true, src->size,
-                     delta, hk_as_native_va(src), false, metadata);
+                     delta, hk_as_native_va(src), false, metadata,
+                     AGX_BARRIER_ALL);
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
@@ -4926,17 +4930,21 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    libagx_gen1_as_deserialize(cmd, agx_1d(invocations),
       hk_gen1_as_chain_barrier(cmd), hk_as_native_va(dst),
       info->src.deviceAddress, metadata, uuid, dst->size, id);
+   /* Rebase and restore instance-record slot 1 before patching references:
+    * libagx_gen1_as_restore_records() copies slot 1 from the unmodified
+    * serialized image, which would clobber the relocated BLAS VA at
+    * record + 88 if it ran after libagx_gen1_as_deserialize_references(). */
+   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, dst->size,
+                     delta, info->src.deviceAddress, true, metadata,
+                     hk_gen1_as_chain_barrier(cmd));
    simple_mtx_lock(&dev->gen1_as_lock);
    const uint32_t id_bound = hk_gen1_as_index_to_id(
       util_dynarray_num_elements(&dev->gen1_ases, struct hk_gen1_as_slot));
    simple_mtx_unlock(&dev->gen1_as_lock);
    libagx_gen1_as_deserialize_references(cmd,
-      agx_1d(dst->size / 128),
-      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+      agx_1d(dst->size / 128), AGX_BARRIER_ALL,
       hk_as_native_va(dst), info->src.deviceAddress, map, map_count,
       dev->gen1_as_address_pages.va->addr, id_bound, uuid, dst->size);
-   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, dst->size,
-                     delta, info->src.deviceAddress, true, metadata);
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
