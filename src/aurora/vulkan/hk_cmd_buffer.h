@@ -12133,7 +12133,7 @@ void hk_cmd_dgc_vdm_truncate_end(struct hk_cmd_buffer *cmd,
                                  bool ok);
 void hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid);
 bool hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
-                                 uint64_t args_size_B, uint32_t stride_B,
+                                 uint64_t avail_size_B, uint32_t stride_B,
                                  uint32_t max_count, uint64_t count,
                                  bool indexed);
 void hk_cmd_dispatch_generated(struct hk_cmd_buffer *cmd, uint64_t args);

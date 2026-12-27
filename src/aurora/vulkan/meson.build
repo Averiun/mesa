@@ -4965,6 +4965,18 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_pool_alloc_from_slow']),
     timeout : 30, suite : ['asahi'])
+  test('hk_indirect_count_overflow', executable('hk_indirect_count_overflow_test',
+    files('tests/test-hk-indirect-count-overflow.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_pool_alloc_from_slow',
+      '-Wl,--wrap=hk_pool_cs_alloc',
+      '-Wl,--wrap=hk_dispatch_precomp',
+      '-Wl,--wrap=hk_xfer_check_draw_slow']),
+    timeout : 30, suite : ['asahi'])
 endif
 
 if with_tests

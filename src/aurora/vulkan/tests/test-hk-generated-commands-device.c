@@ -1452,6 +1452,68 @@ check_batched_gfx(void)
    }
 }
 
+/* Counted action-only graphics DGC must respect info->indirectAddressSize when
+ * deciding VDM stream-link truncation eligibility: synthetic args_size_B must
+ * never bypass hk_vdm_truncate_common_eligible(). */
+static void
+check_counted_only_bounds(void)
+{
+   name = "counted action-only bounds";
+   const struct test t = {name, DRAW, .only = true, .counted = true};
+   fill_sequences(&t);
+   pipeline = create_pipeline(&t);
+   VkIndirectCommandsLayoutEXT commands = create_commands_layout(&t);
+
+   static const struct {
+      uint64_t indirect_size;
+      bool fits;
+   } cases[] = {
+      {sizeof(struct sequence) * SEQUENCES, true},
+      {sizeof(struct sequence) * 2, false},
+      {4, false},
+   };
+
+   keep_uploads = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      VkCommandBuffer cb = begin(&t, 0);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkGeneratedCommandsInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .shaderStages = STAGES,
+         .indirectCommandsLayout = commands,
+         .indirectAddress = address + SEQUENCES_B,
+         .indirectAddressSize = cases[i].indirect_size,
+         .maxSequenceCount = SEQUENCES,
+         .sequenceCountAddress = address + COUNT_B,
+      };
+      PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+
+      if (!agx_chip_agx3_path(dev->dev.chip) &&
+          agx_chip_vdm_stream_link_supported(dev->dev.chip)) {
+         struct hk_cs *pre = cmd->current_cs.pre_gfx;
+         CHECK(pre != NULL);
+         if (cases[i].fits) {
+            CHECK(pre->vdm_truncate_pending.count == 1);
+            CHECK(pre->stats.cmds == 0);
+         } else {
+            CHECK(pre->vdm_truncate_pending.count == 0);
+            CHECK(pre->stats.cmds > 0);
+         }
+      }
+
+      end(&t, cb);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   keep_uploads = true;
+   upload_count = 0;
+
+   PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
+   PROC(DestroyPipeline)(device, pipeline, NULL);
+   printf("ok   %s\n", name);
+}
+
 /* What vkd3d-proton asks for before it uses the extension, and the least the
  * specification allows. */
 static void
@@ -1696,6 +1758,7 @@ main(void)
       check(&tests[i]);
    check_many();
    check_batched_gfx();
+   check_counted_only_bounds();
 
    PROC(DestroyPipelineLayout)(device, layout, NULL);
    PROC(DestroyImageView)(device, color_view, NULL);

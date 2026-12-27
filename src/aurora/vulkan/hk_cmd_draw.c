@@ -42077,8 +42077,9 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
 
    /* The pre-graphics compute builder, the VDM truncation patcher and the
     * predicate all read both buffers before the draw is recorded. */
-   hk_xfer_check_draw(cmd, in, in + (uint64_t)stride * (maxDrawCount - 1) +
-                                  out_stride);
+   const uint64_t in_span = (uint64_t)stride * (maxDrawCount - 1) + out_stride;
+   const uint64_t in_end = in_span > UINT64_MAX - in ? UINT64_MAX : in + in_span;
+   hk_xfer_check_draw(cmd, in, in_end);
    hk_xfer_check_draw(cmd, count_addr, count_addr + sizeof(uint32_t));
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -42117,7 +42118,20 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
       return;
    }
 
-   uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
+   uint64_t patched_size;
+   if (__builtin_mul_overflow((uint64_t)out_stride, maxDrawCount,
+                              &patched_size) ||
+       patched_size > UINT32_MAX) {
+      cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+      return;
+   }
+
+   uint64_t patched = hk_pool_alloc(cmd, (uint32_t)patched_size, 4).gpu;
+   if (!patched) {
+      cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
+      return;
+   }
 
    struct hk_pre_gfx_overlap_scope overlap_scope;
    const enum agx_barrier pred_barrier = hk_pre_gfx_overlap_begin(
@@ -42129,6 +42143,8 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
 
    if (indexed) {
       hk_draw_indexed_indirect_inner(commandBuffer, patched, built,
@@ -42206,7 +42222,9 @@ hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
    if (unlikely(cmd->m5_superset.tracking))
       hk_m5_superset_clear(cmd);
 
-   hk_xfer_check_draw(cmd, args, args + args_size_B);
+   const uint64_t args_end =
+      args_size_B > UINT64_MAX - args ? UINT64_MAX : args + args_size_B;
+   hk_xfer_check_draw(cmd, args, args_end);
    if (count)
       hk_xfer_check_draw(cmd, count, count + sizeof(uint32_t));
 }
@@ -42364,7 +42382,7 @@ hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid)
  * False if the vertex shader can tell the difference. */
 bool
 hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
-                            uint64_t args_size_B, uint32_t stride_B,
+                            uint64_t avail_size_B, uint32_t stride_B,
                             uint32_t max_count, uint64_t count, bool indexed)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -42374,7 +42392,7 @@ hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
 
    VkCommandBuffer handle = hk_cmd_buffer_to_handle(cmd);
    if (count) {
-      hk_draw_indirect_count(handle, args, args_size_B, count, max_count,
+      hk_draw_indirect_count(handle, args, avail_size_B, count, max_count,
                              stride_B, indexed, false);
    } else if (indexed) {
       hk_draw_indexed_indirect_inner(handle, args, 0, max_count, stride_B,
@@ -43310,6 +43328,8 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
 
    const uint64_t draw =
       hk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4).gpu;
+   if (!draw)
+      return;
    const uint64_t count =
       hk_buffer_address_ro(counter, counterBufferOffset);
 
@@ -43732,6 +43752,8 @@ hk_CmdDrawIndirectByteCount2EXT(
 
    const uint64_t draw =
       hk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4).gpu;
+   if (!draw)
+      return;
    const uint64_t count =
       hk_address_command_addr(dev, pCounterInfo->addressRange.address,
                               pCounterInfo->addressFlags, true);

@@ -21,8 +21,8 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    uint draw = cl_global_id.x;
    uint words = indexed__2 ? 5 : 4;
    bool enabled = draw < *draw_count;
-   out += draw * words;
-   in += draw * stride_el;
+   out += (uint64_t)draw * words;
+   in += (uint64_t)draw * stride_el;
 
    /* Vulkan strides only guarantee dword alignment, including for the
     * fifth indexed-draw word. The vector builtins require scalar alignment. */
