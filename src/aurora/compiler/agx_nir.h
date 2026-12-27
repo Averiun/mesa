@@ -714,3 +714,5 @@ bool agx_nir_opt_sqrt_threshold_guards(struct nir_shader *shader,
                                        bool allow_preamble,
                                        unsigned max_preamble_halves,
                                        uint16_t *push_count);
+bool agx_nir_opt_narrow_widening_phis(struct nir_shader *shader,
+                                      bool allow_float);
