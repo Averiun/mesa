@@ -1832,11 +1832,23 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
    image->app_attachment =
       (app_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
-   image->sparse_ro_only =
+   const bool strictly_ro =
       app_usage != 0 &&
       (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                      VK_IMAGE_USAGE_SAMPLED_BIT)) == 0;
+   const bool lazy_storage_ro =
+      !strictly_ro &&
+      hk_image_flags_single_va_sparse(dev, pCreateInfo->flags) &&
+      app_usage != 0 &&
+      (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_STORAGE_BIT)) == 0;
+   image->sparse_lazy_storage_ro = lazy_storage_ro;
+   __atomic_store_n(&image->sparse_ro_only,
+                    (strictly_ro || lazy_storage_ro) ? 1u : 0u,
+                    __ATOMIC_RELAXED);
 
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||

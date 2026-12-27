@@ -251,6 +251,13 @@ struct hk_device {
     * read-only shadow mapping is scoped strictly to fixed-function VDM
     * readers (index / indirect args) without raising alias_live. Atomic. */
    uint32_t ro_shadow_live;
+   /* With host_alias.dynamic: live writable tile aliasing restricted strictly
+    * to VK_IMAGE_TILING_OPTIMAL single-VA sparse images (no sparse buffer,
+    * linear sparse image, or direct non-sparse binding shares those pages).
+    * Atomic. Keeps pure-SSBO / buffer compute streams and non-sparse image
+    * barriers off device-wide alias_live while scoping FLUSH_MEMORY and
+    * HK_ALIAS_SITE_OPT_IMG patches to optimal-image-writing streams. */
+   uint32_t opt_img_alias_live;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -1050,6 +1057,18 @@ hk_cdm_alias_scope(const struct hk_device *dev)
            dev->may_alias_memory || p_atomic_read(&dev->alias_live));
 }
 
+/* Whether live writable aliasing restricted to VK_IMAGE_TILING_OPTIMAL
+ * single-VA sparse images is active on a VA-tagged cache chip. When true with
+ * hk_cdm_alias_scope(dev) == false, no VkBuffer, linear image, or non-sparse
+ * image can share a physical page at a second GPU VA; only streams that may
+ * write optimal sparse images need memory-scoped flushes. */
+static inline bool
+hk_cdm_opt_img_alias_active(const struct hk_device *dev)
+{
+   return hk_va_tagged_caches(dev->dev.chip) && dev->host_alias.dynamic &&
+          p_atomic_read(&dev->opt_img_alias_live) != 0;
+}
+
 /* On AGX2 (M1/M2), CDM barrier records upgrade to the full word (0xfffff)
  * once a sparse resource has been used or while any resource with a second
  * GPU virtual address is live (capture-and-replay buffers, imported
@@ -1186,6 +1205,12 @@ unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
 unsigned hk_device_patch_ro_shadow_sites(struct hk_device *dev);
 void hk_device_ro_shadow_began(struct hk_device *dev);
 
+/* Writes only the HK_ALIAS_SITE_OPT_IMG patch sites of live executable command
+ * buffers when writable optimal-image-only sparse tile aliasing begins,
+ * leaving pure-SSBO / buffer compute streams untouched. */
+unsigned hk_device_patch_opt_img_alias_sites(struct hk_device *dev);
+void hk_device_opt_img_alias_began(struct hk_device *dev);
+
 static inline bool
 hk_device_ro_shadow_add(struct hk_device *dev)
 {
@@ -1199,6 +1224,21 @@ hk_device_ro_shadow_put(struct hk_device *dev)
 {
    if (dev->host_alias.dynamic)
       p_atomic_dec(&dev->ro_shadow_live);
+}
+
+static inline bool
+hk_device_opt_img_alias_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->opt_img_alias_live) == 1;
+}
+
+static inline void
+hk_device_opt_img_alias_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->opt_img_alias_live);
 }
 
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
@@ -1306,6 +1346,9 @@ void hk_submit_patch_linear_image_sites(struct hk_device *dev,
 void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
                                      struct vk_command_buffer *const *cmds,
                                      unsigned count);
+void hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
+                                         struct vk_command_buffer *const *cmds,
+                                         unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)

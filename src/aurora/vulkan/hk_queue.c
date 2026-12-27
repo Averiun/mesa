@@ -3235,7 +3235,7 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
             b->dev, b->alias_table, b->va->size_B, b->alias_ops.data,
             util_dynarray_num_elements(&b->alias_ops,
                                        struct hk_sparse_alias_bind_op),
-            b->image != NULL && b->image->sparse_ro_only,
+            b->image,
             &deferred_alias_drop);
       }
 
@@ -20346,6 +20346,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          if (unlikely(p_atomic_read(&dev->ro_shadow_live) != 0))
             hk_submit_patch_ro_shadow_sites(dev, submit->command_buffers,
                                             submit->command_buffer_count);
+         if (unlikely(p_atomic_read(&dev->opt_img_alias_live) != 0))
+            hk_submit_patch_opt_img_alias_sites(dev, submit->command_buffers,
+                                                submit->command_buffer_count);
       }
    }
 
