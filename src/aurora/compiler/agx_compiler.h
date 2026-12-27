@@ -1905,6 +1905,8 @@ bool agx3b_compute_occ_preserves_sample_overlap(
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
+bool agx_remat_split_sibling_better(const struct agx_shader_info *base,
+                                    const struct agx_shader_info *cand);
 unsigned agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs);
 
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,

@@ -33664,6 +33664,72 @@ agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
    return base_spills != 0 && cand_spills < base_spills;
 }
 
+/* Compare an accepted compute split_remat=true sibling against an accepted
+ * split_remat=false tier-lift trial at the same register cap and schedule
+ * mode. Without coalesced-split accounting, the remat-only spiller can
+ * over-evict live ALU chains and emit extra copies around killed vector
+ * splits while still fitting within instruction slack. Keep the
+ * split_remat=true sibling strictly when it preserves occupancy (and Dynamic
+ * Caching granule below 96 halves) with zero regressions in spills, scratch,
+ * memory/texture traffic, waits, or overlap, and strictly improves occupancy,
+ * spills, waits, instruction count, or integer cycle count. */
+bool
+agx_remat_split_sibling_better(const struct agx_shader_info *base,
+                               const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+   const unsigned base_scratch = agx_effective_scratch_B(base);
+   const unsigned cand_scratch = agx_effective_scratch_B(cand);
+   if (cand_spills > base_spills || cand->stats.spills > base->stats.spills ||
+       cand->stats.fills > base->stats.fills || cand_scratch > base_scratch)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+   if (cand_threads < base_threads)
+      return false;
+   if (base->nr_gprs <= 96u &&
+       agx3_192h_occupancy_tier(cand->nr_gprs) <
+          agx3_192h_occupancy_tier(base->nr_gprs))
+      return false;
+
+   if (cand->stats.texture_operations > base->stats.texture_operations ||
+       cand->device_loads > base->device_loads ||
+       cand->shared_loads > base->shared_loads ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
+       cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->loop_carriers > base->loop_carriers ||
+       cand->stats.carriers > base->stats.carriers ||
+       cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
+       cand->loop_sample_overlaps < base->loop_sample_overlaps ||
+       cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps ||
+       cand->loop_mem_overlaps < base->loop_mem_overlaps ||
+       cand->pure_load_stream_overlaps < base->pure_load_stream_overlaps)
+      return false;
+
+   if (cand_threads > base_threads || cand_spills < base_spills ||
+       cand_scratch < base_scratch)
+      return true;
+
+   if (cand->stats.instrs > base->stats.instrs ||
+       cand->stats.native > base->stats.native ||
+       cand->stats.ic > base->stats.ic)
+      return false;
+
+   return cand->stats.cf_drains < base->stats.cf_drains ||
+          cand->loop_carriers < base->loop_carriers ||
+          cand->stats.carriers < base->stats.carriers ||
+          cand->stats.instrs < base->stats.instrs ||
+          cand->stats.native < base->stats.native ||
+          cand->stats.ic < base->stats.ic;
+}
+
 /* Require the same ordered scoreboard events. More than one load can
  * share a slot, so remember the largest issue delay since its last wait.
  * Each wait must cover that delay, preserving every load's lead as well
@@ -35719,15 +35785,33 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       bool lifted_tier = false;
       bool skipped_texture_cliff = false;
       bool skip_unhoisted[ARRAY_SIZE(trials)] = {false};
+      bool has_pending_split_pair = false;
+      struct util_dynarray pending_binary = {0};
+      struct agx_shader_key pending_key = {0};
+      struct agx_shader_info pending_info = {0};
+      unsigned pending_offset = 0;
+      bool pending_shifted = false;
+      enum agx_m5_sample_sched_mode pending_sched_mode = selected_sched_mode;
+      unsigned pending_remat_cap = 0;
+      bool pending_split_remat = false;
+      unsigned pending_sampled_cap = selected_sampled_cap;
+      bool pending_clear_hoist = false;
+      unsigned pending_hoist_dist = 0;
       for (unsigned i = 0; i < ARRAY_SIZE(trials); ++i) {
          const unsigned target = trials[i].cap;
          const bool split_remat = trials[i].split_remat;
-         if (!trials[i].enabled || (target && gprs <= target))
+         if (!trials[i].enabled || (target && gprs <= target)) {
+            if (has_pending_split_pair)
+               break;
             continue;
+         }
          if (trials[i].texture_cliffs &&
              !agx3b_should_retry_texture_cliffs(out, threads,
-                                                skipped_texture_cliff))
+                                                skipped_texture_cliff)) {
+            if (has_pending_split_pair)
+               break;
             continue;
+         }
          if (trials[i].unhoist) {
             bool redundant = false;
             for (unsigned j = 0; j < i; ++j) {
@@ -35740,8 +35824,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   break;
                }
             }
-            if (redundant)
+            if (redundant) {
+               if (has_pending_split_pair)
+                  break;
                continue;
+            }
          }
 
          struct util_dynarray trial = {0};
@@ -35947,17 +36034,72 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               (trials[i].pressure_first || trials[i].unhoist)) ||
             agx3b_compute_occ_preserves_sample_overlap(out, &info);
 
-         if (ok && fits && ssbo_loads_ok && vertex_remat_ok &&
-             agx3b_sample_overlap_ok &&
-             (!trials[i].cliff_rescue ||
-              agx3b_cliff_unhoist_better(out, &info)) &&
-             (!trials[i].gfx_split_remat ||
-              agx3b_gfx_split_remat_better(out, &info)) &&
-             (trial_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES ||
-              agx3b_texture_cliff_retry_better(out, &info)) &&
-             agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
-             agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
-             remat_better) {
+         const bool accepted =
+            ok && fits && ssbo_loads_ok && vertex_remat_ok &&
+            agx3b_sample_overlap_ok &&
+            (!trials[i].cliff_rescue ||
+             agx3b_cliff_unhoist_better(out, &info)) &&
+            (!trials[i].gfx_split_remat ||
+             agx3b_gfx_split_remat_better(out, &info)) &&
+            (trial_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES ||
+             agx3b_texture_cliff_retry_better(out, &info)) &&
+            agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+            agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
+            remat_better;
+
+         if (has_pending_split_pair) {
+            if (accepted &&
+                agx_remat_split_sibling_better(&pending_info, &info)) {
+               util_dynarray_fini(&pending_binary);
+               pending_binary = trial;
+               pending_key = trial_key;
+               pending_info = info;
+               pending_offset = offset;
+               pending_shifted = shifted;
+               pending_sched_mode = trial_sched_mode;
+               pending_remat_cap = target;
+               pending_split_remat = split_remat;
+               pending_sampled_cap =
+                  target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
+               pending_clear_hoist = trials[i].unhoist || !trial_hoist_window;
+               pending_hoist_dist = trial_hoist_dist;
+            } else {
+               agx_drop_trial(&trial, refusal);
+            }
+            break;
+         }
+
+         if (accepted) {
+            /* When a split_remat=false tier-lift trial fits within instruction
+             * slack by over-rematerializing around uncoalesced killed vector
+             * splits, also check its immediately following split_remat=true
+             * sibling against the same step baseline and keep whichever
+             * produces tighter code at the lifted occupancy tier. */
+            const bool defer_for_split_sibling =
+               !split_remat && target != 0 &&
+               i + 1 < ARRAY_SIZE(trials) && trials[i + 1].enabled &&
+               trials[i + 1].split_remat && trials[i + 1].cap == target &&
+               trials[i + 1].pressure_first == trials[i].pressure_first &&
+               trials[i + 1].unhoist == trials[i].unhoist &&
+               trials[i + 1].cliff_rescue == trials[i].cliff_rescue &&
+               trials[i + 1].gfx_split_remat == trials[i].gfx_split_remat &&
+               trials[i + 1].texture_cliffs == trials[i].texture_cliffs;
+            if (defer_for_split_sibling) {
+               has_pending_split_pair = true;
+               pending_binary = trial;
+               pending_key = trial_key;
+               pending_info = info;
+               pending_offset = offset;
+               pending_shifted = shifted;
+               pending_sched_mode = trial_sched_mode;
+               pending_remat_cap = target;
+               pending_split_remat = split_remat;
+               pending_sampled_cap =
+                  target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
+               pending_clear_hoist = trials[i].unhoist || !trial_hoist_window;
+               pending_hoist_dist = trial_hoist_dist;
+               continue;
+            }
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -35992,6 +36134,30 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
 
          agx_drop_trial(&trial, refusal);
+      }
+
+      if (has_pending_split_pair) {
+         util_dynarray_fini(binary);
+         *binary = pending_binary;
+         *key = pending_key;
+         *out = pending_info;
+         *offset_out = pending_offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = pending_shifted;
+         selected_sched_mode = pending_sched_mode;
+         selected_remat_cap = pending_remat_cap;
+         selected_split_remat = pending_split_remat;
+         selected_sampled_cap = pending_sampled_cap;
+         if (pending_clear_hoist) {
+            hoist_window = 0;
+            selected_hoist_ra_cap = 0;
+            hoist_max_dist = 0;
+         } else {
+            hoist_max_dist = pending_hoist_dist;
+         }
+         lifted_tier =
+            agx_occupancy_for_register_count(out->nr_gprs).max_threads >
+            threads;
       }
 
       if (!lifted_tier)
