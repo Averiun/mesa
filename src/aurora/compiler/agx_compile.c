@@ -3511,6 +3511,7 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
    enum agx_format format = format_for_bitsize(instr->def.bit_size);
    unsigned nr = instr->def.num_components;
    unsigned mask = BITFIELD_MASK(nr);
+   const bool coherent = nir_is_coherent(instr);
 
    if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
        format == AGX_FORMAT_I8 && nr > 1) {
@@ -3521,9 +3522,10 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
             nir_alu_instr *pack = nir_instr_as_alu(nir_src_use_instr(use));
             if (agx_pack_32_4x8_zero_copy_load(&b->shader->key->dev, instr,
                                                pack)) {
-               agx_local_load_to(b, agx_def_index(&pack->def), base, index,
-                                 format, mask)
-                  ->memory_is_packed = true;
+               agx_instr *ld = agx_local_load_to(
+                  b, agx_def_index(&pack->def), base, index, format, mask);
+               ld->memory_is_packed = true;
+               ld->coherent = coherent;
                return;
             }
          }
@@ -3533,8 +3535,10 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
        * Keep the vector memory transaction and unpack its physical payload. */
       const unsigned nr_halves = DIV_ROUND_UP(nr, 2);
       agx_index packed = agx_vec_temp(b->shader, AGX_SIZE_16, nr_halves);
-      agx_local_load_to(b, packed, base, index, format, mask)->memory_is_packed =
-         true;
+      agx_instr *ld =
+         agx_local_load_to(b, packed, base, index, format, mask);
+      ld->memory_is_packed = true;
+      ld->coherent = coherent;
       agx_index halves[2] = {agx_null()};
       agx_emit_split(b, halves, packed, nr_halves);
       agx_unpack_integer_8_agx3(b, dst, halves, nr);
@@ -3542,7 +3546,7 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
       return;
    }
 
-   agx_local_load_to(b, dst, base, index, format, mask);
+   agx_local_load_to(b, dst, base, index, format, mask)->coherent = coherent;
    agx_emit_cached_split(b, dst, nr);
 }
 
@@ -36707,6 +36711,15 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             selected_hoist_ra_cap != 0 && target != 0 && !spilling && ok &&
             cand_threads > threads && !agx_spill_ops(&info.stats) &&
             !agx_effective_scratch_B(&info);
+         const unsigned remat_local_slack =
+            (target != 0 && !spilling && ok && cand_threads > threads &&
+             !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info) &&
+             info.remat_readonly_local_loads > 0 &&
+             info.device_loads <= out->device_loads &&
+             info.stats.texture_operations <= out->stats.texture_operations)
+               ? MIN2((unsigned)info.remat_readonly_local_loads,
+                      MIN2(16u, MAX2(8u, out->shared_loads / 4u)))
+               : 0u;
          const bool clean_big_occ_lift =
             allow_occ_carrier_slack && target != 0 && !spilling && ok &&
             cand_threads > threads && !agx_spill_ops(&info.stats) &&
@@ -36719,7 +36732,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
             info.device_loads <=
                out->device_loads + MAX2(2u, out->device_loads / 32u) &&
-            info.shared_loads <= out->shared_loads;
+            info.shared_loads <= out->shared_loads + remat_local_slack;
          const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
          const unsigned base_native = agx_pre_dead_copy_native(out);
          const unsigned occ_air_slack =
@@ -36789,7 +36802,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          const bool ssbo_loads_ok =
             (!agx3_ssbo_remat && !m5_strict_occ_remat) ||
             (info.device_loads <= out->device_loads &&
-             info.shared_loads <= out->shared_loads &&
+             info.shared_loads <= out->shared_loads + remat_local_slack &&
              (!m5_strict_occ_remat ||
               (info.stats.texture_operations <= out->stats.texture_operations &&
                (!out->has_pure_load_block ||

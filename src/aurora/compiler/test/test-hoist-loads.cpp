@@ -3617,8 +3617,7 @@ TEST_F(HoistLoads, FogKeepsTextureLoadsInReductionOrder)
       agx_instr *second = tap();
       agx_unit_test(b, agx_fadd(b, alu, second->dest[0]));
       ASSERT_TRUE(agx_hoist_loads(b->shader));
-      EXPECT_EQ(fog ? first->link.next : second->link.next,
-                fog ? &second->link : &first->link);
+      EXPECT_EQ(first->link.next, &second->link);
       ralloc_free(n.shader);
    }
 }
@@ -4305,4 +4304,80 @@ TEST_F(HoistLoads, Agx3VertexHoistDoesNotCrossDepth0WithDependentLoad)
    /* Both depth-0 loads (ld_ptr and ld_indep) issue ahead of depth-1 ld_dep. */
    EXPECT_LT(pos_ptr, pos_dep);
    EXPECT_LT(pos_indep, pos_dep);
+}
+
+/* On AGX3 compute and fragment shaders, agx_hoist_loads preserves FIFO issue
+ * order across TEXTURE_SAMPLE, TEXTURE_LOAD, and IMAGE_LOAD so each tap still
+ * hoists above intervening ALU without reversing the stream into LIFO. */
+TEST_F(HoistLoads, Agx3PreservesFifoTextureOrderAcrossOpsAndStages)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_FRAGMENT},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.stage);
+      agx_shader_key key = {};
+      key.dev.encoding = tc.enc;
+      key.dev.chip = tc.chip;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = tc.stage;
+
+      agx_index coords = agx_uniform(0, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_index x = agx_mov_imm(b, 32, 0x3f800000);
+
+      agx_instr *t0 = agx_texture_sample_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), coords, agx_zero(), agx_zero(),
+         agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+         0x1, false, false, false, AGX_GATHER_NONE, false);
+      agx_instr *a0 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, x);
+      agx_instr *t1 = agx_texture_load_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), coords, agx_zero(), agx_zero(),
+         agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+         0x1, false, false);
+      agx_instr *a1 =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), a0->dest[0], x);
+      agx_instr *t2 = agx_image_load_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), coords, agx_zero(), agx_zero(),
+         agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+         0x1, false, false, false);
+
+      agx_unit_test(b, a1->dest[0]);
+      agx_unit_test(b, t0->dest[0]);
+      agx_unit_test(b, t1->dest[0]);
+      agx_unit_test(b, t2->dest[0]);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+      agx_validate(b->shader, "agx3 fifo texture hoist");
+
+      unsigned pos = 0, p_t0 = ~0u, p_t1 = ~0u, p_t2 = ~0u, p_a0 = ~0u,
+               p_a1 = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == t0)
+            p_t0 = pos;
+         else if (I == t1)
+            p_t1 = pos;
+         else if (I == t2)
+            p_t2 = pos;
+         else if (I == a0)
+            p_a0 = pos;
+         else if (I == a1)
+            p_a1 = pos;
+         pos++;
+      }
+      EXPECT_LT(p_t0, p_t1);
+      EXPECT_LT(p_t1, p_t2);
+      EXPECT_LT(p_t2, p_a0);
+      EXPECT_LT(p_a0, p_a1);
+   }
 }
