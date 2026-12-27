@@ -8948,6 +8948,33 @@ stamps_host_alias_enabled(const struct hk_device *dev)
    return dev && dev->ts_alias_pack_enabled && stamps_host_published(dev);
 }
 
+/* Whether attaching an end timestamp directly to compute stream cs and calling
+ * stamp_wait(cmd, cs, dep) would retroactively stall work already recorded in
+ * cs behind an earlier render or (under COMPUTE_MULTI_CHANNEL) behind an
+ * earlier independent compute stream. */
+static bool
+stamp_wait_delays_cdm(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                      const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
+{
+   if (cs->type != HK_CS_CDM || !cs->stats.cmds || cs->stamp_carrier_launch ||
+       cmd->sync.pin_cs)
+      return false;
+
+   if (dep[HK_SYNC_VDM].cut &&
+       !cdm_waits_for_render(cmd, cs, dep[HK_SYNC_VDM].cut))
+      return true;
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if ((dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
+       dep[HK_SYNC_CDM].cut) {
+      const struct hk_cs *have = cs->sync.dep[HK_SYNC_CDM].cut;
+      if (!have || have == cs || have->sync.seq < dep[HK_SYNC_CDM].cut->sync.seq)
+         return true;
+   }
+
+   return false;
+}
+
 /* An end stamp is written when a command completes, so ordering it after
  * earlier work orders that command's completion: for a render, its fragment
  * half alone. */
@@ -9718,15 +9745,19 @@ hk_sync_flush_pending_timestamp(struct hk_cmd_buffer *cmd)
    struct hk_cs *tail = last_stream(cmd);
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    if (tail && !tail->timestamp.end.handle) {
-      tail->timestamp.end = req;
-      note_timestamp_on_stream(cmd, tail);
       qreset_dep(cmd, tail, dep);
-      stamp_wait(cmd, tail, dep);
-      if (tail == cmd->current_cs.cs) {
-         stamp_carrier_launch(cmd);
-         hk_cmd_buffer_end_compute(cmd);
+      if (!stamp_wait_delays_cdm(cmd, tail, dep)) {
+         tail->timestamp.end = req;
+         note_timestamp_on_stream(cmd, tail);
+         stamp_wait(cmd, tail, dep);
+         if (tail == cmd->current_cs.cs) {
+            stamp_carrier_launch(cmd);
+            hk_cmd_buffer_end_compute(cmd);
+         }
+         return;
       }
-      return;
+      if (cmd->current_cs.cs)
+         hk_cmd_buffer_end_compute(cmd);
    }
 
    /* Nothing to ride on: a command of its own, ordered after nothing but
@@ -9975,7 +10006,17 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, tail, dep);
 
-   if (tail && !tail->timestamp.end.handle) {
+   /* Do not attach an end timestamp to an independent compute stream when
+    * stamp_wait() would retroactively stall its recorded work behind an
+    * earlier render or (under COMPUTE_MULTI_CHANNEL) behind an earlier
+    * compute stream. Close the compute stream un-stalled and emit a dedicated
+    * timestamp carrier ordered after both the compute work and the rest of
+    * the timestamp's first scope. */
+   const bool tail_delayed =
+      tail && !tail->timestamp.end.handle &&
+      stamp_wait_delays_cdm(cmd, tail, dep);
+
+   if (tail && !tail->timestamp.end.handle && !tail_delayed) {
       tail->timestamp.end = req;
       note_timestamp_on_stream(cmd, tail);
       if (st->stamp_copy_count)
@@ -10043,7 +10084,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
     * potential hold per copy batch instead of a command per stamp. */
    const bool merge_tail = pass_merge_tail(cmd, tail);
    const bool carrier_run_full = stamp_carrier_run_full(cmd, tail);
-   if (tail && st->stamp_copy_count < HK_SYNC_STAMP_COPIES &&
+   if (tail && tail->timestamp.end.handle &&
+       st->stamp_copy_count < HK_SYNC_STAMP_COPIES &&
        !tail->timestamp.end.event &&
        (!stamps_host_published(hk_cmd_buffer_device(cmd)) || merge_tail ||
         carrier_run_full) &&
@@ -10084,6 +10126,12 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
     * tail included: tail is no stream this stamp rides on. Pending copies
     * that get carriers of their own take them first, in recording order,
     * rather than riding on this one as a launch. */
+   if (tail_delayed) {
+      if (st->stamp_copy_count)
+         st->stamp_copy_must_copy = true;
+      if (cmd->current_cs.cs)
+         hk_cmd_buffer_end_compute(cmd);
+   }
    hk_sync_end_cs_if_timestamped(cmd);
    if (stamp_copies_as_carriers(cmd))
       hk_sync_flush_stamp_copies(cmd);
