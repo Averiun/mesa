@@ -35454,3 +35454,94 @@ TEST_F(AGX3PackBinary, Agx3bSixteenBitUniformIcmpselEncodesAndPromotes)
       EXPECT_EQ(I->src[3].type, AGX_INDEX_UNIFORM);
    }
 }
+
+/*
+ * AGX3D shares AGX3C's 16-bit immediate control-flow integer compare
+ * encoding (agx3_cf_icmp_imm16_runtime): nonzero 8-bit immediates stay inline
+ * across agx_lower_agx3_cf_constants(), pack across all five integer
+ * conditions and both even/odd halves, and transcode cleanly to agx3d.
+ */
+TEST_F(AGX3PackBinary, Agx3dHalfImmediateControlFlow)
+{
+   /* 1. agx_lower_agx3_cf_constants() keeps 16-bit IF_ICMP/WHILE_ICMP/
+    *    BREAK_IF_ICMP nonzero 8-bit immediates inline on AGX3D. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = true;
+      agx_block *after = agx_test_block(b->shader);
+      agx_index h = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *br =
+         agx_if_icmp(b, h, agx_immediate(3), 1, AGX_ICOND_UEQ, false, after);
+      agx_pop_exec(b, 1);
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_stop(&ab);
+
+      EXPECT_FALSE(agx_lower_agx3_cf_constants(b->shader));
+      EXPECT_EQ(br->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(br->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(br->src[1].value, 3u);
+   }
+
+   /* 2. Pack + transcode to agx3d across all five conditions (EQ/ULT/UGT/
+    *    SLT/SGT), nonzero immediates, odd high half, and reversed operand
+    *    order. */
+   struct Case {
+      enum agx_icond icond;
+      uint16_t reg;
+      uint8_t imm;
+      bool imm_first;
+      bool expect_sign;
+   };
+   const Case cases[] = {
+      {AGX_ICOND_UEQ, 5, 2, false, false},
+      {AGX_ICOND_ULT, 17, 3, false, false},
+      {AGX_ICOND_UGT, 199, 4, false, false},
+      {AGX_ICOND_SLT, 11, 127, false, true},
+      {AGX_ICOND_SGT, 12, 255, false, true},
+      {AGX_ICOND_ULT, 7, 5, true, false},
+   };
+   for (const Case &c : cases) {
+      SCOPED_TRACE(std::to_string(c.icond) + "_" + std::to_string(c.reg) + "_" +
+                   std::to_string(c.imm));
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = true;
+      b->shader->max_reg = 220;
+      agx_block *after = agx_test_block(b->shader);
+      agx_index h = agx_register(c.reg, AGX_SIZE_16);
+      agx_index imm = agx_immediate(c.imm);
+      agx_if_icmp(b, c.imm_first ? imm : h, c.imm_first ? h : imm, 1, c.icond,
+                  false, after);
+      agx_pop_exec(b, 1);
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_stop(&ab);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      unsigned saw_icmp = 0;
+      for (size_t at = 0; at < bin.size;) {
+         const signed len = agx3d_instr_length(code + at, bin.size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(&agx3d_table, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0 && agx3d_table.forms[form].mnemonic == AGX3_MN_icmp) {
+            saw_icmp++;
+            EXPECT_EQ(f[2], c.reg);
+            EXPECT_EQ(f[10], 1u);
+            EXPECT_EQ(f[14], c.expect_sign ? 1u : 0u);
+            EXPECT_EQ(f[16], c.imm);
+            EXPECT_EQ(f[24], 1u);
+            EXPECT_EQ(f[25], 1u);
+         }
+         at += len;
+      }
+      EXPECT_EQ(saw_icmp, 1u);
+      util_dynarray_fini(&bin);
+   }
+}

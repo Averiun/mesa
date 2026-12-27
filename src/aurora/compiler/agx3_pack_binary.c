@@ -9569,9 +9569,7 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
       enum agx3_cf_icond cond16;
       if (source.kill || !agx3_cf_map_icond(I->icond, &cond16) ||
           (imm_first && !agx3_cf_swap_icond(&cond16)) ||
-          !(g18g
-             ? agx3_cf_icmp_imm16_runtime_g18g
-             : agx3_cf_icmp_imm16_runtime)(enc, cond16, flag_slot, source.value,
+          !agx3_cf_icmp_imm16_runtime(enc, cond16, flag_slot, source.value,
              (uint8_t)constant.value,
              (struct agx3_cf_source_hints){source.cache, source.discard},
              wait_mask, bytes, &len))
