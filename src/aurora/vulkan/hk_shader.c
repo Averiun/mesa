@@ -15160,7 +15160,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       bool lower_lod_bias, uint32_t min_lod_mask,
                       bool lower_minmax, bool minmax_border_active,
                       bool lower_sparse_texel, bool allow_long_texel,
-                      uint8_t store_window_mask, bool can_post_lower)
+                      uint8_t store_window_mask, bool can_post_lower,
+                      bool *added_loop_out)
 {
    struct vk_pipeline_robustness_state norobust_rs_pre;
    if (HK_PERF(dev, NOROBUST)) {
@@ -15244,8 +15245,11 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
             NIR_PASS(lowered_f64, nir, nir_shader_intrinsics_pass,
                      hk_lower_float64_atomic, nir_metadata_none,
                      (void *)(uintptr_t)skip_global_f64);
-            if (lowered_f64)
+            if (lowered_f64) {
                hk_nir_lower_softfloat64(dev, nir);
+               if (added_loop_out)
+                  *added_loop_out = true;
+            }
          }
       }
    }
@@ -16173,7 +16177,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const bool post_lower =
       hk_lower_nir_post_tex(dev, nir, rs, false, 0u, lower_minmax,
                             lower_custom_border, true, true, sw_mask,
-                            can_post_lower);
+                            can_post_lower, NULL);
    if (can_post_lower_out)
       *can_post_lower_out = post_lower;
 }
@@ -24697,17 +24701,6 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
       ralloc_free(shader->g17p_mono_postopt_nir);
       shader->g17p_mono_postopt_nir = NULL;
    }
-   if (shader->info.agx3_combined_sampler_valid)
-      opt->any_variant_combined_sampler = true;
-   if (shader->info.writes_external_memory)
-      opt->any_variant_writes_external_memory = true;
-   if (shader->info.reads_global_memory ||
-       shader->info.writes_external_memory ||
-       shader->info.reads_texel_buffers)
-      opt->any_variant_buf_reads_unsafe = true;
-   if (hk_shader_uses_storage_images(shader))
-      opt->any_variant_uses_storage_images = true;
-   opt->variant_flags_valid = true;
    if (reopt->stage == MESA_SHADER_COMPUTE && reopt->pack_loop_bound.valid)
       shader->pack_loop_bound = reopt->pack_loop_bound;
    if (reopt->stage == MESA_SHADER_FRAGMENT) {
@@ -24720,6 +24713,17 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
                                     src->api_reads_ubo,
                                     src->api_reads_global_memory);
    }
+   if (shader->info.agx3_combined_sampler_valid)
+      opt->any_variant_combined_sampler = true;
+   if (shader->info.writes_external_memory)
+      opt->any_variant_writes_external_memory = true;
+   if (shader->info.reads_global_memory ||
+       shader->info.writes_external_memory ||
+       shader->info.reads_texel_buffers)
+      opt->any_variant_buf_reads_unsafe = true;
+   if (hk_shader_uses_storage_images(shader))
+      opt->any_variant_uses_storage_images = true;
+   opt->variant_flags_valid = true;
    if (fs2cs_nir && !shader->info.fs.has_input_attachments &&
        !shader->info.writes_external_memory &&
        !shader->info.writes_images &&
@@ -27664,7 +27668,7 @@ hk_clone_local_read_nir(struct hk_device *dev, const nir_shader *nir,
             ? lazy->min_lod_emulated_mask
             : 0u,
          lower_minmax, lower_border, !lazy->deferred_sparse_bda,
-         !lazy->deferred_long_texel, sw_mask, can_post_lower);
+         !lazy->deferred_long_texel, sw_mask, can_post_lower, NULL);
    }
    NIR_PASS(_, lr_nir, hk_nir_widen_16bit_varyings, HK_NIR_WIDEN_16BIT_INPUTS);
    NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass, hk_widen_integer_io,
@@ -27687,6 +27691,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const bool *reads_buffer_memory_in,
                   const bool *reads_ubo_in,
                   const bool *reads_global_memory_in,
+                  const bool *mesh_reads_draw_id_in,
+                  const bool *mesh_reads_num_workgroups_in,
                   bool m5_no_grid_record,
                   bool twin_has_vertex_robustness,
                   struct hk_byte_stencil_candidate *bs_cand,
@@ -27797,41 +27803,46 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    /* hk_shader_reads_external_memory() must inspect unlowered Vulkan NIR
     * before hk_lower_nir_ex() lowers UBOs to global loads. When the caller
-    * already lowered the shader (hk_compile_shaders()), it passes the
-    * pre-lowering result via reads_external_memory_in; otherwise scan
-    * unlowered NIR here and keep the conservative answer for twins or
-    * already-lowered NIR. */
+    * already lowered the shader (hk_compile_shaders() or hk_compile_twin()),
+    * it passes the pre-lowering result via reads_external_memory_in; otherwise
+    * scan unlowered NIR here and keep the conservative answer for twins or
+    * already-lowered NIR without pre-lowering results. */
    const bool api_reads_external_memory =
-      twin_of != NULL ? true
-      : reads_external_memory_in != NULL ? *reads_external_memory_in
-      : (nir->info.io_lowered || hk_shader_reads_external_memory(nir));
+      reads_external_memory_in != NULL ? *reads_external_memory_in
+      : (twin_of != NULL || nir->info.io_lowered ||
+         hk_shader_reads_external_memory(nir));
    const bool api_reads_buffer_memory =
-      twin_of != NULL ? true
-      : reads_buffer_memory_in != NULL ? *reads_buffer_memory_in
-      : (nir->info.io_lowered || hk_shader_reads_buffer_memory(nir));
+      reads_buffer_memory_in != NULL ? *reads_buffer_memory_in
+      : (twin_of != NULL || nir->info.io_lowered ||
+         hk_shader_reads_buffer_memory(nir));
    const bool api_reads_ubo =
-      twin_of != NULL ? true
-      : reads_ubo_in != NULL ? *reads_ubo_in
-      : (nir->info.io_lowered || hk_shader_reads_ubo(nir));
+      reads_ubo_in != NULL ? *reads_ubo_in
+      : (twin_of != NULL || nir->info.io_lowered ||
+         hk_shader_reads_ubo(nir));
    const bool api_reads_global_memory =
-      twin_of != NULL ? true
-      : reads_global_memory_in != NULL ? *reads_global_memory_in
-      : (nir->info.io_lowered || hk_shader_reads_global_memory(nir));
+      reads_global_memory_in != NULL ? *reads_global_memory_in
+      : (twin_of != NULL || nir->info.io_lowered ||
+         hk_shader_reads_global_memory(nir));
 
    /* hk_lower_nir turns these into draw-root loads. Scan for them first
     * (after compute system-value lowering, which can introduce
-    * num_workgroups); NIR that arrives already lowered keeps the
-    * conservative answer. */
+    * num_workgroups); callers that already ran hk_preprocess_nir()/lowering
+    * pass the pre-lowering results via mesh_reads_*_in, otherwise NIR that
+    * arrives already lowered keeps the conservative answer. */
    const bool mesh_reads_draw_id =
       (nir->info.stage == MESA_SHADER_MESH ||
        nir->info.stage == MESA_SHADER_TASK) &&
-      (nir->info.io_lowered ||
-       hk_nir_reads_intrinsic(nir, nir_intrinsic_load_draw_id));
+      (mesh_reads_draw_id_in != NULL
+          ? *mesh_reads_draw_id_in
+          : (nir->info.io_lowered ||
+             hk_nir_reads_intrinsic(nir, nir_intrinsic_load_draw_id)));
    const bool mesh_reads_num_workgroups =
       (nir->info.stage == MESA_SHADER_MESH ||
        nir->info.stage == MESA_SHADER_TASK) &&
-      (nir->info.io_lowered ||
-       hk_nir_reads_intrinsic(nir, nir_intrinsic_load_num_workgroups));
+      (mesh_reads_num_workgroups_in != NULL
+          ? *mesh_reads_num_workgroups_in
+          : (nir->info.io_lowered ||
+             hk_nir_reads_intrinsic(nir, nir_intrinsic_load_num_workgroups)));
 
    if (!mesh_sw_nir && !nir->info.io_lowered && !nir->info.internal &&
        hk_gen1_mesh_wants_compute(
@@ -28577,6 +28588,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       run_post_tex = true;
    }
    if (run_post_tex) {
+      bool post_tex_added_loop = false;
       can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness,
                                              post_lower_lod_bias,
                                              post_min_lod_target,
@@ -28585,7 +28597,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                                              post_sparse_texel,
                                              post_allow_long_texel,
                                              post_store_window_target,
-                                             can_post_lower);
+                                             can_post_lower,
+                                             &post_tex_added_loop);
+      if (post_tex_added_loop)
+         memset(&local_pack_lb, 0, sizeof(local_pack_lb));
    }
 
    /* A G17P fragment shader compiled without its mesh shader cannot know
@@ -29794,6 +29809,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                              static_set_mask);
       if (result == VK_SUCCESS) {
          obj->variants[0].info.writes_external_memory = api_writes_external_memory;
+         obj->variants[0].info.mesh.reads_draw_id = mesh_reads_draw_id;
+         obj->variants[0].info.mesh.reads_num_workgroups =
+            mesh_reads_num_workgroups;
          obj->variants[0].info.mesh.payload_size_B = stride_B;
       }
    } else if (sw_stage == MESA_SHADER_TASK) {
@@ -30293,7 +30311,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          struct hk_vs_position *pos = &shader->info.vs.position;
          for (unsigned j = 0; j < HK_POS_UBOS; ++j) {
             struct hk_position_ubo *ubo = &pos->ubos[j];
-            if (pos->program.loads[j] && ubo->set < info->set_layout_count &&
+            if (pos->program.loads[j] && info->set_layouts &&
+                ubo->set < info->set_layout_count &&
                 info->set_layouts[ubo->set])
                ubo->push_ubo = hk_cover_push_ubo(
                   vk_to_hk_descriptor_set_layout(info->set_layouts[ubo->set]),
@@ -30543,8 +30562,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          fs2cs_nir = NULL;
       }
       free(fs2cs_nir);
-      if (shader->info.agx3_combined_sampler_valid)
-         obj->any_variant_combined_sampler = true;
       if (sw_stage == MESA_SHADER_COMPUTE && local_pack_lb.valid)
          shader->pack_loop_bound = local_pack_lb;
       if (bs_cand && bs_cand->tiled_nir && sw_stage == MESA_SHADER_COMPUTE) {
@@ -30698,6 +30715,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    hk_foreach_variant(obj, v) {
+      if (v->info.agx3_combined_sampler_valid)
+         obj->any_variant_combined_sampler = true;
       if (v->info.writes_external_memory)
          obj->any_variant_writes_external_memory = true;
       if (v->info.reads_global_memory ||
@@ -30754,7 +30773,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    VkResult result = hk_compile_shader_impl(dev, info, state, features,
                                             allocator, NULL, NULL, false, false,
                                             false, NULL, NULL, NULL, NULL, NULL,
-                                            NULL,
+                                            NULL, NULL, NULL,
                                             false, false, bs_ptr, s2d_ptr,
                                             co_ptr, NULL, NULL, false, 0u, NULL,
                                             HK_TWIN_BORDER,
@@ -30907,9 +30926,9 @@ hk_compile_meta_shader(struct hk_device *dev,
    hk_preprocess_nir_internal(dev->vk.physical, b.shader);
    VkResult result = hk_compile_shader_impl(
       dev, &info, NULL, NULL, NULL, NULL, NULL, false, false, false, NULL, NULL,
-      NULL, NULL, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, false, 0u,
-      NULL, HK_TWIN_BORDER, false, NULL, false, 0, true, true, NULL, NULL,
-      conservative ? gs : NULL, false, false, out);
+      NULL, NULL, NULL, NULL, NULL, NULL, false, false, NULL, NULL, NULL, NULL,
+      NULL, false, 0u, NULL, HK_TWIN_BORDER, false, NULL, false, 0, true, true,
+      NULL, NULL, conservative ? gs : NULL, false, false, out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *out, NULL);
    if (result != VK_SUCCESS || !cache)
@@ -31017,6 +31036,17 @@ hk_twin_set_sparse_bda_deferred(const struct hk_api_shader *obj,
       shader->sparse_bda_deferred_store_window = true;
 }
 
+static const struct hk_shader *
+hk_api_shader_first_variant(const struct hk_api_shader *obj)
+{
+   const unsigned count = hk_api_num_variants(obj);
+   for (unsigned i = 0; i < count; ++i) {
+      if (obj->variants[i].compiled)
+         return &obj->variants[i];
+   }
+   return NULL;
+}
+
 static VkResult
 hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                 const struct hk_border_source *src,
@@ -31030,6 +31060,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
 {
    *built = NULL;
    nir_shader *nir = NULL;
+   bool fallback_added_loop = false;
    if (src->nir) {
       nir = hk_deserialize_nested_nir(NULL, src->nir, src->nir_size,
                                       obj->vk.stage);
@@ -31082,7 +31113,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                obj->sparse_bda_source == NULL,
                                obj->long_texel_source == NULL ||
                                   apply_long_texel,
-                               sw_mask, false);
+                               sw_mask, false, &fallback_added_loop);
       }
    }
    if (!nir)
@@ -31205,16 +31236,94 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       .store_window_candidate_mask = twin_sw_cand,
       .store_window_emulated_mask = twin_sw_emu,
    };
+   const struct hk_shader *base = hk_api_shader_first_variant(obj);
+   const struct hk_shader *hw_vs =
+      obj->vk.stage == MESA_SHADER_VERTEX &&
+      obj->variants[HK_VS_VARIANT_HW].compiled
+         ? &obj->variants[HK_VS_VARIANT_HW]
+         : NULL;
+   const bool have_base_reads =
+      base != NULL && (obj->vk.stage == MESA_SHADER_VERTEX ||
+                       obj->vk.stage == MESA_SHADER_FRAGMENT);
+   const bool twin_reads_external_memory =
+      obj->vk.stage == MESA_SHADER_FRAGMENT && obj->sample_source
+         ? obj->sample_source->api_reads_external_memory
+      : have_base_reads ? base->info.reads_external_memory
+                        : true;
+   const bool twin_reads_buffer_memory =
+      have_base_reads
+         ? (base->info.reads_external_memory &&
+            !base->info.reads_external_images_only)
+         : true;
+   const bool twin_reads_ubo =
+      obj->vk.stage == MESA_SHADER_FRAGMENT && obj->sample_source
+         ? obj->sample_source->api_reads_ubo
+      : have_base_reads ? base->info.reads_ubo
+                        : true;
+   const bool twin_reads_global_memory =
+      obj->vk.stage == MESA_SHADER_FRAGMENT && obj->sample_source
+         ? obj->sample_source->api_reads_global_memory
+      : have_base_reads ? base->info.reads_global_memory
+                        : true;
+   const bool have_base_mesh =
+      base != NULL && (obj->vk.stage == MESA_SHADER_MESH ||
+                       obj->vk.stage == MESA_SHADER_TASK);
+   const bool twin_mesh_reads_draw_id =
+      have_base_mesh ? base->info.mesh.reads_draw_id : true;
+   const bool twin_mesh_reads_num_workgroups =
+      have_base_mesh ? base->info.mesh.reads_num_workgroups : true;
+   struct hk_vs_cover_info twin_vs_cover = {0};
+   const struct hk_vs_cover_info *twin_vs_cover_ptr = NULL;
+   if (hw_vs != NULL && src != obj->viewport_source && !obj->viewport_remap) {
+      twin_vs_cover = (struct hk_vs_cover_info){
+         .position = hw_vs->info.vs.position,
+         .note = hw_vs->info.vs.note,
+         .mask = hw_vs->info.vs.covers_clip_mask,
+         .winding = hw_vs->info.vs.covers_clip_winding,
+         .z_mask = hw_vs->info.vs.covers_clip_z_mask,
+         .const_z = hw_vs->info.vs.covers_clip_z,
+      };
+      twin_vs_cover_ptr = &twin_vs_cover;
+   }
+   struct hk_pack_loop_bound twin_pack_lb = {0};
+   const struct hk_pack_loop_bound *twin_pack_lb_ptr = NULL;
+   if (obj->vk.stage == MESA_SHADER_COMPUTE && base != NULL &&
+       base->pack_loop_bound.valid && !fallback_added_loop) {
+      /* Emulation lowering may expand operations inside loop bodies, shifting
+       * the dyn/static NIR op ratio. Preserve only the loop back-edge trip
+       * bound so dispatch packing uses the sound agx_instrs * loop_bound cap. */
+      twin_pack_lb.valid = true;
+      twin_pack_lb.count = base->pack_loop_bound.count;
+      memcpy(twin_pack_lb.ops, base->pack_loop_bound.ops,
+             twin_pack_lb.count * sizeof(twin_pack_lb.ops[0]));
+      twin_pack_lb_ptr = &twin_pack_lb;
+   }
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
-                                            NULL, twin_fs_copy, NULL, NULL,
-                                            NULL, NULL,
+                                            twin_vs_cover_ptr, twin_fs_copy,
+                                            have_base_reads
+                                               ? &twin_reads_external_memory
+                                               : NULL,
+                                            have_base_reads
+                                               ? &twin_reads_buffer_memory
+                                               : NULL,
+                                            have_base_reads ? &twin_reads_ubo
+                                                            : NULL,
+                                            have_base_reads
+                                               ? &twin_reads_global_memory
+                                               : NULL,
+                                            have_base_mesh
+                                               ? &twin_mesh_reads_draw_id
+                                               : NULL,
+                                            have_base_mesh
+                                               ? &twin_mesh_reads_num_workgroups
+                                               : NULL,
                                             m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             ia_mask, &twin_lazy, twin_kind,
                                             keep_border_emu || always_border,
-                                            NULL, false,
+                                            twin_pack_lb_ptr, false,
                                             per_vertex_slots,
                                             (obj->mesh_source != NULL &&
                                              src != obj->mesh_source) ||
@@ -31625,6 +31734,129 @@ hk_emulation_twin_store(struct hk_device *dev,
    blob_finish(&blob);
 }
 
+/* Refresh pre-lowering and layout-dependent metadata on a disk-cached
+ * emulation twin from the parent shader it stands in for. This heals older
+ * cached twin binaries that kept conservative defaults and ensures pipeline
+ * layout offsets (push_ubo, copy_1to1 push offsets) match obj's layout. */
+static void
+hk_twin_inherit_cached_metadata(const struct hk_api_shader *obj,
+                                const struct hk_border_source *src,
+                                struct hk_api_shader *twin)
+{
+   const struct hk_shader *base = hk_api_shader_first_variant(obj);
+   if (!base)
+      return;
+
+   if (obj->vk.stage == MESA_SHADER_VERTEX) {
+      const struct hk_shader *hw_vs =
+         obj->variants[HK_VS_VARIANT_HW].compiled
+            ? &obj->variants[HK_VS_VARIANT_HW]
+            : NULL;
+      const bool api_reads_ext = base->info.reads_external_memory;
+      const bool api_reads_buf =
+         base->info.reads_external_memory &&
+         !base->info.reads_external_images_only;
+      const bool api_reads_ubo = base->info.reads_ubo;
+      const bool api_reads_global = base->info.reads_global_memory;
+      const bool inherit_cover =
+         hw_vs != NULL && src != obj->viewport_source && !obj->viewport_remap;
+
+      hk_foreach_variant(twin, v) {
+         if (!v->compiled)
+            continue;
+         v->info.reads_external_memory =
+            api_reads_ext || v->info.writes_external_memory ||
+            v->info.reads_images || v->info.reads_texel_buffers ||
+            v->info.agx3_gen1_fragment_rq;
+         v->info.reads_external_images_only =
+            !api_reads_buf && !v->info.writes_external_memory &&
+            !v->info.reads_texel_buffers && !v->info.writes_texel_buffers &&
+            !v->info.agx3_gen1_fragment_rq && v->info.reads_images;
+         v->info.reads_ubo = api_reads_ubo;
+         v->info.reads_global_memory =
+            api_reads_global || v->info.writes_external_memory ||
+            v->info.agx3_gen1_fragment_rq;
+         if (inherit_cover) {
+            v->info.vs.covers_clip_square = hw_vs->info.vs.covers_clip_square;
+            v->info.vs.covers_clip_mask = hw_vs->info.vs.covers_clip_mask;
+            v->info.vs.covers_clip_winding = hw_vs->info.vs.covers_clip_winding;
+            v->info.vs.covers_clip_z_mask = hw_vs->info.vs.covers_clip_z_mask;
+            v->info.vs.covers_clip_z = hw_vs->info.vs.covers_clip_z;
+            v->info.vs.position = hw_vs->info.vs.position;
+            v->info.vs.note = hw_vs->info.vs.note;
+         }
+      }
+   } else if (obj->vk.stage == MESA_SHADER_FRAGMENT) {
+      const struct hk_fs_copy_1to1 fs_copy =
+         obj->sample_source ? obj->sample_source->fs_copy
+                            : base->info.fs.copy_1to1;
+      const bool api_reads_ext =
+         obj->sample_source ? obj->sample_source->api_reads_external_memory
+                            : base->info.reads_external_memory;
+      const bool api_reads_ubo =
+         obj->sample_source ? obj->sample_source->api_reads_ubo
+                            : base->info.reads_ubo;
+      const bool api_reads_global =
+         obj->sample_source ? obj->sample_source->api_reads_global_memory
+                            : base->info.reads_global_memory;
+
+      hk_foreach_variant(twin, v) {
+         if (!v->compiled)
+            continue;
+         v->info.fs.copy_1to1 = fs_copy;
+         hk_fs_finalize_reads_external(v, api_reads_ext, api_reads_ubo,
+                                       api_reads_global);
+      }
+      if (twin->sample_source) {
+         twin->sample_source->fs_copy = fs_copy;
+         twin->sample_source->api_reads_external_memory = api_reads_ext;
+         twin->sample_source->api_reads_ubo = api_reads_ubo;
+         twin->sample_source->api_reads_global_memory = api_reads_global;
+      }
+   } else if (obj->vk.stage == MESA_SHADER_COMPUTE) {
+      if (!twin->variants[0].pack_loop_bound.valid &&
+          base->pack_loop_bound.valid &&
+          !(twin->store_window_emulated_mask & HK_STORE_WINDOW_TILED)) {
+         struct hk_pack_loop_bound lb = {0};
+         lb.valid = true;
+         lb.count = base->pack_loop_bound.count;
+         memcpy(lb.ops, base->pack_loop_bound.ops,
+                lb.count * sizeof(lb.ops[0]));
+         twin->variants[0].pack_loop_bound = lb;
+      }
+   } else if (obj->vk.stage == MESA_SHADER_MESH ||
+              obj->vk.stage == MESA_SHADER_TASK) {
+      hk_foreach_variant(twin, v) {
+         if (!v->compiled)
+            continue;
+         v->info.mesh.reads_draw_id = base->info.mesh.reads_draw_id;
+         v->info.mesh.reads_num_workgroups =
+            base->info.mesh.reads_num_workgroups;
+      }
+   }
+
+   twin->any_variant_combined_sampler = false;
+   twin->any_variant_writes_external_memory = false;
+   twin->any_variant_buf_reads_unsafe = false;
+   twin->any_variant_uses_storage_images = false;
+   hk_foreach_variant(twin, v) {
+      if (!v->compiled)
+         continue;
+      if (v->info.agx3_combined_sampler_valid)
+         twin->any_variant_combined_sampler = true;
+      if (v->info.writes_external_memory)
+         twin->any_variant_writes_external_memory = true;
+      if (v->info.reads_global_memory ||
+          v->info.writes_external_memory ||
+          v->info.reads_texel_buffers)
+         twin->any_variant_buf_reads_unsafe = true;
+      if (hk_shader_uses_storage_images(v))
+         twin->any_variant_uses_storage_images = true;
+   }
+   twin->variant_flags_valid = true;
+   hk_api_shader_update_fast_bind(twin);
+}
+
 /* With cached_only, VK_PIPELINE_COMPILE_REQUIRED if the disk cache does not
  * have the twin. */
 static VkResult
@@ -31699,6 +31931,7 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
                                       apply_long_texel, *out);
       (*out)->cover_no_physical_writes = obj->cover_no_physical_writes;
       (*out)->no_physical_access = obj->no_physical_access;
+      hk_twin_inherit_cached_metadata(obj, src, *out);
       p_atomic_set(&(*out)->prelink_pending, 1);
       return VK_SUCCESS;
    }
@@ -33315,6 +33548,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    bool vs_reads_buffer_memory[shader_count];
    bool vs_reads_ubo[shader_count];
    bool vs_reads_global_memory[shader_count];
+   bool mesh_reads_draw_id[shader_count];
+   bool mesh_reads_num_workgroups[shader_count];
    struct hk_byte_stencil_candidate bs_cands[shader_count];
    struct hk_2d_stencil_candidate s2d_cands[shader_count];
    struct hk_compute_opt_candidate co_cands[shader_count];
@@ -33343,6 +33578,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       vs_reads_buffer_memory[i] = true;
       vs_reads_ubo[i] = true;
       vs_reads_global_memory[i] = true;
+      mesh_reads_draw_id[i] = true;
+      mesh_reads_num_workgroups[i] = true;
    }
    bool has_mesh = false;
    bool any_mesh_sw = false;
@@ -33400,6 +33637,13 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          vs_reads_buffer_memory[i] = hk_shader_reads_buffer_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);
          vs_reads_global_memory[i] = hk_shader_reads_global_memory(nir);
+      }
+      if (nir->info.stage == MESA_SHADER_MESH ||
+          nir->info.stage == MESA_SHADER_TASK) {
+         mesh_reads_draw_id[i] =
+            hk_nir_reads_intrinsic(nir, nir_intrinsic_load_draw_id);
+         mesh_reads_num_workgroups[i] =
+            hk_nir_reads_intrinsic(nir, nir_intrinsic_load_num_workgroups);
       }
       if (hk_gen1_mesh_wants_compute(
              dev, nir,
@@ -34007,6 +34251,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    &vs_reads_buffer_memory[i],
                                    &vs_reads_ubo[i],
                                    &vs_reads_global_memory[i],
+                                   &mesh_reads_draw_id[i],
+                                   &mesh_reads_num_workgroups[i],
                                    no_grid_record, false,
                                    bs_cands[i].tiled_nir ? &bs_cands[i] : NULL,
                                    s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
@@ -36031,6 +36277,11 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                      tier1_shader.info.fs.copy_1to1;
                }
             }
+            if (obj->vk.stage == MESA_SHADER_COMPUTE &&
+                !tier1_shader.pack_loop_bound.valid &&
+                obj->variants[0].pack_loop_bound.valid) {
+               tier1_shader.pack_loop_bound = obj->variants[0].pack_loop_bound;
+            }
             if (obj->variants[0].fs2cs_nir &&
                 !tier1_shader.info.fs.has_input_attachments &&
                 !tier1_shader.info.writes_external_memory &&
@@ -36047,16 +36298,24 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
             hk_shader_destroy(dev, &obj->variants[0], true);
             obj->variants[0] = tier1_shader;
             simple_mtx_init(&obj->variants[0].linked.lock, mtx_plain);
-            obj->any_variant_combined_sampler =
-               obj->variants[0].info.agx3_combined_sampler_valid;
-            obj->any_variant_writes_external_memory =
-               obj->variants[0].info.writes_external_memory;
-            obj->any_variant_buf_reads_unsafe =
-               obj->variants[0].info.reads_global_memory ||
-               obj->variants[0].info.writes_external_memory ||
-               obj->variants[0].info.reads_texel_buffers;
-            obj->any_variant_uses_storage_images =
-               hk_shader_uses_storage_images(&obj->variants[0]);
+            obj->any_variant_combined_sampler = false;
+            obj->any_variant_writes_external_memory = false;
+            obj->any_variant_buf_reads_unsafe = false;
+            obj->any_variant_uses_storage_images = false;
+            hk_foreach_variant(obj, v) {
+               if (!v->compiled)
+                  continue;
+               if (v->info.agx3_combined_sampler_valid)
+                  obj->any_variant_combined_sampler = true;
+               if (v->info.writes_external_memory)
+                  obj->any_variant_writes_external_memory = true;
+               if (v->info.reads_global_memory ||
+                   v->info.writes_external_memory ||
+                   v->info.reads_texel_buffers)
+                  obj->any_variant_buf_reads_unsafe = true;
+               if (hk_shader_uses_storage_images(v))
+                  obj->any_variant_uses_storage_images = true;
+            }
             obj->variant_flags_valid = true;
             upgraded = true;
          } else {

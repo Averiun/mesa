@@ -1438,6 +1438,9 @@ check_chip(enum agx_chip chip)
          CHECK(fs->variants[0].info.reads_ubo == cases[i].read_ubo);
          CHECK(fs->cover_no_physical_writes == expect_no_phys_writes);
          CHECK(fs->no_physical_access == expect_no_phys_access);
+         CHECK(fs->variants[0].info.reads_global_memory == cases[i].read_bda);
+         CHECK(fs->variant_flags_valid &&
+               fs->any_variant_buf_reads_unsafe == cases[i].read_bda);
 
          struct hk_api_shader *recovered = round_trip(&f, fs);
          CHECK(recovered->is_tier0);
@@ -1446,6 +1449,10 @@ check_chip(enum agx_chip chip)
          CHECK(recovered->variants[0].info.reads_ubo == cases[i].read_ubo);
          CHECK(recovered->cover_no_physical_writes == expect_no_phys_writes);
          CHECK(recovered->no_physical_access == expect_no_phys_access);
+         CHECK(recovered->variants[0].info.reads_global_memory ==
+               cases[i].read_bda);
+         CHECK(recovered->variant_flags_valid &&
+               recovered->any_variant_buf_reads_unsafe == cases[i].read_bda);
 
          mtx_lock(&f.dev->reopt.pause_mtx);
          f.dev->reopt.pause_count = 0;
@@ -1464,6 +1471,9 @@ check_chip(enum agx_chip chip)
          CHECK(twin->variants[0].info.reads_ubo == cases[i].read_ubo);
          CHECK(twin->cover_no_physical_writes == expect_no_phys_writes);
          CHECK(twin->no_physical_access == expect_no_phys_access);
+         CHECK(twin->variants[0].info.reads_global_memory == cases[i].read_bda);
+         CHECK(twin->variant_flags_valid &&
+               twin->any_variant_buf_reads_unsafe == cases[i].read_bda);
 
          struct hk_api_shader *rec_twin =
             __atomic_load_n(&recovered->tier1_twin, __ATOMIC_ACQUIRE);
@@ -1473,6 +1483,10 @@ check_chip(enum agx_chip chip)
          CHECK(rec_twin->variants[0].info.reads_ubo == cases[i].read_ubo);
          CHECK(rec_twin->cover_no_physical_writes == expect_no_phys_writes);
          CHECK(rec_twin->no_physical_access == expect_no_phys_access);
+         CHECK(rec_twin->variants[0].info.reads_global_memory ==
+               cases[i].read_bda);
+         CHECK(rec_twin->variant_flags_valid &&
+               rec_twin->any_variant_buf_reads_unsafe == cases[i].read_bda);
 
          /* Binding the Tier-0 shader upgrades to its published Tier-1 twin;
           * physical_write_stages / physical_access_stages must match. */
@@ -1504,6 +1518,10 @@ check_chip(enum agx_chip chip)
          CHECK(cached->variants[0].info.reads_ubo == cases[i].read_ubo);
          CHECK(cached->cover_no_physical_writes == expect_no_phys_writes);
          CHECK(cached->no_physical_access == expect_no_phys_access);
+         CHECK(cached->variants[0].info.reads_global_memory ==
+               cases[i].read_bda);
+         CHECK(cached->variant_flags_valid &&
+               cached->any_variant_buf_reads_unsafe == cases[i].read_bda);
 
          hk_api_shader_destroy(&f.dev->vk, &cached->vk, &f.dev->vk.alloc);
          hk_api_shader_destroy(&f.dev->vk, &recovered->vk, &f.dev->vk.alloc);
