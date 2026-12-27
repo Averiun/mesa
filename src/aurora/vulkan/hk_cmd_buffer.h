@@ -1588,6 +1588,15 @@ struct hk_render_copy_1to1 {
    struct hk_cover_input ubo_input;
 };
 
+/* Record-time single-draw constant-Z depth-only clear summary for replacing a
+ * full-level or metadata-tile-aligned sub-rect depth-clear VDM render pass
+ * with a compute metadata fast-clear (hk_clear_image_rect()). */
+struct hk_render_depth_fast_clear {
+   bool valid;
+   VkRect2D rect;
+   float depth;
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -1724,6 +1733,7 @@ struct hk_rendering_state {
    bool first_draw_seen;
    uint8_t color_covered;
    bool depth_covered;
+   bool depth_covered_subrect;
 
    /* An in-pass BY_REGION barrier with INPUT_ATTACHMENT_READ_BIT was kept in
     * this physical stream assuming tile-memory reads. Any subsequent draw that
@@ -1770,6 +1780,7 @@ struct hk_rendering_state {
    bool carry_non_att_clear_continued;
 
    struct hk_render_copy_1to1 copy_1to1;
+   struct hk_render_depth_fast_clear depth_fast_clear;
 
    /* Keep color_att last so hk_CmdBeginRendering() can zero only the prefix
     * before color_att and initialize color_att[0..color_att_count-1] via
@@ -3373,6 +3384,9 @@ struct hk_cover_draw {
    uint8_t shape, required, count, index_size, width, components;
    uint8_t mask;
    bool depth;
+   bool depth_subrect;
+   bool has_clip_rect;
+   float clip_rect[4];
    struct hk_bg_eot bg;
 };
 
@@ -3893,6 +3907,9 @@ struct hk_cs {
    uint8_t eot_full_stored_mask;
    bool area_origin_zero;
    bool has_conditional_render;
+   /* True when single-draw sub-rect depth cover elided ZLS z_load while
+    * relying on !PROCESS_EMPTY_TILES to preserve uncovered tiles. */
+   bool subrect_z_elided;
    /* Recording-time barrier/unknown-write watermarks snapshotted when this VDM
     * began (so post-pass barriers in the same CB do not taint it). */
    uint8_t att_only_expose_mark;
@@ -6835,6 +6852,7 @@ struct hk_cmd_buffer {
       uint8_t saved_eot_full_stored_mask;
       bool saved_area_origin_zero;
       bool saved_has_conditional_render;
+      bool saved_subrect_z_elided;
       bool saved_m5_ordered;
       bool saved_m5_non_local_src;
       bool saved_m5_color_att_src;

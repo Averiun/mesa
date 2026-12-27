@@ -2471,6 +2471,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->eot_full_stored_mask = first->eot_full_stored_mask;
    cs->area_origin_zero = first->area_origin_zero;
    cs->has_conditional_render = first->has_conditional_render;
+   cs->subrect_z_elided = first->subrect_z_elided;
    cs->att_only_expose_mark = 0;
    cs->att_only_expose_gen = 0;
    cs->zclear_unknown_gen = 0;
@@ -2657,6 +2658,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    cs->m5_shader_writes_memory |= item->m5_shader_writes_memory;
    cs->has_conditional_render |= item->has_conditional_render;
+   cs->subrect_z_elided |= item->subrect_z_elided;
    cs->area_origin_zero &= item->area_origin_zero;
    /* Validate later member CBs' storage-exposure barriers against proven-hidden
     * zclear/cclear attachments on the packed stream. */
@@ -5021,6 +5023,7 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
    a->dead_clear = NULL;
    a->area_origin_zero &= c->area_origin_zero;
    a->has_conditional_render |= c->has_conditional_render;
+   a->subrect_z_elided |= c->subrect_z_elided;
    a->m5_shader_writes_memory |= c->m5_shader_writes_memory;
    a->att_only_expose_mark =
       MAX2(a->att_only_expose_mark, c->att_only_expose_mark);

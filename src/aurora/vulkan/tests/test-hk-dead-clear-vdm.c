@@ -1174,6 +1174,156 @@ test_select_negative_hazards(void)
    }
 }
 
+static void
+test_select_z16_rounding_and_subrect_z_elided(void)
+{
+   /* 1. Z16_UNORM dead-clear plane uses hk_pack_z16_unorm() (0.3f -> 0x4ccd,
+    * matching hk_zclear_note_clear_aspect_ex() and hardware rasterization) so
+    * zclear consumer matches and strips cleanly.
+    * 2. A sub-rect depth-cover consumer whose z_load was elided relying on
+    * !PROCESS_EMPTY_TILES (cs->subrect_z_elided) must NOT match as a full
+    * overwrite, must NOT strip the earlier dead clear VDM, and must NOT get
+    * PROCESS_EMPTY_TILES forced on it. */
+   struct hk_device dev;
+   init_dev(&dev, AGX_CHIP_G17S, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+   struct hk_device_memory mem;
+   struct agx_bo bo;
+   struct agx_va va;
+   init_mem(&mem, &bo, &va, UINT64_C(0x400000000), UINT64_C(0x10000000));
+
+   const uint32_t w = 512, h = 512;
+   struct hk_image zimg = {0};
+   struct hk_image_view zview = {0};
+   zimg.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   zimg.vk.image_type = VK_IMAGE_TYPE_2D;
+   zimg.vk.format = VK_FORMAT_D16_UNORM;
+   zimg.vk.extent = (VkExtent3D){w, h, 1};
+   zimg.vk.mip_levels = 1;
+   zimg.vk.array_layers = 1;
+   zimg.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   zimg.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   zimg.plane_count = 1;
+   zimg.va_bind_tracked = true;
+   zimg.has_va_alias = 0;
+   zimg.planes[0].mem = &mem;
+   zimg.planes[0].addr = mem.bo->va->addr;
+   zimg.planes[0].layout = (struct ail_layout){
+      .width_px = w,
+      .height_px = h,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .format = PIPE_FORMAT_Z16_UNORM,
+      .tiling = AIL_TILING_TWIDDLED,
+      .compressed = true,
+      .layer_stride_B = UINT64_C(0x100000),
+      .metadata_offset_B = UINT64_C(0x100000),
+      .compression_layer_stride_B = UINT64_C(0x10000),
+      .size_B = UINT64_C(0x110000),
+   };
+   zview.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   zview.vk.image = &zimg.vk;
+   zview.vk.format = VK_FORMAT_D16_UNORM;
+   zview.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+   zview.vk.extent = (VkExtent3D){w, h, 1};
+   zview.vk.base_mip_level = 0;
+   zview.vk.level_count = 1;
+   zview.vk.base_array_layer = 0;
+   zview.vk.layer_count = 1;
+
+   const VkClearDepthStencilValue dsv = {.depth = 0.3f, .stencil = 0};
+   struct hk_dead_clear_plane plane;
+   assert(hk_dead_clear_plane_init_zs(&dev, &zimg, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+                                      &dsv, dev.image_va_alias_gen, true,
+                                      &plane));
+   assert(plane.value.zs_word == 0x4ccdu);
+
+   struct hk_cmd_buffer cb0, cb1;
+   struct hk_cs prod_cs, cons_cs;
+   struct hk_dead_clear_info dc_storage;
+
+   init_cmd(&cb0, &dev);
+   init_vdm_cs(&cb0, &prod_cs, 1, HK_SYNC_GFX, w, h);
+   prod_cs.sync.att_bloom = hk_image_att_bloom(&zimg.vk);
+   add_vdm_att(&prod_cs, plane.lo, plane.hi);
+   add_vdm_att(&prod_cs, plane.meta_lo, plane.meta_hi);
+   prod_cs.dead_clear =
+      make_dead_clear_info(&dc_storage, &cb0, &prod_cs, &plane, 1);
+   cb0.cclear.dead_clears = prod_cs.dead_clear;
+
+   hk_cclear_fills_begin(&cb0);
+   hk_zclear_note_clear_aspect_ex(&cb0, &zimg, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &dsv, false, true, false,
+                                  dev.image_va_alias_gen, true);
+   hk_cclear_fills_end(&cb0);
+
+   init_cmd(&cb1, &dev);
+   init_vdm_cs(&cb1, &cons_cs, 1, HK_SYNC_GFX, w, h);
+   cons_cs.stats.cmds = 1;
+   cons_cs.sync.att_bloom = hk_image_att_bloom(&zimg.vk);
+   add_vdm_att(&cons_cs, plane.lo, plane.hi);
+   add_vdm_att(&cons_cs, plane.meta_lo, plane.meta_hi);
+   VkRenderingAttachmentInfo d_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&zview),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo ds_ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {w, h}},
+      .layerCount = 1,
+      .pDepthAttachment = &d_att,
+   };
+   hk_zclear_begin_rendering(&cb1, &ds_ri);
+   cons_cs.zclear = cb1.zclear.pending;
+   cb1.zclear.has_passes = true;
+   cb1.zclear.pending = (struct hk_zclear_pass){0};
+   cb1.zclear.pass_depth--;
+
+   cons_cs.cr.depth.buffer = plane.lo;
+   cons_cs.cr.depth.meta =
+      zimg.planes[0].addr + zimg.planes[0].layout.metadata_offset_B;
+   agx_pack(&cons_cs.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = true;
+      cfg.z_store = true;
+   }
+
+   struct vk_command_buffer *vk_cbs[2] = {&cb0.vk, &cb1.vk};
+   hk_zclear_resolve(&dev, vk_cbs, 2, true);
+   assert(hk_zclear_stream_starts_depth(&cons_cs));
+   assert(cons_cs.zclear.depth.value == 0x4ccdu);
+
+   struct vk_queue_submit sub = {
+      .command_buffer_count = 2,
+      .command_buffers = vk_cbs,
+   };
+   bool strip[2] = {0}, pet[2] = {0};
+   unsigned n = hk_queue_select_dead_clear_vdms(
+      &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 2, strip, pet);
+   assert(n == 1 && strip[0] && !strip[1] && !pet[0] && pet[1]);
+
+   /* Now simulate sub-rect depth cover elision (z_load=false, z_store=true,
+    * zclear.depth.use=NONE, subrect_z_elided=true): must NOT strip or set PET. */
+   cons_cs.zclear.depth.use = HK_ZCLEAR_USE_NONE;
+   cons_cs.subrect_z_elided = true;
+   agx_pack(&cons_cs.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = false;
+      cfg.z_store = true;
+   }
+   n = hk_queue_select_dead_clear_vdms(&dev, &sub, NULL, true, 0, NULL, 0, NULL,
+                                       NULL, 2, strip, pet);
+   assert(n == 0 && !strip[0] && !pet[1]);
+
+   /* Without subrect_z_elided, z_load=false + z_store=true is a full overwrite
+    * and strips cleanly. */
+   cons_cs.subrect_z_elided = false;
+   n = hk_queue_select_dead_clear_vdms(&dev, &sub, NULL, true, 0, NULL, 0, NULL,
+                                       NULL, 2, strip, pet);
+   assert(n == 1 && strip[0] && !strip[1] && !pet[0] && pet[1]);
+}
+
 int
 main(void)
 {
@@ -1182,6 +1332,7 @@ main(void)
    test_select_multi_rt_split_consumers_and_post_barrier();
    test_select_cubemap_color_depth_stencil();
    test_select_negative_hazards();
+   test_select_z16_rounding_and_subrect_z_elided();
    printf("test-hk-dead-clear-vdm: PASS\n");
    return 0;
 }

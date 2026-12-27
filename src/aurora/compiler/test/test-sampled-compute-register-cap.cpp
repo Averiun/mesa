@@ -3208,3 +3208,135 @@ TEST(SampledFragCliffRescue, PreservesSubpeakMlpInSpillingFragment)
 
    glsl_type_singleton_decref();
 }
+
+TEST(SampledFragCliffRescue, RestoresLoopLoadOverlapInSpillingFragment)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto build_shader = []() -> nir_shader * {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "spill_loop_hoist_fs");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond0 =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *cond1 =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6), 0);
+      nir_def *trip = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 10);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 12);
+
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+
+      /* Block A: high-register straight-line region (> 252 halves -> spills)
+       * plus sampled textures so cliff-ladder rescue can also trigger when
+       * optional_spills is enabled. */
+      nir_push_if(&b, cond0);
+      {
+         nir_def *base = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+         nir_def *delta = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 4),
+                                          .align_mul = 4);
+         std::vector<nir_def *> vals(136);
+         nir_def *prev = base;
+         for (unsigned i = 0; i < vals.size(); ++i) {
+            prev = nir_fadd(&b, prev, delta);
+            vals[i] = prev;
+         }
+         nir_def *sum = nir_imm_float(&b, 0.0f);
+         for (unsigned i = 0; i < 16; ++i) {
+            nir_def *texture =
+               nir_bindless_image_agx(&b, nir_imm_int(&b, (i % 4) * 64),
+                                      .desc_set = 0);
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+            tex->op = nir_texop_txf;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->coord_components = 2;
+            tex->dest_type = nir_type_float32;
+            tex->src[0] = nir_tex_src_for_ssa(
+               nir_tex_src_backend1, nir_vec2(&b, nir_iadd_imm(&b, x, i), y));
+            tex->src[1] =
+               nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_intN_t(&b, 0, 16));
+            tex->src[2] =
+               nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            sum = nir_fadd(&b, sum, nir_channel(&b, &tex->def, 0));
+         }
+         for (int k = (int)vals.size() - 1; k >= 0; --k)
+            sum = nir_fadd(&b, nir_fmul_imm(&b, sum, 1.25f), vals[k]);
+         nir_store_var(&b, acc, sum, 1);
+      }
+      nir_pop_if(&b, NULL);
+
+      /* Block B: dynamic loop with serialized multi-load body that should keep
+       * loop memory overlap via per-block zero-growth hoisting even when the
+       * shader spills in Block A. */
+      nir_push_if(&b, cond1);
+      {
+         nir_variable *iter =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "iter");
+         nir_store_var(&b, iter, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *i_val = nir_load_var(&b, iter);
+            nir_push_if(&b, nir_uge(&b, i_val, trip));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *sum = nir_load_var(&b, acc);
+            nir_def *row = nir_u2u64(&b, nir_ishl_imm(&b, i_val, 10));
+            for (unsigned j = 0; j < 6; ++j) {
+               nir_def *addr =
+                  nir_iadd_imm(&b, nir_iadd(&b, ptr, row), 64 + j * 128);
+               nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+               sum = nir_fadd(&b, nir_fmul_imm(&b, sum, 1.0625f), v);
+            }
+            nir_store_var(&b, acc, sum, 1);
+            nir_store_var(&b, iter, nir_iadd_imm(&b, i_val, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+
+      agx_test_store_local_pixel_agx(&b, nir_load_var(&b, acc),
+                                     nir_imm_intN_t(&b, 0xff, 16),
+                                     nir_undef(&b, 2, 16), 0, 1,
+                                     PIPE_FORMAT_R32_UINT);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      EXPECT_TRUE(agx_nir_lower_g17p_indexed_samplers(b.shader, true));
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_test_descriptor_set, nir_metadata_control_flow, NULL);
+      agx_preprocess_nir(b.shader);
+      return b.shader;
+   };
+
+   for (bool opt_spills : {false, true}) {
+      SCOPED_TRACE(opt_spills ? "opt_spills" : "mandatory_spills");
+      nir_shader *nir = build_shader();
+      ASSERT_NE(nir, nullptr);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      key.has_scratch = true;
+      key.optional_spills = opt_spills;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.no_stop = true;
+      key.reserved_preamble = 16;
+      key.fs.nr_samples = 1;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_GT(part.info.ra_spill_bytes, 0u);
+      EXPECT_EQ(part.info.loop_ra_spill_ops, 0u);
+      EXPECT_GT(part.info.loop_mem_overlaps, 0u);
+      EXPECT_GT(part.info.nonloop_sample_overlaps, 0u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   glsl_type_singleton_decref();
+}

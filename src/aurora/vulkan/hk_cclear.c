@@ -815,10 +815,7 @@ hk_dead_clear_plane_init_zs(const struct hk_device *dev,
    uint32_t zs_word = 0;
    if (kind == HK_DEAD_CLEAR_DEPTH) {
       if (zl.format == PIPE_FORMAT_Z16_UNORM) {
-         const float d[4] = {clear_value->depth, 0.0f, 0.0f, 0.0f};
-         uint32_t packed[4] = {0};
-         util_format_pack_rgba(PIPE_FORMAT_R16_UNORM, packed, d, 1);
-         zs_word = packed[0] & 0xffffu;
+         zs_word = hk_pack_z16_unorm(clear_value->depth);
       } else if (zl.format == PIPE_FORMAT_Z32_FLOAT) {
          zs_word = fui(clear_value->depth);
       } else {

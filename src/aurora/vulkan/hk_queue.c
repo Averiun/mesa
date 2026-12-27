@@ -1934,7 +1934,7 @@ hk_dead_clear_plane_matches_consumer(const struct hk_cs *cs,
              : cs->cr.depth.meta != 0)
          return false;
       if (!zc->z_load)
-         return true;
+         return !cs->subrect_z_elided;
       if (!hk_zclear_stream_starts_depth(cs))
          return false;
       const struct hk_zclear_aspect *za = &cs->zclear.depth;
@@ -2150,7 +2150,8 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                const bool consumer_ok =
                   !is_fused_prod && cs->stats.cmds > 0 && !cs->dead_clear &&
                   cs->g17p_pass_begins && cs->g17p_pass_ends &&
-                  !cs->has_conditional_render && cs->tib.nr_samples <= 1 &&
+                  !cs->has_conditional_render && !cs->subrect_z_elided &&
+                  cs->tib.nr_samples <= 1 &&
                   cs->cr.layers == 1 && eff_layers == 1 &&
                   cs->area_origin_zero && !cs->cover_draw.bg.usc &&
                   !cs->cover_draw.depth &&
