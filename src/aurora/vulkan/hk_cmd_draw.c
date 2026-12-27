@@ -30784,8 +30784,9 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   verify || !gfx->root_cpu_cached || !gfx->fs_root_cpu_cached;
                const uint64_t fs_root = hk_agx3_fragment_root_select(
                   gfx, fs_src->info.agx3_root_reads,
-                  fs_src->info.agx3_dynbuf_reads, fs_src->root_descriptor_size,
-                  true, use_shadow);
+                  fs_src->info.agx3_dynbuf_reads,
+                  fs_src->info.agx3_push_read_dwords,
+                  fs_src->root_descriptor_size, true, use_shadow);
                if (fs_root != prev_fs_root) {
                   new_fragment_program =
                      hk_upload_usc_words(cmd, fs, linked_fs);

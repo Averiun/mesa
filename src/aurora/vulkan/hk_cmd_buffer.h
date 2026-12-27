@@ -772,6 +772,36 @@ hk_root_matches_push(const struct hk_root_descriptor_table *a, size_t a_size,
                                hk_root_descriptor_offset(dynamic_buffers));
 }
 
+/* Whether two roots agree on every push-constant dword named in mask. */
+static inline bool
+hk_root_matches_push_mask(const struct hk_root_descriptor_table *a,
+                          size_t a_size,
+                          const struct hk_root_descriptor_table *b,
+                          size_t b_size, uint64_t mask)
+{
+   static_assert(HK_MAX_PUSH_SIZE == 64 * sizeof(uint32_t),
+                 "push dword mask assumes 64 dwords (256 bytes)");
+   if (!mask)
+      return true;
+   if (mask == UINT64_MAX)
+      return hk_root_matches_push(a, a_size, b, b_size);
+
+   const uint8_t *ab = (const uint8_t *)a;
+   const uint8_t *bb = (const uint8_t *)b;
+   const size_t a_lim = MIN2(a_size, sizeof(*a));
+   const size_t b_lim = MIN2(b_size, sizeof(*b));
+   const size_t base = hk_root_descriptor_offset(push);
+   while (mask) {
+      int start, count;
+      u_bit_scan_consecutive_range64(&mask, &start, &count);
+      const size_t off = base + (size_t)start * sizeof(uint32_t);
+      if (!hk_root_span_matches(ab, a_lim, bb, b_lim, off,
+                                off + (size_t)count * sizeof(uint32_t)))
+         return false;
+   }
+   return true;
+}
+
 /* Whether two roots agree on every dynamic_buffers[] slot named in mask. */
 static inline bool
 hk_root_matches_dynbuf_mask(const struct hk_root_descriptor_table *a,
@@ -810,6 +840,29 @@ struct hk_root_fragment_snapshot {
    uint8_t bytes[HK_ROOT_FRAGMENT_VISIBLE_SIZE];
    uint8_t push[HK_MAX_PUSH_SIZE];
 };
+
+static inline bool
+hk_root_snapshot_matches_push_mask(const struct hk_root_fragment_snapshot *a,
+                                   const struct hk_root_fragment_snapshot *b,
+                                   uint64_t mask)
+{
+   static_assert(sizeof(a->push) == 64 * sizeof(uint32_t),
+                 "push dword mask assumes 64 dwords (256 bytes)");
+   if (!mask)
+      return true;
+   if (mask == UINT64_MAX)
+      return !memcmp(a->push, b->push, sizeof(a->push));
+
+   while (mask) {
+      int start, count;
+      u_bit_scan_consecutive_range64(&mask, &start, &count);
+      const size_t off = (size_t)start * sizeof(uint32_t);
+      if (memcmp(a->push + off, b->push + off,
+                 (size_t)count * sizeof(uint32_t)))
+         return false;
+   }
+   return true;
+}
 
 static inline void
 hk_root_fragment_snapshot_store(struct hk_root_fragment_snapshot *snapshot,
@@ -2416,10 +2469,10 @@ struct hk_graphics_state {
 
    /* A successful equality check between the immutable root snapshots at
     * fs_root and this address. Cleared whenever fs_root is replaced.
-    * fs_root_checked_push_match is true only when push[] was also proven
-    * equal for this root pair. */
+    * fs_root_checked_push_mask names the push[] dwords already proven equal
+    * for this root pair. */
    uint64_t fs_root_checked_root;
-   bool fs_root_checked_push_match;
+   uint64_t fs_root_checked_push_mask;
 
    /* Last render-pass template signature for consecutive-pass dirty-state
     * elision (cleared automatically by hk_cmd_invalidate_graphics_state()). */
@@ -2987,15 +3040,24 @@ hk_root_fragment_snapshot_publish(struct hk_graphics_state *gfx,
  * roots there (!use_shadow, CPU-cached roots): the snapshots leave the
  * dynamic buffers out, and there such a shader keeps following the current
  * root. The slots are checked on every call, ahead of the identity memo,
- * because the memo does not cover them. */
+ * because the memo does not cover them.
+ *
+ * push_read_dwords names the push[] dwords the shader reads when
+ * HK_ROOT_READS_PUSH is set (hk_shader_info::agx3_push_read_dwords; 0 means
+ * all dwords conservatively). Only those dwords are compared and recorded in
+ * fs_root_checked_push_mask, so per-draw vertex-only push updates keep
+ * fs_root even when the fragment shader reads disjoint push constants. */
 static inline uint64_t
 hk_agx3_fragment_root_select(struct hk_graphics_state *gfx, uint8_t root_reads,
-                             uint64_t dynbuf_reads, uint32_t required_size,
-                             bool use_memo, bool use_shadow)
+                             uint64_t dynbuf_reads, uint64_t push_read_dwords,
+                             uint32_t required_size, bool use_memo,
+                             bool use_shadow)
 {
    const uint8_t hidden = HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT |
                           HK_ROOT_READS_DYNAMIC_BUFFERS;
    const bool reads_push = (root_reads & HK_ROOT_READS_PUSH) != 0;
+   const uint64_t push_mask =
+      reads_push ? (push_read_dwords ? push_read_dwords : UINT64_MAX) : 0;
    const uint32_t full = sizeof(struct hk_root_descriptor_table);
    const uint32_t req = required_size ? MIN2(required_size, full) : full;
    const uint32_t cur_size = gfx->root_size ? MIN2(gfx->root_size, full) : full;
@@ -3015,7 +3077,10 @@ hk_agx3_fragment_root_select(struct hk_graphics_state *gfx, uint8_t root_reads,
                                      dynbuf_reads)))) {
       const bool memo_bytes = use_memo && gfx->fs_root_checked_root &&
                               gfx->fs_root_checked_root == gfx->root;
-      if (memo_bytes && (!reads_push || gfx->fs_root_checked_push_match))
+      const uint64_t checked_push =
+         memo_bytes ? gfx->fs_root_checked_push_mask : 0;
+      const uint64_t unchecked_push = push_mask & ~checked_push;
+      if (memo_bytes && !unchecked_push)
          return gfx->fs_root;
 
       const bool bytes_match =
@@ -3028,20 +3093,20 @@ hk_agx3_fragment_root_select(struct hk_graphics_state *gfx, uint8_t root_reads,
                                             gfx->root_cpu, cur_size));
       if (bytes_match) {
          const bool push_match =
-            !reads_push ||
+            !unchecked_push ||
             (shadow
-                ? !memcmp(gfx->fs_root_fragment_snapshot.push,
-                          gfx->root_fragment_snapshot.push,
-                          sizeof(gfx->root_fragment_snapshot.push))
-                : hk_root_matches_push(gfx->fs_root_cpu, prev_size,
-                                       gfx->root_cpu, cur_size));
+                ? hk_root_snapshot_matches_push_mask(
+                     &gfx->fs_root_fragment_snapshot,
+                     &gfx->root_fragment_snapshot, unchecked_push)
+                : hk_root_matches_push_mask(gfx->fs_root_cpu, prev_size,
+                                            gfx->root_cpu, cur_size,
+                                            unchecked_push));
          if (push_match) {
             if (use_memo) {
                if (gfx->fs_root_checked_root != gfx->root)
-                  gfx->fs_root_checked_push_match = false;
+                  gfx->fs_root_checked_push_mask = 0;
                gfx->fs_root_checked_root = gfx->root;
-               if (reads_push)
-                  gfx->fs_root_checked_push_match = true;
+               gfx->fs_root_checked_push_mask |= push_mask;
             }
             return gfx->fs_root;
          }
@@ -3057,7 +3122,7 @@ hk_agx3_fragment_root_select(struct hk_graphics_state *gfx, uint8_t root_reads,
    }
 
    gfx->fs_root_checked_root = 0;
-   gfx->fs_root_checked_push_match = false;
+   gfx->fs_root_checked_push_mask = 0;
    gfx->fs_root = gfx->root;
    gfx->fs_root_cpu = gfx->root_cpu;
    gfx->fs_root_size = gfx->root_size;
@@ -3094,7 +3159,7 @@ hk_gfx_invalidate_fs_root(struct hk_graphics_state *gfx)
    gfx->fs_root_cpu = NULL;
    gfx->fs_root_size = 0;
    gfx->fs_root_checked_root = 0;
-   gfx->fs_root_checked_push_match = false;
+   gfx->fs_root_checked_push_mask = 0;
    gfx->fs_root_fragment_snapshot_cpu = NULL;
    gfx->fs_root_cpu_cached = false;
 }
