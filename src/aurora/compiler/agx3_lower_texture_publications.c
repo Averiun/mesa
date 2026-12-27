@@ -43,7 +43,8 @@ dest_overlaps_register(const agx_instr *I, unsigned d, agx_index b)
       return false;
 
    unsigned a_size = agx_index_size_16(a);
-   if (I->op == AGX_OPCODE_DEVICE_LOAD && d == 0) {
+   if ((I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_LOCAL_LOAD ||
+        I->op == AGX_OPCODE_STACK_LOAD) && d == 0) {
       unsigned load_halfs;
       if (I->memory_is_packed) {
          const unsigned bytes = I->format == AGX_FORMAT_I8 ? 1 :
@@ -89,9 +90,10 @@ preserves_publications(const agx_instr *I)
    }
 }
 
-/* M5 staging-copy lookahead also crosses DEVICE_LOAD (which writes only GPRs;
- * destination-overlap checks invalidate any cached register it aliases) while
- * leaving general AGX3B publication reuse unchanged. */
+/* Staging-copy lookahead also crosses GPR-only memory loads (whose
+ * destination-overlap checks invalidate any cached register they alias) and
+ * memory stores (which neither write GPRs nor touch the sampler staging file),
+ * while leaving general AGX3B publication reuse unchanged. */
 static bool
 m5_preserves_staging(const agx_instr *I)
 {
@@ -103,8 +105,13 @@ m5_preserves_staging(const agx_instr *I)
       return false;
    if (preserves_publications(I))
       return true;
-   return I->op == AGX_OPCODE_DEVICE_LOAD && I->nr_dests == 1 &&
-          I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory;
+   if (I->op == AGX_OPCODE_LOCAL_STORE || I->op == AGX_OPCODE_DEVICE_STORE ||
+       I->op == AGX_OPCODE_STACK_STORE)
+      return true;
+   return (I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_LOCAL_LOAD ||
+           I->op == AGX_OPCODE_STACK_LOAD) &&
+          I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_REGISTER &&
+          !I->dest[0].memory;
 }
 
 /* Direct uniform / 32-bit immediate source accepted by AGX3B/AGX3C
