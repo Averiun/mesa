@@ -1925,6 +1925,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    /* saturate(saturate(x)) = saturate(x) */
    I->saturate |= use->saturate;
    I->no_contraction |= use->no_contraction;
+   I->no_reassoc |= use->no_reassoc;
    I->dest[0] = use->dest[0];
    return true;
 }
@@ -3064,6 +3065,7 @@ agx_optimizer_cmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
    } else {
       I->op = AGX_OPCODE_FCMPSEL;
       I->fcond = def->fcond;
+      I->no_reassoc = def->no_reassoc;
    }
 }
 
@@ -3287,7 +3289,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
                      !def->invert_cond);
       } else {
          agx_fcmp_to(&b, opposite, def->src[0], def->src[1], def->fcond,
-                     !def->invert_cond);
+                     !def->invert_cond)->no_reassoc = def->no_reassoc;
       }
 
       agx_icmp_ballot_to(&b, I->dest[0], opposite, agx_zero(), AGX_ICOND_UEQ,
@@ -3480,13 +3482,23 @@ fcond_is_ieee_ordered(enum agx_fcond cond)
  * Unrolled reverse-Z shadow PCF kernels (e.g. 48x textureGather -> 192x
  * `(1.0 - d_i) < z`) repeat the same constant subtraction on every sample
  * against one pixel depth `z`. Computing `z' = C - z` (or `z - C`) once per
- * block eliminates N - 1 FADD instructions and their live temporaries while
- * preserving IEEE NaN and +/-Inf comparison semantics for finite C.
+ * block eliminates N - 1 FADD instructions and their live temporaries.
+ *
+ * Because this algebraic reassociation can alter finite rounding boundaries
+ * (e.g. `(1.0 - 2^-25) < 1.0`) and overflow-to-Inf comparisons (e.g.
+ * `(FLT_MAX + C) < +Inf` or `(-Inf + C) == -FLT_MAX`), it is gated on
+ * fast-math semantics (`!no_reassoc` and `!no_contraction` on the FADD,
+ * `!no_reassoc` on the comparison, and non-RTZ FP32 execution mode).
  */
 static void
 agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
                               unsigned alloc)
 {
+   if (ctx->nir &&
+       nir_is_rounding_mode_rtz(ctx->nir->info.float_controls_execution_mode,
+                                32))
+      return;
+
    unsigned cmp_count = 0;
    agx_foreach_instr_global(ctx, I) {
       if ((I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL) &&
@@ -3512,6 +3524,30 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
       }
    }
 
+   /* agx_optimizer_cmpsel() fuses FCMP into ICMPSEL -> FCMPSEL earlier in
+    * agx_optimizer_forward() without removing the now-dead FCMP, leaving two
+    * apparent uses of the feeding FADD until agx_dce runs. Drop dead pure
+    * FCMPs and recount so fused selects see their true single-use FADD. */
+   bool dropped_dead_fcmp = false;
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op == AGX_OPCODE_FCMP && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && I->dest[0].value < alloc &&
+          uses[I->dest[0].value] == 0) {
+         agx_remove_instruction(I);
+         dropped_dead_fcmp = true;
+      }
+   }
+   if (dropped_dead_fcmp) {
+      memset(uses, 0, alloc * sizeof(*uses));
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v < alloc && uses[v] < 2)
+               uses[v]++;
+         }
+      }
+   }
+
    struct util_dynarray cands = UTIL_DYNARRAY_INIT;
 
    agx_foreach_block(ctx, block) {
@@ -3521,7 +3557,7 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
 
       agx_foreach_instr_in_block(block, I) {
          if ((I->op != AGX_OPCODE_FCMP && I->op != AGX_OPCODE_FCMPSEL) ||
-             I->nr_dests != 1 || I->nr_srcs < 2 ||
+             I->nr_dests != 1 || I->nr_srcs < 2 || I->no_reassoc ||
              !fcond_is_ieee_ordered(I->fcond))
             continue;
          if (I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I))
@@ -3553,7 +3589,7 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
             if (!F || F->op != AGX_OPCODE_FADD || F->nr_dests != 1 ||
                 F->nr_srcs != 2 || F->dest[0].size != AGX_SIZE_32 ||
                 agx_channels(F->dest[0]) != 1 || F->saturate ||
-                F->no_contraction || F->round_toward_zero)
+                F->no_contraction || F->no_reassoc || F->round_toward_zero)
                continue;
 
             float c_val = 0.0f;
