@@ -1442,6 +1442,8 @@ struct agx_context {
    struct agx_batch *batch;
    /* Single cached stage_uniforms array reused across batches while active. */
    struct agx_stage_uniforms *stage_uniforms_cache;
+   /* Last monotonic timestamp (ns) when this context flushed work. */
+   int64_t upload_last_active_ns;
    struct agx_bo *timestamps;
    uint32_t timestamp_handle;
    bool uses_timestamp_queries;
@@ -2578,6 +2580,13 @@ void agx_batch_writes_storage_range(struct agx_batch *batch,
                                     unsigned offset, unsigned size);
 void agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
                            const struct pipe_image_view *image, bool needs_pbe);
+
+/* Progressive stream_uploader initial slab size and idle trim interval. */
+#define AGX_STREAM_UPLOAD_INITIAL_SIZE_B (64u * 1024u)
+#define AGX_CONTEXT_UPLOAD_IDLE_NS       (5ll * 1000 * 1000 * 1000)
+
+bool agx_context_trim_idle_upload(struct agx_context *ctx, int64_t now_ns,
+                                  int64_t idle_ns);
 
 bool agx_any_batch_uses_resource(struct agx_context *ctx,
                                  struct agx_resource *rsrc);

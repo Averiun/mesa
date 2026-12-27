@@ -37,6 +37,7 @@
 #include "util/half_float.h"
 #include "util/macros.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/timespec.h"
 #include "util/u_cpu_detect.h"
@@ -3496,6 +3497,41 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
                      ctx->submit_perf.submits, ctx->submit_perf.failures);
       memset(&ctx->submit_perf, 0, sizeof(ctx->submit_perf));
    }
+
+   const int64_t now_ns = os_time_get_nano();
+   if (ctx->upload_last_active_ns &&
+       now_ns - ctx->upload_last_active_ns >= AGX_CONTEXT_UPLOAD_IDLE_NS)
+      agx_context_trim_idle_upload(ctx, now_ns, AGX_CONTEXT_UPLOAD_IDLE_NS);
+   ctx->upload_last_active_ns = now_ns;
+}
+
+bool
+agx_context_trim_idle_upload(struct agx_context *ctx, int64_t now_ns,
+                             int64_t idle_ns)
+{
+   if (ctx->submit_quarantined || p_atomic_read(&ctx->any_faults))
+      return false;
+
+   if (!BITSET_IS_EMPTY(ctx->batches.active) ||
+       !BITSET_IS_EMPTY(ctx->batches.queued) ||
+       !BITSET_IS_EMPTY(ctx->batches.submitted))
+      return false;
+
+   if (idle_ns > 0 && (now_ns < ctx->upload_last_active_ns ||
+                       now_ns - ctx->upload_last_active_ns < idle_ns))
+      return false;
+
+   bool trimmed = false;
+   if (ctx->stage_uniforms_cache) {
+      free(ctx->stage_uniforms_cache);
+      ctx->stage_uniforms_cache = NULL;
+      trimmed = true;
+   }
+   if (ctx->base.stream_uploader) {
+      u_upload_release(ctx->base.stream_uploader);
+      trimmed = true;
+   }
+   return trimmed;
 }
 
 static void
@@ -4277,7 +4313,10 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
       ralloc_free(ctx);
       return NULL;
    }
+   u_upload_set_initial_size(pctx->stream_uploader,
+                             AGX_STREAM_UPLOAD_INITIAL_SIZE_B);
    pctx->const_uploader = pctx->stream_uploader;
+   ctx->upload_last_active_ns = os_time_get_nano();
 
    struct agx_device *dev = agx_device(screen);
    if (screen->caps.query_timestamp || screen->caps.query_time_elapsed) {
