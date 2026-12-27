@@ -3010,6 +3010,12 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->vk.base.device = source->vk.base.device;
    slice->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    slice->usage_flags = 0;
+   slice->submit_flags = 0;
+   slice->pack_gen = 0;
+   slice->has_rt_stack_replay = false;
+   slice->has_stamp_redirects = false;
+   slice->has_fused_copy = false;
+   slice->uses_heap = false;
    slice->qcopy_record_gen = source->qcopy_record_gen;
    slice->qcopy_xfer_mem_barrier_gen = source->qcopy_xfer_mem_barrier_gen;
    slice->qcopy_xfer_exec_barrier_gen = source->qcopy_xfer_exec_barrier_gen;
@@ -3036,6 +3042,14 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
       dst->cmd = slice;
       dst->stream_owner = orig->stream_owner ? orig->stream_owner : orig->cmd;
       dst->sync.seq = count + 1;
+      if (dst->rt_stack_replay)
+         slice->has_rt_stack_replay = true;
+      if (dst->stamp_redirects.size)
+         slice->has_stamp_redirects = true;
+      if (dst->fused_copy)
+         slice->has_fused_copy = true;
+      if (dst->sync.heap_slot || dst->sync.packed_heap_slots)
+         slice->uses_heap = true;
 
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          if (dst->sync.dep[sq].cut) {
@@ -3960,6 +3974,9 @@ hk_render_pack_pre_cs_coalesce(
          pkt_cmd->sync.req[k][HK_SYNC_CDM].cut = rpack_remap_pre_ptr(
             pkt_cmd->sync.req[k][HK_SYNC_CDM].cut, pre_cs, n_pre, pre_map);
       }
+      pkt_cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut = rpack_remap_pre_ptr(
+         pkt_cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut, pre_cs, n_pre,
+         pre_map);
       pkt_cmd->sync.last_any[HK_SYNC_CDM] = rpack_remap_pre_ptr(
          pkt_cmd->sync.last_any[HK_SYNC_CDM], pre_cs, n_pre, pre_map);
    }
@@ -4894,6 +4911,12 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
    a->m5_vertex_tps |= c->m5_vertex_tps;
    a->uses_sampler_heap |= c->uses_sampler_heap;
    a->g17p_mesh_output |= c->g17p_mesh_output;
+   a->uses_bda |= c->uses_bda;
+   a->writes_bda |= c->writes_bda;
+   a->bda_mem_barrier_gen =
+      MAX2(a->bda_mem_barrier_gen, c->bda_mem_barrier_gen);
+   a->bda_exec_barrier_gen =
+      MAX2(a->bda_exec_barrier_gen, c->bda_exec_barrier_gen);
    a->scratch.vs.main |= c->scratch.vs.main;
    a->scratch.vs.preamble |= c->scratch.vs.preamble;
    a->scratch.fs.main |= c->scratch.fs.main;
@@ -4939,12 +4962,29 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
    if (cmd->render_pack.head &&
        vdm_cs_in_hoist_set(cmd->render_pack.head_stream, a, c, hoisted, k)) {
       cmd->render_pack.head = false;
+      cmd->render_pack.head_stream = NULL;
       cmd->render_pack.head_why = "hoisted pass";
+   } else if (cmd->render_pack.head_stream == c) {
+      cmd->render_pack.head_stream = NULL;
    }
    if (cmd->render_pack.tail_open &&
        vdm_cs_in_hoist_set(cmd->render_pack.tail_stream, a, c, hoisted, k)) {
       cmd->render_pack.tail_open = false;
+      cmd->render_pack.tail_stream = NULL;
       cmd->render_pack.tail_why = "hoisted pass";
+   } else if (cmd->render_pack.tail_stream == c) {
+      cmd->render_pack.tail_stream = NULL;
+   }
+
+   /* Repoint any late-descriptor lazy-twin sites recorded on `c` to `a` before
+    * recycling `c` so patching never dereferences a recycled control stream
+    * and updates `a`'s scratch and resource state. */
+   if (cmd->lazy_twin_sites.size) {
+      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
+                            site) {
+         if (site->cs == c)
+            site->cs = a;
+      }
    }
 
    list_del(&c->node);
