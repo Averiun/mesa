@@ -10525,6 +10525,22 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * own shaders, which run inside a meta operation or a transfer, keep the
     * default. */
    const bool app = !cmd->in_meta && !cmd->sync.xfer_depth;
+   const bool cond_active = hk_conditional_render_is_active(
+      &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
+   const bool saved_dc_retain = cmd->state.deferred_clear_compute_retain;
+   const bool saved_dc_bloom_valid =
+      cmd->state.deferred_clear_compute_bloom_valid;
+   const uint64_t saved_dc_bloom = cmd->state.deferred_clear_compute_bloom;
+   if (app) {
+      if (unlikely(cmd->state.deferred_clear_count) &&
+          !cmd->state.deferred_clear_flushing && !cond_active) {
+         cmd->state.deferred_clear_compute_bloom =
+            hk_deferred_clear_compute_dispatch_bloom(cmd, s);
+         cmd->state.deferred_clear_compute_bloom_valid = true;
+      } else {
+         cmd->state.deferred_clear_compute_bloom_valid = false;
+      }
+   }
    if (!cmd->in_meta && hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled) {
       if (unlikely(s->info.writes_external_memory))
          cmd->g17p_storage.writes_buffer_mem = true;
@@ -10534,10 +10550,8 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
    /* A dispatch under a predicate reads it from application memory. */
    const bool indirect = cmd->sync.indirect;
-   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
-                                       cmd->conditional_meta))
+   if (cond_active)
       cmd->sync.indirect = true;
-   const bool saved_dc_retain = cmd->state.deferred_clear_compute_retain;
    if (app) {
       cmd->zclear.shader_depth++;
       cmd->state.deferred_clear_compute_retain = true;
@@ -10546,6 +10560,8 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (app)
       cmd->zclear.shader_depth--;
    cmd->state.deferred_clear_compute_retain = saved_dc_retain;
+   cmd->state.deferred_clear_compute_bloom_valid = saved_dc_bloom_valid;
+   cmd->state.deferred_clear_compute_bloom = saved_dc_bloom;
    cmd->sync.indirect = indirect;
 }
 

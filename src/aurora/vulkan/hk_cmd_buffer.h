@@ -6700,6 +6700,11 @@ struct hk_cmd_buffer {
       /* Set transiently by hk_cmd_buffer_get_cs_general() when routing a
        * compute stream acquisition to hk_flush_deferred_clears_for_compute(). */
       bool deferred_clear_flush_for_compute;
+      /* Set while recording an application compute dispatch or disjoint
+       * layout-transition clear whose exact accessed-image bloom is known
+       * (UINT64_MAX = fail closed; invalid = fail closed to UINT64_MAX). */
+      bool deferred_clear_compute_bloom_valid;
+      uint64_t deferred_clear_compute_bloom;
       /* Recording a coalesced multi-attachment empty clear render pass: keep
        * its VDM render intact in hk_optimize_empty_vdm(). */
       bool coalescing_clear_vdm;
@@ -7761,6 +7766,47 @@ bool hk_agx3_shader_accesses_images_for_cdm(
    const struct hk_linked_shader *linked);
 bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                           const struct hk_shader *s);
+
+static inline uint64_t
+hk_deferred_clear_active_compute_bloom(const struct hk_cmd_buffer *cmd)
+{
+   return (cmd && cmd->state.deferred_clear_compute_bloom_valid)
+             ? cmd->state.deferred_clear_compute_bloom
+             : UINT64_MAX;
+}
+
+/* Exact bloom filter of images an application compute dispatch may read or
+ * write, used to decide whether non-attachment-visible kept-VDM deferred clears
+ * can stay deferred across the dispatch. Fails closed to UINT64_MAX on meta,
+ * transfers, ray tracing, ray queries, texel buffers, descriptor buffers, UAB
+ * compute image layouts, unsafe/aliasing descriptors, or empty blooms on
+ * image-accessing shaders. */
+static inline uint64_t
+hk_deferred_clear_compute_dispatch_bloom(const struct hk_cmd_buffer *cmd,
+                                         const struct hk_shader *s)
+{
+   if (!cmd || !s || cmd->in_meta || cmd->sync.xfer_depth ||
+       s->info.stage != MESA_SHADER_COMPUTE ||
+       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 ||
+       s->b.info.uses_ray_traversal || s->info.reads_texel_buffers ||
+       s->info.writes_texel_buffers)
+      return UINT64_MAX;
+
+   const bool writes_images = s->info.writes_images;
+   const bool accesses_images =
+      writes_images || hk_shader_uses_storage_images(s) ||
+      s->info.reads_images || s->b.info.texture_state_count != 0 ||
+      s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+      s->b.info.uses_txf;
+   if (!accesses_images)
+      return 0;
+
+   uint64_t access_bloom = UINT64_MAX;
+   uint64_t write_bloom = UINT64_MAX;
+   hk_cs_compute_image_blooms(cmd, s, NULL, writes_images, accesses_images,
+                              &access_bloom, &write_bloom);
+   return access_bloom;
+}
 bool hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
                                           const struct hk_cs *cs,
                                           const struct hk_shader *s,
@@ -9166,6 +9212,9 @@ void hk_barrier_deferred_clears(struct hk_cmd_buffer *cmd,
                                 const VkDependencyInfo *info);
 bool hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                                     const VkDependencyInfo *info);
+bool hk_deferred_clear_can_retain_across_compute_bloom(
+   const struct hk_cmd_buffer *cmd, const struct hk_deferred_clear *e,
+   uint64_t cs_access_bloom);
 bool hk_deferred_clear_can_retain_across_compute(
    const struct hk_cmd_buffer *cmd, const struct hk_deferred_clear *e);
 void hk_flush_deferred_clears_for_compute(struct hk_cmd_buffer *cmd);
