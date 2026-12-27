@@ -5693,6 +5693,12 @@ ilp_block_has_ray_traversal(const agx_block *block)
    return false;
 }
 
+static inline unsigned
+ilp_dense_sample_cap_val(const agx_context *ctx)
+{
+   return ctx->m5_dense_sample_cap & ~AGX_DENSE_CAP_AGX3B_SUBPEAK;
+}
+
 static bool
 ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
                                    void *memctx, bool native_uniforms,
@@ -5702,14 +5708,15 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
                                    signed *file_budget_cache,
                                    struct sched_dag_state *dag_state)
 {
-   if (!dense_ra_sizes || ctx->m5_dense_sample_cap == 0 ||
+   const unsigned raw_cap = ilp_dense_sample_cap_val(ctx);
+   if (!dense_ra_sizes || raw_cap == 0 ||
        ilp_block_has_ray_traversal(block))
       return false;
 
    if (*file_budget_cache <= 0)
       *file_budget_cache = (signed)agx3_register_budget(ctx);
    const signed max_dense_cap = *file_budget_cache - 4;
-   const signed dense_cap = MIN2((signed)ctx->m5_dense_sample_cap, max_dense_cap);
+   const signed dense_cap = MIN2((signed)raw_cap, max_dense_cap);
    const signed ra_peak =
       ilp_block_ra_demand(ctx, block, dense_ra_sizes, memctx);
    if (ra_peak <= 0)
@@ -5756,25 +5763,28 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
    return scheduled;
 }
 
-static void
+static bool
 ilp_schedule_agx3_frag_dense_sample_block(
    agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
    unsigned alu_latency, signed peak, unsigned samples, unsigned sample_halves,
    unsigned device_loads, const uint8_t *dense_ra_sizes,
-   signed frag_max, signed file_budget, struct sched_dag_state *dag_state)
+   signed frag_max, signed file_budget, bool skip_above_cap,
+   struct sched_dag_state *dag_state)
 {
-   if (!dense_ra_sizes || ctx->m5_dense_sample_cap == 0 ||
+   const unsigned raw_cap = ilp_dense_sample_cap_val(ctx);
+   if (!dense_ra_sizes || raw_cap == 0 ||
        frag_max <= 4 || file_budget <= 4 ||
        ilp_block_has_ray_traversal(block))
-      return;
+      return false;
 
    const signed max_dense_cap = MIN2(frag_max, file_budget - 4);
-   const signed dense_cap =
-      MIN2((signed)ctx->m5_dense_sample_cap, max_dense_cap);
+   const signed dense_cap = MIN2((signed)raw_cap, max_dense_cap);
    const signed ra_peak =
       ilp_block_ra_demand(ctx, block, dense_ra_sizes, memctx);
-   if (ra_peak <= 0)
-      return;
+   if (ra_peak <= 0 || dense_cap <= 0)
+      return false;
+   if (skip_above_cap && dense_cap < max_dense_cap && ra_peak > dense_cap)
+      return false;
 
    signed cap = dense_cap;
    signed sample_growth = 0;
@@ -5838,7 +5848,7 @@ ilp_schedule_agx3_frag_dense_sample_block(
             block->no_hoist_tex = true;
          else
             block->no_hoist_loads = true;
-         return;
+         return true;
       }
    }
 
@@ -5869,6 +5879,7 @@ ilp_schedule_agx3_frag_dense_sample_block(
       if (scheduled)
          block->no_hoist_loads = true;
    }
+   return scheduled;
 }
 
 void
@@ -6212,6 +6223,12 @@ agx_ilp_schedule(agx_context *ctx)
       agx3b_frag_budget > AGX_ILP_M5_OCCUPANCY_MARGIN &&
       (program_ra_peak >= agx3b_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN ||
        program_peak >= agx3b_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN);
+   const unsigned dense_cap_val = ilp_dense_sample_cap_val(ctx);
+   const bool agx3b_frag_dense_subpeak =
+      agx3b_fragment_ilp &&
+      (ctx->m5_dense_sample_cap & AGX_DENSE_CAP_AGX3B_SUBPEAK) != 0 &&
+      dense_cap_val > 0 && !ctx->ra_budget_cut &&
+      !(ctx->out && ctx->out->uses_ray_traversal) && !ctx->any_interlock;
    const bool m5_frag_spilling =
       m5_fragment_ilp && !dynamic && file_budget > AGX_ILP_M5_OCCUPANCY_MARGIN &&
       (program_ra_peak >= file_budget - AGX_ILP_M5_OCCUPANCY_MARGIN ||
@@ -6270,11 +6287,11 @@ agx_ilp_schedule(agx_context *ctx)
        * step_top - AGX_ILP_M5_LOAD_HEADROOM without raising shader GPR count
        * or crossing an occupancy tier. Shaders already above max_halves stay
        * untouched to preserve the 184-half / cube-array / 256-half ceilings. */
+      const signed max_ra_ceil =
+         MIN2(file_budget - AGX_ILP_M5_LOAD_HEADROOM,
+              max_halves - AGX_ILP_M5_OCCUPANCY_MARGIN);
       if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= max_halves &&
           program_ra_peak + 4 <= max_halves) {
-         const signed max_ra_ceil =
-            MIN2(file_budget - AGX_ILP_M5_LOAD_HEADROOM,
-                 max_halves - AGX_ILP_M5_OCCUPANCY_MARGIN);
          signed occ_step_top = 0;
          if (program_peak >= 0) {
             occ_step_top =
@@ -6289,6 +6306,17 @@ agx_ilp_schedule(agx_context *ctx)
          if (min_step_top > AGX_ILP_M5_LOAD_HEADROOM && max_ra_ceil > 0)
             agx3b_frag_subpeak_cap =
                MIN2(min_step_top - AGX_ILP_M5_LOAD_HEADROOM, max_ra_ceil);
+      } else if (agx3b_frag_dense_subpeak && max_ra_ceil > 0) {
+         /* Trial-gated high-pressure (>= 176h) and spilling AGX3B fragment
+          * recovery: keep trial[0] (m5_dense_sample_cap == 0) untouched, while
+          * allowing flagged trial runs to batch sub-peak blocks strictly below
+          * the trial's dense cap clamped to the safe file/budget ceiling. */
+         agx3b_frag_subpeak_cap =
+            MIN2((signed)dense_cap_val, max_ra_ceil);
+      }
+      if (agx3b_frag_dense_subpeak && agx3b_frag_subpeak_cap > 0) {
+         agx3b_frag_subpeak_cap =
+            MIN2(agx3b_frag_subpeak_cap, (signed)dense_cap_val);
       }
    }
 
@@ -6497,10 +6525,11 @@ agx_ilp_schedule(agx_context *ctx)
                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
                   ? MIN2(AGX_ILP_AGX3B_MAX_HALVES, file_budget)
                   : file_budget;
+            const bool skip_above_cap = agx3b_frag_dense_subpeak;
             ilp_schedule_agx3_frag_dense_sample_block(
                ctx, block, memctx, native_uniforms, alu_latency, blk_peak,
                samples, blk_sample_halves, gfx_dev_loads, dense_ra_sizes,
-               gfx_max, file_budget, &dag_state);
+               gfx_max, file_budget, skip_above_cap, &dag_state);
             continue;
          }
          if (pf_subpeak_only)
@@ -7470,9 +7499,11 @@ agx_ilp_schedule(agx_context *ctx)
             if (agx3b_max_ra_ceil > 0) {
                agx3b_occ_ceil = agx3b_granule_cap;
                if (agx3b_occ_ceil <= 0 && program_peak >= 0 &&
-                   program_peak <= agx3b_frag_max) {
+                   (program_peak <= agx3b_frag_max ||
+                    agx3b_frag_dense_subpeak)) {
+                  const signed eff_peak = MIN2(program_peak, agx3b_frag_max);
                   const signed st = MIN2(
-                     (signed)agx_occupancy_for_register_count(program_peak)
+                     (signed)agx_occupancy_for_register_count(eff_peak)
                         .max_registers,
                      agx3b_frag_max);
                   if (st > AGX_ILP_M5_OCCUPANCY_MARGIN)
@@ -7483,15 +7514,26 @@ agx_ilp_schedule(agx_context *ctx)
                }
                agx3b_ra_ceil = agx3b_ra_granule_cap;
                if (agx3b_ra_ceil <= 0 && program_ra_peak >= 0 &&
-                   program_ra_peak <= agx3b_frag_max) {
+                   (program_ra_peak <= agx3b_frag_max ||
+                    agx3b_frag_dense_subpeak)) {
+                  const signed eff_ra_peak =
+                     MIN2(program_ra_peak, agx3b_frag_max);
                   const signed rst = MIN2(
-                     (signed)agx_occupancy_for_register_count(program_ra_peak)
+                     (signed)agx_occupancy_for_register_count(eff_ra_peak)
                         .max_registers,
                      agx3b_frag_max);
                   if (rst > 4)
                      agx3b_ra_ceil = MIN2(rst - 4, agx3b_max_ra_ceil);
                } else if (agx3b_ra_ceil > agx3b_max_ra_ceil) {
                   agx3b_ra_ceil = agx3b_max_ra_ceil;
+               }
+               if (agx3b_frag_dense_subpeak) {
+                  if (agx3b_occ_ceil > 0)
+                     agx3b_occ_ceil =
+                        MIN2(agx3b_occ_ceil, (signed)dense_cap_val);
+                  if (agx3b_ra_ceil > 0)
+                     agx3b_ra_ceil =
+                        MIN2(agx3b_ra_ceil, (signed)dense_cap_val);
                }
                if (agx3b_occ_ceil > 0)
                   agx3b_occ_ceil = agx_ilp_agx3b_frag_granule_cap(
@@ -7521,7 +7563,8 @@ agx_ilp_schedule(agx_context *ctx)
           * through to zero-growth batching below. */
          const bool gfx_fs_subpeak_spill =
             ((m5_frag_spilling && !dynamic) ||
-             (agx3b_frag_spilling && in_loop[block->index])) &&
+             (agx3b_frag_spilling &&
+              (in_loop[block->index] || agx3b_frag_dense_subpeak))) &&
             gfx_device_loads >= 2 && samples == 0 &&
             !agx3b_nonreloc_sample &&
             !ctx->any_interlock &&
@@ -7630,8 +7673,11 @@ agx_ilp_schedule(agx_context *ctx)
                         gfx_strict_ra = true;
                      }
                   } else if (gfx_fs_subpeak_spill || gfx_fs_subpeak_flat) {
-                     const signed spill_ceil =
+                     signed spill_ceil =
                         agx3b_frag_budget - 2 * AGX_ILP_M5_OCCUPANCY_MARGIN;
+                     if (agx3b_frag_dense_subpeak)
+                        spill_ceil =
+                           MIN2(spill_ceil, (signed)dense_cap_val);
                      const signed eff_occ_cap =
                         gfx_fs_subpeak_spill
                            ? MIN2(spill_ceil,
@@ -7995,9 +8041,13 @@ agx_ilp_schedule(agx_context *ctx)
                   ilp_block_ra_demand(ctx, block, ra_size16, memctx);
                const signed max_zero_growth_ra =
                   agx3b_fragment_ilp
-                     ? (agx3b_frag_spilling
-                           ? agx3b_frag_budget - AGX_ILP_M5_LOAD_HEADROOM
-                           : agx3b_ra_ceil)
+                     ? (agx3b_frag_dense_subpeak
+                           ? MIN2(agx3b_frag_budget -
+                                     AGX_ILP_M5_OCCUPANCY_MARGIN,
+                                  (signed)dense_cap_val)
+                           : (agx3b_frag_spilling
+                                 ? agx3b_frag_budget - AGX_ILP_M5_LOAD_HEADROOM
+                                 : agx3b_ra_ceil))
                      : (m5_frag_spilling
                            ? file_budget - AGX_ILP_M5_LOAD_HEADROOM
                            : m5_frag_ra_ceil);
@@ -8488,19 +8538,27 @@ agx_ilp_schedule(agx_context *ctx)
                }
             }
             if (!scheduled && ra_size16 && !ctx->ra_budget_cut &&
-                samples >= 2 && !ctx->any_interlock &&
+                (samples >= 2 ||
+                 (agx3b_frag_dense_subpeak && agx3b_fragment_loop_samples &&
+                  samples == 1)) &&
+                !ctx->any_interlock &&
                 !ilp_block_has_wait_pix_before_sample(block)) {
                const uint8_t *step_sizes =
                   frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
                const signed step_ra_peak =
                   ilp_block_ra_demand(ctx, block, step_sizes, memctx);
                const signed agx3b_zg_limit =
-                  agx3b_frag_spilling
-                     ? agx3b_frag_budget - AGX_ILP_M5_LOAD_HEADROOM
-                     : agx3b_frag_max;
+                  agx3b_frag_dense_subpeak
+                     ? MIN2((signed)dense_cap_val,
+                            MIN2(file_budget - AGX_ILP_M5_OCCUPANCY_MARGIN,
+                                 agx3b_frag_max))
+                     : (agx3b_frag_spilling
+                           ? agx3b_frag_budget - AGX_ILP_M5_LOAD_HEADROOM
+                           : agx3b_frag_max);
                if (step_ra_peak > 0 && agx3b_zg_limit > 0 &&
                    step_ra_peak <= agx3b_zg_limit &&
-                   (agx3b_frag_spilling || program_ra_peak <= agx3b_frag_max)) {
+                   (agx3b_frag_spilling || agx3b_frag_dense_subpeak ||
+                    program_ra_peak <= agx3b_frag_max)) {
                   static const unsigned windows[] = {6, 4, 3, 2};
                   unsigned zg_device_loads = 0;
                   ilp_block_compute_loads(block, &zg_device_loads);
@@ -8516,14 +8574,16 @@ agx_ilp_schedule(agx_context *ctx)
                            &dag_state);
                      }
                   }
-                  for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
-                       ++w) {
-                     scheduled = ilp_schedule_block(
-                        ctx, block, memctx, native_uniforms, alu_latency,
-                        16 * alu_latency, 0, step_ra_peak, step_sizes, false,
-                        true, agx3b_fwd, windows[w], false, false, true, false,
-                        false, true, false, false, false, true, false,
-                        &dag_state);
+                  if (samples >= 2) {
+                     for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
+                          ++w) {
+                        scheduled = ilp_schedule_block(
+                           ctx, block, memctx, native_uniforms, alu_latency,
+                           16 * alu_latency, 0, step_ra_peak, step_sizes, false,
+                           true, agx3b_fwd, windows[w], false, false, true,
+                           false, false, true, false, false, false, true, false,
+                           &dag_state);
+                     }
                   }
                }
             }
