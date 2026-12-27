@@ -39482,6 +39482,158 @@ TEST_F(AGX3PackBinary, VertexOutputAndTextureInlineStagingAcrossAgx3)
    }
 }
 
+TEST_F(AGX3PackBinary, VertexInlineStaged3DSamplesUseDisjointBanks)
+{
+   /* Back-to-back inline-staged vertex 3D register-LOD samples on AGX3C must
+    * allocate disjoint 16-half staging banks (matching non-inline packing)
+    * rather than collapsing onto bank 0 and serializing behind scoreboard
+    * waits. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index zbase = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index zstep = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index lod = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index tex = agx_preload(b, agx_register(12, AGX_SIZE_64));
+      agx_index smp = agx_preload(b, agx_register(16, AGX_SIZE_64));
+
+      agx_index res[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index z =
+            agx_ffma(b, zstep, agx_uniform(2 * i, AGX_SIZE_32), zbase);
+         agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         s->dest[0] = dst;
+         s->dim = AGX_DIM_3D;
+         s->lod_mode = AGX_LOD_MODE_LOD_MIN;
+         s->memory_is_packed = true;
+         s->mask = 0xf;
+         s->agx3_split_coords = true;
+         s->src[0] = x;
+         s->src[1] = lod;
+         s->src[2] = agx_immediate(0);
+         s->src[3] = tex;
+         s->src[4] = smp;
+         s->src[5] = agx_null();
+         s->src[6] = y;
+         s->src[7] = z;
+         agx_builder_insert(&b->cursor, s);
+         res[i] = dst;
+      }
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_instr *sp = agx_split(b, 4, res[i]);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, sp->dest[0]);
+      }
+      agx_st_vary(b, agx_immediate(0), acc);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+      agx_validate(b->shader, "vs inline 3d reg-lod");
+
+      unsigned fused_samples = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->agx3_inline_stage)
+            fused_samples++;
+      }
+      EXPECT_EQ(fused_samples, 4u);
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+
+      const auto samples =
+         decode_m5_samples(static_cast<const uint8_t *>(bin.data), bin.size);
+      ASSERT_EQ(samples.size(), 4u);
+      for (unsigned i = 0; i < 4; ++i) {
+         SCOPED_TRACE(i);
+         EXPECT_EQ(samples[i].coord, 16u * (i + 1));
+         EXPECT_EQ(samples[i].wait, 1u << i);
+      }
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_GE(b->shader->agx3_staging_halfs, 64u);
+      util_dynarray_fini(&bin);
+   }
+
+   /* Back-to-back inline-staged vertex 3D immediate-LOD samples on AGX3B
+    * with g17p_uniform_dma also relocate across disjoint 8-half banks. */
+   {
+      memset(&key, 0, sizeof(key));
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.g17p_uniform_dma = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index zbase = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index zstep = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index tex = agx_preload(b, agx_register(8, AGX_SIZE_64));
+      agx_index smp = agx_preload(b, agx_register(12, AGX_SIZE_64));
+
+      agx_index res[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index z =
+            agx_ffma(b, zstep, agx_uniform(2 * i, AGX_SIZE_32), zbase);
+         agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         s->dest[0] = dst;
+         s->dim = AGX_DIM_3D;
+         s->lod_mode = AGX_LOD_MODE_LOD_MIN;
+         s->mask = 0xf;
+         s->agx3_split_coords = true;
+         s->src[0] = x;
+         s->src[1] = agx_immediate(0);
+         s->src[2] = agx_immediate(0);
+         s->src[3] = tex;
+         s->src[4] = smp;
+         s->src[5] = agx_null();
+         s->src[6] = y;
+         s->src[7] = z;
+         agx_builder_insert(&b->cursor, s);
+         res[i] = dst;
+      }
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_instr *sp = agx_split(b, 4, res[i]);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, sp->dest[0]);
+      }
+      agx_st_vary(b, agx_immediate(0), acc);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+      agx_validate(b->shader, "vs inline 3d imm-lod agx3b");
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_GE(b->shader->agx3_staging_halfs, 32u);
+      util_dynarray_fini(&bin);
+   }
+}
+
 TEST_F(AGX3PackBinary, ShadowCompareInlineAndDirectStagingAcrossAgx3)
 {
    /* Shadow comparison reference (src[5]) fed by ALU inline-stages directly
