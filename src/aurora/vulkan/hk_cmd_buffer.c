@@ -3560,7 +3560,9 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          rm |= HK_SYNC_GFX_FRAG;
       if (sq == HK_SYNC_VDM && cmd->sync.frag_img_barrier_vtx_max_vdm)
          rm |= HK_SYNC_GFX_IMG;
-      if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_frag_count)
+      if (sq == HK_SYNC_CDM &&
+          (cmd->sync.cdm_ro_img_barrier_frag_count ||
+           cmd->sync.cdm_ro_img_barrier_exec_count))
          rm |= HK_SYNC_GFX_FRAG;
       if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_vtx_count)
          rm |= HK_SYNC_GFX_IMG;
@@ -3641,6 +3643,7 @@ hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);

@@ -10864,6 +10864,20 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    hk_dispatch_with_local_size(cmd, cs, selected, grid, local_size);
    const uint32_t cmds_added = cs->stats.cmds - cmds_before;
    if (!cmd->in_meta && !cmd->m5_rt_capture && !invocation_stat &&
+       !selected->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr) {
+      const bool accesses_imgs =
+         selected->info.writes_images ||
+         hk_agx3_shader_accesses_images_for_cdm(cmd, selected, NULL);
+      if (accesses_imgs) {
+         uint64_t ab = 0, wb = 0;
+         hk_cs_compute_image_blooms(cmd, selected, NULL,
+                                    selected->info.writes_images, true, &ab,
+                                    &wb);
+         cs->sync.cdm_img_access_bloom |= ab;
+      }
+      cs->sync.cdm_img_access_cmds += cmds_added;
+   }
+   if (!cmd->in_meta && !cmd->m5_rt_capture && !invocation_stat &&
        !selected->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr &&
        selected->info.writes_optimal_images_only &&
        selected->info.writes_img_dims != 0) {
@@ -12352,6 +12366,19 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                              ? UINT64_MAX : cs->pack_static_work + work;
    cs->pack_dispatches++;
    cs->stats.cmds++;
+   if (!cmd->m5_rt_capture) {
+      const bool accesses_imgs =
+         fast->s->info.writes_images ||
+         hk_agx3_shader_accesses_images_for_cdm(cmd, fast->s, NULL);
+      if (accesses_imgs) {
+         uint64_t ab = 0, wb = 0;
+         hk_cs_compute_image_blooms(cmd, fast->s, NULL,
+                                    fast->s->info.writes_images, true, &ab,
+                                    &wb);
+         cs->sync.cdm_img_access_bloom |= ab;
+      }
+      cs->sync.cdm_img_access_cmds++;
+   }
    if (!cmd->m5_rt_capture && fast->writes_optimal_images_only &&
        fast->writes_img_dims != 0) {
       cs->sync.cdm_pure_opt_img_cmds++;
