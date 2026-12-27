@@ -2315,4 +2315,50 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+
+  asahi_shareable_shaders_test = executable(
+    'asahi-shareable-shaders',
+    files('tests/test-agx-shareable-shaders.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, dep_thread,
+      idep_libagx, idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach run : [
+    ['g13g', []],
+    ['g15g', []],
+    ['g16g', []],
+    ['g17p', []],
+    ['g17s', []],
+    ['g17s', ['DRAW_USE_LLVM=false']],
+    ['g17s-kernel', []],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
+  ]
+    test(
+      'asahi-' + run[0] +
+        (run[1].contains('DRAW_USE_LLVM=false') ? '-no-llvm' : '') +
+        '-shareable-shaders',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_shareable_shaders_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + run[0],
+        'ASAHI_SHIM_M5_EXPECT_VALID=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + run[1],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
 endif
