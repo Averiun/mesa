@@ -15499,7 +15499,7 @@ agx3_inline_cheap_vertex_preamble(nir_shader *nir)
  * a branch but sunk into it is computed only by the lanes that branch, and a
  * derivative inside that branch then reads garbage from the others. Explicit
  * derivatives in control flow are rare, so keep sinking everywhere else. */
-static bool
+bool
 agx_has_derivative_in_control_flow(nir_shader *nir)
 {
    if (nir->info.stage != MESA_SHADER_FRAGMENT)
