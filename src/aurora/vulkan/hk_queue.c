@@ -3362,14 +3362,9 @@ hk_sparse_image_bind_memory(struct hk_device *device,
 }
 
 static VkResult
-hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
-                                      struct vk_queue_submit *submission,
-                                      bool *sstt_updated_out)
+hk_queue_wait_sparse_bind_inputs(struct hk_device *device,
+                                 struct vk_queue_submit *submission)
 {
-   assert(submission->command_buffer_count == 0);
-   if (sstt_updated_out)
-      *sstt_updated_out = false;
-
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
     * fences to a later GPU submit cannot order these host updates. On AGX3
@@ -3388,9 +3383,59 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
                                  os_time_get_absolute_timeout(100000000));
       if (result == VK_TIMEOUT)
          continue;
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+/* Wait for an AGX3 sparse bind's input fences before entering the critical
+ * section of hk_queue_submit(). When distinct logical queues share a backing
+ * kernel queue, vk_queue_submit_final() holds real_queue->lock across
+ * driver_submit(); releasing it around the blocking completion wait lets
+ * sibling logical queues on the same backing queue (for example Async Compute
+ * sharing a non-graphics kernel queue with Copy) keep submitting without
+ * stalling or deadlocking behind sparse-bind waits. Each logical queue without
+ * VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR is already externally
+ * synchronized (or serialized by its own submit worker), and no queue state
+ * has been touched yet.
+ */
+VkResult
+hk_queue_wait_sparse_bind_inputs_for_submit(struct hk_device *device,
+                                            struct hk_queue *queue,
+                                            struct vk_queue_submit *submission)
+{
+   assert(submission->command_buffer_count == 0);
+   if (!agx_chip_agx3_path(device->dev.chip) || submission->wait_count == 0)
+      return VK_SUCCESS;
+
+   const bool release_backing_lock =
+      queue->vk.real_queue != NULL && !queue->vk.internally_synchronized &&
+      !(device->dev.debug & AGX_DBG_1QUEUE);
+   if (release_backing_lock) {
+      simple_mtx_assert_locked(&queue->vk.lock);
+      simple_mtx_unlock(&queue->vk.lock);
+   }
+   VkResult result = hk_queue_wait_sparse_bind_inputs(device, submission);
+   if (release_backing_lock)
+      simple_mtx_lock(&queue->vk.lock);
+   return result;
+}
+
+static VkResult
+hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
+                                      struct vk_queue_submit *submission,
+                                      bool inputs_waited,
+                                      bool *sstt_updated_out)
+{
+   assert(submission->command_buffer_count == 0);
+   if (sstt_updated_out)
+      *sstt_updated_out = false;
+
+   if (!inputs_waited) {
+      VkResult result = hk_queue_wait_sparse_bind_inputs(device, submission);
       if (result != VK_SUCCESS)
          return result;
-      break;
    }
 
    bool sstt_updated = false;
@@ -3424,7 +3469,7 @@ VkResult
 hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                    struct vk_queue_submit *submission)
 {
-   return hk_queue_submit_bind_sparse_memory_ex(device, submission, NULL);
+   return hk_queue_submit_bind_sparse_memory_ex(device, submission, false, NULL);
 }
 
 /* The render stages (HK_RENDER_RQ_*) in which a command buffer runs ray
@@ -3847,13 +3892,16 @@ hk_QueueWaitIdle(VkQueue _queue)
    return vk_device_check_status_after_wait(&dev->vk);
 }
 
-/* Sibling kernel queues (hk_queue::sib) on G17P: HK_G17P_SIBLING_QUEUES
- * kernel queues per VkQueue, the primary included. macOS spreads one Metal
- * queue over up to three firmware compute queues of one context and runs two
- * kicks at once (d33c6d37328). With the two gates below, three cut M4 Pro
- * (J616s) ALU depth 4/16 from 285.7/283.5 to 275.0/274.7 us per submission
+/* Sibling kernel queues (hk_queue::sib) on G17P: kernel queues per VkQueue,
+ * the primary included. macOS spreads one Metal queue over up to three
+ * firmware compute queues of one context and runs two kicks at once
+ * (d33c6d37328). With the two gates below, three cut M4 Pro (J616s) ALU
+ * depth 4/16 from 285.7/283.5 to 275.0/274.7 us per submission
  * (f22f0908629), and the A18 Pro's bandwidth depth 4/16 by 25/13 %; neither
  * part loses at depth 1-2 or with several processes. */
+#define HK_G17P_SIBLING_QUEUES 3
+static_assert(HK_G17P_SIBLING_QUEUES <= HK_QUEUE_SIBLINGS_MAX,
+              "sibling kernel queue IDs do not fit hk_queue::sib.id");
 
 /* Earlier submissions still in flight before a sibling takes one
  * (hk_sibling_deep). At depth 2 both kicks run at half speed and finish
@@ -8226,8 +8274,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
 
    if (bound) {
       bool sstt_updated = false;
-      VkResult result =
-         hk_queue_submit_bind_sparse_memory_ex(dev, submit, &sstt_updated);
+      VkResult result = hk_queue_submit_bind_sparse_memory_ex(
+         dev, submit, queue->sparse_inputs_waited, &sstt_updated);
       if (result != VK_SUCCESS)
          return result;
 
@@ -19761,6 +19809,33 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       return vk_device_set_lost(&dev->vk, "GPU VM error observed");
    }
 
+   const bool has_sparse_bind = submit->buffer_bind_count ||
+                                submit->image_bind_count ||
+                                submit->image_opaque_bind_count;
+   bool sparse_inputs_waited = false;
+   if (unlikely(has_sparse_bind) && agx_chip_agx3_path(dev->dev.chip) &&
+       submit->wait_count > 0) {
+      VkResult wait_res =
+         hk_queue_wait_sparse_bind_inputs_for_submit(dev, queue, submit);
+      if (wait_res != VK_SUCCESS) {
+         if (wait_res == VK_ERROR_DEVICE_LOST ||
+             wait_res == VK_ERROR_OUT_OF_HOST_MEMORY ||
+             wait_res == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            return wait_res;
+         return vk_queue_set_lost(&queue->vk,
+                                  "Wait for sparse bind inputs failed");
+      }
+      if (vk_device_is_lost_no_report(&dev->vk))
+         return VK_ERROR_DEVICE_LOST;
+      if (unlikely(hk_device_lost_or_vm_error(dev))) {
+         VkResult status = hk_check_status(&dev->vk);
+         if (status != VK_SUCCESS)
+            return status;
+         return vk_device_set_lost(&dev->vk, "GPU VM error observed");
+      }
+      sparse_inputs_waited = true;
+   }
+
    /* Submitting a command buffer whose recording failed is invalid usage,
     * and its control streams may stop short of their end. The GPU must never
     * run them: the device is lost for this client instead.
@@ -19915,6 +19990,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
    queue->force_full_agx2_barriers = force_full_agx2_barriers;
+   queue->sparse_inputs_waited = sparse_inputs_waited;
    uint64_t prev_host_wait = 0, prev_external_wait = 0;
    if (unlikely(submit_has_host_wait)) {
       prev_host_wait =
@@ -19927,6 +20003,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    hk_desc_drain_flush_fence();
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->sparse_inputs_waited = false;
    queue->force_full_agx2_barriers = false;
    queue->cover_pending = NULL;
    queue->cover_submit = NULL;
@@ -20229,46 +20306,19 @@ translate_priority(VkQueueGlobalPriorityKHR prio)
    }
 }
 
-static bool
-hk_queue_device_serialize(const struct hk_device *dev)
-{
-   return !dev->dev.aurora_v2 &&
-          agx_chip_command_stream_generation(dev->dev.chip) ==
-             AGX_CS_GENERATION_AGX2;
-}
-
-static bool
-hk_queue_device_exact_prior(const struct hk_device *dev)
-{
-   return !hk_queue_device_serialize(dev) &&
-          (dev->dev.params.features &
-           DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) != 0;
-}
-
-/* Maximum kernel queues (primary plus lazy compute siblings) that one
- * independent Vulkan queue on `dev` may open (see hk_queue_create()). */
-static uint32_t
-hk_queue_sibling_count(const struct hk_device *dev)
-{
-   return hk_queue_sibling_compute_supported(&dev->dev,
-                                             hk_queue_device_exact_prior(dev))
-             ? HK_G17P_SIBLING_QUEUES
-             : 1u;
-}
-
 /* Vulkan queues of one device that keep a kernel queue of their own
  * (hk_queue_share()).
  *
- * drm_asahi_queue_limits::max_queues is the kernel's queue budget (the
- * machine-wide pool on drm/asahi, or a process's half-pool share on
- * drm/aurora). Each independent Vulkan queue may hold up to
- * hk_queue_sibling_count() kernel queues: HK_G17P_SIBLING_QUEUES when lazy
- * sibling compute queues are enabled, or 1 when the kernel already spreads
- * compute across firmware channels (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL)
- * or sibling compute is otherwise disabled. Dividing max_queues by one more
- * than that keeps a single device from claiming the full pool, leaving room
- * for helper/kick queues and other clients, while capping at
- * HK_ADVERTISED_QUEUES. Without independent kernel queues, including under
+ * drm_asahi_queue_limits::max_queues is the kernel's machine-wide pool of
+ * kernel queues (or a process's half-pool share on drm/aurora), shared with
+ * every other client. One Vulkan queue may hold up to HK_QUEUE_SIBLINGS_MAX
+ * of them, its primary and sibling kernel queues. Dividing the pool by one
+ * more than that keeps a single device from claiming all of it, leaving room
+ * for helper/kick queues and other clients, while still giving every active
+ * queue family (graphics, compute, transfer) an independent kernel queue on
+ * drm/aurora (max_queues = 16 -> budget = 3) without splitting tightly-coupled
+ * compute/copy workloads across extra kernel queues. No device needs more than
+ * one family advertises. Without independent kernel queues, including under
  * virtio where the limits cannot be queried, the Vulkan queues of a priority
  * class and creation flags share one kernel queue.
  */
@@ -20280,8 +20330,8 @@ hk_queue_independent_budget(struct hk_device *dev)
       return 1;
 
    const uint32_t max_queues = hk_device_physical(dev)->queue_limits.max_queues;
-   const uint32_t per_queue = hk_queue_sibling_count(dev);
-   return CLAMP(max_queues / (1u + per_queue), 1u, HK_ADVERTISED_QUEUES);
+   return CLAMP(max_queues / (1u + HK_QUEUE_SIBLINGS_MAX), 1u,
+                HK_ADVERTISED_QUEUES);
 }
 
 /* Vulkan queues of the device that run on the kernel queue of `real`, other
@@ -20467,7 +20517,10 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.ta_waits_previous =
       dev->dev.aurora_v2 &&
       agx_aurora_v2_tiling_waits_previous(&dev->dev.aurora_v2->info);
-   queue->sync.serialize = hk_queue_device_serialize(dev);
+   queue->sync.serialize =
+      !dev->dev.aurora_v2 &&
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+         AGX_CS_GENERATION_AGX2;
    /* A legacy serialized queue orders every command after both engines'
     * complete prefixes, earlier submissions included. The legacy header
     * encodes that exactly (a zero barrier names every earlier command), so
@@ -20479,15 +20532,21 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.stage_overlap =
       queue->sync.serialize &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
-   queue->sync.exact_prior = hk_queue_device_exact_prior(dev);
+   queue->sync.exact_prior =
+      !queue->sync.serialize &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) != 0;
 
    p_atomic_set(&queue->drm.id, UINT32_MAX);
    for (unsigned i = 0; i < HK_QUEUE_SIBLINGS_MAX; ++i)
       queue->sib.id[i] = UINT32_MAX;
-   /* Firmware runs compute kicks of one context from sibling kernel queues
-    * at once when sibling compute is supported, so independent compute
-    * streams overlap (see HK_G17P_SIBLING_QUEUES). */
-   queue->sib.count = hk_queue_sibling_count(dev);
+   queue->sib.count = 1;
+   if (hk_queue_sibling_compute_supported(&dev->dev,
+                                          queue->sync.exact_prior)) {
+      /* Firmware runs compute kicks of one context from sibling kernel queues
+       * at once, so independent compute streams overlap
+       * (see HK_G17P_SIBLING_QUEUES). */
+      queue->sib.count = HK_G17P_SIBLING_QUEUES;
+   }
    queue->drm.render_rq = 0;
    queue->drm.virt_ring_idx = drm_priority + 1;
 

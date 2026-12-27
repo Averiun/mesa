@@ -5,10 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "c11/threads.h"
+#include "util/simple_mtx.h"
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_queue.h"
+#include "vk_alloc.h"
 #include "vk_sync.h"
 
 #define CHECK(x)                                                               \
@@ -215,6 +217,121 @@ run(unsigned mode)
    printf("sparse wait mode=%u: PASS\n", mode);
 }
 
+struct wait_lock_fixture {
+   struct hk_device *dev;
+   struct hk_queue *real;
+   struct vk_queue_submit submit;
+   VkResult result;
+};
+
+static int
+wait_under_backing_lock(void *data)
+{
+   struct wait_lock_fixture *f = data;
+   /* Match vk_queue_submit_final(): hold real_queue->lock across driver_submit. */
+   simple_mtx_lock(&f->real->vk.lock);
+   f->result =
+      hk_queue_wait_sparse_bind_inputs_for_submit(f->dev, f->real, &f->submit);
+   simple_mtx_assert_locked(&f->real->vk.lock);
+   simple_mtx_unlock(&f->real->vk.lock);
+   return 0;
+}
+
+/* Verify that waiting for AGX3 sparse-bind input completion releases the
+ * shared backing queue's lock so sibling logical queues sharing that kernel
+ * queue (such as Async Compute sharing a compute/copy kernel queue with Copy)
+ * can submit concurrently, while still re-acquiring the lock on every exit
+ * path and preserving serialization when internally_synchronized or
+ * AGX_DBG_1QUEUE is active. */
+static void
+run_shared_lock_case(enum agx_chip chip, unsigned case_id)
+{
+   struct hk_device *hk_dev = calloc(1, sizeof(*hk_dev));
+   struct hk_queue *real = calloc(1, sizeof(*real));
+   struct hk_queue *alias = calloc(1, sizeof(*alias));
+   CHECK(hk_dev && real && alias);
+   struct vk_device *dev = &hk_dev->vk;
+   vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
+   dev->alloc = *vk_default_allocator();
+   dev->submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   dev->timeline_mode = VK_DEVICE_TIMELINE_MODE_NATIVE;
+   dev->_lost.reported = true;
+   CHECK(vk_device_queue_list_init(dev) == VK_SUCCESS);
+   hk_dev->dev.chip = chip;
+   if (case_id == 3)
+      hk_dev->dev.debug = AGX_DBG_1QUEUE;
+
+   const VkDeviceQueueCreateInfo real_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .flags = case_id == 2
+                  ? VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR
+                  : 0,
+      .queueFamilyIndex = 1,
+      .queueCount = 2,
+   };
+   const VkDeviceQueueCreateInfo alias_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .flags = real_ci.flags,
+      .queueFamilyIndex = 1,
+      .queueCount = 2,
+   };
+   CHECK(vk_queue_init(&real->vk, dev, &real_ci, 0) == VK_SUCCESS);
+   CHECK(vk_queue_init(&alias->vk, dev, &alias_ci, 1) == VK_SUCCESS);
+   vk_queue_set_emulated(&alias->vk, &real->vk);
+
+   struct vk_sync sync;
+   CHECK(vk_sync_init(dev, &sync, &sync_type, VK_SYNC_IS_TIMELINE, 0) ==
+         VK_SUCCESS);
+   struct vk_sync_wait wait = {.sync = &sync, .wait_value = 7};
+   struct wait_lock_fixture f = {
+      .dev = hk_dev,
+      .real = real,
+      .submit = {
+         .wait_count = 1,
+         .waits = &wait,
+         .buffer_bind_count = 1,
+      },
+   };
+   entered = complete = expire = binds = 0;
+   wait_error = false;
+
+   thrd_t thread;
+   CHECK(thrd_create(&thread, wait_under_backing_lock, &f) == thrd_success);
+   await(&entered);
+
+   if (case_id == 0 || case_id == 1) {
+      /* Normal shared backing queue: a sibling logical queue must be able to
+       * acquire real->vk.lock immediately while this sparse bind waits. */
+      simple_mtx_lock(&real->vk.lock);
+      simple_mtx_unlock(&real->vk.lock);
+      if (case_id == 0) {
+         set(&complete);
+      } else {
+         p_atomic_set(&dev->_lost.lost, 1);
+         set(&expire);
+      }
+   } else {
+      /* Internally synchronized or AGX_DBG_1QUEUE: backing lock stays held. */
+      CHECK(p_atomic_read(&real->vk.lock.val) != 0);
+      set(&complete);
+   }
+
+   CHECK(thrd_join(thread, NULL) == thrd_success);
+   CHECK(f.result == (case_id == 1 ? VK_ERROR_DEVICE_LOST : VK_SUCCESS));
+   /* Lock must be cleanly unlocked after wait_under_backing_lock returns. */
+   simple_mtx_lock(&real->vk.lock);
+   simple_mtx_unlock(&real->vk.lock);
+
+   vk_sync_finish(dev, &sync);
+   vk_queue_finish(&alias->vk);
+   vk_queue_finish(&real->vk);
+   vk_device_queue_list_finish(dev);
+   vk_object_base_finish(&dev->base);
+   free(alias);
+   free(real);
+   free(hk_dev);
+}
+
 int
 main(void)
 {
@@ -222,6 +339,15 @@ main(void)
    CHECK(cnd_init(&cond) == thrd_success);
    for (unsigned mode = 0; mode < 10; mode++)
       run(mode);
+   const enum agx_chip lock_chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(lock_chips); i++) {
+      for (unsigned case_id = 0; case_id < 4; case_id++)
+         run_shared_lock_case(lock_chips[i], case_id);
+   }
+   puts("shared-queue sparse wait lock release: PASS");
    cnd_destroy(&cond);
    mtx_destroy(&lock);
    return 0;
