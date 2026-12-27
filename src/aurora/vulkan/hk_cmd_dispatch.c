@@ -210,7 +210,7 @@ hk_m5_loader_matches(const struct hk_m5_compute_loader *l,
        a->threadgroup_memory_size_B != d->threadgroup_memory_size_B ||
        a->uniform_range_count != d->uniform_range_count ||
        d->fragment || d->writes_sample_mask || d->colour_classes ||
-       d->preloaded_root || d->patchable ||
+       d->preloaded_root || d->patchable || d->long_ldimm ||
        a->constant_program.code_va != d->constant_program.code_va ||
        a->constant_program.code_size != d->constant_program.code_size ||
        a->constant_program.request_prelude != d->constant_program.request_prelude ||
@@ -297,15 +297,17 @@ hk_m5_loader_create(struct hk_device *dev,
    l = calloc(1, sizeof(*l) + t->program.length);
    if (!l)
       goto out;
-   if (!hk_ioto_patch_plan_init(&l->plan, desc.uniform_ranges,
-                                desc.uniform_range_count, t->relocations,
-                                t->relocation_count, t->program.length, false)) {
+   if (!hk_ioto_patch_plan_init_groups(&l->plan, desc.uniform_ranges,
+                                       desc.uniform_range_count, t->relocations,
+                                       t->relocation_count, t->program.length,
+                                       0, desc.base_groups)) {
       free(l);
       l = NULL;
       goto out;
    }
    l->desc = desc;
    l->desc.uniform_ranges = l->ranges;
+   l->desc.base_groups = NULL;
    memcpy(l->ranges, desc.uniform_ranges,
           desc.uniform_range_count * sizeof(l->ranges[0]));
    l->length = t->program.length;
@@ -422,11 +424,12 @@ hk_g17p_loader_matches(const struct hk_g17p_loader *l,
 static struct hk_g17p_loader *
 hk_g17p_loader_create(struct hk_device *dev,
                       const struct agx3_g17p_compute_program_desc *desc,
-                      bool independent)
+                      bool independent, bool force_long_ldimm)
 {
    if (desc->uniform_range_count > HK_G17P_COMPUTE_MAX_RANGES)
       return NULL;
 
+   const uint8_t *eff_groups = independent ? NULL : desc->base_groups;
    struct agx_ioto_load_relocation rels[HK_IOTO_PATCH_MAX_RELOCS];
    size_t rel_count = 0;
    struct agx3_g17p_compute_program_desc composed = *desc;
@@ -437,6 +440,8 @@ hk_g17p_loader_create(struct hk_device *dev,
    composed.relocation_capacity = ARRAY_SIZE(rels);
    composed.relocation_count = &rel_count;
    composed.patchable = independent;
+   composed.long_ldimm = force_long_ldimm;
+   composed.base_groups = eff_groups;
 
    /* The composer's output object is too large for the recording stack. */
    bool heap_fallback = false;
@@ -480,9 +485,11 @@ hk_g17p_loader_create(struct hk_device *dev,
       l->range_size[i] = desc->uniform_ranges[i].size_halfs;
    }
 
-   if (!hk_ioto_patch_plan_init(&l->plan, desc->uniform_ranges,
-                                desc->uniform_range_count, rels, rel_count,
-                                program->length, independent)) {
+   const uint64_t ind_mask =
+      independent ? BITFIELD64_MASK(desc->uniform_range_count) : 0;
+   if (!hk_ioto_patch_plan_init_groups(&l->plan, desc->uniform_ranges,
+                                       desc->uniform_range_count, rels, rel_count,
+                                       program->length, ind_mask, eff_groups)) {
       free(l);
       l = NULL;
    }
@@ -538,10 +545,23 @@ hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
        hk_g17p_ranges_overlap(desc->uniform_ranges, desc->uniform_range_count))
       return NULL;
 
-   /* A layout whose ranges keep moving relative to each other gets one
-    * program with a base per range, which fits any addresses. */
-   struct hk_g17p_loader *created = hk_g17p_loader_create(
-      dev, desc, force_independent || shapes >= HK_G17P_LOADER_MAX_SHAPES);
+   /* A layout whose ranges keep moving relative to each other first widens
+    * LDIMMs while keeping lockstep base_groups shared, then falls back to one
+    * base per range if intra-group offsets ever fail to fit. */
+   bool create_ind = force_independent;
+   bool create_long_ldimm = false;
+   if (!create_ind) {
+      if (desc->base_groups) {
+         if (shapes > HK_G17P_LOADER_MAX_SHAPES)
+            create_ind = true;
+         else if (shapes == HK_G17P_LOADER_MAX_SHAPES)
+            create_long_ldimm = true;
+      } else if (shapes >= HK_G17P_LOADER_MAX_SHAPES) {
+         create_ind = true;
+      }
+   }
+   struct hk_g17p_loader *created =
+      hk_g17p_loader_create(dev, desc, create_ind, create_long_ldimm);
    if (!created)
       return NULL;
    if (force_independent && created->plan.shared) {
@@ -2804,6 +2824,10 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (!internal_graphics &&
+       hk_ioto_compute_compute_base_groups(s, ranges, range_count, base_groups))
+      desc.base_groups = base_groups;
 
    /* The recorded Ioto program dereferences these executable/constant BOs
     * after vkQueueSubmit returns. Their originating pipeline need not remain
@@ -2905,6 +2929,10 @@ hk_g17p_prewarm_linked_compute_program_kind(
        !hk_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
                                     &desc))
       return;
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (!vertex_graphics &&
+       hk_ioto_compute_compute_base_groups(s, ranges, range_count, base_groups))
+      desc.base_groups = base_groups;
 
    hk_g17p_loader_get(dev, &linked->g17p_compute_templates, &desc);
 }
@@ -4733,6 +4761,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (s->b.info.agx3_preamble_tps_inputs)
          desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
    }
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (!internal &&
+       hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
+      desc.base_groups = base_groups;
    hk_m5_compute_program_desc_set_device(dev, &desc);
    struct agx3_g17p_graphics_program program;
    const struct hk_m5_compute_loader *loader =
@@ -5530,6 +5562,9 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return true;
    }
 
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
+      desc.base_groups = base_groups;
    const struct hk_m5_compute_loader *loader =
       hk_m5_loader_get(dev, linked, &desc);
    if (loader) {
@@ -5695,6 +5730,9 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           dev, s, linked, AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3, ranges,
           count, &desc))
       return false;
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
+      desc.base_groups = base_groups;
 
    const struct hk_g17p_loader *loader =
       hk_g17p_loader_get_ex(dev, &linked->g17p_compute_templates, &desc, false);
@@ -8773,6 +8811,10 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
             MAX2(launch_desc.launch_sources.ti_spill_bytes, cprog_frame);
       }
 
+      uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+      if (hk_ioto_compute_compute_base_groups(s, ranges, range_count,
+                                              base_groups))
+         desc.base_groups = base_groups;
       const struct hk_m5_compute_loader *ml = hk_m5_loader_get(dev, linked, &desc);
       if (ml) {
          if (ml->length > ioto_cap)
@@ -8840,6 +8882,10 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
          ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u)) : 0;
       desc.ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3;
 
+      uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+      if (hk_ioto_compute_compute_base_groups(s, ranges, range_count,
+                                              base_groups))
+         desc.base_groups = base_groups;
       const struct hk_g17p_loader *l =
          hk_g17p_loader_get(dev, &linked->g17p_compute_templates, &desc);
       if (!l || l->length > ioto_cap)

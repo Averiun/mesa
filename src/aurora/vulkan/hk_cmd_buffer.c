@@ -8621,10 +8621,284 @@ hk_ioto_gfx_loader_matches(const struct hk_ioto_gfx_loader *l,
    return true;
 }
 
+bool
+hk_ioto_compute_base_groups(const struct hk_shader *s, const uint8_t *sources,
+                            const struct agx3_ioto_uniform_range *ranges,
+                            size_t range_count,
+                            uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES])
+{
+   if (!s || !sources || !ranges || !base_groups || !range_count ||
+       range_count > HK_IOTO_PATCH_MAX_RANGES)
+      return false;
+
+   const unsigned root_uniform = s->info.agx3_root_uniform;
+   uint8_t next_group = 1;
+   uint8_t root_group = 0;
+   uint8_t push_group = 0;
+   uint8_t set_group[HK_MAX_SETS] = {0};
+   uint16_t buf_pointer[HK_IOTO_PATCH_MAX_RANGES];
+   uint32_t buf_desc_B[HK_IOTO_PATCH_MAX_RANGES];
+   uint8_t buf_group[HK_IOTO_PATCH_MAX_RANGES];
+   unsigned buf_count = 0;
+
+   for (unsigned i = 0; i < range_count; ++i) {
+      switch (sources[i]) {
+      case HK_IOTO_RANGE_SOURCE_ROOT:
+         if (!root_group)
+            root_group = next_group++;
+         base_groups[i] = root_group;
+         break;
+      case HK_IOTO_RANGE_SOURCE_PUSH:
+         if (!push_group)
+            push_group = next_group++;
+         base_groups[i] = push_group;
+         break;
+      case HK_IOTO_RANGE_SOURCE_SET: {
+         if (ranges[i].address == AGX_ZERO_PAGE_ADDRESS) {
+            base_groups[i] = next_group++;
+            break;
+         }
+         const struct agx3_uniform_dma_span *span = NULL;
+         for (unsigned j = 0; j < s->b.info.agx3_uniform_dma_count; ++j) {
+            if (s->b.info.agx3_uniform_dma[j].dest == ranges[i].start_halfs) {
+               span = &s->b.info.agx3_uniform_dma[j];
+               break;
+            }
+         }
+         if (span && span->source == AGX3_UNIFORM_DMA_POINTER &&
+             span->pointer >= root_uniform + 4 &&
+             (span->pointer - root_uniform - 4) % 4 == 0) {
+            const unsigned set = (span->pointer - root_uniform - 4) / 4;
+            if (set < HK_MAX_SETS) {
+               if (!set_group[set])
+                  set_group[set] = next_group++;
+               base_groups[i] = set_group[set];
+               break;
+            }
+         }
+         base_groups[i] = next_group++;
+         break;
+      }
+      case HK_IOTO_RANGE_SOURCE_BUFFER:
+      case HK_IOTO_RANGE_SOURCE_BUFFER_PREFIX: {
+         const struct agx3_uniform_dma_span *span = NULL;
+         for (unsigned j = 0; j < s->b.info.agx3_uniform_dma_count; ++j) {
+            if (s->b.info.agx3_uniform_dma[j].dest == ranges[i].start_halfs) {
+               span = &s->b.info.agx3_uniform_dma[j];
+               break;
+            }
+         }
+         if (span && span->source == AGX3_UNIFORM_DMA_BUFFER) {
+            uint8_t grp = 0;
+            for (unsigned k = 0; k < buf_count; ++k) {
+               if (buf_pointer[k] == span->pointer &&
+                   buf_desc_B[k] == span->descriptor_B) {
+                  grp = buf_group[k];
+                  break;
+               }
+            }
+            if (!grp) {
+               grp = next_group++;
+               buf_pointer[buf_count] = span->pointer;
+               buf_desc_B[buf_count] = span->descriptor_B;
+               buf_group[buf_count] = grp;
+               buf_count++;
+            }
+            base_groups[i] = grp;
+         } else {
+            base_groups[i] = next_group++;
+         }
+         break;
+      }
+      default:
+         /* Constants (rodata/heap pointers), draw params/ID, split-out VB
+          * base/clamp, blend constants, zero-page buffer tails, indexed spans,
+          * hoisted preamble output, combined samplers, spilled RTs, and ad-hoc
+          * uploads each get their own group so they neither cluster with
+          * unrelated buffers nor block immutable relocation elision. */
+         base_groups[i] = next_group++;
+         break;
+      }
+   }
+   return true;
+}
+
+static bool
+hk_ioto_compute_launch_base_groups(
+   const struct hk_ioto_launch *launch,
+   const struct agx3_ioto_uniform_range *ranges,
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES])
+{
+   if (!launch || !ranges || !base_groups || !launch->count ||
+       launch->count > HK_IOTO_PATCH_MAX_RANGES)
+      return false;
+
+   uint8_t next_group = 1;
+   uint8_t root_group = 0;
+   uint8_t push_group = 0;
+   uint8_t set_group[HK_MAX_SETS] = {0};
+   uint8_t buf_set[HK_IOTO_PATCH_MAX_RANGES];
+   uint16_t buf_desc_B[HK_IOTO_PATCH_MAX_RANGES];
+   uint8_t buf_group[HK_IOTO_PATCH_MAX_RANGES];
+   unsigned buf_count = 0;
+
+   for (unsigned i = 0; i < launch->count; ++i) {
+      switch (launch->source[i]) {
+      case HK_IOTO_RANGE_SOURCE_ROOT:
+         if (!root_group)
+            root_group = next_group++;
+         base_groups[i] = root_group;
+         break;
+      case HK_IOTO_RANGE_SOURCE_PUSH:
+         if (!push_group)
+            push_group = next_group++;
+         base_groups[i] = push_group;
+         break;
+      case HK_IOTO_RANGE_SOURCE_SET:
+         if (ranges[i].address == AGX_ZERO_PAGE_ADDRESS ||
+             launch->set[i] >= HK_MAX_SETS) {
+            base_groups[i] = next_group++;
+         } else {
+            const uint8_t set = launch->set[i];
+            if (!set_group[set])
+               set_group[set] = next_group++;
+            base_groups[i] = set_group[set];
+         }
+         break;
+      case HK_IOTO_RANGE_SOURCE_BUFFER:
+      case HK_IOTO_RANGE_SOURCE_BUFFER_PREFIX: {
+         uint8_t grp = 0;
+         for (unsigned k = 0; k < buf_count; ++k) {
+            if (buf_set[k] == launch->set[i] &&
+                buf_desc_B[k] == launch->descriptor_B[i]) {
+               grp = buf_group[k];
+               break;
+            }
+         }
+         if (!grp) {
+            grp = next_group++;
+            buf_set[buf_count] = launch->set[i];
+            buf_desc_B[buf_count] = launch->descriptor_B[i];
+            buf_group[buf_count] = grp;
+            buf_count++;
+         }
+         base_groups[i] = grp;
+         break;
+      }
+      default:
+         base_groups[i] = next_group++;
+         break;
+      }
+   }
+   return true;
+}
+
+bool
+hk_ioto_compute_compute_base_groups(
+   const struct hk_shader *s, const struct agx3_ioto_uniform_range *ranges,
+   size_t range_count, uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES])
+{
+   if (!s || !ranges || !base_groups || !range_count ||
+       range_count > HK_IOTO_PATCH_MAX_RANGES)
+      return false;
+
+   const unsigned root_uniform = s->info.agx3_root_uniform;
+   const size_t push_lo = hk_root_descriptor_offset(push);
+   const size_t push_hi = push_lo + HK_MAX_PUSH_SIZE;
+   uint8_t next_group = 1;
+   uint8_t root_group = 0;
+   uint8_t push_group = 0;
+   uint8_t set_group[HK_MAX_SETS] = {0};
+   uint16_t buf_pointer[HK_IOTO_PATCH_MAX_RANGES];
+   uint32_t buf_desc_B[HK_IOTO_PATCH_MAX_RANGES];
+   uint8_t buf_group[HK_IOTO_PATCH_MAX_RANGES];
+   unsigned buf_count = 0;
+
+   for (unsigned i = 0; i < range_count; ++i) {
+      /* Range 0 is always the compute root descriptor header when present. */
+      if (i == 0) {
+         if (!root_group)
+            root_group = next_group++;
+         base_groups[i] = root_group;
+         continue;
+      }
+
+      const struct agx3_uniform_dma_span *span = NULL;
+      for (unsigned j = 0; j < s->b.info.agx3_uniform_dma_count; ++j) {
+         if (s->b.info.agx3_uniform_dma[j].dest == ranges[i].start_halfs) {
+            span = &s->b.info.agx3_uniform_dma[j];
+            break;
+         }
+      }
+
+      if (!span) {
+         /* Texture/sampler heap pointers, promoted rodata, RT tables, RQ
+          * context, or split-buffer zero-page tails: singleton group. */
+         base_groups[i] = next_group++;
+         continue;
+      }
+
+      if (span->source == AGX3_UNIFORM_DMA_POINTER) {
+         if (span->pointer == root_uniform) {
+            const bool in_push =
+               span->offset_B >= push_lo && span->offset_B <= push_hi &&
+               2u * span->halfs <= push_hi - span->offset_B;
+            if (in_push) {
+               if (!push_group)
+                  push_group = next_group++;
+               base_groups[i] = push_group;
+            } else {
+               if (!root_group)
+                  root_group = next_group++;
+               base_groups[i] = root_group;
+            }
+            continue;
+         }
+         if (ranges[i].address != AGX_ZERO_PAGE_ADDRESS &&
+             span->pointer >= root_uniform + 4 &&
+             (span->pointer - root_uniform - 4) % 4 == 0) {
+            const unsigned set = (span->pointer - root_uniform - 4) / 4;
+            if (set < HK_MAX_SETS) {
+               if (!set_group[set])
+                  set_group[set] = next_group++;
+               base_groups[i] = set_group[set];
+               continue;
+            }
+         }
+         base_groups[i] = next_group++;
+      } else if (span->source == AGX3_UNIFORM_DMA_BUFFER) {
+         if (ranges[i].address == AGX_ZERO_PAGE_ADDRESS) {
+            base_groups[i] = next_group++;
+            continue;
+         }
+         uint8_t grp = 0;
+         for (unsigned k = 0; k < buf_count; ++k) {
+            if (buf_pointer[k] == span->pointer &&
+                buf_desc_B[k] == span->descriptor_B) {
+               grp = buf_group[k];
+               break;
+            }
+         }
+         if (!grp) {
+            grp = next_group++;
+            buf_pointer[buf_count] = span->pointer;
+            buf_desc_B[buf_count] = span->descriptor_B;
+            buf_group[buf_count] = grp;
+            buf_count++;
+         }
+         base_groups[i] = grp;
+      } else {
+         base_groups[i] = next_group++;
+      }
+   }
+   return true;
+}
+
 static struct hk_ioto_gfx_loader *
 hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
                           const struct hk_agx3_g17p_graphics_program_desc *desc,
-                          uint64_t independent_mask)
+                          uint64_t independent_mask,
+                          const uint8_t *base_groups, bool force_long_ldimm)
 {
    const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    if (desc->uniform_range_count > HK_IOTO_PATCH_MAX_RANGES)
@@ -8635,34 +8909,97 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       return NULL;
 
    const uint64_t valid_mask = BITFIELD64_MASK(desc->uniform_range_count);
-   const uint64_t ind_mask = independent_mask & valid_mask;
-   const bool all_independent =
+   uint64_t ind_mask = independent_mask & valid_mask;
+   bool all_independent =
       desc->uniform_range_count > 0 && ind_mask == valid_mask;
+   const uint8_t *eff_groups = all_independent ? NULL : base_groups;
 
    struct hk_agx3_g17p_graphics_program_desc composed = *desc;
    /* Any aligned address inside the USC window: with absolute constant
     * program branches the bytes do not depend on it. */
    composed.program_va = dev->dev.shader_base + 0x10000;
-   composed.patchable = all_independent;
-   composed.patchable_mask = all_independent ? 0 : ind_mask;
+   composed.long_ldimm = force_long_ldimm;
+   composed.base_groups = eff_groups;
 
    struct agx3_ioto_uniform_range synth_ranges[HK_IOTO_PATCH_MAX_RANGES];
    const struct agx3_ioto_uniform_range *gen_ranges = desc->uniform_ranges;
-   if (is_agx3d && ind_mask) {
+   uint64_t agx3d_synth_mask = 0;
+   if (is_agx3d && (ind_mask || force_long_ldimm)) {
       /* Synthetic disjoint 48-bit addresses with lo > 0xffff and 1 <= hi <= 0xffff
        * guarantee 32-bit verbatim low and 16-bit verbatim high AGX3D ldimms,
-       * so each independent range fits every 48-bit GPU VA while static ranges
-       * keep their real addresses and share bases. */
+       * so each synthesized base fits every 48-bit GPU VA. When
+       * force_long_ldimm is requested alongside base_groups, synthesize one
+       * disjoint base per group preserving exact intra-group deltas. */
+      uint8_t grp_ids[HK_IOTO_PATCH_MAX_RANGES];
+      uint64_t grp_min[HK_IOTO_PATCH_MAX_RANGES];
+      uint64_t grp_max[HK_IOTO_PATCH_MAX_RANGES];
+      unsigned grp_count = 0;
+      if (force_long_ldimm && eff_groups) {
+         for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
+            if (ind_mask & BITFIELD64_BIT(i))
+               continue;
+            const uint8_t g = eff_groups[i];
+            const uint64_t addr = desc->uniform_ranges[i].address;
+            unsigned slot = grp_count;
+            for (unsigned k = 0; k < grp_count; ++k) {
+               if (grp_ids[k] == g) {
+                  slot = k;
+                  break;
+               }
+            }
+            if (slot == grp_count) {
+               grp_ids[grp_count] = g;
+               grp_min[grp_count] = addr;
+               grp_max[grp_count] = addr;
+               grp_count++;
+            } else {
+               grp_min[slot] = MIN2(grp_min[slot], addr);
+               grp_max[slot] = MAX2(grp_max[slot], addr);
+            }
+         }
+      }
       for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
          synth_ranges[i] = desc->uniform_ranges[i];
          if (ind_mask & BITFIELD64_BIT(i)) {
             synth_ranges[i].address =
                (UINT64_C(0x10) << 32) | (UINT64_C(0x00100000) * (i + 1u));
+            agx3d_synth_mask |= BITFIELD64_BIT(i);
+         } else if (force_long_ldimm) {
+            bool grouped = false;
+            if (eff_groups) {
+               const uint8_t g = eff_groups[i];
+               for (unsigned k = 0; k < grp_count; ++k) {
+                  if (grp_ids[k] == g &&
+                      grp_max[k] - grp_min[k] < UINT64_C(0x80000)) {
+                     const uint64_t base =
+                        (UINT64_C(0x10) << 32) |
+                        (UINT64_C(0x00100000) * (65u + k));
+                     synth_ranges[i].address =
+                        base + (desc->uniform_ranges[i].address - grp_min[k]);
+                     grouped = true;
+                     break;
+                  }
+               }
+            }
+            if (!grouped) {
+               synth_ranges[i].address =
+                  (UINT64_C(0x10) << 32) | (UINT64_C(0x00100000) * (i + 1u));
+               ind_mask |= BITFIELD64_BIT(i);
+            }
+            agx3d_synth_mask |= BITFIELD64_BIT(i);
          }
+      }
+      all_independent =
+         desc->uniform_range_count > 0 && ind_mask == valid_mask;
+      if (all_independent) {
+         eff_groups = NULL;
+         composed.base_groups = NULL;
       }
       composed.uniform_ranges = synth_ranges;
       gen_ranges = synth_ranges;
    }
+   composed.patchable = all_independent;
+   composed.patchable_mask = all_independent ? 0 : ind_mask;
 
    struct agx3_g17p_graphics_program_template *t = malloc(sizeof(*t));
    if (!t)
@@ -8681,10 +9018,10 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       goto out;
 
    struct hk_ioto_patch_plan plan;
-   if (!hk_ioto_patch_plan_init_mask(&plan, gen_ranges,
-                                     desc->uniform_range_count,
-                                     t->relocations, t->relocation_count,
-                                     t->program.length, ind_mask))
+   if (!hk_ioto_patch_plan_init_groups(&plan, gen_ranges,
+                                       desc->uniform_range_count,
+                                       t->relocations, t->relocation_count,
+                                       t->program.length, ind_mask, eff_groups))
       goto out;
 
    const uint8_t *prog_bytes = t->program.bytes;
@@ -8776,7 +9113,7 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
    for (unsigned i = 0; i < plan.range_count; ++i) {
       if (cluster_size[plan.leader[i]] != 1)
          continue;
-      if (is_agx3d && (ind_mask & BITFIELD64_BIT(i)))
+      if (agx3d_synth_mask & BITFIELD64_BIT(i))
          continue;
       const struct agx3_ioto_uniform_range *r = &desc->uniform_ranges[i];
       if ((rodata_valid && r->address == rodata_range.address &&
@@ -10161,7 +10498,8 @@ hk_ioto_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                    struct hk_shader *s,
                                    struct hk_linked_shader *linked,
                                    const struct agx3_ioto_uniform_range *ranges,
-                                   size_t count, uint64_t required_mask);
+                                   size_t count, uint64_t required_mask,
+                                   const uint8_t *base_groups);
 
 static inline uint64_t
 hk_ioto_launch_indexed_address(const struct hk_descriptor_state *desc,
@@ -10414,9 +10752,15 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
          }
          if (!ind_mask)
             ind_mask = ~UINT64_C(0);
+         uint8_t launch_groups[HK_IOTO_PATCH_MAX_RANGES];
+         const uint8_t *groups =
+            hk_ioto_compute_launch_base_groups(launch, ranges, launch_groups)
+               ? launch_groups
+               : NULL;
          const struct hk_ioto_gfx_loader *ind =
             hk_ioto_gfx_loader_get_independent(cmd, (struct hk_shader *)launch->s,
-                                               linked, ranges, count, ind_mask);
+                                               linked, ranges, count, ind_mask,
+                                               groups);
          if (!ind || !hk_ioto_gfx_loader_fits(ind, ranges))
             return 0;
          launch->bypass_loader = ind;
@@ -10539,12 +10883,30 @@ hk_ioto_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                               range_count, &desc))
          return 0;
 
-      /* A layout whose ranges keep moving relative to each other gets one
-       * program with a base per range, which fits any addresses. Otherwise
-       * only indexed ranges (selected by push constants per draw) isolate
-       * their bases, keeping static root/set/UBO/zero-page ranges shared. */
-      uint64_t independent_mask =
-         shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : 0;
+      /* Partition static ranges by lockstep source group so unrelated buffers
+       * (e.g. root vs draw params vs distinct UBOs) never share a base register
+       * when they happen to land within 32 KiB on the first draw, while spans
+       * within the same root/push/set/buffer still share one LDIMM pair. If
+       * short-immediate constraints still miss after HK_IOTO_GFX_LOADER_MAX_SHAPES,
+       * widen LDIMMs in place before falling back to full per-range isolation. */
+      uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+      const uint8_t *groups =
+         hk_ioto_compute_base_groups(s, sources, ranges, range_count,
+                                     base_groups)
+            ? base_groups
+            : NULL;
+      uint64_t independent_mask = 0;
+      bool force_long_ldimm = false;
+      if (groups) {
+         if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+            independent_mask = ~UINT64_C(0);
+            groups = NULL;
+         } else {
+            force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
+         }
+      } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+         independent_mask = ~UINT64_C(0);
+      }
       if (independent_mask != ~UINT64_C(0) && sources &&
           range_count <= HK_IOTO_PATCH_MAX_RANGES) {
          for (unsigned i = 0; i < range_count; ++i) {
@@ -10552,8 +10914,8 @@ hk_ioto_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                independent_mask |= BITFIELD64_BIT(i);
          }
       }
-      struct hk_ioto_gfx_loader *created =
-         hk_ioto_gfx_loader_create(dev, s, &desc, independent_mask);
+      struct hk_ioto_gfx_loader *created = hk_ioto_gfx_loader_create(
+         dev, s, &desc, independent_mask, groups, force_long_ldimm);
       if (!created)
          return 0;
 
@@ -10693,7 +11055,8 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                             struct hk_linked_shader *linked,
                             struct hk_graphics_ioto_cache_entry *cached,
                             const struct agx3_ioto_uniform_range *ranges,
-                            size_t range_count, bool object)
+                            size_t range_count, const uint8_t *sources,
+                            bool object)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct agx_ioto_g17p_imageblock imageblock = {0};
@@ -10753,9 +11116,33 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
          }
       }
+      uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+      const uint8_t *groups =
+         hk_ioto_compute_base_groups(s, sources, ranges, range_count,
+                                     base_groups)
+            ? base_groups
+            : NULL;
+      uint64_t ind_mask = 0;
+      bool force_long_ldimm = false;
+      if (groups) {
+         if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+            ind_mask = ~UINT64_C(0);
+            groups = NULL;
+         } else {
+            force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
+         }
+      } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+         ind_mask = ~UINT64_C(0);
+      }
+      if (ind_mask != ~UINT64_C(0) && sources &&
+          range_count <= HK_IOTO_PATCH_MAX_RANGES) {
+         for (unsigned i = 0; i < range_count; ++i) {
+            if (sources[i] == HK_IOTO_RANGE_SOURCE_INDEXED)
+               ind_mask |= BITFIELD64_BIT(i);
+         }
+      }
       struct hk_ioto_gfx_loader *created = hk_ioto_gfx_loader_create(
-         dev, s, &desc,
-         shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : 0);
+         dev, s, &desc, ind_mask, groups, force_long_ldimm);
       if (!created)
          return 0;
 
@@ -10819,6 +11206,8 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
              !(dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2))))
       goto refused;
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   const uint8_t *sources_ptr = NULL;
    size_t count = 0;
    /* An API task shader is a compiled object program with the ordinary
     * driver-root/descriptor ranges and its own threadgroup memory. */
@@ -10827,8 +11216,9 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (task_object) {
       if (!hk_g17p_graphics_uniform_ranges(cmd, s, linked,
                                            cmd->state.gfx.root, ranges, &count,
-                                           NULL))
+                                           sources))
          goto refused;
+      sources_ptr = sources;
    } else if (object) {
       const uint64_t grid = cmd->state.gfx.mesh.object_params ?: cmd->state.gfx.mesh.grid;
       if (!grid)
@@ -10861,14 +11251,16 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          goto refused;
    } else if (!hk_g17p_graphics_uniform_ranges(cmd, s, linked,
                                                cmd->state.gfx.root, ranges,
-                                               &count, NULL)) {
+                                               &count, sources)) {
       goto refused;
+   } else {
+      sources_ptr = sources;
    }
    if (agx_chip_gen1_mesh(dev->dev.chip)) {
       struct hk_graphics_ioto_cache_entry *cached =
          &cmd->state.gfx.g17p_ioto[object ? 2 : 0];
       const uint64_t published = hk_g17p_publish_mesh_loader(
-         cmd, s, linked, cached, ranges, count, object);
+         cmd, s, linked, cached, ranges, count, sources_ptr, object);
       if (published)
          return published;
       if (vk_command_buffer_has_error(&cmd->vk))
@@ -11154,7 +11546,8 @@ hk_ioto_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                    struct hk_shader *s,
                                    struct hk_linked_shader *linked,
                                    const struct agx3_ioto_uniform_range *ranges,
-                                   size_t count, uint64_t required_mask)
+                                   size_t count, uint64_t required_mask,
+                                   const uint8_t *base_groups)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
@@ -11194,10 +11587,21 @@ hk_ioto_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                            &desc))
       return NULL;
 
-   const uint64_t create_mask =
-      shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : want_mask;
-   struct hk_ioto_gfx_loader *created =
-      hk_ioto_gfx_loader_create(dev, s, &desc, create_mask);
+   uint64_t create_mask = want_mask;
+   const uint8_t *groups = base_groups;
+   bool force_long_ldimm = false;
+   if (groups) {
+      if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+         create_mask = ~UINT64_C(0);
+         groups = NULL;
+      } else {
+         force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
+      }
+   } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+      create_mask = ~UINT64_C(0);
+   }
+   struct hk_ioto_gfx_loader *created = hk_ioto_gfx_loader_create(
+      dev, s, &desc, create_mask, groups, force_long_ldimm);
    if (!created)
       return NULL;
 
@@ -11621,10 +12025,17 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        (want_vb_base && !can_vb_base) || (want_vb_clamp && !can_vb_clamp) ||
        (agx_chip_is_agx3d(dev->dev.chip) &&
         !hk_ioto_gfx_loader_agx3d_unconstrained(l, bypass_ind_mask))) {
+      uint8_t launch_groups[HK_IOTO_PATCH_MAX_RANGES];
+      const uint8_t *groups =
+         hk_ioto_compute_launch_base_groups(launch, cached->loader_ranges,
+                                            launch_groups)
+            ? launch_groups
+            : NULL;
       const struct hk_ioto_gfx_loader *ind =
          hk_ioto_gfx_loader_get_independent(cmd, s, linked,
                                             cached->loader_ranges,
-                                            launch->count, bypass_ind_mask);
+                                            launch->count, bypass_ind_mask,
+                                            groups);
       if (ind) {
          l = ind;
          launch->bypass_loader = ind;
@@ -11978,8 +12389,23 @@ hk_agx3_indirect_ioto_prepare(
                                                  &desc))
             return false;
 
-         uint64_t ind_mask =
-            shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : 0;
+         uint8_t launch_groups[HK_IOTO_PATCH_MAX_RANGES];
+         const uint8_t *groups =
+            hk_ioto_compute_launch_base_groups(launch, first, launch_groups)
+               ? launch_groups
+               : NULL;
+         uint64_t ind_mask = 0;
+         bool force_long_ldimm = false;
+         if (groups) {
+            if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+               ind_mask = ~UINT64_C(0);
+               groups = NULL;
+            } else {
+               force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
+            }
+         } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
+            ind_mask = ~UINT64_C(0);
+         }
          if (ind_mask != ~UINT64_C(0)) {
             for (unsigned i = 0; i < count; ++i) {
                if (launch->source[i] == HK_IOTO_RANGE_SOURCE_DRAW_PARAMS ||
@@ -11990,8 +12416,8 @@ hk_agx3_indirect_ioto_prepare(
             if (!ind_mask)
                ind_mask = ~UINT64_C(0);
          }
-         struct hk_ioto_gfx_loader *created =
-            hk_ioto_gfx_loader_create(dev, s, &desc, ind_mask);
+         struct hk_ioto_gfx_loader *created = hk_ioto_gfx_loader_create(
+            dev, s, &desc, ind_mask, groups, force_long_ldimm);
          if (!created)
             return false;
 
@@ -12848,7 +13274,7 @@ hk_agx3_dgc_build_ioto_template(
       if (!ind_mask)
          ind_mask = ~UINT64_C(0);
       struct hk_ioto_gfx_loader *created =
-         hk_ioto_gfx_loader_create(dev, s, &desc, ind_mask);
+         hk_ioto_gfx_loader_create(dev, s, &desc, ind_mask, NULL, false);
       if (!created)
          return false;
 

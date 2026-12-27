@@ -78,12 +78,13 @@ struct hk_ioto_patch_plan {
 };
 
 static inline bool
-hk_ioto_patch_plan_init_mask(struct hk_ioto_patch_plan *plan,
-                             const struct agx3_ioto_uniform_range *ranges,
-                             unsigned range_count,
-                             const struct agx_ioto_load_relocation *relocs,
-                             unsigned reloc_count, size_t length,
-                             uint64_t independent_mask)
+hk_ioto_patch_plan_init_groups(struct hk_ioto_patch_plan *plan,
+                               const struct agx3_ioto_uniform_range *ranges,
+                               unsigned range_count,
+                               const struct agx_ioto_load_relocation *relocs,
+                               unsigned reloc_count, size_t length,
+                               uint64_t independent_mask,
+                               const uint8_t *base_groups)
 {
    if (range_count > HK_IOTO_PATCH_MAX_RANGES ||
        reloc_count > HK_IOTO_PATCH_MAX_RELOCS)
@@ -100,9 +101,15 @@ hk_ioto_patch_plan_init_mask(struct hk_ioto_patch_plan *plan,
          plan->leader[i] = i;
          continue;
       }
+      const uint8_t grp_i = base_groups ? base_groups[i] : 0;
       unsigned j = static_count++;
-      while (j && ranges[order[j - 1]].address > ranges[i].address) {
-         order[j] = order[j - 1];
+      while (j) {
+         const unsigned prev = order[j - 1];
+         const uint8_t grp_p = base_groups ? base_groups[prev] : 0;
+         if (grp_p < grp_i ||
+             (grp_p == grp_i && ranges[prev].address <= ranges[i].address))
+            break;
+         order[j] = prev;
          --j;
       }
       order[j] = i;
@@ -110,13 +117,17 @@ hk_ioto_patch_plan_init_mask(struct hk_ioto_patch_plan *plan,
 
    uint64_t end = 0;
    unsigned leader = 0;
+   uint8_t cur_group = 0;
    bool have_cluster = false;
    plan->shared = false;
    for (unsigned k = 0; k < static_count; ++k) {
       const unsigned i = order[k];
+      const uint8_t grp = base_groups ? base_groups[i] : 0;
       const uint64_t start = ranges[i].address;
-      if (!have_cluster || start > end + HK_IOTO_PATCH_CLUSTER_GAP) {
+      if (!have_cluster || grp != cur_group ||
+          start > end + HK_IOTO_PATCH_CLUSTER_GAP) {
          leader = i;
+         cur_group = grp;
          end = 0;
          have_cluster = true;
       }
@@ -163,6 +174,19 @@ hk_ioto_patch_plan_init_mask(struct hk_ioto_patch_plan *plan,
          plan->short_relocs[plan->short_count++] = r;
    }
    return true;
+}
+
+static inline bool
+hk_ioto_patch_plan_init_mask(struct hk_ioto_patch_plan *plan,
+                             const struct agx3_ioto_uniform_range *ranges,
+                             unsigned range_count,
+                             const struct agx_ioto_load_relocation *relocs,
+                             unsigned reloc_count, size_t length,
+                             uint64_t independent_mask)
+{
+   return hk_ioto_patch_plan_init_groups(plan, ranges, range_count, relocs,
+                                         reloc_count, length, independent_mask,
+                                         NULL);
 }
 
 static inline bool

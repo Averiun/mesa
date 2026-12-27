@@ -11801,6 +11801,13 @@ bool hk_g17p_graphics_uniform_ranges(
    const struct hk_linked_shader *linked, uint64_t root_ptr,
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES],
    size_t *range_count, uint8_t *sources);
+bool hk_ioto_compute_base_groups(
+   const struct hk_shader *s, const uint8_t *sources,
+   const struct agx3_ioto_uniform_range *ranges, size_t range_count,
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES]);
+bool hk_ioto_compute_compute_base_groups(
+   const struct hk_shader *s, const struct agx3_ioto_uniform_range *ranges,
+   size_t range_count, uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES]);
 
 uint64_t hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,

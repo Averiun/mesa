@@ -540,13 +540,14 @@ test_vb_rebinds_and_rollback(void)
    const struct hk_ioto_gfx_loader *const initial_loader = gfx->g17p_ioto[0].loader;
    CHECK(initial_loader != NULL);
 
-   /* Prepare bypass template: must promote shared loader to independent loader
-    * so attrib_base, attrib_clamps, and push are all immediately ready. */
+   /* Prepare bypass template: initial_loader already partitions attrib_base,
+    * attrib_clamps, and push into separate lockstep base_groups from root, so
+    * bypass preparation reuses initial_loader directly with zero promotion. */
    memset(fast, 0, sizeof(*fast));
    CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &f.linked_vs, fast));
    CHECK(!fast->push_inline_imm);
    CHECK(fast->arm_loader == initial_loader);
-   CHECK(fast->loader != NULL && fast->loader != initial_loader);
+   CHECK(fast->loader != NULL && fast->loader == initial_loader);
    CHECK(fast->vb_has_base_source && fast->vb_has_clamp_source);
    CHECK(fast->vb_base_bypass_ready && fast->vb_clamp_bypass_ready &&
          fast->push_bypass_ready);

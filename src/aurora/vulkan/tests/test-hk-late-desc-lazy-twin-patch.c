@@ -162,6 +162,7 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
 static struct captured_ranges {
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count;
+   unsigned builds;
    bool independent;
 } captured[2];
 
@@ -185,13 +186,30 @@ bool __wrap_hk_agx3_g18g_graphics_program_template_generate(
    const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
 
+static bool
+base_groups_all_distinct(const uint8_t *base_groups, size_t count)
+{
+   if (!base_groups || !count)
+      return false;
+   for (size_t i = 0; i < count; ++i) {
+      for (size_t j = i + 1; j < count; ++j) {
+         if (base_groups[i] == base_groups[j])
+            return false;
+      }
+   }
+   return true;
+}
+
 static void
 capture_ranges(const struct hk_agx3_g17p_graphics_program_desc *desc)
 {
    struct captured_ranges *c = &captured[desc->fragment];
    CHECK(desc->uniform_range_count <= ARRAY_SIZE(c->ranges));
    c->count = desc->uniform_range_count;
-   c->independent = desc->patchable;
+   c->builds++;
+   c->independent =
+      desc->patchable ||
+      base_groups_all_distinct(desc->base_groups, desc->uniform_range_count);
    memcpy(c->ranges, desc->uniform_ranges, c->count * sizeof(c->ranges[0]));
 }
 
@@ -3175,14 +3193,39 @@ test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
                                  HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec,
                                  &vdm_key);
 
-   /* Buffers that keep moving against each other end up with a loader that
-    * has a base for each range. */
-   for (unsigned i = 1; i < 8 && !captured[0].independent; ++i) {
+   /* With lockstep base_groups, independent buffers already receive distinct
+    * base groups on the initial draw so moving them against each other reuses
+    * that single loader with zero extra builds. */
+   CHECK(captured[0].independent);
+   const unsigned builds_before_drift = captured[0].builds;
+   for (unsigned i = 1; i < 8; ++i) {
       bind_short_ubos(f, 0x400 + 0x40 * i);
       CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
       CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    }
+   CHECK(captured[0].builds == builds_before_drift);
+
+   /* Also verify that a 64-range all-independent loader still fits when high
+    * VAs (hi >= 128) widen short LDIMMs. */
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
+      gfx->descriptors.root.dynamic_buffers[i] = (struct hk_buffer_address){
+         .base_addr = (UINT64_C(0x90) << 32) + SHORT_UBO_ADDRESS + i * 0x400,
+         .size = 4,
+      };
+   }
+   gfx->descriptors.dynamic_buffer_end = SHORT_UBOS;
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+   gfx->draw_params = (UINT64_C(0x91) << 32) | UINT64_C(0x73000000);
+   gfx->draw_id_ptr = (UINT64_C(0x92) << 32) | UINT64_C(0x74000000);
+   CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    CHECK(captured[0].independent);
+   gfx->draw_params = UINT64_C(0x73000000);
+   gfx->draw_id_ptr = UINT64_C(0x74000000);
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);

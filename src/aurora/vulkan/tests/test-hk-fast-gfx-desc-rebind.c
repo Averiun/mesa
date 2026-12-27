@@ -2713,6 +2713,191 @@ test_sets_slice_dedup_cache_and_header_bypass_loader(void)
    printf("PASS test_sets_slice_dedup_cache_and_header_bypass_loader\n");
 }
 
+static void
+test_ioto_base_groups_prevent_shape_blowout(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+   /* Configure a VS with:
+    *   - root descriptor header
+    *   - 2 push-constant DMA spans (same lockstep push group)
+    *   - 2 UBO0 DMA spans (set 0 desc 0, same lockstep buffer group)
+    *   - 2 UBO1 DMA spans (set 0 desc 16, distinct lockstep buffer group)
+    *   - draw_params (singleton)
+    * All initial addresses sit within < 32 KiB so ungrouped caching would
+    * falsely cluster them and blow out at shapes >= 4 on independent drift. */
+   const unsigned root_u = vs->info.agx3_root_uniform;
+   vs->info.agx3_uses_root = true;
+   vs->info.set_count = 1;
+   vs->info.vs.attribs_read = 0;
+   BITSET_ZERO(vs->info.vs.attrib_components_read);
+   vs->b.info.agx3_uniform_halfs_valid = false;
+   vs->b.info.agx3_uniform_dma_count = 6;
+   vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = root_u,
+      .dest = 64,
+      .halfs = 2,
+      .offset_B = hk_root_descriptor_offset(push),
+   };
+   vs->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = root_u,
+      .dest = 72,
+      .halfs = 2,
+      .offset_B = hk_root_descriptor_offset(push) + 32,
+   };
+   vs->b.info.agx3_uniform_dma[2] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 0,
+      .dest = 80,
+      .halfs = 2,
+      .offset_B = 0,
+   };
+   vs->b.info.agx3_uniform_dma[3] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 0,
+      .dest = 88,
+      .halfs = 2,
+      .offset_B = 64,
+   };
+   vs->b.info.agx3_uniform_dma[4] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 16,
+      .dest = 96,
+      .halfs = 2,
+      .offset_B = 0,
+   };
+   vs->b.info.agx3_uniform_dma[5] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 16,
+      .dest = 104,
+      .halfs = 2,
+      .offset_B = 64,
+   };
+
+   /* Populate two UBO descriptors in set0_a whose Draw-1 VAs sit within
+    * 4 KiB of gfx->root and gfx->draw_params. */
+   struct hk_buffer_address ba0 = {
+      .base_addr = f.root_va.addr + 0x1000,
+      .size = 256,
+   };
+   struct hk_buffer_address ba1 = {
+      .base_addr = f.root_va.addr + 0x2000,
+      .size = 256,
+   };
+   memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+   memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+
+   VkDescriptorSet s0a = hk_descriptor_set_to_handle(f.set0_a);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   gfx->draw_params = f.root_va.addr + 0x0800;
+
+   /* Direct unit check of hk_ioto_compute_base_groups(). */
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t groups[HK_IOTO_PATCH_MAX_RANGES];
+   size_t rcount = 0;
+   CHECK(hk_g17p_graphics_uniform_ranges(cmd, vs, &f.linked_vs, gfx->root,
+                                         ranges, &rcount, sources));
+   CHECK(hk_ioto_compute_base_groups(vs, sources, ranges, rcount, groups));
+   int idx_root = -1, idx_p0 = -1, idx_p1 = -1;
+   int idx_u0a = -1, idx_u0b = -1, idx_u1a = -1, idx_u1b = -1;
+   for (size_t i = 0; i < rcount; ++i) {
+      if (sources[i] == HK_IOTO_RANGE_SOURCE_ROOT)
+         idx_root = (int)i;
+      else if (ranges[i].start_halfs == 64)
+         idx_p0 = (int)i;
+      else if (ranges[i].start_halfs == 72)
+         idx_p1 = (int)i;
+      else if (ranges[i].start_halfs == 80)
+         idx_u0a = (int)i;
+      else if (ranges[i].start_halfs == 88)
+         idx_u0b = (int)i;
+      else if (ranges[i].start_halfs == 96)
+         idx_u1a = (int)i;
+      else if (ranges[i].start_halfs == 104)
+         idx_u1b = (int)i;
+   }
+   CHECK(idx_root >= 0 && idx_p0 >= 0 && idx_p1 >= 0 && idx_u0a >= 0 &&
+         idx_u0b >= 0 && idx_u1a >= 0 && idx_u1b >= 0);
+   CHECK(groups[idx_p0] == groups[idx_p1] && groups[idx_p0] != groups[idx_root]);
+   CHECK(groups[idx_u0a] == groups[idx_u0b] &&
+         groups[idx_u1a] == groups[idx_u1b] &&
+         groups[idx_u0a] != groups[idx_u1a] &&
+         groups[idx_u0a] != groups[idx_root]);
+
+   /* Draw 1 publishes primary loader: all 3 intra-group pairs (push, UBO0,
+    * UBO1) share base registers while staying isolated across groups, and all
+    * 4 base registers fit under dest_half < 32 so their initial high words use
+    * compact short_hi LDIMMs. */
+   const uint64_t p0 = hk_upload_usc_words(cmd, vs, &f.linked_vs);
+   CHECK(p0 != 0);
+   const struct hk_ioto_gfx_loader *loader0 = gfx->g17p_ioto[0].loader;
+   CHECK(loader0 != NULL);
+
+   /* Drift root, UBO0, UBO1, and draw_params independently across 6 draws:
+    * every draw must reuse the EXACT SAME primary loader (zero new shapes,
+    * zero shapes >= 4 blowout!). */
+   for (unsigned d = 1; d <= 6; ++d) {
+      ba0.base_addr = f.root_va.addr + 0x100000ULL * d;
+      ba1.base_addr = f.root_va.addr + 0x500000ULL * d + 0x30000ULL;
+      memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+      memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+      gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      gfx->draw_params = f.root_va.addr + 0x20000ULL * d;
+      const uint64_t pd = hk_upload_usc_words(cmd, vs, &f.linked_vs);
+      CHECK(pd != 0);
+      CHECK(gfx->g17p_ioto[0].loader == loader0);
+   }
+
+   /* Now cross hi >= 128 on UBO0 and UBO1 across 6 draws: loader0 misses
+    * short_hi, publishes a widened grouped loader, and reuses it across every
+    * subsequent high-VA and low-VA draw. */
+   const struct hk_ioto_gfx_loader *hi_loader = NULL;
+   for (unsigned d = 1; d <= 6; ++d) {
+      ba0.base_addr = ((uint64_t)(0x90 + d) << 32) | 0x4000ULL;
+      ba1.base_addr = ((uint64_t)(0xa0 + d) << 32) | 0x8000ULL;
+      memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+      memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+      gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      gfx->draw_params = ((uint64_t)(0xb0 + d) << 32) | 0x2000ULL;
+      const uint64_t pd = hk_upload_usc_words(cmd, vs, &f.linked_vs);
+      CHECK(pd != 0);
+      if (d == 1)
+         hi_loader = gfx->g17p_ioto[0].loader;
+      else
+         CHECK(gfx->g17p_ioto[0].loader == hi_loader);
+   }
+   CHECK(hi_loader != NULL && hi_loader != loader0);
+
+   /* Returning to hi < 128 still fits the widened grouped hi_loader with zero
+    * loader thrashing or cache churn. */
+   ba0.base_addr = f.root_va.addr + 0x900000ULL;
+   ba1.base_addr = f.root_va.addr + 0xa00000ULL;
+   memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+   memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   gfx->draw_params = f.root_va.addr + 0x0800ULL;
+   CHECK(hk_upload_usc_words(cmd, vs, &f.linked_vs) != 0);
+   CHECK(gfx->g17p_ioto[0].loader == hi_loader);
+
+   fixture_fini(&f);
+   printf("PASS test_ioto_base_groups_prevent_shape_blowout\n");
+}
+
 int
 main(void)
 {
@@ -2732,5 +2917,6 @@ main(void)
    test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
    test_vs_image_reads_desc_rebind_and_sync();
    test_sets_slice_dedup_cache_and_header_bypass_loader();
+   test_ioto_base_groups_prevent_shape_blowout();
    return 0;
 }
