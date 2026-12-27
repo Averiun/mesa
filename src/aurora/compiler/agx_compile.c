@@ -26100,6 +26100,17 @@ after_schedule:
          *did_select_shifted_half = true;
    }
 
+   if (!ctx->is_preamble)
+      out->postra_dead_copies_removed = 0;
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
+       !key->is_helper) {
+      const unsigned removed = agx_opt_postra_dead_copies(ctx);
+      if (removed) {
+         out->postra_dead_copies_removed = removed;
+         agx_compute_register_cache(ctx);
+      }
+   }
+
    if (ctx->is_preamble &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        !ctx->agx3_cprog_inputs_lowered &&
@@ -31728,6 +31739,22 @@ agx_rt_straight_spill_needed(const struct agx_shader_info *current)
       current, AGX_M5_RT_STRAIGHT_SPILL_BUDGET);
 }
 
+/* Compare pre-dead-copy instruction and native counts symmetrically across
+ * baseline and candidate in trial-selection gates, so agx_opt_postra_dead_copies()
+ * neither shrinks a baseline's allowance (forfeiting a register step) nor
+ * lets a candidate sneak past an allowance via dead-copy cleanup. */
+static inline unsigned
+agx_pre_dead_copy_instrs(const struct agx_shader_info *info)
+{
+   return info->stats.instrs + info->postra_dead_copies_removed;
+}
+
+static inline unsigned
+agx_pre_dead_copy_native(const struct agx_shader_info *info)
+{
+   return info->stats.native + info->postra_dead_copies_removed;
+}
+
 bool
 agx_rt_straight_spill_worthwhile_for_budget(
    const struct agx_shader_info *current, const struct agx_shader_info *trial,
@@ -31745,22 +31772,23 @@ agx_rt_straight_spill_worthwhile_for_budget(
       agx_occupancy_for_register_count(current_gprs).max_threads;
    const unsigned trial_threads =
       agx_occupancy_for_register_count(trial_gprs).max_threads;
+   const unsigned base_native = agx_pre_dead_copy_native(current);
    return trial_threads >= current_threads + current_threads / 5u &&
           trial->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS &&
-          trial->ra_spill_ops <= trial->stats.instrs / 64u &&
+          trial->ra_spill_ops <= agx_pre_dead_copy_instrs(trial) / 64u &&
           trial->ra_spill_bytes <= AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B &&
           trial->spill_base_B <= current->spill_base_B &&
           trial->stats.texture_operations <=
              current->stats.texture_operations &&
           trial->stats.loop_cf_drains <=
              current->stats.loop_cf_drains +
-                current->stats.native /
+                base_native /
                    AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT &&
           trial->shared_loads <= current->shared_loads &&
           trial->device_loads <=
              current->device_loads + current->device_loads / 16u &&
-          trial->stats.native <=
-             current->stats.native + current->stats.native / 16u;
+          agx_pre_dead_copy_native(trial) <=
+             base_native + base_native / 16u;
 }
 
 bool
@@ -31928,8 +31956,9 @@ agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
 
    const unsigned max_extra_carriers =
       added_ops ? MIN2(4u, MAX2(2u, added_ops / 8u)) : 0u;
+   const unsigned base_native = agx_pre_dead_copy_native(current);
    const unsigned max_extra_native =
-      MAX2(24u, current->stats.native / 32u);
+      MAX2(24u, base_native / 32u);
 
    return trial->stats.texture_operations <=
              current->stats.texture_operations &&
@@ -31939,8 +31968,8 @@ agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
              current->stats.carriers + max_extra_carriers &&
           trial->shared_loads <= current->shared_loads &&
           trial->device_loads <= current->device_loads &&
-          trial->stats.native <=
-             current->stats.native + added_ops + max_extra_native;
+          agx_pre_dead_copy_native(trial) <=
+             base_native + added_ops + max_extra_native;
 }
 
 /* Try tighter register budgets gentlest-first (192 -> 184 -> 160 halves ->
@@ -32075,16 +32104,18 @@ agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
     * static TPS (enforced by agx_m5_rt_step_up_worthwhile) only when zero
     * allocator spills land inside an innermost loop and memory, loop drain,
     * fixed scratch, and size budgets hold. */
-   const unsigned air_slack = MAX2(8u, current->stats.instrs / 32u);
-   const unsigned nat_slack = MAX2(8u, current->stats.native / 32u);
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(current);
+   const unsigned base_native = agx_pre_dead_copy_native(current);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32u);
+   const unsigned nat_slack = MAX2(8u, base_native / 32u);
    return trial->innermost_loop_ra_spill_ops == 0 &&
           trial->spill_base_B <= current->spill_base_B &&
           trial->device_loads <= current->device_loads &&
           trial->shared_loads <= current->shared_loads &&
           trial->stats.texture_operations <= current->stats.texture_operations &&
           trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
-          trial->stats.instrs <= current->stats.instrs + air_slack &&
-          trial->stats.native <= current->stats.native + nat_slack;
+          agx_pre_dead_copy_instrs(trial) <= base_instrs + air_slack &&
+          agx_pre_dead_copy_native(trial) <= base_native + nat_slack;
 }
 
 static bool
@@ -32329,14 +32360,16 @@ agx_sampled_sched_better(const struct agx_shader_info *base,
    const bool eliminated_spills =
       (base_spills > 0 || base_scratch > 0) &&
       cand_spills == 0 && cand_scratch == 0;
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32);
+   const unsigned native_slack = MAX2(8u, base_native / 32);
    const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
 
    const unsigned cf_drain_slack = agx_spill_saving_wait_slack(base, cand);
 
-   if (cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack ||
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack ||
        cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
        (check_cf_drains && !eliminated_spills &&
@@ -32411,10 +32444,12 @@ agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
        cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
       return false;
 
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32u);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32u);
-   if (cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack)
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32u);
+   const unsigned native_slack = MAX2(8u, base_native / 32u);
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack)
       return false;
 
    return agx_m5_sampled_sched_better(base, cand);
@@ -32465,11 +32500,13 @@ agx_nir_pressure_spill_better(const struct agx_shader_info *base,
    if (cand_threads < base_threads)
       return false;
 
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32);
+   const unsigned native_slack = MAX2(8u, base_native / 32);
    const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
-   if (cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack ||
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
       return false;
 
@@ -32552,8 +32589,10 @@ agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
       agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
    const unsigned base_scratch = agx_effective_scratch_B(base);
    const unsigned cand_scratch = agx_effective_scratch_B(cand);
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32);
+   const unsigned native_slack = MAX2(8u, base_native / 32);
    const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
 
    return cand_threads >= base_threads &&
@@ -32566,8 +32605,8 @@ agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
           cand->stats.carriers <= base->stats.carriers &&
           cand->stats.cf_drains <= base->stats.cf_drains &&
           cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
-          cand->stats.instrs <= base->stats.instrs + air_slack &&
-          cand->stats.native <= base->stats.native + native_slack &&
+          agx_pre_dead_copy_instrs(cand) <= base_instrs + air_slack &&
+          agx_pre_dead_copy_native(cand) <= base_native + native_slack &&
           cand->stats.staging_copies <=
              base->stats.staging_copies + staging_slack;
 }
@@ -32594,8 +32633,8 @@ agx_frag_sink_retry_better(const struct agx_shader_info *base,
       return cand->scratch_size < base->scratch_size;
 
    return cand_spills < base_spills &&
-          cand->stats.native <=
-             base->stats.native + 4 * (base_spills - cand_spills);
+          agx_pre_dead_copy_native(cand) <=
+             agx_pre_dead_copy_native(base) + 4 * (base_spills - cand_spills);
 }
 
 bool
@@ -32609,16 +32648,18 @@ agx3c_frag_sink_rescued_tie_better(const struct agx_shader_info *base,
        agx_effective_scratch_B(cand) != agx_effective_scratch_B(base))
       return false;
 
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32);
+   const unsigned native_slack = MAX2(8u, base_native / 32);
    if (cand->stats.texture_operations != base->stats.texture_operations ||
        cand->device_loads > base->device_loads ||
        cand->shared_loads > base->shared_loads ||
        cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
        cand->stats.cf_drains > base->stats.cf_drains ||
        cand->stats.carriers > base->stats.carriers ||
-       cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack)
+       agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack)
       return false;
 
    return cand->stats.carriers < base->stats.carriers ||
@@ -32698,11 +32739,13 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
       return false;
 
    /* Bound static instruction, native, and staging-copy growth. */
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32);
+   const unsigned native_slack = MAX2(8u, base_native / 32);
    const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
-   if (cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack ||
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
       return false;
 
@@ -32809,20 +32852,22 @@ agx3b_frag_dense_sample_sched_better(const struct agx_shader_info *base,
        cand->nr_gprs > base->nr_gprs)
       return false;
 
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
    unsigned air_slack, native_slack, staging_slack;
    if (better_threads) {
-      air_slack = MAX2(8u, base->stats.instrs / 32u);
-      native_slack = MAX2(8u, base->stats.native / 32u);
+      air_slack = MAX2(8u, base_instrs / 32u);
+      native_slack = MAX2(8u, base_native / 32u);
       staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
    } else {
       const unsigned gain_budget = ovl_gain / 2u + 2u * carrier_drop;
-      air_slack = MIN2(gain_budget, base->stats.instrs / 64u);
-      native_slack = MIN2(gain_budget, base->stats.native / 64u);
+      air_slack = MIN2(gain_budget, base_instrs / 64u);
+      native_slack = MIN2(gain_budget, base_native / 64u);
       staging_slack = MIN2(gain_budget / 2u + carrier_drop,
                            MAX2(1u, base->stats.staging_copies / 16u));
    }
-   if (cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack ||
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
       return false;
 
@@ -32938,25 +32983,27 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
        cand->nr_gprs > base->nr_gprs)
       return false;
 
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
    unsigned air_slack, native_slack, staging_slack;
    if (better_threads) {
-      air_slack = MAX2(8u, base->stats.instrs / 32u);
-      native_slack = MAX2(8u, base->stats.native / 32u);
+      air_slack = MAX2(8u, base_instrs / 32u);
+      native_slack = MAX2(8u, base_native / 32u);
       staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
    } else {
       const unsigned air_budget =
          4u * sample_ovl_gain + 2u * mem_ovl_gain + 4u * carrier_drop;
       const unsigned native_budget =
          6u * sample_ovl_gain + 3u * mem_ovl_gain + 4u * carrier_drop;
-      air_slack = MIN2(air_budget, MAX2(4u, base->stats.instrs / 32u));
-      native_slack = MIN2(native_budget, MAX2(4u, base->stats.native / 32u));
+      air_slack = MIN2(air_budget, MAX2(4u, base_instrs / 32u));
+      native_slack = MIN2(native_budget, MAX2(4u, base_native / 32u));
       staging_slack = (total_ovl_gain > 0 || carrier_drop > 0)
                          ? MIN2(total_ovl_gain + carrier_drop,
                                 MAX2(4u, base->stats.staging_copies / 4u))
                          : 0u;
    }
-   if (cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack ||
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
       return false;
 
@@ -33054,11 +33101,13 @@ agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
    if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
       return false;
 
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32u);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32u);
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32u);
+   const unsigned native_slack = MAX2(8u, base_native / 32u);
    const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
-   if (cand->stats.instrs > base->stats.instrs + air_slack ||
-       cand->stats.native > base->stats.native + native_slack ||
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
       return false;
 
@@ -33310,12 +33359,14 @@ agx3_early_vertex_outputs_better(unsigned regfile,
       ? ((base->nr_gprs > 72u && cand->nr_gprs <= 72u) ||
          (base->nr_gprs > 104u && cand->nr_gprs <= 104u))
       : (multi_tier || (base->nr_gprs > 104u && cand->nr_gprs <= 104u));
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
    const unsigned air_slack =
-      crosses_cliff ? MAX2(12u, base->stats.instrs / 16u)
-                    : MAX2(8u, base->stats.instrs / 32u);
+      crosses_cliff ? MAX2(12u, base_instrs / 16u)
+                    : MAX2(8u, base_instrs / 32u);
    const unsigned native_slack =
-      crosses_cliff ? MAX2(12u, base->stats.native / 16u)
-                    : MAX2(8u, base->stats.native / 32u);
+      crosses_cliff ? MAX2(12u, base_native / 16u)
+                    : MAX2(8u, base_native / 32u);
 
    if (is_192h) {
       if (cand->stats.cf_drains > base->stats.cf_drains)
@@ -33345,8 +33396,8 @@ agx3_early_vertex_outputs_better(unsigned regfile,
            cand->loop_mem_overlaps < base->loop_mem_overlaps))
          return false;
 
-      return cand->stats.instrs <= base->stats.instrs + air_slack &&
-             cand->stats.native <= base->stats.native + native_slack;
+      return agx_pre_dead_copy_instrs(cand) <= base_instrs + air_slack &&
+             agx_pre_dead_copy_native(cand) <= base_native + native_slack;
    }
 
    /* 252-half register files: allow at most +1 non-loop CF drain (total vs
@@ -33404,8 +33455,8 @@ agx3_early_vertex_outputs_better(unsigned regfile,
       return false;
    }
 
-   return cand->stats.instrs <= base->stats.instrs + air_slack &&
-          cand->stats.native <= base->stats.native + native_slack;
+   return agx_pre_dead_copy_instrs(cand) <= base_instrs + air_slack &&
+          agx_pre_dead_copy_native(cand) <= base_native + native_slack;
 }
 
 bool
@@ -33503,10 +33554,10 @@ agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
       return false;
 
    /* Allow at most 3% instruction overhead (both AIR and native). */
-   if ((uint64_t)cand->stats.instrs * 100u >
-          (uint64_t)base->stats.instrs * 103u ||
-       (uint64_t)cand->stats.native * 100u >
-          (uint64_t)base->stats.native * 103u)
+   if ((uint64_t)agx_pre_dead_copy_instrs(cand) * 100u >
+          (uint64_t)agx_pre_dead_copy_instrs(base) * 103u ||
+       (uint64_t)agx_pre_dead_copy_native(cand) * 100u >
+          (uint64_t)agx_pre_dead_copy_native(base) * 103u)
       return false;
 
    return true;
@@ -33599,10 +33650,10 @@ agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
       return false;
 
    /* Strict <= 3% instruction overhead cap (both AIR and native). */
-   if ((uint64_t)cand->stats.instrs * 100u >
-          (uint64_t)base->stats.instrs * 103u ||
-       (uint64_t)cand->stats.native * 100u >
-          (uint64_t)base->stats.native * 103u)
+   if ((uint64_t)agx_pre_dead_copy_instrs(cand) * 100u >
+          (uint64_t)agx_pre_dead_copy_instrs(base) * 103u ||
+       (uint64_t)agx_pre_dead_copy_native(cand) * 100u >
+          (uint64_t)agx_pre_dead_copy_native(base) * 103u)
       return false;
 
    /* Require either a strict occupancy lift or, when the baseline already
@@ -33705,10 +33756,10 @@ agx3c_vertex_remat_better(const struct agx_shader_info *base,
           trial->device_loads == base->device_loads &&
           trial->shared_loads == base->shared_loads &&
           trial->stats.staging_copies <= base->stats.staging_copies &&
-          (uint64_t)trial->stats.instrs * 100 <=
-             (uint64_t)base->stats.instrs * 103 &&
-          (uint64_t)trial->stats.native * 100 <=
-             (uint64_t)base->stats.native * 103;
+          (uint64_t)agx_pre_dead_copy_instrs(trial) * 100 <=
+             (uint64_t)agx_pre_dead_copy_instrs(base) * 103 &&
+          (uint64_t)agx_pre_dead_copy_native(trial) * 100 <=
+             (uint64_t)agx_pre_dead_copy_native(base) * 103;
 }
 
 /* Whether the 104-half trial of a three- or four-ray reflection program
@@ -33725,7 +33776,7 @@ agx_ray_trial_better(const struct agx_shader_info *base,
           !agx_effective_scratch_B(trial) &&
           trial->stats.texture_operations == base->stats.texture_operations &&
           trial->device_loads <= base->device_loads &&
-          trial->stats.native <= base->stats.native + 88 &&
+          agx_pre_dead_copy_native(trial) <= agx_pre_dead_copy_native(base) + 88 &&
           trial->stats.carriers <= base->stats.carriers &&
           trial->stats.cf_drains <= base->stats.cf_drains;
 }
@@ -34262,8 +34313,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             const unsigned cur_spills = agx_spill_ops(&out->stats);
             const unsigned trial_spills = agx_spill_ops(&info.stats);
             if (is_cap_trial) {
-               const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
-               const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+               const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+               const unsigned base_native = agx_pre_dead_copy_native(out);
+               const unsigned air_slack = MAX2(8u, base_instrs / 32);
+               const unsigned native_slack = MAX2(8u, base_native / 32);
                const unsigned staging_slack =
                   MAX2(8u, out->stats.staging_copies / 8);
                take_trial =
@@ -34277,8 +34330,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   info.stats.carriers <= out->stats.carriers &&
                   info.stats.cf_drains <= out->stats.cf_drains &&
                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-                  info.stats.instrs <= out->stats.instrs + air_slack &&
-                  info.stats.native <= out->stats.native + native_slack &&
+                  agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+                  agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
                   info.stats.staging_copies <=
                      out->stats.staging_copies + staging_slack &&
                   trial_max_dist > 0;
@@ -34371,8 +34424,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          if (ok && trial_max_dist > 0) {
             const unsigned trial_threads =
                agx_occupancy_for_register_count(info.nr_gprs).max_threads;
-            const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
-            const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+            const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+            const unsigned base_native = agx_pre_dead_copy_native(out);
+            const unsigned air_slack = MAX2(8u, base_instrs / 32);
+            const unsigned native_slack = MAX2(8u, base_native / 32);
             const unsigned staging_slack =
                MAX2(8u, out->stats.staging_copies / 8);
             take_trial =
@@ -34387,8 +34442,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                info.stats.carriers <= out->stats.carriers &&
                info.stats.cf_drains <= out->stats.cf_drains &&
                info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-               info.stats.instrs <= out->stats.instrs + air_slack &&
-               info.stats.native <= out->stats.native + native_slack &&
+               agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+               agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
                info.stats.staging_copies <=
                   out->stats.staging_copies + staging_slack;
          }
@@ -34695,10 +34750,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 * and reject a higher-occupancy schedule. Compare actual costs
                 * below, including all savings from the fold. */
                const unsigned saved = winner.folded_strides;
+               const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+               const unsigned base_native = agx_pre_dead_copy_native(out);
                const unsigned air_slack =
-                  MAX2(8u, (out->stats.instrs + saved) / 32);
+                  MAX2(8u, (base_instrs + saved) / 32);
                const unsigned native_slack =
-                  MAX2(8u, (out->stats.native + saved) / 32);
+                  MAX2(8u, (base_native + saved) / 32);
                const unsigned staging_slack =
                   MAX2(8u, out->stats.staging_copies / 8);
                take_trial =
@@ -34710,8 +34767,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   info.stats.carriers <= out->stats.carriers &&
                   info.stats.cf_drains <= out->stats.cf_drains &&
                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-                  info.stats.instrs <= out->stats.instrs + air_slack &&
-                  info.stats.native <= out->stats.native + native_slack &&
+                  agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+                  agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
                   info.stats.staging_copies <=
                      out->stats.staging_copies + staging_slack &&
                   trial_max_dist > 0;
@@ -35154,8 +35211,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      out->stats.texture_operations == 0)) ||
                   (info.device_loads <= out->device_loads &&
                    info.shared_loads <= out->shared_loads);
-               const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
-               const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+               const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+               const unsigned base_native = agx_pre_dead_copy_native(out);
+               const unsigned air_slack = MAX2(8u, base_instrs / 32);
+               const unsigned native_slack = MAX2(8u, base_native / 32);
                /* Waits count as native instructions. A program that is shorter
                 * even with them may add one per four instructions it saves. */
                if (pi == NIR_PRESSURE_PHI_LOADS && agx3b_main &&
@@ -35168,8 +35227,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
                   if (cand_threads > cur_threads &&
-                      info.stats.instrs <= out->stats.instrs + air_slack &&
-                      info.stats.native <= out->stats.native + native_slack &&
+                      agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+                      agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
                       info.stats.carriers <= out->stats.carriers + carrier_slack) {
                      take = true;
                   } else if (pi != NIR_PRESSURE_HOIST_FANIN &&
@@ -35210,8 +35269,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                (rclean && rinfo.nr_gprs)
                   ? agx_occupancy_for_register_count(rinfo.nr_gprs).max_threads
                   : 0;
-            const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
-            const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+            const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+            const unsigned base_native = agx_pre_dead_copy_native(out);
+            const unsigned air_slack = MAX2(8u, base_instrs / 32);
+            const unsigned native_slack = MAX2(8u, base_native / 32);
             const unsigned carrier_slack = 2u;
             if (rclean && rthreads > cur_threads &&
                 (!m5_fragment ||
@@ -35223,8 +35284,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 rinfo.shared_loads <= out->shared_loads &&
                 rinfo.stats.cf_drains <= out->stats.cf_drains &&
                 rinfo.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-                rinfo.stats.instrs <= out->stats.instrs + air_slack &&
-                rinfo.stats.native <= out->stats.native + native_slack &&
+                agx_pre_dead_copy_instrs(&rinfo) <= base_instrs + air_slack &&
+                agx_pre_dead_copy_native(&rinfo) <= base_native + native_slack &&
                 rinfo.stats.carriers <= out->stats.carriers + carrier_slack) {
                util_dynarray_fini(&trial);
                trial = remat_trial;
@@ -35260,16 +35321,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                (uclean && uinfo.nr_gprs)
                   ? agx_occupancy_for_register_count(uinfo.nr_gprs).max_threads
                   : 0;
-            const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
-            const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+            const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+            const unsigned base_native = agx_pre_dead_copy_native(out);
+            const unsigned air_slack = MAX2(8u, base_instrs / 32);
+            const unsigned native_slack = MAX2(8u, base_native / 32);
             if (uclean && uthreads > cur_threads &&
                 uinfo.stats.texture_operations <=
                    out->stats.texture_operations &&
                 uinfo.device_loads <= out->device_loads &&
                 uinfo.shared_loads <= out->shared_loads &&
                 uinfo.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-                uinfo.stats.instrs <= out->stats.instrs + air_slack &&
-                uinfo.stats.native <= out->stats.native + native_slack) {
+                agx_pre_dead_copy_instrs(&uinfo) <= base_instrs + air_slack &&
+                agx_pre_dead_copy_native(&uinfo) <= base_native + native_slack) {
                util_dynarray_fini(&trial);
                trial = unhoist_trial;
                info = uinfo;
@@ -35403,8 +35466,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
          const unsigned cur_sp = agx_spill_ops(&out->stats);
          const unsigned cur_scr = agx_effective_scratch_B(out);
-         const unsigned air_slack = MAX2(8u, out->stats.instrs / 32u);
-         const unsigned nat_slack = MAX2(8u, out->stats.native / 32u);
+         const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+         const unsigned base_native = agx_pre_dead_copy_native(out);
+         const unsigned air_slack = MAX2(8u, base_instrs / 32u);
+         const unsigned nat_slack = MAX2(8u, base_native / 32u);
          bool stepped = false;
          const unsigned max_modes =
             (post_nir_rt_clean && tier <= 144u) ? 2u : 1u;
@@ -35445,8 +35510,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                                out->stats.texture_operations &&
                             info.stats.loop_cf_drains <=
                                out->stats.loop_cf_drains &&
-                            info.stats.instrs <= out->stats.instrs + air_slack &&
-                            info.stats.native <= out->stats.native + nat_slack))
+                            agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+                            agx_pre_dead_copy_native(&info) <= base_native + nat_slack))
                    : (agx_m5_rt_fixed_frame_remat_fits(out, &info, tier) &&
                       info.stats.texture_operations <=
                          out->stats.texture_operations));
@@ -35776,20 +35841,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             info.device_loads <=
                out->device_loads + MAX2(2u, out->device_loads / 32u) &&
             info.shared_loads <= out->shared_loads;
+         const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+         const unsigned base_native = agx_pre_dead_copy_native(out);
          const unsigned occ_air_slack =
             clean_big_occ_lift
-               ? MIN2(out->stats.instrs / 16u,
-                      (out->stats.instrs * (cand_threads - threads)) /
+               ? MIN2(base_instrs / 16u,
+                      (base_instrs * (cand_threads - threads)) /
                          (2u * threads))
                : 0u;
          const unsigned occ_native_slack =
             clean_big_occ_lift
-               ? MIN2(out->stats.native / 16u,
-                      (out->stats.native * (cand_threads - threads)) /
+               ? MIN2(base_native / 16u,
+                      (base_native * (cand_threads - threads)) /
                          (2u * threads))
                : 0u;
-         const unsigned air_slack = MAX2(MAX2(8u, out->stats.instrs / 32), occ_air_slack);
-         const unsigned native_slack = MAX2(MAX2(8u, out->stats.native / 32), occ_native_slack);
+         const unsigned air_slack = MAX2(MAX2(8u, base_instrs / 32), occ_air_slack);
+         const unsigned native_slack = MAX2(MAX2(8u, base_native / 32), occ_native_slack);
          const bool fits = target
             ? (m5_rt_fixed_frame
                   ? agx_m5_rt_fixed_frame_remat_fits(out, &info, target)
@@ -35868,10 +35935,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.shared_loads <= out->shared_loads &&
              info.stats.carriers <= out->stats.carriers + carrier_slack &&
              info.stats.cf_drains <= out->stats.cf_drains &&
-             info.stats.instrs <=
-                out->stats.instrs + MAX2(8u, out->stats.instrs * 3u / 100u) &&
-             info.stats.native <=
-                out->stats.native + MAX2(8u, out->stats.native * 3u / 100u));
+             agx_pre_dead_copy_instrs(&info) <=
+                base_instrs + MAX2(8u, base_instrs * 3u / 100u) &&
+             agx_pre_dead_copy_native(&info) <=
+                base_native + MAX2(8u, base_native * 3u / 100u));
 
          const bool agx3b_sample_overlap_ok =
             !(agx3b_main && m5_compute && target != 0 && !spilling &&
@@ -35888,8 +35955,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               agx3b_gfx_split_remat_better(out, &info)) &&
              (trial_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES ||
               agx3b_texture_cliff_retry_better(out, &info)) &&
-             info.stats.instrs <= out->stats.instrs + air_slack &&
-             info.stats.native <= out->stats.native + native_slack &&
+             agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+             agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
              remat_better) {
             util_dynarray_fini(binary);
             *binary = trial;
@@ -36069,8 +36136,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             }
          }
 
-         const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
-         const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+         const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+         const unsigned base_native = agx_pre_dead_copy_native(out);
+         const unsigned air_slack = MAX2(8u, base_instrs / 32);
+         const unsigned native_slack = MAX2(8u, base_native / 32);
          bool improved = false;
 
          for (unsigned mode = 0; mode < 3 && !improved; ++mode) {
@@ -36134,8 +36203,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      info.pure_load_stream_overlaps >=
                      out->pure_load_stream_overlaps;
                   const bool size_ok =
-                     info.stats.instrs <= out->stats.instrs + air_slack &&
-                     info.stats.native <= out->stats.native + native_slack;
+                     agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+                     agx_pre_dead_copy_native(&info) <= base_native + native_slack;
                   take = tier_or_spill_win && no_new_spills && no_extra_waits &&
                          no_extra_loads && streams_ok && size_ok;
                }
@@ -36187,8 +36256,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                next_target = next;
          }
 
-         const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
-         const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+         const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+         const unsigned base_native = agx_pre_dead_copy_native(out);
+         const unsigned air_slack = MAX2(8u, base_instrs / 32);
+         const unsigned native_slack = MAX2(8u, base_native / 32);
          bool improved = false;
 
          for (unsigned mode = 0; mode < 3 && !improved; ++mode) {
@@ -36254,8 +36325,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      info.pure_load_stream_overlaps >=
                      out->pure_load_stream_overlaps;
                   const bool size_ok =
-                     info.stats.instrs <= out->stats.instrs + air_slack &&
-                     info.stats.native <= out->stats.native + native_slack;
+                     agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+                     agx_pre_dead_copy_native(&info) <= base_native + native_slack;
                   take = tier_or_spill_win && no_new_spills && no_extra_waits &&
                          no_extra_loads && streams_ok && size_ok;
                }

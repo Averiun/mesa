@@ -7,6 +7,9 @@
 #include "util/lut.h"
 #include "util/u_dynarray.h"
 #include "agx3_pack.h"
+extern "C" {
+#include "agx3_transcode.h"
+}
 #include "agx_test.h"
 
 /* Register cache hints (agx_opt_register_cache). On AGX3 a last-use hint
@@ -1549,4 +1552,229 @@ TEST(RegisterCache, StaticTpsPreservedAcrossDfdxAndBarriers)
       EXPECT_EQ(loads, 1u);
       EXPECT_TRUE(saw_imm_forward);
    }
+}
+
+TEST(RegisterCache, PostRaDeadCopiesForwardAndBackwardCoalesce)
+{
+   struct Case {
+      enum agx_chip chip;
+      bool transcode_agx3d;
+   };
+   const Case cases[] = {
+      {AGX_CHIP_G16G, false},
+      {AGX_CHIP_G17S, false},
+      {AGX_CHIP_G18G, true},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, c.chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* 1. Forward single-use copy into scalar STACK_STORE. */
+      agx_bitop_to(b, reg(6), reg(4), agx_zero(), UTIL_LUT2(a));
+      agx_stack_store(b, reg(6), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+      /* 2. Forward self-copy cancellation: r10 = mov r8; r8 = mov r10.discard. */
+      agx_bitop_to(b, reg(10), reg(8), agx_zero(), UTIL_LUT2(a));
+      agx_bitop_to(b, reg(8), reg(10), agx_zero(), UTIL_LUT2(a));
+
+      /* 3. Forward single-use copy into bank-safe scalar ALU. */
+      agx_bitop_to(b, reg(12), reg(8), agx_zero(), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(14), reg(12), reg(2), 0);
+
+      /* 4. Backward ALU def-to-copy coalescing + chained backward copy. */
+      agx_fadd_to(b, reg(16), reg(14), reg(2));
+      agx_bitop_to(b, reg(18), reg(16), agx_zero(), UTIL_LUT2(a));
+      agx_bitop_to(b, reg(20), reg(18), agx_zero(), UTIL_LUT2(a));
+
+      /* 5. Backward MOV_IMM def-to-copy coalescing. */
+      agx_mov_imm_to(b, reg(22), 0x3f800000u);
+      agx_bitop_to(b, reg(24), reg(22), agx_zero(), UTIL_LUT2(a));
+
+      agx_fadd_to(b, reg(26), reg(20), reg(24));
+      agx_stop(b);
+
+      agx_compute_register_cache(b->shader);
+      ASSERT_EQ(agx_opt_postra_dead_copies(b->shader), 7u);
+      agx_compute_register_cache(b->shader);
+
+      unsigned copies = 0;
+      bool saw_store_r4 = false, saw_iadd_r8 = false;
+      bool saw_fadd_r20 = false, saw_imm_r24 = false;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+            copies++;
+         else if (I->op == AGX_OPCODE_STACK_STORE && I->src[0].value == 4)
+            saw_store_r4 = true;
+         else if (I->op == AGX_OPCODE_IADD && I->dest[0].value == 14 &&
+                  I->src[0].value == 8)
+            saw_iadd_r8 = true;
+         else if (I->op == AGX_OPCODE_FADD && I->dest[0].value == 20 &&
+                  I->src[0].value == 14)
+            saw_fadd_r20 = true;
+         else if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 24 &&
+                  I->imm == 0x3f800000u)
+            saw_imm_r24 = true;
+      }
+
+      EXPECT_EQ(copies, 0u);
+      EXPECT_TRUE(saw_store_r4);
+      EXPECT_TRUE(saw_iadd_r8);
+      EXPECT_TRUE(saw_fadd_r20);
+      EXPECT_TRUE(saw_imm_r24);
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      if (c.transcode_agx3d) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << "AGX3D transcode failed at " << fail_off << ": "
+            << (why ? why : "unknown");
+         EXPECT_GT(bin.size, 0u);
+      }
+      util_dynarray_fini(&bin);
+   }
+}
+
+TEST(RegisterCache, PostRaDeadCopiesRespectsSafetyGuards)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* 1. Intervening read of target r6 blocks backward coalescing of r10->r6. */
+      agx_instr *p_blocked = agx_fadd_to(b, reg(10), reg(0), reg(2));
+      agx_fadd_to(b, reg(12), reg(6), reg(2));
+      agx_bitop_to(b, reg(6), reg(10), agx_zero(), UTIL_LUT2(a));
+
+      /* 2. Multi-use r14 blocks backward coalescing of r14->r16. */
+      agx_instr *p_multi = agx_fadd_to(b, reg(14), reg(6), reg(12));
+      agx_fadd_to(b, reg(18), reg(14), reg(2));
+      agx_bitop_to(b, reg(16), reg(14), agx_zero(), UTIL_LUT2(a));
+
+      /* 3. Duplicate-source alias guard: only one copy of r16 may forward into
+       * fadd r20, r22 so it never becomes fadd r16, r16. */
+      agx_bitop_to(b, reg(20), reg(16), agx_zero(), UTIL_LUT2(a));
+      agx_bitop_to(b, reg(22), reg(16), agx_zero(), UTIL_LUT2(a));
+      agx_instr *dup_add = agx_fadd_to(b, reg(24), reg(20), reg(22));
+
+      /* 4. Bank crossing (>= 128 -> < 128) refused for forward & backward ALU. */
+      agx_bitop_to(b, reg(26), reg(130), agx_zero(), UTIL_LUT2(a));
+      agx_instr *bank_fwd = agx_iadd_to(b, reg(28), reg(26), reg(24), 0);
+      agx_instr *bank_bwd = agx_iadd_to(b, reg(30), reg(28), reg(18), 0);
+      agx_bitop_to(b, reg(132), reg(30), agx_zero(), UTIL_LUT2(a));
+
+      /* 5. Barrier resets tracking so r34->r36 does not coalesce across it. */
+      agx_instr *p_bar = agx_iadd_to(b, reg(34), reg(132), reg(2), 0);
+      agx_threadgroup_barrier(b);
+      agx_bitop_to(b, reg(36), reg(34), agx_zero(), UTIL_LUT2(a));
+
+      agx_unit_test(b, reg(36));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      agx_opt_postra_dead_copies(b->shader);
+      agx_compute_register_cache(b->shader);
+
+      EXPECT_EQ(p_blocked->dest[0].value, 10u);
+      EXPECT_EQ(p_multi->dest[0].value, 14u);
+      EXPECT_NE(dup_add->src[0].value, dup_add->src[1].value);
+      EXPECT_EQ(bank_fwd->src[0].value, 26u);
+      EXPECT_EQ(bank_bwd->dest[0].value, 30u);
+      EXPECT_EQ(p_bar->dest[0].value, 34u);
+   }
+}
+
+TEST(RegisterCache, PostRaDeadCopiesDivergentInactiveProtection)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *join_blk = agx_test_block(b->shader);
+      then_blk->cf_divergent = true;
+      else_blk->cf_divergent = true;
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+      agx_block_add_successor(then_blk, join_blk);
+      agx_block_add_successor(else_blk, join_blk);
+
+      b->cursor = agx_after_block(entry);
+      agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+
+      /* In then_blk, r4 is in the inactive set because else_blk reads r4.
+       * Writing r4 via a copy and reading it must NOT mark r4.discard, so
+       * post-RA dead copy forwarding must leave the copy intact. */
+      b->cursor = agx_after_block(then_blk);
+      agx_bitop_to(b, reg(4), reg(2), agx_zero(), UTIL_LUT2(a));
+      agx_instr *then_add = agx_iadd_to(b, reg(8), reg(4), reg(2), 0);
+
+      b->cursor = agx_after_block(else_blk);
+      agx_iadd_to(b, reg(8), reg(4), reg(2), 0);
+
+      b->cursor = agx_after_block(join_blk);
+      agx_unit_test(b, reg(8));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 0u);
+      EXPECT_EQ(then_add->src[0].value, 4u);
+   }
+}
+
+TEST(RegisterCache, PostRaDeadCopiesPreserveTrialAllowance)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 124;
+   base.stats.instrs = 543;
+   base.stats.native = 564;
+   base.postra_dead_copies_removed = 1;
+
+   struct agx_shader_info cand = {};
+   cand.nr_gprs = 112;
+   cand.stats.instrs = 561;
+   cand.stats.native = 582;
+
+   /* Removing 1 dead copy from a 544-instr / 565-native baseline must not
+    * shrink the 1/32 occupancy-lift allowance (544 + 17 = 561, 565 + 17 = 582)
+    * and forfeit the 124 -> 112 GPR step. */
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+
+   struct agx_shader_info over_air = cand;
+   over_air.stats.instrs = 562;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &over_air));
+
+   struct agx_shader_info over_nat = cand;
+   over_nat.stats.native = 583;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &over_nat));
+
+   /* Symmetry: a candidate that only fits after removing dead copies from an
+    * over-budget schedule (pre-pass 562 / 583) must still be rejected. */
+   struct agx_shader_info cand_bloated = cand;
+   cand_bloated.stats.instrs = 558;
+   cand_bloated.stats.native = 579;
+   cand_bloated.postra_dead_copies_removed = 4;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand_bloated));
 }
