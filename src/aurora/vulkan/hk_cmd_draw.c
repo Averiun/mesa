@@ -12030,12 +12030,15 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
 }
 
 bool
-hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
-                                VkImageType image_type,
-                                const struct ail_layout *layout_in,
-                                uint64_t base, unsigned level, unsigned layer,
-                                uint32_t layer_count, bool reset_only,
-                                unsigned barrier)
+hk_agx3_decompress_layout_level_rect(struct hk_cmd_buffer *cmd,
+                                     VkImageType image_type,
+                                     const struct ail_layout *layout_in,
+                                     uint64_t base, unsigned level,
+                                     unsigned layer, uint32_t layer_count,
+                                     uint16_t tile_x_off, uint16_t tile_y_off,
+                                     uint16_t rect_width_tl,
+                                     uint16_t rect_height_tl, bool reset_only,
+                                     unsigned barrier)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct ail_layout *layout = (struct ail_layout *)layout_in;
@@ -12053,6 +12056,12 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
 
    const uint16_t width_tl = ail_metadata_width_tl(layout, level);
    const uint16_t height_tl = ail_metadata_height_tl(layout, level);
+   if (rect_width_tl == 0 || rect_height_tl == 0 ||
+       tile_x_off >= width_tl || tile_y_off >= height_tl ||
+       rect_width_tl > width_tl - tile_x_off ||
+       rect_height_tl > height_tl - tile_y_off)
+      return false;
+
    const uint64_t metadata =
       base + layout->metadata_offset_B +
       layout->level_offsets_compressed_B[level] +
@@ -12062,10 +12071,15 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
    /* Where fragment shaders can miss a plain write of the metadata, compute has
     * to sample every tile before it, as the decompression does. */
    if (reset_only && !agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
+      const bool full_rect = tile_x_off == 0 && tile_y_off == 0 &&
+                             rect_width_tl == width_tl &&
+                             rect_height_tl == height_tl;
       libagx_reset_compression_metadata(
-         cmd, agx_3d(width_tl, height_tl, layer_count), barrier, metadata,
-         tile_uncompressed, layout->compression_layer_stride_B / 8, width_tl,
-         height_tl, hk_compression_metadata_is_dense(width_tl, height_tl));
+         cmd, agx_3d(rect_width_tl, rect_height_tl, layer_count), barrier,
+         metadata, tile_uncompressed, layout->compression_layer_stride_B / 8,
+         width_tl, height_tl, tile_x_off, tile_y_off, rect_width_tl,
+         rect_height_tl,
+         full_rect && hk_compression_metadata_is_dense(width_tl, height_tl));
       return true;
    }
 
@@ -12118,9 +12132,10 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
 
    if (reset_only) {
       libagx_agx3_reset_compression_metadata(
-         cmd, agx_3d(width_tl, height_tl, layer_count), barrier, desc_va,
-         dev->samplers.table.bo->va->addr, metadata, tile_uncompressed,
-         layout->compression_layer_stride_B / 8, width_tl, height_tl,
+         cmd, agx_3d(rect_width_tl, rect_height_tl, layer_count), barrier,
+         desc_va, dev->samplers.table.bo->va->addr, metadata,
+         tile_uncompressed, layout->compression_layer_stride_B / 8, width_tl,
+         height_tl, tile_x_off, tile_y_off, rect_width_tl, rect_height_tl,
          ail_metadata_tile(layout).height_el, 0, 0,
          util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
       return true;
@@ -12129,17 +12144,52 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
    const struct ail_tile tile = layout->tilesize_el[level];
    const uint32_t level_width_px = u_minify(layout->width_px, level);
    const uint32_t level_height_px = u_minify(layout->height_px, level);
-   struct agx_grid grid = agx_3d(width_tl * 32, height_tl, layer_count);
+   struct agx_grid grid = agx_3d(rect_width_tl * 32, rect_height_tl, layer_count);
 
    libagx_agx3_decompress(
       cmd, grid, barrier, desc_va, dev->samplers.table.bo->va->addr, metadata,
       base + ail_get_layer_level_B(layout, layer, level), tile_uncompressed,
       layout->layer_stride_B, layout->compression_layer_stride_B / 8,
       align(level_width_px, tile.width_el), level_width_px, level_height_px,
-      width_tl, height_tl, tile.width_el, tile.height_el,
-      ail_metadata_tile(layout).height_el, 0, pack_mode, 0,
+      width_tl, height_tl, tile_x_off, tile_y_off, tile.width_el,
+      tile.height_el, ail_metadata_tile(layout).height_el, 0, pack_mode, 0,
       util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
    return true;
+}
+
+bool
+hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
+                                VkImageType image_type,
+                                const struct ail_layout *layout_in,
+                                uint64_t base, unsigned level, unsigned layer,
+                                uint32_t layer_count, bool reset_only,
+                                unsigned barrier)
+{
+   struct ail_layout *layout = (struct ail_layout *)layout_in;
+   if (!layout || level >= layout->levels)
+      return false;
+   return hk_agx3_decompress_layout_level_rect(
+      cmd, image_type, layout_in, base, level, layer, layer_count, 0, 0,
+      ail_metadata_width_tl(layout, level),
+      ail_metadata_height_tl(layout, level), reset_only, barrier);
+}
+
+bool
+hk_agx3_decompress_image_level_rect(struct hk_cmd_buffer *cmd,
+                                    const struct hk_image *image,
+                                    unsigned plane, unsigned level,
+                                    unsigned layer, uint32_t layer_count,
+                                    uint16_t tile_x_off, uint16_t tile_y_off,
+                                    uint16_t rect_width_tl,
+                                    uint16_t rect_height_tl, bool reset_only,
+                                    unsigned barrier)
+{
+   assert(plane < image->plane_count);
+   return hk_agx3_decompress_layout_level_rect(
+      cmd, image->vk.image_type, &image->planes[plane].layout,
+      hk_image_base_address(image, plane), level, layer, layer_count,
+      tile_x_off, tile_y_off, rect_width_tl, rect_height_tl, reset_only,
+      barrier);
 }
 
 bool
@@ -13463,7 +13513,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                         decomp_barrier, metadata,
                         ail_tile_mode_uncompressed(layout->format),
                         layout->compression_layer_stride_B / 8, width_tl,
-                        height_tl,
+                        height_tl, 0, 0, width_tl, height_tl,
                         hk_compression_metadata_is_dense(width_tl, height_tl));
                      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
                   } else {
