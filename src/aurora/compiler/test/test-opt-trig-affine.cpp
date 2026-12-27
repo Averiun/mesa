@@ -406,6 +406,43 @@ TEST(OptTrigIdentities, DoubleAngleCosAndExactGuard)
    ralloc_free(b.shader);
 }
 
+TEST(OptTrigIdentities, DoubleAngleMixedArgumentSigns)
+{
+   /* sin(+-u), cos(+-u) and sin(+-2*u) with independent signs, and with the
+    * sin and the cos in either order. */
+   for (unsigned mask = 0; mask < 32; mask++) {
+      const bool has_native_sinc = mask & 16;
+      const float s_sign = (mask & 1) ? -1.0f : 1.0f;
+      const float c_sign = (mask & 2) ? -1.0f : 1.0f;
+      const float s2_sign = (mask & 4) ? -1.0f : 1.0f;
+
+      nir_builder b = make_compute_shader("double_angle_signs");
+      nir_def *x = load_in(&b, 0);
+      nir_def *s, *c;
+      if (mask & 8) {
+         c = nir_fcos(&b, nir_fmul_imm(&b, x, c_sign));
+         s = nir_fsin(&b, nir_fmul_imm(&b, x, s_sign));
+      } else {
+         s = nir_fsin(&b, nir_fmul_imm(&b, x, s_sign));
+         c = nir_fcos(&b, nir_fmul_imm(&b, x, c_sign));
+      }
+      store_out(&b, 0, s);
+      store_out(&b, 1, c);
+      store_out(&b, 2, nir_fsin(&b, nir_fmul_imm(&b, x, 2.0f * s2_sign)));
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, has_native_sinc));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fsin), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fcos), 1u);
+
+      auto out = eval_shader(b.shader, {0.2f});
+      EXPECT_NEAR(out[0], s_sign * sin(0.2), 1e-6) << "mask=" << mask;
+      EXPECT_NEAR(out[1], cos(0.2), 1e-6) << "mask=" << mask;
+      EXPECT_NEAR(out[2], s2_sign * sin(0.4), 1e-6) << "mask=" << mask;
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(OptAffineFP, LinearCancellationAndRcpProduct)
 {
    nir_builder b = make_compute_shader("ycocg_cancel");

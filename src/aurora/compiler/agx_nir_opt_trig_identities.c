@@ -834,7 +834,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
 
       /* Find matching sin(u) and/or cos(u) with arg2 == +-2 * arg1. */
       int sin_idx = -1, cos_idx = -1;
-      int match_sign = 1;
+      int sin_sign = 1, cos_sign = 1;
 
       for (unsigned j = 0; j < count; j++) {
          if (i == j || entries[j].removed)
@@ -858,18 +858,26 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          if (b1 != b2 && !nir_block_dominates(b1, b2))
             continue;
 
-         match_sign = sgn;
          if (e1->is_cos) {
-            if (cos_idx < 0)
+            if (cos_idx < 0) {
                cos_idx = (int)j;
+               cos_sign = sgn;
+            }
          } else {
-            if (sin_idx < 0)
+            if (sin_idx < 0) {
                sin_idx = (int)j;
+               sin_sign = sgn;
+            }
          }
       }
 
       if (sin_idx < 0 && cos_idx < 0)
          continue;
+
+      /* cos is even, so the sign of sin(+-2*u) follows the argument of the
+       * sin(u) in the product. Without one, sin(u) is built from the argument
+       * of cos(u). */
+      const int match_sign = sin_idx >= 0 ? sin_sign : cos_sign;
 
       if (e2->is_cos) {
          /* cos(+-2*u) = 1 - 2*sin^2(u) = 2*cos^2(u) - 1: eliminates an SFU
