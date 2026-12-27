@@ -49,8 +49,12 @@ struct hk_physical_device;
 
 struct hk_linear_alias_image_node {
    struct list_head link;
+   struct uinterval_node node;
+   uint64_t lo;
+   uint64_t hi;
    struct hk_image *image;
    uint8_t slot;
+   bool bounded;
 };
 
 static VkFormatFeatureFlags2
