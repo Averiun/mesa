@@ -400,11 +400,14 @@ hk_sampler_heap_add_locked(struct hk_device *dev, struct hk_sampler_heap *h,
    memcpy(&key, desc, sizeof(key));
    struct hash_entry *ent = _mesa_hash_table_search(h->ht, &key);
    if (ent != NULL) {
-      *out = ent->data;
+      struct hk_rc_sampler *rc = ent->data;
 
-      assert((*out)->refcount != 0);
-      (*out)->refcount++;
-      (*out)->replay |= capture;
+      assert(rc->refcount != 0);
+      if (unlikely(rc->refcount == UINT32_MAX))
+         return vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);
+      rc->refcount++;
+      rc->replay |= capture;
+      *out = rc;
 
       return VK_SUCCESS;
    }
@@ -482,9 +485,15 @@ hk_sampler_heap_add_at(struct hk_device *dev,
    simple_mtx_lock(&h->lock);
    struct hash_entry *ent = _mesa_hash_table_search(h->ht, &key);
    if (ent != NULL && ((struct hk_rc_sampler *)ent->data)->index == index) {
-      *out = ent->data;
-      (*out)->refcount++;
-      (*out)->replay = true;
+      struct hk_rc_sampler *rc = ent->data;
+      assert(rc->refcount != 0);
+      if (unlikely(rc->refcount == UINT32_MAX)) {
+         simple_mtx_unlock(&h->lock);
+         return vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);
+      }
+      rc->refcount++;
+      rc->replay = true;
+      *out = rc;
       simple_mtx_unlock(&h->lock);
       return VK_SUCCESS;
    }
@@ -556,15 +565,21 @@ hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
 
    simple_mtx_lock(&h->lock);
    if (safe) {
-      if (delta > 0)
-         rc->copy_1to1_safe_refs++;
-      else if (rc->copy_1to1_safe_refs > 0)
+      if (delta > 0) {
+         assert(rc->copy_1to1_safe_refs < UINT32_MAX);
+         if (likely(rc->copy_1to1_safe_refs < UINT32_MAX))
+            rc->copy_1to1_safe_refs++;
+      } else if (rc->copy_1to1_safe_refs > 0) {
          rc->copy_1to1_safe_refs--;
+      }
    } else {
-      if (delta > 0)
-         rc->copy_1to1_unsafe_refs++;
-      else if (rc->copy_1to1_unsafe_refs > 0)
+      if (delta > 0) {
+         assert(rc->copy_1to1_unsafe_refs < UINT32_MAX);
+         if (likely(rc->copy_1to1_unsafe_refs < UINT32_MAX))
+            rc->copy_1to1_unsafe_refs++;
+      } else if (rc->copy_1to1_unsafe_refs > 0) {
          rc->copy_1to1_unsafe_refs--;
+      }
    }
    if (rc->copy_1to1_safe_refs > 0 && rc->copy_1to1_unsafe_refs == 0)
       BITSET_SET(h->copy_1to1_safe, rc->index);

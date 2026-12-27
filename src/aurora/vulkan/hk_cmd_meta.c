@@ -135,6 +135,7 @@ hk_copy_push_descriptor_set(struct hk_push_descriptor_set *dst,
                             const struct hk_push_descriptor_set *src)
 {
    memcpy(dst->layout_hash, src->layout_hash, sizeof(dst->layout_hash));
+   dst->immutable_samplers_hash = src->immutable_samplers_hash;
    dst->layout_flags = src->layout_flags;
    dst->size = src->size;
    dst->has_minmax_sampler = src->has_minmax_sampler;
