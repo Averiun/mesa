@@ -6228,6 +6228,8 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
    bool raw_unorm8x4 =
       src_image->vk.image_type == VK_IMAGE_TYPE_2D &&
       dst_image->vk.image_type == VK_IMAGE_TYPE_2D &&
+      !(src_image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+      !(dst_image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
       src_image->vk.format == dst_image->vk.format &&
       hk_raw_resolve_unorm8x4_format_supported(src_image->vk.format) &&
       (src_image->vk.samples == VK_SAMPLE_COUNT_2_BIT ||
@@ -6241,6 +6243,32 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
       pResolveImageInfo->regionCount != 0 &&
       hk_g17p_transfer_src_layout_supported(pResolveImageInfo->srcImageLayout) &&
       hk_g17p_transfer_dst_layout_supported(pResolveImageInfo->dstImageLayout);
+   uint32_t raw_resolve_mode = 0;
+   if (raw_unorm8x4) {
+      const VkResolveImageModeInfoKHR *mode_info =
+         vk_find_struct_const(pResolveImageInfo->pNext,
+                              RESOLVE_IMAGE_MODE_INFO_KHR);
+      if (mode_info != NULL) {
+         if (mode_info->flags != 0) {
+            raw_unorm8x4 = false;
+         } else {
+            switch (mode_info->resolveMode) {
+            case VK_RESOLVE_MODE_AVERAGE_BIT:
+               raw_resolve_mode = 0;
+               break;
+            case VK_RESOLVE_MODE_MIN_BIT:
+               raw_resolve_mode = 1;
+               break;
+            case VK_RESOLVE_MODE_MAX_BIT:
+               raw_resolve_mode = 2;
+               break;
+            default:
+               raw_unorm8x4 = false;
+               break;
+            }
+         }
+      }
+   }
 
    for (uint32_t r = 0; raw_unorm8x4 &&
                         r < pResolveImageInfo->regionCount; ++r) {
@@ -6339,7 +6367,7 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
                .sample_count = src_image->vk.samples,
                .dest_tiled = dst_tiled,
                .src_tiled = true,
-               .resolve_mode = 0,
+               .resolve_mode = raw_resolve_mode,
             };
             const bool track_overlap =
                barrier == AGX_BARRIER_OVERLAP &&

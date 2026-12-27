@@ -571,6 +571,7 @@ struct agx_g18g_table_binding {
    struct agx_g18g_table_entry samplers[AGX_G18G_TABLE_MAX_SAMPLERS - 1];
 };
 bool agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
+                                        uint8_t static_set_mask,
                                         struct agx_g18g_table_binding *binding);
 
 /* Lower Gallium's exact write-only scalar-integer image state to native

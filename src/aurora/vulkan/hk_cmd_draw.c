@@ -474,25 +474,29 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    gfx->occlusion = occlusion;
    gfx->occlusion.begin_render_seq = 0;
 
-   /* hk_descriptor_state_reset() and memset above reset non_dynbuf_generation
-    * and vertex_buffer_generation to 0. Clear the per-stream descriptor-read
-    * and deferred-buffer-barrier memoization tags on any open or continuable
-    * graphics stream so draws after vkCmdExecuteCommands() cannot collide with
-    * a pre-invalidation generation and skip scanning newly bound sets/VBs. */
+   /* hk_descriptor_state_reset() and memset above reset non_dynbuf_generation,
+    * non_push_generation, and vertex_buffer_generation to 0. Clear the
+    * per-stream descriptor-read, deferred-buffer-barrier, and pass-merge
+    * buffer-read memoization tags on any open or continuable graphics stream
+    * so draws after vkCmdExecuteCommands() cannot collide with a
+    * pre-invalidation generation and skip scanning newly bound sets/VBs. */
    if (cmd->current_cs.gfx) {
       cmd->current_cs.gfx->m5_read_img_view_desc_gen = 0;
       cmd->current_cs.gfx->sync.read_img_desc_gen = 0;
       hk_sync_reset_vtx_range_checked(&cmd->current_cs.gfx->sync);
+      cmd->current_cs.gfx->pass_merge_buf_memo_valid = false;
    }
    if (cmd->pass_merge.valid && cmd->pass_merge.cs) {
       cmd->pass_merge.cs->m5_read_img_view_desc_gen = 0;
       cmd->pass_merge.cs->sync.read_img_desc_gen = 0;
       hk_sync_reset_vtx_range_checked(&cmd->pass_merge.cs->sync);
+      cmd->pass_merge.cs->pass_merge_buf_memo_valid = false;
    }
    if (cmd->suspended_pass.valid && cmd->suspended_pass.cs) {
       cmd->suspended_pass.cs->m5_read_img_view_desc_gen = 0;
       cmd->suspended_pass.cs->sync.read_img_desc_gen = 0;
       hk_sync_reset_vtx_range_checked(&cmd->suspended_pass.cs->sync);
+      cmd->suspended_pass.cs->pass_merge_buf_memo_valid = false;
    }
 
    /* Every bound stage is gone, so vk_graphics_pipeline_cmd_bind() must not
@@ -16542,15 +16546,16 @@ static_assert(AGX_ROBUST_INDEX_MAX_COPY_B <= HK_GEOMETRY_HEAP_SIZE_B,
  * it would have fed, or cuts it to what needs less memory. The device is never
  * lost for it, so say what is missing.
  *
- * If the device leases slots (one backing graphics queue), the slot size
- * doubles past a slot of the current size that overflowed, up to
- * heap_slot_max_B. Recordings made afterwards fit, as idle smaller slots are
- * replaced when next leased (hk_cmd_lease_heap_slot()). A command buffer
- * recorded before the growth keeps its smaller slot until it is reset, as its
- * commands hold the slot's address and size, and may overflow it again.
- *
- * The slots of a round-robin ring keep their size: any queue may still use
- * them.
+ * The slot size doubles past a slot of the current size that overflowed, up to
+ * heap_slot_max_B. Recordings made afterwards fit: lease-mode devices replace
+ * idle smaller slots when next leased (hk_cmd_lease_heap_slot()), and
+ * round-robin multi-queue devices allocate fresh slots at the grown size while
+ * unallocated slots remain and prefer full-size slots (hk_cmd_next_heap_slot())
+ * while keeping older slots intact in case another queue still executes against
+ * them. Once all slots are allocated on a round-robin multi-queue device, no
+ * larger slot can be allocated, so growth stops at the current size. A command
+ * buffer recorded before the growth keeps its smaller slot until it is reset,
+ * as its commands hold the slot's address and size, and may overflow it again.
  */
 void
 hk_device_grow_geometry_heap(struct hk_device *dev)
@@ -16565,8 +16570,18 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
    bool copy = false;
 
    simple_mtx_lock(&dev->heap_lock);
-   const uint32_t max_B = dev->heap_slot_reuse_enabled ? dev->heap_slot_max_B
-                                                       : dev->heap_slot_size_B;
+   uint32_t max_B = dev->heap_slot_max_B;
+   if (!dev->heap_slot_reuse_enabled) {
+      bool has_unallocated = false;
+      for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+         if (!dev->heap_slots[s]) {
+            has_unallocated = true;
+            break;
+         }
+      }
+      if (!has_unallocated)
+         max_B = MIN2(max_B, dev->heap_slot_size_B);
+   }
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
       const uint32_t report = p_atomic_read(&status[s]);
       if (!report)
@@ -16581,7 +16596,8 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
       } else if (slot_B < dev->heap_slot_size_B) {
          /* Older than the last growth. If it is not leased at that size any
           * more, the recording is gone. */
-         if (dev->heap_leases[s] && dev->heap_slot_bytes[s] == slot_B &&
+         if ((!dev->heap_slot_reuse_enabled || dev->heap_leases[s]) &&
+             dev->heap_slot_bytes[s] == slot_B &&
              !dev->heap_stale_logged) {
             dev->heap_stale_logged = true;
             stale = report;
@@ -16707,15 +16723,52 @@ static VkResult
 hk_cmd_next_heap_slot(struct hk_device *dev, uint8_t *slot_out)
 {
    simple_mtx_lock(&dev->heap_lock);
-   uint8_t slot = dev->heap_next_slot;
+   const uint8_t start = dev->heap_next_slot % HK_HEAP_SLOTS;
+   uint8_t slot = start;
+   uint8_t best_slot = start;
+   uint32_t best_bytes = 0;
+   bool found = false;
+   for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
+      const uint8_t cand = (start + i) % HK_HEAP_SLOTS;
+      if (!dev->heap_slots[cand] ||
+          dev->heap_slot_bytes[cand] >= dev->heap_slot_size_B) {
+         slot = cand;
+         found = true;
+         break;
+      }
+      if (dev->heap_slot_bytes[cand] > best_bytes) {
+         best_bytes = dev->heap_slot_bytes[cand];
+         best_slot = cand;
+      }
+   }
+   if (!found)
+      slot = best_slot;
    dev->heap_next_slot = (slot + 1) % HK_HEAP_SLOTS;
 
    VkResult result = VK_SUCCESS;
-   if (!dev->heap_slots[slot])
+   if (!dev->heap_slots[slot]) {
       result = hk_device_alloc_geometry_heap_slot_locked(dev, slot);
+      if (result != VK_SUCCESS) {
+         uint8_t fallback = 0;
+         uint32_t fallback_bytes = 0;
+         for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
+            const uint8_t cand = (start + i) % HK_HEAP_SLOTS;
+            if (dev->heap_slots[cand] &&
+                dev->heap_slot_bytes[cand] > fallback_bytes) {
+               fallback_bytes = dev->heap_slot_bytes[cand];
+               fallback = cand;
+            }
+         }
+         if (fallback_bytes > 0) {
+            slot = fallback;
+            dev->heap_next_slot = (slot + 1) % HK_HEAP_SLOTS;
+            result = VK_SUCCESS;
+         }
+      }
+   }
    simple_mtx_unlock(&dev->heap_lock);
 
-   /* Preserve the round-robin ring's slot-0 fallback on allocation failure. */
+   /* Preserve the round-robin ring's slot-0 fallback if no slot was allocated. */
    if (result != VK_SUCCESS && slot != 0) {
       slot = 0;
       result = hk_device_ensure_geometry_heap(dev);
@@ -33577,6 +33630,7 @@ hk_widen_generated_indices(struct hk_cmd_buffer *cmd, struct agx_draw *draw)
 static __attribute__((hot)) struct hk_cs *
 hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                    struct agx_draw *draw, bool *needs_idx_robust,
+                   bool *dgc_direct_ib_out,
                    bool *g17p_native_bind_tail_emitted,
                    const struct agx_draw *conditional_direct,
                    struct hk_robust_index_batch *batch)
@@ -33584,6 +33638,9 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   if (dgc_direct_ib_out)
+      *dgc_direct_ib_out = false;
 
    /* Consumes the dirty state the cached direct draw is checked against. */
    hk_agx3_direct_draw_fast_drop(gfx);
@@ -33833,6 +33890,17 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    adj &= !geom;
    const bool generated_indices =
       draw->indexed && hk_cmd_generates_indices(cmd);
+   const bool ia_restart_stats =
+      draw->restart &&
+      (desc->root.draw.pipeline_stats_flags != 0 ||
+       hk_prims_generated_active(cmd));
+   const bool generated_indices_direct =
+      dgc_direct_ib_out != NULL && generated_indices && !geom && !tess &&
+      !adj && !ia_restart_stats &&
+      hk_robust_index_rewrite_admitted(
+         dev, *draw, translate_hw_primitive_topology(hk_rast_prim(cmd)));
+   if (dgc_direct_ib_out)
+      *dgc_direct_ib_out = generated_indices_direct;
    *needs_idx_robust =
       draw->indexed && !generated_indices
          ? hk_needs_index_robustness(cmd, draw, conditional_direct)
@@ -33857,10 +33925,11 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * context-relative selector when that publication is fresh. */
    const bool g17p_robust_index_path =
       agx_chip_agx3_path(dev->dev.chip) &&
-      *needs_idx_robust;
+      (*needs_idx_robust || generated_indices_direct);
    const bool ordinary_draw_path =
       !geom && !tess && !adj &&
-      (!*needs_idx_robust || g17p_robust_index_path);
+      ((!*needs_idx_robust && !generated_indices_direct) ||
+       g17p_robust_index_path);
    /* Geometry and tessellation draw their compute-generated vertices through
     * the bound hardware vertex program: poly's geometry raster variant, or
     * the evaluation shader after the software or hardware tessellator. It
@@ -33897,8 +33966,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* HAL200's indexed draw packet carries its own native restart-state
     * record. Geometry/XFB lowers even a non-indexed API draw to that packet,
     * so emitting the legacy state here as well produces two consecutive
-    * restart records before the synthetic indexed draw. */
-   if ((draw->restart || geom) && !agx_chip_agx3_path(dev->dev.chip))
+    * restart records before the synthetic indexed draw. Direct DGC indexed
+    * emission writes its own restart state from the GPU index-buffer token. */
+   if ((draw->restart || geom) && !generated_indices_direct &&
+       !agx_chip_agx3_path(dev->dev.chip))
       hk_flush_index(cmd, cs);
 
    /* The HAL200 draw-state selector holds 16-bit scissor and
@@ -33941,7 +34012,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (needs_heap && !hk_cmd_ensure_geometry_heap(cmd))
       return NULL;
 
-   if (generated_indices && !hk_widen_generated_indices(cmd, draw))
+   if (generated_indices && !generated_indices_direct &&
+       !hk_widen_generated_indices(cmd, draw))
       return NULL;
 
    /* Note what the draw does only now: it lands in this stream, not in one that
@@ -35036,6 +35108,67 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_pre_gfx_overlap_end(cmd, &overlap_scope);
       cs->stats.robust_index_dispatches++;
    }
+}
+
+static void
+hk_emit_dgc_draw_indexed(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         struct agx_draw draw, enum agx_primitive topology,
+                         bool tail_emitted)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_generated_commands_state *gen = &cmd->state.generated;
+   assert(draw.indexed && agx_is_indirect(draw.b) && gen->index_token);
+
+   uint32_t draw_state_offset = 0;
+   if (agx_chip_native_agx3(dev->dev.chip) && tail_emitted) {
+      if (!hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+   }
+
+   const enum agx_chip record_chip = hk_libagx_record_chip(dev);
+   const size_t size_B = libagx_dgc_draw_indexed_vdm_size(
+      record_chip, tail_emitted, draw.restart);
+   const uint64_t target = hk_cs_alloc_for_indirect(cs, size_B);
+   if (!target || vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   uint64_t empty_draw_jump = 0;
+   if (agx_chip_native_agx3(dev->dev.chip)) {
+      const uint64_t compact = hk_g17p_vdm_compact(cmd, target + size_B);
+      if (!compact || compact >= (UINT64_C(1) << 40)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      empty_draw_jump = compact;
+   } else if (agx_chip_hal300_path(dev->dev.chip)) {
+      if (!agx_m5_vdm_compact(target + size_B, &empty_draw_jump)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+   }
+
+   if (empty_draw_jump) {
+      hk_cmd_buffer_mark_stream_linked_gpu(cmd, target);
+      cs->stream_linked = true;
+      if (agx_chip_native_agx3(dev->dev.chip))
+         cs->g17p_bind_tail.valid = false;
+   }
+
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
+   hk_zclear_internal_begin(cmd);
+   libagx_dgc_draw_indexed(cmd, agx_1d(32), barrier, target, hk_heap(cmd),
+                           gen->index_token, draw.b.ptr,
+                           gen->index_token_is_dxgi, draw.restart, record_chip,
+                           topology, draw_state_offset, tail_emitted,
+                           empty_draw_jump);
+   hk_zclear_internal_end(cmd);
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
+   cs->stats.robust_index_draws++;
+   cs->stats.robust_index_dispatches++;
 }
 
 /* hk_note_pre_raster_images() and hk_copy_small_inline() live in
@@ -37738,10 +37871,11 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
    hk_foreach_view(cmd) {
       struct agx_draw draw = draw_;
       bool needs_idx_robust = false;
+      bool dgc_direct_ib = false;
       bool g17p_native_bind_tail_emitted = false;
       struct hk_cs *cs =
          hk_flush_gfx_state(cmd, draw_id, &draw, &needs_idx_robust,
-                            &g17p_native_bind_tail_emitted,
+                            &dgc_direct_ib, &g17p_native_bind_tail_emitted,
                             conditional_direct_indexed ? &api_draw : NULL,
                             batch);
       /* If we failed to allocate a control stream, we've already lost the
@@ -37994,7 +38128,7 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       enum agx_primitive topology = cmd->state.gfx.topology;
       /* Admit with the chip whose Index List words agx_vdm_draw() writes
        * below (G18G writes G17G's), not the raw chip. */
-      if (!needs_idx_robust &&
+      if (!needs_idx_robust && !dgc_direct_ib &&
           (!agx_chip_native_agx3(dev->dev.chip) || agx_is_indirect(draw.b)) &&
           !agx_vdm_draw_supported(agx_vdm_index_list_record_chip(dev->dev.chip),
                                   draw, topology)) {
@@ -38002,7 +38136,13 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
          return;
       }
 
-      if (needs_idx_robust) {
+      if (dgc_direct_ib) {
+         assert(!geom && !tess && !adj);
+         cs->current = out;
+         hk_emit_dgc_draw_indexed(cmd, cs, draw, topology,
+                                  g17p_native_bind_tail_emitted);
+         cs->restart_index_set = false;
+      } else if (needs_idx_robust) {
          assert(!geom && !tess && !adj);
          perf_debug(cmd, "lowering robust index buffer");
 
@@ -38284,7 +38424,7 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    hk_g17p_note_depth_use(cmd);
    struct agx_draw dummy = {.b = agx_1d(3)};
    bool robust = false, tail = false;
-   struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &dummy, &robust,
+   struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &dummy, &robust, NULL,
                                          &tail, NULL, NULL);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -38816,8 +38956,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
 
    hk_g17p_note_depth_use(cmd);
    bool robust = false, tail = false;
-   struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &draw2, &robust, &tail,
-                                         NULL, NULL);
+   struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &draw2, &robust, NULL,
+                                         &tail, NULL, NULL);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
 
@@ -39166,7 +39306,7 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    hk_g17p_note_depth_use(cmd);
    struct agx_draw dummy = {.b = agx_1d(3)};
    bool robust = false, tail = false;
-   struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &dummy, &robust,
+   struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &dummy, &robust, NULL,
                                          &tail, NULL, NULL);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -40906,7 +41046,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    bool needs_idx_robust = false;
    bool tail_emitted = false;
    struct hk_cs *cs = hk_flush_gfx_state(
-      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL);
+      cmd, 0, &first_draw, &needs_idx_robust, NULL, &tail_emitted, NULL, NULL);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return true;
 
@@ -43259,7 +43399,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    bool needs_idx_robust = false;
    bool tail_emitted = false;
    struct hk_cs *cs = hk_flush_gfx_state(
-      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL);
+      cmd, 0, &first_draw, &needs_idx_robust, NULL, &tail_emitted, NULL, NULL);
    if (!cs || vk_command_buffer_has_error(&cmd->vk)) {
       *gen = (struct hk_generated_commands_state){0};
       hk_generated_end_gfx_tokens(cmd, layout, &saved, false);

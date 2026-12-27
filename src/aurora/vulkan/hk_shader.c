@@ -1870,7 +1870,8 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
    if (state &&
        (stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
                   VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
-                  VK_SHADER_STAGE_GEOMETRY_BIT))) {
+                  VK_SHADER_STAGE_GEOMETRY_BIT |
+                  VK_SHADER_STAGE_MESH_BIT_EXT))) {
       const bool is_multiview = state->mv->view_mask != 0;
       _mesa_blake3_update(&blake3_ctx, &is_multiview, sizeof(is_multiview));
    }
@@ -19844,10 +19845,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          shader->info.agx3_storage_image = storage;
       } else if (ops.has_tex || has_bindless_image) {
          /* agx_nir_lower_g18g_combined_tables() snapshots bound descriptor sets
-          * at command-buffer recording time; skip it when descriptor buffers or
-          * update-after-bind are enabled so the shader uses the bindless/heap
-          * path instead of failing at dispatch time. */
+          * at command-buffer recording time; restrict it to static_set_mask
+          * sets and skip it when descriptor buffers or image update-after-bind
+          * features are enabled so the shader uses the bindless/heap path
+          * instead of failing at dispatch time. */
          const bool record_time_tables =
+            static_set_mask != 0 &&
             !(features & HK_FEAT_DESCRIPTOR_BUFFER) &&
             !dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind &&
             !dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind;
@@ -19855,7 +19858,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          if (record_time_tables) {
             nir_shader *c = nir_shader_clone(NULL, nir);
             tables_ok = hk_g18g_keep_lowered(
-               &nir, c, c && agx_nir_lower_g18g_combined_tables(c, &tables));
+               &nir, c,
+               c && agx_nir_lower_g18g_combined_tables(c, static_set_mask,
+                                                       &tables));
          }
          if (tables_ok) {
             shader->info.agx3_storage_image_valid = true;

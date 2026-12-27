@@ -238,6 +238,41 @@ libagx_dgc_index_size(uint32_t type, bool dxgi)
 }
 
 /*
+ * Decode a VkBindIndexBufferIndirectCommandEXT token into a validated 48-bit
+ * address, element-aligned byte size, index byte width (1, 2, or 4), and
+ * whether the address violates element alignment. Invalid index types or
+ * null/out-of-VA-range addresses normalize to (0, 0, 4, false) so direct VDM
+ * binding uses the zero page without allocating geometry heap space.
+ */
+static inline void
+libagx_dgc_index_token_info(CONST uint32_t *token, bool dxgi,
+                            uint64_t *address_out, uint32_t *size_B_out,
+                            uint32_t *index_B_out, bool *misaligned_out)
+{
+   const uint64_t va_limit = (uint64_t)1u << 48;
+   uint64_t address = libagx_dgc_load_u64(token);
+   uint32_t size_B = token[2];
+   uint32_t index_B = libagx_dgc_index_size(token[3], dxgi);
+
+   if (index_B == 0u || address == 0u || address >= va_limit) {
+      *address_out = 0u;
+      *size_B_out = 0u;
+      *index_B_out = 4u;
+      *misaligned_out = false;
+      return;
+   }
+
+   if ((uint64_t)size_B > va_limit - address)
+      size_B = (uint32_t)(va_limit - address);
+   size_B &= ~(index_B - 1u);
+
+   *address_out = address;
+   *size_B_out = size_B;
+   *index_B_out = index_B;
+   *misaligned_out = index_B > 1u && (address & (index_B - 1u)) != 0u;
+}
+
+/*
  * One index of the 32-bit list a token's indices are widened to. An index past
  * the end of the buffer reads zero, and so does every index of a null buffer.
  * A widened restart index has to stay one.

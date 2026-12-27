@@ -51,6 +51,8 @@ static enum agx_barrier last_copy_uint4_barrier;
 static struct agx_grid last_copy_uint4_grid;
 static struct libagx_copy_uint4_args last_copy_uint4_args;
 static unsigned copy_uint4_dispatches;
+static struct libagx_resolve_unorm8x4_args last_resolve_unorm8x4_args;
+static unsigned resolve_unorm8x4_dispatches;
 static uint32_t last_dispatch_groups[3];
 static bool last_dispatch_meta_overlap;
 static uint32_t last_push_size;
@@ -197,6 +199,10 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       last_copy_uint4_grid = grid;
       memcpy(&last_copy_uint4_args, data, data_size);
       copy_uint4_dispatches++;
+   } else if (idx == LIBAGX_RESOLVE_UNORM8X4 && data &&
+              data_size == sizeof(struct libagx_resolve_unorm8x4_args)) {
+      memcpy(&last_resolve_unorm8x4_args, data, data_size);
+      resolve_unorm8x4_dispatches++;
    } else if (idx == LIBAGX_FILL_UINT4 && data &&
               data_size == sizeof(struct libagx_fill_uint4_args)) {
       if (fill_dispatch_count < ARRAY_SIZE(fill_dispatches)) {
@@ -470,6 +476,8 @@ reset_counters(void)
    copy_image_dispatches = 0;
    last_copy_uint4_barrier = AGX_BARRIER_NONE;
    copy_uint4_dispatches = 0;
+   memset(&last_resolve_unorm8x4_args, 0, sizeof(last_resolve_unorm8x4_args));
+   resolve_unorm8x4_dispatches = 0;
    fill_dispatch_count = 0;
    fast_clear_dispatch_count = 0;
    precomp_launch_count = 0;
@@ -815,6 +823,119 @@ test_chip(enum agx_chip chip)
    assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
    assert(precomp_dispatches == 0);
    assert(vk_meta_resolve_calls == 0);
+
+   /* VkResolveImageModeInfoKHR modes (AVERAGE/MIN/MAX/SAMPLE_ZERO), non-zero
+    * flags, and sparse images on both compute-only and graphics devices. */
+   for (unsigned gfx_dev = 0; gfx_dev < 2; ++gfx_dev) {
+      const bool saved_compute_only =
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_ONLY) != 0;
+      if (gfx_dev)
+         dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+      else
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+
+      res_info.pNext = NULL;
+      res_info.srcImage = hk_image_to_handle(ms4_abgr);
+      res_info.dstImage = hk_image_to_handle(res_abgr);
+
+      /* Default (no pNext): raw fast path with resolve_mode == 0 (AVERAGE). */
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(resolve_unorm8x4_dispatches == 1);
+      assert(last_resolve_unorm8x4_args.resolve_mode == 0);
+      assert(vk_meta_resolve_calls == 0);
+
+      /* Explicit AVERAGE/MIN/MAX map to resolve_mode 0/1/2. */
+      static const struct {
+         VkResolveModeFlagBits mode;
+         uint32_t expected_raw;
+      } raw_modes[] = {
+         {VK_RESOLVE_MODE_AVERAGE_BIT, 0u},
+         {VK_RESOLVE_MODE_MIN_BIT, 1u},
+         {VK_RESOLVE_MODE_MAX_BIT, 2u},
+      };
+      for (unsigned m = 0; m < ARRAY_SIZE(raw_modes); ++m) {
+         VkResolveImageModeInfoKHR mode_info = {
+            .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO_KHR,
+            .flags = 0,
+            .resolveMode = raw_modes[m].mode,
+         };
+         res_info.pNext = &mode_info;
+         reset_counters();
+         init_cmd(cmd, pool, dev);
+         hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+         assert(cmd->vk.record_result == VK_SUCCESS);
+         assert(resolve_unorm8x4_dispatches == 1);
+         assert(last_resolve_unorm8x4_args.resolve_mode ==
+                raw_modes[m].expected_raw);
+         assert(vk_meta_resolve_calls == 0);
+      }
+
+      /* SAMPLE_ZERO must bypass the raw fast path. */
+      VkResolveImageModeInfoKHR sample_zero = {
+         .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO_KHR,
+         .flags = 0,
+         .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      };
+      res_info.pNext = &sample_zero;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+      assert(resolve_unorm8x4_dispatches == 0);
+      if (gfx_dev) {
+         assert(cmd->vk.record_result == VK_SUCCESS);
+         assert(vk_meta_resolve_calls == 1);
+      } else {
+         assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+         assert(vk_meta_resolve_calls == 0);
+      }
+
+      /* Non-zero flags must bypass the raw fast path even with AVERAGE. */
+      VkResolveImageModeInfoKHR flagged = {
+         .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO_KHR,
+         .flags = VK_RESOLVE_IMAGE_SKIP_TRANSFER_FUNCTION_BIT_KHR,
+         .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+      };
+      res_info.pNext = &flagged;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+      assert(resolve_unorm8x4_dispatches == 0);
+      if (gfx_dev) {
+         assert(cmd->vk.record_result == VK_SUCCESS);
+         assert(vk_meta_resolve_calls == 1);
+      } else {
+         assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+         assert(vk_meta_resolve_calls == 0);
+      }
+
+      /* Sparse src or dst image must bypass the raw global load/store path. */
+      res_info.pNext = NULL;
+      for (unsigned which = 0; which < 2; ++which) {
+         struct hk_image *target = which == 0 ? ms4_abgr : res_abgr;
+         target->vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+         reset_counters();
+         init_cmd(cmd, pool, dev);
+         hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+         target->vk.create_flags &= ~VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+         assert(resolve_unorm8x4_dispatches == 0);
+         if (gfx_dev) {
+            assert(cmd->vk.record_result == VK_SUCCESS);
+            assert(vk_meta_resolve_calls == 1);
+         } else {
+            assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+            assert(vk_meta_resolve_calls == 0);
+         }
+      }
+
+      if (saved_compute_only)
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+      else
+         dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+   }
+   res_info.pNext = NULL;
 
    hk_DestroyImage(device, hk_image_to_handle(ms2_bgra), NULL);
    hk_DestroyImage(device, hk_image_to_handle(res_bgra), NULL);
