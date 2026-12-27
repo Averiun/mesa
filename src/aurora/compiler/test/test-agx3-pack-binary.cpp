@@ -9921,7 +9921,7 @@ TEST_F(AGX3PackBinary, M5SampleXYReuseEndsAtClobbersAndHazards)
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       const auto samples = decode_m5_samples(code.data(), code.size());
       ASSERT_EQ(samples.size(), 2u);
-      const bool reuse = boundary == 0 || boundary == 3;
+      const bool reuse = boundary == 0 || boundary == 3 || boundary == 7;
       EXPECT_EQ(samples[0].kill, !reuse);
       EXPECT_EQ(samples[1].wait == 0, reuse);
       EXPECT_EQ(agx3_native_stats.staging_copies, reuse ? 2u : 4u);
@@ -9952,6 +9952,59 @@ TEST_F(AGX3PackBinary, M5AutoLodFetchReusesStagingAcrossDeviceLoad)
       EXPECT_EQ(ops[1].kill, 1u);
       EXPECT_EQ(ops[1].wait == 0, !clobber);
       EXPECT_EQ(agx3_native_stats.staging_copies, clobber ? 4u : 2u);
+   }
+}
+
+TEST_F(AGX3PackBinary, AGX3StageCachePreservesAcrossMemoryLoadsAndStores)
+{
+   for (unsigned target = 0; target < 2; ++target) {
+      for (unsigned kind = 0; kind < 7; ++kind) {
+         SCOPED_TRACE(target * 10 + kind);
+         key.dev.chip = target ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = target != 0;
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_instr *f0 = m5_plain_fetch(b, 32, 8, 10, 16);
+         f0->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         if (kind == 0) {
+            agx_local_store(b, agx_register(60, AGX_SIZE_32),
+                            agx_immediate(0), agx_immediate(0),
+                            AGX_FORMAT_I32, 1);
+         } else if (kind == 1) {
+            agx_device_store(b, agx_register(60, AGX_SIZE_32),
+                             agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                             AGX_FORMAT_I32, 1, 0, false);
+         } else if (kind == 2) {
+            agx_stack_store(b, agx_register(60, AGX_SIZE_32),
+                            agx_immediate(0), AGX_FORMAT_I32, 1);
+         } else if (kind == 3) {
+            agx_local_load_to(b, agx_register(60, AGX_SIZE_32),
+                              agx_immediate(0), agx_immediate(0),
+                              AGX_FORMAT_I32, 1);
+         } else if (kind == 4) {
+            agx_stack_load_to(b, agx_register(60, AGX_SIZE_32),
+                              agx_immediate(0), AGX_FORMAT_I32, 1);
+         } else if (kind == 5) {
+            /* Multi-channel LOCAL_LOAD overlapping coord Y (r10). */
+            agx_index dst = agx_register(8, AGX_SIZE_32);
+            dst.channels_m1 = 1;
+            agx_local_load_to(b, dst, agx_immediate(0), agx_immediate(0),
+                              AGX_FORMAT_I32, 3);
+         } else {
+            /* STACK_LOAD overlapping coord X (r8). */
+            agx_stack_load_to(b, agx_register(8, AGX_SIZE_32),
+                              agx_immediate(0), AGX_FORMAT_I32, 1);
+         }
+         agx_instr *f1 = m5_plain_fetch(b, 40, 8, 10, 20);
+         f1->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         const bool reuse = kind < 5;
+         EXPECT_EQ(agx3_native_stats.staging_copies, reuse ? 2u : 4u);
+      }
    }
 }
 
@@ -32886,9 +32939,7 @@ TEST_F(AGX3PackBinary, AGX3BStageCacheTxlTxbReuseAndBoundaries)
                      agx_register(6, AGX_SIZE_32),
                      agx_register(8, AGX_SIZE_32));
       } else if (kind == NEG_BARRIER) {
-         agx_device_store(b, agx_register(6, AGX_SIZE_32),
-                          agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
-                          AGX_FORMAT_I32, 1, 0, false);
+         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE);
       }
 
       agx_index lod2 =
@@ -33066,9 +33117,7 @@ TEST_F(AGX3PackBinary, AGX3CStageCacheReusesPackedLevelWordAcross2DAnd2DArray)
                      agx_register(6, AGX_SIZE_32),
                      agx_register(8, AGX_SIZE_32));
       } else if (kind == 2) {
-         agx_device_store(b, agx_register(6, AGX_SIZE_32),
-                          agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
-                          AGX_FORMAT_I32, 1, 0, false);
+         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE);
       }
       agx_index lod2 =
          kind == 1 ? agx_uniform(42, AGX_SIZE_32) : lod1;
