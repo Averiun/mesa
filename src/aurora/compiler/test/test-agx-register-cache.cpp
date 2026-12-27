@@ -1937,3 +1937,68 @@ TEST(RegisterCache, RedundantCopiesAcrossSafeTextureOps)
       EXPECT_TRUE(saw_ms_array);
    }
 }
+
+TEST(RegisterCache, PostraBackwardLoadCoalescing)
+{
+   /* 1. Sync loads (GET_SR) coalesce unconditionally even when live-out;
+    *    async loads (STACK_LOAD) coalesce only when an in-block wait-carrying
+    *    scalar ALU consumer retires the wait without an intervening async op;
+    *    live-out async loads and producers that read copy_dst stay intact. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      /* Sync producer (GET_SR) -> dead copy, live-out: MUST coalesce to r4. */
+      agx_instr *sr =
+         agx_get_sr_to(b, reg(2), AGX_SR_THREAD_POSITION_IN_GRID_X);
+      agx_bitop_to(b, reg(4), reg(2), agx_zero(), UTIL_LUT2(a));
+
+      /* Async producer (STACK_LOAD) -> dead copy -> scalar ALU: MUST coalesce to r8. */
+      agx_instr *sl_alu =
+         agx_stack_load_to(b, reg(6), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_bitop_to(b, reg(8), reg(6), agx_zero(), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(10), reg(8), reg(4), 0);
+
+      /* Contrasting 1: Async producer -> dead copy -> block exit (stop):
+       * MUST NOT coalesce (would force a wait carrier at block exit). */
+      agx_instr *sl_exit =
+         agx_stack_load_to(b, reg(12), agx_immediate(4), AGX_FORMAT_I32, 1);
+      agx_bitop_to(b, reg(14), reg(12), agx_zero(), UTIL_LUT2(a));
+
+      /* Contrasting 2: Async producer -> dead copy -> intervening barrier
+       * -> scalar ALU: MUST NOT coalesce or forward across the barrier. */
+      agx_instr *sl_inter =
+         agx_stack_load_to(b, reg(16), agx_immediate(8), AGX_FORMAT_I32, 1);
+      agx_bitop_to(b, reg(18), reg(16), agx_zero(), UTIL_LUT2(a));
+      agx_threadgroup_barrier(b);
+      agx_iadd_to(b, reg(22), reg(18), reg(10), 0);
+
+      agx_stack_store(b, reg(10), agx_immediate(16), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(14), agx_immediate(20), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(22), agx_immediate(24), AGX_FORMAT_I32, 1);
+      agx_stop(b);
+
+      agx_compute_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 2u);
+      EXPECT_EQ(sr->dest[0].value, 4u);
+      EXPECT_EQ(sl_alu->dest[0].value, 8u);
+      EXPECT_EQ(sl_exit->dest[0].value, 12u);
+      EXPECT_EQ(sl_inter->dest[0].value, 16u);
+
+      agx_compute_register_cache(b->shader);
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      if (chip == AGX_CHIP_G18G) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "unknown");
+      }
+      util_dynarray_fini(&bin);
+   }
+}
