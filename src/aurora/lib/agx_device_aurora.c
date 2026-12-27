@@ -460,7 +460,6 @@ create_ok:
    simple_mtx_lock(&dev->bo_map_lock);
    struct agx_bo *bo = agx_lookup_bo(dev, gc.handle);
    agx_include_bo_handle(dev, gc.handle);
-   simple_mtx_unlock(&dev->bo_map_lock);
 
    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
 
@@ -471,6 +470,7 @@ create_ok:
    bo->handle = bo->uapi_handle = gc.handle;
    bo->prime_fd = -1;
    bo->va = va;
+   simple_mtx_unlock(&dev->bo_map_lock);
 
    /* GEM_CREATE maps only the BO itself. */
    if ((gc.flags & DRM_AURORA_GEM_BIND_ON_CREATE) &&
@@ -481,7 +481,9 @@ create_ok:
       if (agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0)
          return bo;
 
+      simple_mtx_lock(&dev->bo_map_lock);
       agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
       return NULL;
    }
    return bo;
@@ -729,7 +731,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          st->vm_status = NULL;
          st->vm_status_vm_id = 0;
       }
-      return drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_DESTROY, &v2);
+      return agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_DESTROY, &v2);
    }
 
    if (_IOC_TYPE(cmd) == DRM_IOCTL_BASE &&

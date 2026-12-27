@@ -797,8 +797,10 @@ compare_size(const void *a_, const void *b_)
 }
 
 static void
-agx_bo_dump_all(struct agx_device *dev)
+agx_bo_dump_all_locked(struct agx_device *dev)
 {
+   simple_mtx_assert_locked(&dev->bo_map_lock);
+
    struct label_stat accum = {.label = "Total"};
    struct hash_table *totals = _mesa_string_hash_table_create(NULL);
    bool verbose = dev->debug & AGX_DBG_BODUMPVERBOSE;
@@ -811,10 +813,14 @@ agx_bo_dump_all(struct agx_device *dev)
       if (!bo->size)
          continue;
 
+      const char *label = p_atomic_read(&bo->label);
+      if (!label)
+         label = "";
+
       if (verbose) {
          fprintf(stderr,
                  "%u: %s %zu KiB va=%#llx span=%#llx flags=%#x heap=%s\n",
-                 handle, bo->label, bo->size / 1024,
+                 handle, label, bo->size / 1024,
                  (unsigned long long)(bo->va ? bo->va->addr : 0),
                  (unsigned long long)(bo->va ? bo->va->size_B : 0), bo->flags,
                  bo->va && (bo->va->flags & AGX_VA_USC) ? "usc" : "main");
@@ -822,16 +828,14 @@ agx_bo_dump_all(struct agx_device *dev)
 
       account_bo(&accum, bo);
 
-      assert(bo->label != NULL && "Everything must be labeled");
-
-      struct hash_entry *ent = _mesa_hash_table_search(totals, bo->label);
+      struct hash_entry *ent = _mesa_hash_table_search(totals, label);
       struct label_stat *ls;
       if (ent != NULL) {
          ls = ent->data;
       } else {
          ls = rzalloc(totals, struct label_stat);
-         ls->label = bo->label;
-         _mesa_hash_table_insert(totals, bo->label, ls);
+         ls->label = label;
+         _mesa_hash_table_insert(totals, label, ls);
       }
 
       account_bo(ls, bo);
@@ -871,19 +875,19 @@ agx_bo_dump_all(struct agx_device *dev)
 }
 
 static void
-agx_bo_dump_all_periodic(struct agx_device *dev)
+agx_bo_dump_all_periodic_locked(struct agx_device *dev)
 {
+   simple_mtx_assert_locked(&dev->bo_map_lock);
+
    if (likely(!(dev->debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE))))
       return;
 
-   static time_t agx_last_dumped_time = 0;
-
    time_t now = time(NULL);
-   if (now == agx_last_dumped_time)
+   if (now == dev->bo_dump_last_time)
       return;
 
-   agx_bo_dump_all(dev);
-   agx_last_dumped_time = now;
+   agx_bo_dump_all_locked(dev);
+   dev->bo_dump_last_time = now;
 }
 
 void
@@ -959,7 +963,7 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
          agx_bo_free(dev, bo);
 
       if (bodump)
-         agx_bo_dump_all_periodic(dev);
+         agx_bo_dump_all_periodic_locked(dev);
 
       simple_mtx_unlock(&dev->bo_map_lock);
    } else {
@@ -990,7 +994,7 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
          if (!cached)
             agx_bo_free(dev, bo);
          if (bodump)
-            agx_bo_dump_all_periodic(dev);
+            agx_bo_dump_all_periodic_locked(dev);
          simple_mtx_unlock(&dev->bo_map_lock);
       }
    }
@@ -1010,7 +1014,7 @@ static struct agx_bo *
 agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
                bool count_live)
 {
-   bo->label = label;
+   p_atomic_set(&bo->label, label);
    p_atomic_set(&bo->user, 0);
    p_atomic_set(&bo->refcnt, 1);
 
@@ -1019,13 +1023,24 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
       p_atomic_add(&dev->live_bo_size_counter->value, bo->size);
    }
 
-   if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
-       !(bo->flags & AGX_BO_GPU_CACHED)) {
+   const bool trace =
+      unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+               !(bo->flags & AGX_BO_GPU_CACHED));
+   const bool bodump =
+      unlikely(dev->debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE));
+
+   if (trace)
       agx_bo_map(bo);
-      agxdecode_track_alloc(dev->agxdecode, bo);
+
+   if (trace || bodump) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      if (trace)
+         agxdecode_track_alloc(dev->agxdecode, bo);
+      if (bodump)
+         agx_bo_dump_all_periodic_locked(dev);
+      simple_mtx_unlock(&dev->bo_map_lock);
    }
 
-   agx_bo_dump_all_periodic(dev);
    return bo;
 }
 

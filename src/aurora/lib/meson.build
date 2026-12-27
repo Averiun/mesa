@@ -1038,4 +1038,18 @@ if with_tests
                 '-Wl,--wrap=drmPrimeFDToHandle',
                 '-Wl,--wrap=drmPrimeHandleToFD'],
     gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
+  test('asahi-agx-lib-medium-fixes', executable('asahi-agx-lib-medium-fixes',
+    files('tests/test-agx-lib-medium-fixes.c'),
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_vtn, idep_agx_pack, idep_mesautil, dep_libdrm, dep_dl,
+      dep_thread, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
+    c_args: [c_msvc_compat_args, '-UNDEBUG']),
+    args: [libagx_spv],
+    suite: ['asahi'])
 endif
