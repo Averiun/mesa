@@ -1777,3 +1777,88 @@ TEST(RegisterCache, PostRaDeadCopiesPreserveTrialAllowance)
    cand_bloated.postra_dead_copies_removed = 4;
    EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand_bloated));
 }
+
+TEST(RegisterCache, PostRaDeadCopiesForwardIntoMemoryAndAcrossFills)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      auto hreg = [](unsigned r) { return agx_register(r, AGX_SIZE_16); };
+
+      /* Dead copies into LOCAL_LOAD index, LOCAL_STORE data, DEVICE_LOAD index
+       * (preserving .abs unsigned modifier), DEVICE_STORE data, and across an
+       * unrelated STACK_LOAD should all forward cleanly and pack/transcode. */
+      agx_index ll_dst = reg(60);
+      ll_dst.channels_m1 = 1;
+      agx_bitop_to(b, hreg(35), hreg(20), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ll = agx_local_load_to(
+         b, ll_dst, agx_immediate(4), hreg(35), AGX_FORMAT_I32, 0x3);
+
+      agx_bitop_to(b, reg(36), reg(22), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ls = agx_local_store(
+         b, reg(36), agx_immediate(8), hreg(20), AGX_FORMAT_I32, 0x1);
+
+      agx_bitop_to(b, reg(38), reg(24), agx_zero(), UTIL_LUT2(a));
+      agx_stack_load_to(b, reg(50), agx_immediate(0), AGX_FORMAT_I32, 0x1);
+      agx_index idx = reg(38);
+      idx.abs = true;
+      agx_instr *dl = agx_device_load_to(
+         b, reg(52), agx_uniform(0, AGX_SIZE_64), idx, AGX_FORMAT_I32, 0x1, 0,
+         0);
+
+      agx_bitop_to(b, reg(40), reg(26), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ds = agx_device_store(
+         b, reg(40), agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+         AGX_FORMAT_I32, 0x1, 0, 0);
+
+      /* Safety guard: DEVICE_LOAD register index must remain even-aligned, so
+       * forwarding from odd half r21 (half 21) into r42 must be refused. */
+      agx_bitop_to(b, hreg(42), hreg(21), agx_zero(), UTIL_LUT2(a));
+      agx_instr *dl_odd = agx_device_load_to(
+         b, reg(54), agx_uniform(0, AGX_SIZE_64), hreg(42), AGX_FORMAT_I32,
+         0x1, 0, 0);
+
+      /* Safety guard: LOCAL_LOAD whose dest overlaps copy source must not
+       * forward. */
+      agx_bitop_to(b, hreg(44), hreg(56), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ll_overlap = agx_local_load_to(
+         b, reg(56), agx_immediate(4), hreg(44), AGX_FORMAT_I32, 0x1);
+
+      agx_fadd_to(b, reg(70), reg(60), reg(62));
+      agx_fadd_to(b, reg(72), reg(50), reg(52));
+      agx_fadd_to(b, reg(74), reg(54), reg(56));
+      agx_fadd_to(b, reg(76), reg(70), reg(72));
+      agx_fadd_to(b, reg(78), reg(76), reg(74));
+      agx_stop(b);
+
+      agx_compute_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 4u);
+      EXPECT_EQ(ll->src[1].value, 20u);
+      EXPECT_EQ(ls->src[0].value, 22u);
+      EXPECT_EQ(dl->src[1].value, 24u);
+      EXPECT_TRUE(dl->src[1].abs);
+      EXPECT_EQ(ds->src[0].value, 26u);
+      EXPECT_EQ(dl_odd->src[1].value, 42u);
+      EXPECT_EQ(ll_overlap->src[1].value, 44u);
+
+      agx_compute_register_cache(b->shader);
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      if (chip == AGX_CHIP_G18G) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "unknown");
+      }
+      util_dynarray_fini(&bin);
+   }
+}
