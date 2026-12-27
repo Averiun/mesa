@@ -229,6 +229,23 @@ struct hk_queue {
        * empty submission that also signalled outputs. */
       uint64_t empty_wait_folded_point;
 
+      /* Lazily created timeline syncobj holding waits from empty batches of
+       * vkQueueBindSparse() (queue_submit_empty()). Keeping them separate from
+       * empty_wait_syncobj lets sparse image SSTT flushes honor earlier-batch
+       * sparse waits (and signals) without pulling in unrelated vkQueueSubmit()
+       * empty waits or renders. */
+      uint32_t sparse_wait_syncobj;
+      uint64_t sparse_wait_value;
+      uint64_t sparse_wait_point;
+      uint64_t sparse_wait_folded_point;
+      uint64_t sparse_wait_external_point;
+
+      /* Latest queue->drm.syncobj timeline point that an empty sparse batch
+       * signalled from (for example, while an earlier SSTT flush was still
+       * pending). A following non-cumulative flush_sstt waits on it so a final
+       * fence cannot overtake an earlier batch's semaphore signal. */
+      uint64_t sparse_signal_point;
+
       /* Highest queue->drm.syncobj timeline point installed outside a primary
        * queue KICK (e.g. queue_submit_empty transfer or sibling kernel queue);
        * while signalled_value < non_kick_timeline_point, timeline queries fall
@@ -316,12 +333,14 @@ struct hk_queue {
        * such a submission is being made. */
       uint64_t pending_external_wait_point;
       uint64_t pending_empty_external_wait_point;
+      uint64_t pending_sparse_external_wait_point;
 
       /* The same for any unsignalled wait not proven pure device-internal GPU
        * work, whether or not the kernel had its fence. While live,
        * cover_inputs_ready stays off on every device queue. */
       uint64_t unsignalled_wait_point;
       uint64_t unsignalled_empty_wait_point;
+      uint64_t unsignalled_sparse_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
