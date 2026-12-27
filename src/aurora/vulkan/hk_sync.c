@@ -15561,26 +15561,41 @@ hk_sync_absorb_bare_stamp_carriers(
  * barrier without a buffer. The barrier code never reads
  * VkBufferMemoryBarrier2::buffer, offset or size (an address range of one
  * buffer is no narrower than the whole buffer to it), so a range becomes a
- * whole-buffer barrier with the same scopes and queue families. Returns NULL
- * when the dependency has no range barriers; else the lowered dependency in
- * *out, whose buffer barriers the caller frees. */
-VkBufferMemoryBarrier2 *
-hk_lower_range_barriers(const VkDependencyInfo *in, VkDependencyInfo *out)
+ * whole-buffer barrier with the same scopes and queue families. Sets
+ * *barriers_out to NULL and returns VK_SUCCESS when the dependency has no
+ * range barriers; returns VK_ERROR_OUT_OF_HOST_MEMORY on count overflow or
+ * host allocation failure; otherwise returns VK_SUCCESS with the lowered
+ * dependency in *out and the allocated barrier array in *barriers_out, which
+ * the caller frees. */
+VkResult
+hk_lower_range_barriers(const VkDependencyInfo *in, VkDependencyInfo *out,
+                        VkBufferMemoryBarrier2 **barriers_out)
 {
+   *barriers_out = NULL;
+   if (likely(!in->pNext))
+      return VK_SUCCESS;
+
    const VkMemoryRangeBarriersInfoKHR *ranges =
       vk_find_struct_const(in->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
-   if (!ranges)
-      return NULL;
+   if (!ranges || !ranges->memoryRangeBarrierCount)
+      return VK_SUCCESS;
+
+   if (unlikely(ranges->memoryRangeBarrierCount >
+                UINT32_MAX - in->bufferMemoryBarrierCount))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    const uint32_t count =
       in->bufferMemoryBarrierCount + ranges->memoryRangeBarrierCount;
-   VkBufferMemoryBarrier2 *b = malloc(MAX2(count, 1) * sizeof(*b));
-   if (!b)
-      return NULL;
+   if (unlikely((size_t)count > SIZE_MAX / sizeof(VkBufferMemoryBarrier2)))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   VkBufferMemoryBarrier2 *b = malloc((size_t)count * sizeof(*b));
+   if (unlikely(!b))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    if (in->bufferMemoryBarrierCount)
       memcpy(b, in->pBufferMemoryBarriers,
-             in->bufferMemoryBarrierCount * sizeof(*b));
+             (size_t)in->bufferMemoryBarrierCount * sizeof(*b));
    for (uint32_t i = 0; i < ranges->memoryRangeBarrierCount; ++i) {
       const VkMemoryRangeBarrierKHR *r = &ranges->pMemoryRangeBarriers[i];
       b[in->bufferMemoryBarrierCount + i] = (VkBufferMemoryBarrier2){
@@ -15602,5 +15617,6 @@ hk_lower_range_barriers(const VkDependencyInfo *in, VkDependencyInfo *out)
    out->pNext = NULL;
    out->bufferMemoryBarrierCount = count;
    out->pBufferMemoryBarriers = b;
-   return b;
+   *barriers_out = b;
+   return VK_SUCCESS;
 }

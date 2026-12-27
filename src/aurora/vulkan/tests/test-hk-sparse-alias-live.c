@@ -2133,6 +2133,334 @@ test_image_sparse_ro_only_usage_classification(void)
    free(pdev);
 }
 
+static void
+test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow(void)
+{
+   /* 1. Failed new bind on a lazy-RO-shadow residency buffer must NOT leave
+    *    the uncommitted page in sparse_va_table, so a later RO-shadow
+    *    promotion replays only the committed RW mappings. */
+   {
+      struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+      struct hk_device *dev = make_test_device(&fill, &zero);
+
+      struct agx_va va = {
+         .addr = UINT64_C(0x4a00000000),
+         .size_B = 4 * AIL_PAGESIZE,
+      };
+      struct hk_buffer buf = {0};
+      buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      buf.vk.base.device = &dev->vk;
+      buf.vk.size = va.size_B;
+      buf.vk.device_address = va.addr;
+      buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+      buf.va = &va;
+      simple_mtx_init(&buf.ro_shadow_lock, mtx_plain);
+      buf.ro_shadow_lock_init = true;
+      buf.sparse_alias_tracked = true;
+      p_atomic_inc(&dev->sparse_alias.active_objects);
+
+      struct agx_bo bo0 = {.handle = 80, .uapi_handle = 80, .size = 2 * AIL_PAGESIZE};
+      struct agx_bo bo1 = {.handle = 81, .uapi_handle = 81, .size = 2 * AIL_PAGESIZE};
+      struct hk_device_memory mem0 = {.bo = &bo0};
+      struct hk_device_memory mem1 = {.bo = &bo1};
+      mem0.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+      mem1.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+      VkSparseMemoryBind b0 = {
+         .resourceOffset = 0,
+         .size = AIL_PAGESIZE,
+         .memory = hk_device_memory_to_handle(&mem0),
+         .memoryOffset = 0,
+      };
+      VkSparseBufferMemoryBindInfo info = {
+         .buffer = hk_buffer_to_handle(&buf),
+         .bindCount = 1,
+         .pBinds = &b0,
+      };
+      assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+      assert(!buf.ro_shadow_active);
+
+      /* Bind page 1 -> mem1 fails in bo_bind(). */
+      VkSparseMemoryBind b1 = {
+         .resourceOffset = AIL_PAGESIZE,
+         .size = AIL_PAGESIZE,
+         .memory = hk_device_memory_to_handle(&mem1),
+         .memoryOffset = 0,
+      };
+      info.pBinds = &b1;
+      g_fail_next_bind = true;
+      assert(hk_sparse_buffer_bind_memory(dev, &info) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(p_atomic_read(&dev->alias_live) == 1);
+      assert(p_atomic_read(&dev->sparse_alias.overflowed) == 1);
+      assert(!buf.ro_shadow_active);
+
+      /* Promote RO shadow: must replay zero_bo + page 0 (bo0) ONLY, never bo1. */
+      assert(hk_buffer_ensure_ro_shadow(dev, &buf) == VK_SUCCESS);
+      assert(g_last_bind_op_count == 2);
+      assert(g_last_bind_ops[0].handle == zero.uapi_handle);
+      assert(g_last_bind_ops[0].addr == va.addr + dev->dev.sparse_ro_offset);
+      assert(g_last_bind_ops[1].handle == bo0.uapi_handle);
+      assert(g_last_bind_ops[1].addr == va.addr + dev->dev.sparse_ro_offset);
+      assert(g_last_bind_ops[1].range == AIL_PAGESIZE);
+
+      hk_device_va_alias_put(dev);
+      simple_mtx_destroy(&buf.ro_shadow_lock);
+      destroy_test_device(dev);
+   }
+
+   /* 2. Failed overwrite (mem0 -> mem1) AND failed unbind (mem0 -> NULL) must
+    *    keep mem0's slot AND bo_entry intact so RO shadow still maps mem0. */
+   for (unsigned unbind = 0; unbind < 2; ++unbind) {
+      struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+      struct hk_device *dev = make_test_device(&fill, &zero);
+
+      struct agx_va va = {
+         .addr = UINT64_C(0x4b00000000),
+         .size_B = 4 * AIL_PAGESIZE,
+      };
+      struct hk_buffer buf = {0};
+      buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      buf.vk.base.device = &dev->vk;
+      buf.vk.size = va.size_B;
+      buf.vk.device_address = va.addr;
+      buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+      buf.va = &va;
+      simple_mtx_init(&buf.ro_shadow_lock, mtx_plain);
+      buf.ro_shadow_lock_init = true;
+      buf.sparse_alias_tracked = true;
+      p_atomic_inc(&dev->sparse_alias.active_objects);
+
+      struct agx_bo bo0 = {.handle = 82, .uapi_handle = 82, .size = 2 * AIL_PAGESIZE};
+      struct agx_bo bo1 = {.handle = 83, .uapi_handle = 83, .size = 2 * AIL_PAGESIZE};
+      struct hk_device_memory mem0 = {.bo = &bo0};
+      struct hk_device_memory mem1 = {.bo = &bo1};
+      mem0.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+      mem1.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+      VkSparseMemoryBind b0 = {
+         .resourceOffset = 0,
+         .size = AIL_PAGESIZE,
+         .memory = hk_device_memory_to_handle(&mem0),
+         .memoryOffset = 0,
+      };
+      VkSparseBufferMemoryBindInfo info = {
+         .buffer = hk_buffer_to_handle(&buf),
+         .bindCount = 1,
+         .pBinds = &b0,
+      };
+      assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+
+      VkSparseMemoryBind fail_op = {
+         .resourceOffset = 0,
+         .size = AIL_PAGESIZE,
+         .memory = unbind ? VK_NULL_HANDLE : hk_device_memory_to_handle(&mem1),
+         .memoryOffset = 0,
+      };
+      info.pBinds = &fail_op;
+      g_fail_next_bind = true;
+      assert(hk_sparse_buffer_bind_memory(dev, &info) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      /* bo0 must still be live in sa->bo_table (and bo1 cleaned up). */
+      assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 1);
+
+      /* Promoting RO shadow must still bind bo0 at page 0. */
+      assert(hk_buffer_ensure_ro_shadow(dev, &buf) == VK_SUCCESS);
+      assert(g_last_bind_op_count == 2);
+      assert(g_last_bind_ops[0].handle == zero.uapi_handle);
+      assert(g_last_bind_ops[1].handle == bo0.uapi_handle);
+      assert(g_last_bind_ops[1].addr == va.addr + dev->dev.sparse_ro_offset);
+      assert(g_last_bind_ops[1].range == AIL_PAGESIZE);
+
+      hk_device_va_alias_put(dev);
+      simple_mtx_destroy(&buf.ro_shadow_lock);
+      destroy_test_device(dev);
+   }
+
+   /* 3. Same-batch unbind + rebind of the sole page of a BO (and same-batch
+    *    self-alias failure cleanup) keeps pin_count and chunks balanced. */
+   {
+      struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+      struct hk_device *dev = make_test_device(&fill, &zero);
+
+      struct agx_va va = {
+         .addr = UINT64_C(0x4c00000000),
+         .size_B = 4 * AIL_PAGESIZE,
+      };
+      struct hk_buffer buf = {0};
+      buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      buf.vk.base.device = &dev->vk;
+      buf.vk.size = va.size_B;
+      buf.vk.device_address = va.addr;
+      buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+      buf.va = &va;
+      simple_mtx_init(&buf.ro_shadow_lock, mtx_plain);
+      buf.ro_shadow_lock_init = true;
+      buf.sparse_alias_tracked = true;
+      p_atomic_inc(&dev->sparse_alias.active_objects);
+
+      struct agx_bo bo0 = {.handle = 84, .uapi_handle = 84, .size = 2 * AIL_PAGESIZE};
+      struct hk_device_memory mem0 = {.bo = &bo0};
+      mem0.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+      VkSparseMemoryBind init_bind = {
+         .resourceOffset = 0,
+         .size = AIL_PAGESIZE,
+         .memory = hk_device_memory_to_handle(&mem0),
+         .memoryOffset = 0,
+      };
+      VkSparseBufferMemoryBindInfo info = {
+         .buffer = hk_buffer_to_handle(&buf),
+         .bindCount = 1,
+         .pBinds = &init_bind,
+      };
+      assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+
+      /* Unbind page 0 (last page in chunk 0 and sole bound page of bo0), then
+       * rebind bo0 page 1 at VA page 2 in the same bind call. */
+      VkSparseMemoryBind bounce[2] = {
+         {.resourceOffset = 0, .size = AIL_PAGESIZE, .memory = VK_NULL_HANDLE},
+         {.resourceOffset = 2 * AIL_PAGESIZE,
+          .size = AIL_PAGESIZE,
+          .memory = hk_device_memory_to_handle(&mem0),
+          .memoryOffset = AIL_PAGESIZE},
+      };
+      info.bindCount = 2;
+      info.pBinds = bounce;
+      assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+      assert(p_atomic_read(&dev->alias_live) == 0);
+
+      assert(hk_buffer_ensure_ro_shadow(dev, &buf) == VK_SUCCESS);
+      assert(g_last_bind_op_count == 2);
+      assert(g_last_bind_ops[0].handle == zero.uapi_handle);
+      assert(g_last_bind_ops[1].handle == bo0.uapi_handle);
+      assert(g_last_bind_ops[1].addr ==
+             va.addr + dev->dev.sparse_ro_offset + 2 * AIL_PAGESIZE);
+      assert(g_last_bind_ops[1].offset == AIL_PAGESIZE);
+
+      hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
+      p_atomic_dec(&dev->sparse_alias.active_objects);
+      hk_device_ro_shadow_put(dev);
+      simple_mtx_destroy(&buf.ro_shadow_lock);
+      destroy_test_device(dev);
+   }
+
+   /* 4. Two-phase buffer bind interaction with RO-aliased sparse images:
+    *    unbinding a sparse buffer via commit_buffer() drops alias_live 1 -> 0
+    *    and re-raises ro_shadow_live 0 -> 1 cleanly, and a failed bo_bind()
+    *    onto an RO-aliased page (abort_buffer) restores ro_alias_events while
+    *    failing safe via overflow. */
+   {
+      struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+      struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+      struct hk_device *dev = make_test_device(&fill, &zero);
+
+      struct agx_bo tile_bo = {
+         .handle = 85,
+         .uapi_handle = 85,
+         .size = 4 * AIL_PAGESIZE,
+      };
+      struct hk_device_memory tile_mem = {.bo = &tile_bo};
+      tile_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+      struct hk_image ro1 = {0};
+      struct agx_va ro1_va = {.addr = UINT64_C(0x4d00000000), .size_B = 4 * AIL_PAGESIZE};
+      ro1.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      ro1.vk.base.device = &dev->vk;
+      ro1.vk.create_flags =
+         VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+      ro1.sparse_ro_only = true;
+      ro1.plane_count = 1;
+      ro1.planes[0].va = &ro1_va;
+      ro1.planes[0].addr = ro1_va.addr;
+      ro1.planes[0].sparse_alias_tracked = true;
+      p_atomic_inc(&dev->sparse_alias.active_objects);
+
+      VkSparseMemoryBind ro_binds[2] = {
+         {.resourceOffset = 0, .size = AIL_PAGESIZE,
+          .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0},
+         {.resourceOffset = AIL_PAGESIZE, .size = AIL_PAGESIZE,
+          .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0},
+      };
+      VkSparseImageOpaqueMemoryBindInfo ro_info = {
+         .image = hk_image_to_handle(&ro1),
+         .bindCount = 2,
+         .pBinds = ro_binds,
+      };
+      assert(hk_sparse_image_opaque_bind_memory(dev, &ro_info) == VK_SUCCESS);
+      assert(p_atomic_read(&dev->alias_live) == 0);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+
+      struct agx_va sbuf_va = {.addr = UINT64_C(0x4e00000000), .size_B = 4 * AIL_PAGESIZE};
+      struct hk_buffer sbuf = {0};
+      sbuf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      sbuf.vk.base.device = &dev->vk;
+      sbuf.vk.size = sbuf_va.size_B;
+      sbuf.vk.device_address = sbuf_va.addr;
+      sbuf.vk.create_flags =
+         VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+      sbuf.va = &sbuf_va;
+      simple_mtx_init(&sbuf.ro_shadow_lock, mtx_plain);
+      sbuf.ro_shadow_lock_init = true;
+      sbuf.sparse_alias_tracked = true;
+      p_atomic_inc(&dev->sparse_alias.active_objects);
+
+      /* Bind sbuf page 0 -> tile_bo page 0: escalates alias_live 0 -> 1. */
+      VkSparseMemoryBind buf_op = {
+         .resourceOffset = 0,
+         .size = AIL_PAGESIZE,
+         .memory = hk_device_memory_to_handle(&tile_mem),
+         .memoryOffset = 0,
+      };
+      VkSparseBufferMemoryBindInfo sbuf_info = {
+         .buffer = hk_buffer_to_handle(&sbuf),
+         .bindCount = 1,
+         .pBinds = &buf_op,
+      };
+      assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) == VK_SUCCESS);
+      assert(p_atomic_read(&dev->alias_live) == 1);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+
+      /* Unbind via hk_sparse_buffer_bind_memory (commit_buffer): drops
+       * alias_live 1 -> 0 and re-raises ro_shadow_live 0 -> 1, patching ONLY
+       * HK_ALIAS_SITE_RO_SHADOW sites. */
+      struct hk_cmd_buffer cmd;
+      uint32_t mid_word = 0, ro_word = 0;
+      register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
+      buf_op.memory = VK_NULL_HANDLE;
+      assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) == VK_SUCCESS);
+      assert(p_atomic_read(&dev->alias_live) == 0);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+      assert(ro_word == dev->host_alias.flush_word);
+      assert(mid_word == 0x60000160u);
+      cleanup_patch_cmd(dev, &cmd);
+
+      /* Failed bo_bind() rebinding tile_bo page 0 aborts cleanly: restores
+       * ro_alias_events (ro_shadow_live == 1), sets overflow (alias_live == 1),
+       * and leaves sbuf->sparse_va_table empty. */
+      buf_op.memory = hk_device_memory_to_handle(&tile_mem);
+      g_fail_next_bind = true;
+      assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(p_atomic_read(&dev->alias_live) == 1);
+      assert(p_atomic_read(&dev->sparse_alias.overflowed) == 1);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+      assert(hk_buffer_ensure_ro_shadow(dev, &sbuf) == VK_SUCCESS);
+      assert(g_last_bind_op_count == 1);
+      assert(g_last_bind_ops[0].handle == zero.uapi_handle);
+
+      hk_device_va_alias_put(dev);
+      simple_mtx_destroy(&sbuf.ro_shadow_lock);
+      hk_sparse_va_table_fini(dev, &ro1.planes[0].sparse_va_table);
+      p_atomic_add(&dev->sparse_alias.active_objects, -1);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+      destroy_test_device(dev);
+   }
+}
+
 int
 main(void)
 {
@@ -2146,6 +2474,7 @@ main(void)
    test_direct_page_range_exact_tracking_and_shared_bo();
    test_sparse_ro_only_tile_aliasing_and_writable_negatives();
    test_image_sparse_ro_only_usage_classification();
+   test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow();
    puts("PASS: hk_sparse_alias_live exact single-VA sparse alias tracking");
    return 0;
 }

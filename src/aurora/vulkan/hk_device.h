@@ -84,6 +84,11 @@ struct hk_internal_shaders {
 struct hk_rc_sampler {
    struct agx_sampler_packed key;
 
+   /* Next live hardware sampler with the same packed key at a different heap
+    * slot (created when VK_EXT_descriptor_buffer replay pins an explicit slot
+    * while another entry with the same key already occupies a different slot). */
+   struct hk_rc_sampler *next_same_key;
+
    /* Reference count for this hardware sampler, protected by the heap mutex */
    uint32_t refcount;
 
@@ -101,6 +106,26 @@ struct hk_rc_sampler {
 };
 
 #define HK_SAMPLER_HEAP_MAX_SLOTS 4096u
+
+static inline uint32_t
+hk_sampler_heap_capacity(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip)   ? 4096u
+        : agx_chip_hal300_path(chip)   ? 2048u
+                                       : 1024u;
+}
+
+static inline uint32_t
+hk_sampler_heap_reserved_slots(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ? 1u : 0u;
+}
+
+static inline uint32_t
+hk_sampler_heap_usable_capacity(enum agx_chip chip)
+{
+   return hk_sampler_heap_capacity(chip) - hk_sampler_heap_reserved_slots(chip);
+}
 
 struct hk_sampler_heap {
    simple_mtx_t lock;

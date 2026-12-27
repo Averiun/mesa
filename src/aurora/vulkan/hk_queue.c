@@ -2988,6 +2988,7 @@ struct hk_bind_builder {
    VkDeviceSize memoryOffset;
    VkResult result;
    bool sstt_updated;
+   bool kernel_bound;
 
    /* Array of drm_asahi_gem_bind_op's */
    struct util_dynarray binds;
@@ -3221,6 +3222,7 @@ static VkResult
 hk_bind_builder_finish(struct hk_bind_builder *b)
 {
    b->result = hk_flush_bind(b);
+   b->kernel_bound = (b->result == VK_SUCCESS && b->binds.size == 0);
 
    /* Publish residency only after all mappings have succeeded. */
    if (b->result == VK_SUCCESS && b->binds.size > 0) {
@@ -3256,6 +3258,7 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
             error == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN,
             "Sparse VM_BIND batch failed: %s", strerror(error));
       } else {
+         b->kernel_bound = true;
          b->result = hk_sparse_buffer_map_commit(b);
          if (b->result == VK_SUCCESS)
             hk_sparse_image_map_commit(b);
@@ -3358,12 +3361,10 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
    if (lock_ro)
       simple_mtx_lock(&buffer->ro_shadow_lock);
 
-   bool deferred_alias_drop = false;
    bool ro_shadow_began = false;
    bool tracked = buffer->sparse_alias_tracked;
    if (tracked) {
-      if (!hk_sparse_alias_bind_buffer(device, buffer, bind,
-                                       &deferred_alias_drop)) {
+      if (!hk_sparse_alias_prepare_buffer(device, buffer, bind)) {
          if (lock_ro && !__atomic_load_n(&buffer->ro_shadow_active,
                                          __ATOMIC_RELAXED)) {
             VkResult prom = hk_buffer_ensure_ro_shadow_locked(
@@ -3396,12 +3397,10 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
    VkResult result = hk_bind_builder_finish(&b);
 
    if (tracked) {
-      if (result == VK_SUCCESS) {
-         if (deferred_alias_drop)
-            hk_sparse_alias_commit_drop(device);
-      } else {
-         hk_sparse_alias_mark_overflow(device, deferred_alias_drop);
-      }
+      if (b.kernel_bound)
+         hk_sparse_alias_commit_buffer(device, buffer, bind);
+      else
+         hk_sparse_alias_abort_buffer(device, buffer, bind);
    }
 
    if (lock_ro)

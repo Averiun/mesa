@@ -1817,6 +1817,92 @@ check_desc_table_replay_reclaim_and_sampler_heap_refcount(void)
                  h->table.desc_size) == 0);
    assert(!hk_sampler_heap_is_copy_1to1_safe(&f.dev, slot_idx));
 
+   /* 4. Capture/replay dedup when an identical ordinary sampler already
+    *    occupies a different slot j != k:
+    *    - ordinary sampler occupies slot j;
+    *    - first replay at k != j allocates slot k;
+    *    - second replay at k dedups against slot k instead of failing with
+    *      VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
+    *    - a third slot m != j, k also coexists and dedups;
+    *    - removing the head (slot j) promotes a surviving chain entry in place
+    *      so replays at k/m and new ordinary samplers keep working cleanly. */
+   {
+      struct hk_native_sampler_descriptor dup_desc = {0};
+      const uint64_t dup_key = UINT64_C(0x1122334455667788);
+      memcpy(&dup_desc, &dup_key, sizeof(dup_key));
+
+      struct hk_native_sampler_descriptor other_desc = {0};
+      const uint64_t other_key = UINT64_C(0x8877665544332211);
+      memcpy(&other_desc, &other_key, sizeof(other_key));
+
+      struct hk_rc_sampler *ord = NULL;
+      assert(hk_sampler_heap_add(&f.dev, &dup_desc, &ord) == VK_SUCCESS);
+      assert(ord != NULL && ord->refcount == 1 && !ord->replay);
+      const uint16_t slot_j = ord->index;
+      const uint32_t slot_k = (slot_j + 5u) % 64u;
+      const uint32_t slot_m = (slot_j + 11u) % 64u;
+      assert(slot_k != slot_j && slot_m != slot_j && slot_m != slot_k);
+
+      struct hk_rc_sampler *rep1 = NULL, *rep2 = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_k, &rep1) ==
+             VK_SUCCESS);
+      assert(rep1 != NULL && rep1 != ord && rep1->index == slot_k &&
+             rep1->refcount == 1 && rep1->replay);
+
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_k, &rep2) ==
+             VK_SUCCESS);
+      assert(rep2 == rep1 && rep1->refcount == 2);
+
+      struct hk_rc_sampler *rep_m1 = NULL, *rep_m2 = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_m, &rep_m1) ==
+             VK_SUCCESS);
+      assert(rep_m1 != NULL && rep_m1 != ord && rep_m1 != rep1 &&
+             rep_m1->index == slot_m && rep_m1->refcount == 1);
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_m, &rep_m2) ==
+             VK_SUCCESS);
+      assert(rep_m2 == rep_m1 && rep_m1->refcount == 2);
+
+      /* Conflicting descriptor at occupied slot_k still fails. */
+      struct hk_rc_sampler *bad = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &other_desc, slot_k, &bad) ==
+             VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      assert(bad == NULL);
+
+      /* Removing ordinary head promotes surviving chain entries cleanly. */
+      hk_sampler_heap_remove(&f.dev, ord);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_j), zero,
+                    h->table.desc_size) == 0);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_k), &dup_desc,
+                    h->table.desc_size) == 0);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_m), &dup_desc,
+                    h->table.desc_size) == 0);
+
+      /* Further replay at slot_k still dedups to rep1, and ordinary add
+       * reuses one of the surviving live entries. */
+      struct hk_rc_sampler *rep3 = NULL, *ord2 = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_k, &rep3) ==
+             VK_SUCCESS);
+      assert(rep3 == rep1 && rep1->refcount == 3);
+      assert(hk_sampler_heap_add(&f.dev, &dup_desc, &ord2) == VK_SUCCESS);
+      assert(ord2 == rep1 || ord2 == rep_m1);
+
+      /* Unlink tail/non-head first, then head, verifying full cleanup. */
+      hk_sampler_heap_remove(&f.dev, ord2);
+      hk_sampler_heap_remove(&f.dev, rep_m1);
+      hk_sampler_heap_remove(&f.dev, rep_m2);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_m), zero,
+                    h->table.desc_size) == 0);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_k), &dup_desc,
+                    h->table.desc_size) == 0);
+
+      hk_sampler_heap_remove(&f.dev, rep1);
+      hk_sampler_heap_remove(&f.dev, rep2);
+      hk_sampler_heap_remove(&f.dev, rep3);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_k), zero,
+                    h->table.desc_size) == 0);
+      assert(_mesa_hash_table_num_entries(h->ht) == 0);
+   }
+
    hk_descriptor_table_finish(&f.dev, &h->table);
    ralloc_free(h->ht);
    h->ht = NULL;

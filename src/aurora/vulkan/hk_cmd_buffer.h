@@ -12722,9 +12722,12 @@ VkBuffer hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
                                  uint64_t *offset_B, bool writes);
 
 /* Folds a VkMemoryRangeBarriersInfoKHR into buffer barriers; see
- * hk_cmd_buffer.c. */
-VkBufferMemoryBarrier2 *hk_lower_range_barriers(const VkDependencyInfo *in,
-                                                VkDependencyInfo *out);
+ * hk_sync.c. Sets *barriers_out to NULL with VK_SUCCESS when no range
+ * barriers are present; returns VK_ERROR_OUT_OF_HOST_MEMORY on allocation
+ * failure or count overflow. */
+VkResult hk_lower_range_barriers(const VkDependencyInfo *in,
+                                 VkDependencyInfo *out,
+                                 VkBufferMemoryBarrier2 **barriers_out);
 
 /* Half-pixel dilation in NDC plus 1/256 px subpixel rounding margin for
  * VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. A pixel touching a

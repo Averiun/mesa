@@ -5243,8 +5243,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    if (unlikely(pDependencyInfo->pNext)) {
       VkDependencyInfo lowered;
-      VkBufferMemoryBarrier2 *b =
-         hk_lower_range_barriers(pDependencyInfo, &lowered);
+      VkBufferMemoryBarrier2 *b = NULL;
+      VkResult lower_res =
+         hk_lower_range_barriers(pDependencyInfo, &lowered, &b);
+      if (unlikely(lower_res != VK_SUCCESS)) {
+         vk_command_buffer_set_error(&cmd->vk, lower_res);
+         return;
+      }
       if (b) {
          hk_CmdPipelineBarrier2(commandBuffer, &lowered);
          free(b);
