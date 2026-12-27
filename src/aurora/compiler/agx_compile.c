@@ -33345,7 +33345,7 @@ agx3_can_early_vertex_outputs(agx_context *ctx, const nir_shader *nir)
           max_output >= 4u;
 }
 
-static bool
+bool
 agx3_early_vertex_outputs_better(unsigned regfile,
                                  const struct agx_shader_info *orig,
                                  const struct agx_shader_info *base,
@@ -33376,12 +33376,25 @@ agx3_early_vertex_outputs_better(unsigned regfile,
       : (multi_tier || (base->nr_gprs > 104u && cand->nr_gprs <= 104u));
    const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
    const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned orig_instrs = agx_pre_dead_copy_instrs(orig);
+   const unsigned orig_native = agx_pre_dead_copy_native(orig);
+   const bool net_huge_lift = !is_192h && cand_tier >= orig_tier + 256u;
+   const bool net_crosses_cliff = !is_192h &&
+      (net_multi_tier || (orig->nr_gprs > 104u && cand->nr_gprs <= 104u));
    const unsigned air_slack =
       crosses_cliff ? MAX2(12u, base_instrs / 16u)
                     : MAX2(8u, base_instrs / 32u);
    const unsigned native_slack =
       crosses_cliff ? MAX2(12u, base_native / 16u)
                     : MAX2(8u, base_native / 32u);
+   const unsigned orig_air_slack =
+      net_huge_lift ? MAX2(12u, orig_instrs / 12u)
+                    : (net_crosses_cliff ? MAX2(12u, orig_instrs / 16u)
+                                         : MAX2(8u, orig_instrs / 32u));
+   const unsigned orig_native_slack =
+      net_huge_lift ? MAX2(12u, orig_native / 12u)
+                    : (net_crosses_cliff ? MAX2(12u, orig_native / 16u)
+                                         : MAX2(8u, orig_native / 32u));
 
    if (is_192h) {
       if (cand->stats.cf_drains > base->stats.cf_drains)
@@ -33440,13 +33453,20 @@ agx3_early_vertex_outputs_better(unsigned regfile,
       return false;
 
    /* Retiring hoisted UVSWs at a CF boundary or interleaved wait mask can
-    * add 1-2 wait carriers even while reduced pressure eliminates dozens of
-    * register-allocator moves. Budget carriers only when native instruction
-    * count does not grow, capped relative to the pre-retry baseline. */
-   const unsigned carrier_slack =
-      cand->stats.native <= base->stats.native ? (multi_tier ? 2u : 1u) : 0u;
-   const unsigned total_carrier_slack =
-      cand->stats.native <= orig->stats.native ? (net_multi_tier ? 2u : 1u) : 0u;
+    * add 1-2 wait carriers when lifting hardware occupancy tiers. Keep the
+    * carrier budget tightly capped per step and relative to the pre-retry
+    * baseline (<= +2 total on multi-tier lifts, <= +1 on single-tier lifts),
+    * gated on staying within the step and cumulative instruction budgets. */
+   const unsigned cand_instrs = agx_pre_dead_copy_instrs(cand);
+   const unsigned cand_native = agx_pre_dead_copy_native(cand);
+   if (cand_instrs > MAX2(base_instrs, orig_instrs) + air_slack ||
+       cand_native > MAX2(base_native, orig_native) + native_slack ||
+       cand_instrs > orig_instrs + orig_air_slack ||
+       cand_native > orig_native + orig_native_slack)
+      return false;
+
+   const unsigned carrier_slack = multi_tier ? 2u : 1u;
+   const unsigned total_carrier_slack = net_multi_tier ? 2u : 1u;
    if (cand->stats.carriers > base->stats.carriers + carrier_slack ||
        cand->stats.carriers > orig->stats.carriers + total_carrier_slack)
       return false;
@@ -33461,17 +33481,13 @@ agx3_early_vertex_outputs_better(unsigned regfile,
        cand->loop_mem_overlaps < base->loop_mem_overlaps ||
        cand->loop_mem_overlaps < orig->loop_mem_overlaps)
       return false;
-   if (multi_tier) {
-      if (cand->nonloop_mem_overlaps * 10u < base->nonloop_mem_overlaps * 9u ||
-          cand->nonloop_mem_overlaps * 10u < orig->nonloop_mem_overlaps * 9u)
-         return false;
-   } else if (cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps ||
-              cand->nonloop_mem_overlaps < orig->nonloop_mem_overlaps) {
+   if (cand->nonloop_mem_overlaps * 10u <
+          base->nonloop_mem_overlaps * (multi_tier ? 9u : 10u) ||
+       cand->nonloop_mem_overlaps * 10u <
+          orig->nonloop_mem_overlaps * (net_multi_tier ? 9u : 10u))
       return false;
-   }
 
-   return agx_pre_dead_copy_instrs(cand) <= base_instrs + air_slack &&
-          agx_pre_dead_copy_native(cand) <= base_native + native_slack;
+   return true;
 }
 
 bool
@@ -37164,7 +37180,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_hoist ? MAX2(hoist_window, AGX_HOIST_WINDOW) : hoist_window;
       const struct agx_shader_info orig_out = *out;
       const bool is_192h = early_regfile == AGX3B_NUM_REGS;
-      const unsigned max_steps = is_192h ? 2u : 3u;
+      const unsigned max_steps = is_192h ? 2u : 5u;
+      const unsigned max_dense_sched_cap =
+         agx3b_main ? AGX_ILP_AGX3B_MAX_HALVES : AGX3C_NUM_REGS;
       bool early_active = false;
       for (unsigned step = 0; step < max_steps; ++step) {
          const bool base_spilling = agx_spill_ops(&out->stats) > 0 ||
@@ -37245,11 +37263,97 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                selected_remat_cap = early_trials[ti].remat_cap;
                hoist_window = early_trials[ti].hw;
                selected_hoist_ra_cap = early_trials[ti].hcap;
+               selected_dense_cap = 0u;
                early_active = true;
                step_won = true;
                break;
             }
+
+            /* When pre-retry vertex latency recovery boosted orig_out using
+             * bounded dense-sample/devload scheduling (or unhoisting lost
+             * non-loop overlap), a candidate that already hit the target tier
+             * under default dense_cap=0 can fail only on non-loop sample or
+             * memory overlap. Retry it with bounded dense-sample/devload
+             * scheduling capped to the candidate's achieved occupancy tier. */
+            const bool lost_nonloop_overlap =
+               ok && !base_spilling && info.nr_gprs > 0 &&
+               info.nr_gprs <= prev_tier &&
+               !agx_spill_ops(&info.stats) &&
+               !agx_effective_scratch_B(&info) &&
+               !info.uses_ray_traversal &&
+               (info.stats.texture_operations >= 2u ||
+                info.device_loads >= 4u) &&
+               (info.nonloop_sample_overlaps < orig_out.nonloop_sample_overlaps ||
+                info.nonloop_sample_overlaps < out->nonloop_sample_overlaps ||
+                info.nonloop_mem_overlaps < orig_out.nonloop_mem_overlaps ||
+                info.nonloop_mem_overlaps < out->nonloop_mem_overlaps);
+            const unsigned cand_gprs = info.nr_gprs;
             agx_drop_trial(&trial, refusal);
+
+            if (lost_nonloop_overlap) {
+               const unsigned cand_tier_limit =
+                  agx3_frag_dense_tier_limit(key->dev.encoding, cand_gprs);
+               unsigned dense_caps[2];
+               unsigned ndcaps = 0;
+               if (cand_tier_limit > 24u) {
+                  dense_caps[ndcaps++] =
+                     MIN2(cand_tier_limit, max_dense_sched_cap);
+                  if (cand_tier_limit > 32u) {
+                     const unsigned tight =
+                        MIN2(cand_tier_limit - 8u, max_dense_sched_cap);
+                     if (tight != dense_caps[0])
+                        dense_caps[ndcaps++] = tight;
+                  }
+               }
+               for (unsigned dci = 0; dci < ndcaps; ++dci) {
+                  const unsigned dcap = dense_caps[dci];
+                  struct util_dynarray dtrial = {0};
+                  char drefusal[AGX_REFUSAL_SIZE];
+                  bool dok = agx_begin_trial(&dtrial, binary, prefix, drefusal);
+                  struct agx_shader_info dinfo = initial_out;
+                  struct agx_shader_key dtrial_key = initial_key;
+                  unsigned doffset = 0;
+                  bool dshifted = false;
+                  struct agx_pack_gate dgate = {
+                     .early_vertex_outputs = true,
+                     .cur_spills = out->stats.spills,
+                     .cur_fills = out->stats.fills,
+                     .cur_scratch = agx_effective_scratch_B(out),
+                     .max_gprs = prev_tier,
+                     .require_zero_spills = true,
+                     .require_no_more_spills = false,
+                  };
+                  dok = dok && agx_compile_function_nir_ex(
+                     nir, impl, &dtrial_key, &dtrial, &dinfo, &doffset, 0,
+                     AGX_SAMPLED_CAP_OFF, selected_budget,
+                     opt_select_shifted_half, &dshifted,
+                     early_trials[ti].remat_cap, false,
+                     AGX_M5_SAMPLE_SCHED_DEFAULT, early_trials[ti].hw,
+                     early_trials[ti].hcap, 0, 0, dcap, NULL, NULL, &snap,
+                     &dgate);
+                  if (dok &&
+                      agx3_early_vertex_outputs_better(early_regfile, &orig_out,
+                                                       out, &dinfo)) {
+                     util_dynarray_fini(binary);
+                     *binary = dtrial;
+                     *key = dtrial_key;
+                     *out = dinfo;
+                     *offset_out = doffset;
+                     if (did_select_shifted_half)
+                        *did_select_shifted_half = dshifted;
+                     selected_remat_cap = early_trials[ti].remat_cap;
+                     hoist_window = early_trials[ti].hw;
+                     selected_hoist_ra_cap = early_trials[ti].hcap;
+                     selected_dense_cap = dcap;
+                     early_active = true;
+                     step_won = true;
+                     break;
+                  }
+                  agx_drop_trial(&dtrial, drefusal);
+               }
+               if (step_won)
+                  break;
+            }
          }
          if (!step_won)
             break;
