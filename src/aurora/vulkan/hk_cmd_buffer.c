@@ -5898,7 +5898,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool opt_img_alias = hk_cdm_opt_img_alias_active(dev);
    const bool stream_opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
    bool barrier_may_cover_sparse_img =
-      chains_cdm || chains_fetch || pDependencyInfo->memoryBarrierCount > 0;
+      chains_cdm || chains_fetch || pDependencyInfo->memoryBarrierCount > 0 ||
+      (cs &&
+       ((cs->pending_image_write_flush &&
+         (cs->pending_img_flush_bloom == 0 ||
+          cs->pending_img_flush_bloom == UINT64_MAX)) ||
+        cs->pending_xfer_visibility_flush || cs->pending_att_flush ||
+        cs->pending_gfx_visibility_flush));
    if (!barrier_may_cover_sparse_img) {
       for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
          VK_FROM_HANDLE(hk_image, img,
@@ -6010,12 +6016,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
                cs->pending_memory_read_flush = true;
          }
-         /* If an earlier sparse optimal image write is still pending a
-          * memory-scoped flush (including behind an intervening plain strong
-          * flush from a non-sparse image barrier) and this barrier covers it,
-          * keep pending_image_write_flush armed so pure-SSBO dispatches stay
-          * weak while any image reader or stream close emits FLUSH_MEMORY. */
-         if (stream_opt_img_covers) {
+         /* If optimal-image sparse aliasing is active and an earlier sparse
+          * optimal image write is still pending a memory-scoped flush
+          * (including behind an intervening plain strong flush from a
+          * non-sparse image barrier) and this barrier covers it, keep
+          * pending_image_write_flush armed so pure-SSBO dispatches stay weak
+          * while any image reader or stream close emits FLUSH_MEMORY. */
+         if (stream_opt_img_alias) {
             cs->pending_image_write_flush = true;
             cs->pending_img_flush_bloom = UINT64_MAX;
          }
@@ -6030,9 +6037,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (!no_cache_flush) {
          /* When pure_ssbo_weak deferred sparse optimal-image writes onto
           * pending_image_write_flush, the materialized flush (not this weak
-          * barrier) carries HK_ALIAS_SITE_OPT_IMG. */
+          * barrier) carries HK_ALIAS_SITE_OPT_IMG. Otherwise (for example,
+          * a covering barrier after a non-sparse image barrier while
+          * opt_img_alias_live == 0), tag this barrier so late promotion still
+          * upgrades it to FLUSH_MEMORY. */
          hk_cdm_note_alias_site_flags(
-            cmd, cs, pure_ssbo_weak ? 0 : opt_img_site_flag);
+            cmd, cs,
+            (pure_ssbo_weak && cs->pending_image_write_flush)
+               ? 0
+               : opt_img_site_flag);
       }
    } else if (cs && cs->has_unflushed_xfer_write &&
               !HK_PERF(dev, FULLCDMBARRIER) &&

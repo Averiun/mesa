@@ -17509,6 +17509,121 @@ test_opt_img_alias_scoping_and_selective_sites(void)
       hk_cdm_end_stream_flush(&f.cmd, &f.cs);
       assert(tail_word(&f) == mem_word);
       alias_copy_fixture_fini(&f);
+
+      /* 1f. Deferred sparse image flush (pending_image_write_flush) absorbed
+       *     by a later non-sparse VkImageMemoryBarrier2 under
+       *     opt_img_alias_live == 1 must still emit FLUSH_MEMORY. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      emit_native_launch(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_MAX);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &img_read_dep);
+      assert(tail_word(&f) == WEAK_RECORD);
+      assert(f.cs.pending_image_write_flush);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, 0, 0);
+      emit_native_launch(&f);
+      /* Force a non-sparse IMB onto the strong-flush path
+       * (DESCRIPTOR_BUFFER_READ disables pure_ssbo_weak while COMPUTE_SHADER
+       * disables deferred_gfx_vis), which clears pending_image_write_flush and
+       * must therefore upgrade to FLUSH_MEMORY. */
+      VkImageMemoryBarrier2 non_sparse_strong_imb = non_sparse_imb;
+      non_sparse_strong_imb.dstStageMask =
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      non_sparse_strong_imb.dstAccessMask =
+         VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+         VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+      const VkDependencyInfo non_sparse_strong_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &non_sparse_strong_imb,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                             &non_sparse_strong_dep);
+      assert(tail_word(&f) == mem_word);
+      assert(!f.cs.pending_image_write_flush);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      alias_copy_fixture_fini(&f);
+
+      /* Same sequence under opt_img_alias_live == 0: emits plain strong flush
+       * tagged HK_ALIAS_SITE_OPT_IMG so late patching upgrades it. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 0);
+      emit_native_launch(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_MAX);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &img_read_dep);
+      assert(f.cs.pending_image_write_flush);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, 0, 0);
+      emit_native_launch(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                             &non_sparse_strong_dep);
+      uint32_t *non_sparse_abs_slot = (uint32_t *)f.cs.current - 1;
+      assert(*non_sparse_abs_slot == plain_word);
+      assert(!f.cs.pending_image_write_flush);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      assert(f.cmd.has_opt_img_alias_sites);
+      struct vk_command_buffer *patch_cmds_abs[] = {&f.cmd.vk};
+      hk_submit_patch_opt_img_alias_sites(&f.dev, patch_cmds_abs, 1);
+      assert(*non_sparse_abs_slot == f.dev.host_alias.flush_word);
+      alias_copy_fixture_fini(&f);
+
+      /* 1g. Under opt_img_alias_live == 0:
+       *     - A covering strong flush that records HK_ALIAS_SITE_OPT_IMG
+       *       clears pending_opt_img_alias_flush so a later pure_ssbo_weak
+       *       VkMemoryBarrier2 neither arms pending_image_write_flush nor
+       *       causes a spurious strong flush before a subsequent image read.
+       *     - A non-sparse VkImageMemoryBarrier2 preserves
+       *       pending_opt_img_alias_flush so a follow-up VkMemoryBarrier2
+       *       upgrades the barrier to HK_ALIAS_SITE_OPT_IMG for late patching
+       *       without arming pending_image_write_flush. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 0);
+      emit_native_launch(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_MAX);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &img_read_dep);
+      assert(f.cs.pending_image_write_flush);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, UINT64_MAX, 0);
+      uint32_t *flush1_slot = (uint32_t *)f.cs.current - 1;
+      assert(*flush1_slot == plain_word);
+      assert(f.cmd.has_opt_img_alias_sites);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      emit_native_launch(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &img_read_dep);
+      uint32_t *weak2_slot = (uint32_t *)f.cs.current - 1;
+      assert(*weak2_slot == WEAK_RECORD);
+      assert(!f.cs.pending_image_write_flush);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, UINT64_MAX, 0);
+      assert(*weak2_slot == WEAK_RECORD);
+      struct vk_command_buffer *patch_cmds1[] = {&f.cmd.vk};
+      hk_submit_patch_opt_img_alias_sites(&f.dev, patch_cmds1, 1);
+      assert(*flush1_slot == f.dev.host_alias.flush_word);
+      assert(*weak2_slot == WEAK_RECORD);
+      alias_copy_fixture_fini(&f);
+
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 0);
+      emit_native_launch(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, true, UINT64_MAX);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &non_sparse_dep);
+      uint32_t *non_sparse_slot = (uint32_t *)f.cs.current - 1;
+      assert(*non_sparse_slot == plain_word);
+      assert(!f.cmd.has_opt_img_alias_sites);
+      assert(f.cs.pending_opt_img_alias_flush);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &img_read_dep);
+      assert(!f.cs.pending_image_write_flush);
+      assert(f.cmd.has_opt_img_alias_sites);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      struct vk_command_buffer *patch_cmds2[] = {&f.cmd.vk};
+      hk_submit_patch_opt_img_alias_sites(&f.dev, patch_cmds2, 1);
+      assert(*non_sparse_slot == f.dev.host_alias.flush_word);
+      alias_copy_fixture_fini(&f);
    }
 
    /* 2. Selective late patching via HK_ALIAS_SITE_OPT_IMG and

@@ -962,10 +962,21 @@ hk_cdm_flush_has_memory_scope(const struct hk_device *dev, bool memory)
 static bool
 hk_cdm_deferred_memory_scope(const struct hk_cs *cs)
 {
-   return cs->pending_xfer_one_address || cs->pending_gfx_visibility_alias ||
-          ((cs->pending_xfer_visibility_flush || cs->pending_att_flush ||
-            cs->pending_gfx_visibility_flush) &&
-           hk_cmd_alias_scope(cs->cmd));
+   if (cs->pending_xfer_one_address || cs->pending_gfx_visibility_alias)
+      return true;
+   if (!cs->cmd)
+      return false;
+   if ((cs->pending_xfer_visibility_flush || cs->pending_att_flush ||
+        cs->pending_gfx_visibility_flush) &&
+       hk_cmd_alias_scope(cs->cmd))
+      return true;
+   return (cs->pending_xfer_visibility_flush || cs->pending_att_flush ||
+           cs->pending_gfx_visibility_flush ||
+           (cs->pending_image_write_flush &&
+            (cs->pending_img_flush_bloom == 0 ||
+             cs->pending_img_flush_bloom == UINT64_MAX))) &&
+          hk_cdm_opt_img_alias_active(hk_cmd_buffer_device(cs->cmd)) &&
+          hk_cs_has_opt_img_alias_writes(cs->cmd, cs);
 }
 
 bool
@@ -1411,8 +1422,11 @@ hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          top->flags |= flags;
          if (flags & HK_ALIAS_SITE_RO_SHADOW)
             cmd->has_ro_shadow_sites = true;
-         if (flags & HK_ALIAS_SITE_OPT_IMG)
+         if (flags & HK_ALIAS_SITE_OPT_IMG) {
             cmd->has_opt_img_alias_sites = true;
+            if (cs)
+               cs->pending_opt_img_alias_flush = false;
+         }
          return;
       }
    }
@@ -1429,8 +1443,11 @@ hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cs->alias_sites++;
       if (flags & HK_ALIAS_SITE_RO_SHADOW)
          cmd->has_ro_shadow_sites = true;
-      if (flags & HK_ALIAS_SITE_OPT_IMG)
+      if (flags & HK_ALIAS_SITE_OPT_IMG) {
          cmd->has_opt_img_alias_sites = true;
+         if (cs)
+            cs->pending_opt_img_alias_flush = false;
+      }
    }
 }
 
@@ -1462,8 +1479,10 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             top->flags |= flags;
             if (flags & HK_ALIAS_SITE_RO_SHADOW)
                cmd->has_ro_shadow_sites = true;
-            if (flags & HK_ALIAS_SITE_OPT_IMG)
+            if (flags & HK_ALIAS_SITE_OPT_IMG) {
                cmd->has_opt_img_alias_sites = true;
+               cs->pending_opt_img_alias_flush = false;
+            }
             return;
          }
       }
@@ -1479,8 +1498,10 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cs->alias_sites++;
          if (flags & HK_ALIAS_SITE_RO_SHADOW)
             cmd->has_ro_shadow_sites = true;
-         if (flags & HK_ALIAS_SITE_OPT_IMG)
+         if (flags & HK_ALIAS_SITE_OPT_IMG) {
             cmd->has_opt_img_alias_sites = true;
+            cs->pending_opt_img_alias_flush = false;
+         }
          /* A following launch must not drop the record (application
           * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
@@ -1513,8 +1534,10 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             }
             if (flags & HK_ALIAS_SITE_RO_SHADOW)
                cmd->has_ro_shadow_sites = true;
-            if (flags & HK_ALIAS_SITE_OPT_IMG)
+            if (flags & HK_ALIAS_SITE_OPT_IMG) {
                cmd->has_opt_img_alias_sites = true;
+               cs->pending_opt_img_alias_flush = false;
+            }
          }
          return;
       }
@@ -1537,8 +1560,10 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cs->alias_sites += count;
          if (flags & HK_ALIAS_SITE_RO_SHADOW)
             cmd->has_ro_shadow_sites = true;
-         if (flags & HK_ALIAS_SITE_OPT_IMG)
+         if (flags & HK_ALIAS_SITE_OPT_IMG) {
             cmd->has_opt_img_alias_sites = true;
+            cs->pending_opt_img_alias_flush = false;
+         }
          cs->alias_pin = cs->current;
          return;
       }
