@@ -6242,7 +6242,8 @@ find_slot(struct preamble_slot *slots, unsigned n, unsigned half)
  * range [reserved, exports_end), keeping the others in order behind them.
  * Uniforms from exports_end to the allocated size, if any, are copied in by the
  * launch and stay where they are. Updates the allocated size when alignment
- * grows the layout.
+ * grows the layout, or shrinks a saturated layout (allocated >= file_limit) to
+ * reclaim holes when no launch-copied uniforms sit above exports_end.
  */
 bool
 agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
@@ -6575,7 +6576,12 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
       }
       if (!swapped_any)
          return false;
-   } else if (exports_end == allocated) {
+   } else if (exports_end == allocated && allocated >= file_limit) {
+      /* When the preamble saturated the uniform file (zero rodata headroom),
+       * reclaim any holes left by dead/coalesced exports so constant promotion
+       * is not starved. When allocated < file_limit, preserve the preamble
+       * allocator's rodata reserve instead of expanding high-uniform constant
+       * promotion past the budgeted tail. */
       *allocated_inout = next;
    } else {
       *allocated_inout = MAX2(allocated, next);
