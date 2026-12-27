@@ -14120,6 +14120,7 @@ TEST_F(AGX3PackBinary, G17PNormalized16MatchesNativeColourPrograms)
       d.dest = 2;
       d.dest_hint = true;
       d.src = 2;
+      d.src_discard = true;
       d.is_16bit = true;
       d.snorm = snorm;
       d.wait_mask = 1u << 5;
@@ -14139,6 +14140,7 @@ TEST_F(AGX3PackBinary, G17PNormalized16MatchesNativeColourPrograms)
       first.dest = 4;
       first.dest_hint = true;
       first.src = 0;
+      first.src_discard = true;
       first.two_lanes = true;
       first.is_16bit = true;
       first.snorm = snorm;
@@ -35709,5 +35711,688 @@ TEST_F(AGX3PackBinary, Agx3bSixteenBitUniformIcmpselEncodesAndPromotes)
       EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(I->src[3].type, AGX_INDEX_UNIFORM);
+   }
+}
+
+/* Non-immediate ballot forms (SLT/SGT #0, float #0.0, quad ballots) must
+ * set f27 = 0 when src.discard == false and f27 = 1 when src.discard == true
+ * across AGX3B, AGX3C (M5), and AGX3D (G18G). */
+TEST_F(AGX3PackBinary, AGX3BallotNonImmediateRespectsSourceLive)
+{
+   struct cfg {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+      bool is_float;
+      bool quad;
+      unsigned cond;
+      enum agx3_mnemonic mn;
+   };
+   const cfg cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, false, false, false, AGX_ICOND_SLT, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3B, false, false, false, AGX_ICOND_SGT, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3B, false, true,  false, AGX_FCOND_LT,  AGX3_MN_simdfballot},
+      {AGX_ISA_ENCODING_AGX3B, false, true,  true,  AGX_FCOND_EQ,  AGX3_MN_quadfballot},
+      {AGX_ISA_ENCODING_AGX3B, false, false, true,  AGX_ICOND_SLT, AGX3_MN_quadiballot},
+      {AGX_ISA_ENCODING_AGX3C, false, false, false, AGX_ICOND_SLT, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, false, false, false, AGX_ICOND_SGT, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  false, false, AGX_ICOND_SLT, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  false, false, AGX_ICOND_SGT, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  true,  false, AGX_FCOND_LT,  AGX3_MN_simdfballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  true,  true,  AGX_FCOND_EQ,  AGX3_MN_quadfballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  false, true,  AGX_ICOND_SLT, AGX3_MN_quadiballot},
+   };
+
+   for (const auto &c : cases) {
+      for (bool discard : {false, true}) {
+         SCOPED_TRACE(testing::Message()
+                      << "enc=" << c.enc << " d=" << c.emit_agx3d
+                      << " flt=" << c.is_float << " q=" << c.quad
+                      << " cond=" << c.cond << " disc=" << discard);
+         agx_builder *b = builder(c.enc);
+         b->shader->key->dev.emit_agx3d = c.emit_agx3d;
+         b->shader->max_reg = 16;
+         agx_index src = agx_register(4, AGX_SIZE_32);
+         src.discard = discard;
+         agx_index dst = agx_register(0, AGX_SIZE_32);
+         if (c.is_float) {
+            if (c.quad)
+               agx_fcmp_quad_ballot_to(b, dst, src, agx_immediate(0),
+                                       (enum agx_fcond)c.cond, false);
+            else
+               agx_fcmp_ballot_to(b, dst, src, agx_immediate(0),
+                                  (enum agx_fcond)c.cond, false);
+         } else {
+            if (c.quad)
+               agx_icmp_quad_ballot_to(b, dst, src, agx_immediate(0),
+                                       (enum agx_icond)c.cond, false);
+            else
+               agx_icmp_ballot_to(b, dst, src, agx_immediate(0),
+                                  (enum agx_icond)c.cond, false);
+         }
+         agx_stop(b);
+
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (c.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         const agx3_table *tab =
+            c.emit_agx3d ? &agx3d_table
+                         : (c.enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table
+                                                            : &agx3c_table);
+         const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+         const signed len =
+            c.emit_agx3d
+               ? agx3d_instr_length(code, bin.size, NULL)
+               : (c.enc == AGX_ISA_ENCODING_AGX3B
+                     ? agx3b_instr_length(code, bin.size, NULL)
+                     : agx3c_instr_length(code, bin.size, NULL));
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         ASSERT_GE(agx3_decode(tab, code, (unsigned)len, c.mn, f), 0);
+         EXPECT_EQ(f[23], 2u);
+         EXPECT_EQ(f[16], 4u);
+         EXPECT_EQ(f[27], discard ? 1u : 0u);
+         util_dynarray_fini(&bin);
+      }
+   }
+}
+
+/* NORMFLT_AGX3 must propagate src.cache (f27) and src.discard (f29)
+ * instead of unconditionally setting f29 = 1 on live sources across AGX3B,
+ * AGX3C (M5), and AGX3D (G18G). */
+TEST_F(AGX3PackBinary, AGX3NormfltPropagatesCacheAndDiscard)
+{
+   struct target {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   };
+   const target targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const auto &t : targets) {
+      for (unsigned mode = 0; mode < 4; ++mode) {
+         const bool sc = (mode & 1) != 0;
+         const bool sd = (mode & 2) != 0;
+         SCOPED_TRACE(testing::Message()
+                      << "enc=" << t.enc << " d=" << t.emit_agx3d
+                      << " cache=" << sc << " disc=" << sd);
+         agx_builder *b = builder(t.enc);
+         b->shader->key->dev.emit_agx3d = t.emit_agx3d;
+         b->shader->max_reg = 16;
+
+         agx_index dst = agx_register(4, AGX_SIZE_32);
+         dst.channels_m1 = 1;
+         agx_index src = agx_register(2, AGX_SIZE_16);
+         src.cache = sc;
+         src.discard = sd;
+         agx_normflt_agx3_to(b, dst, src, AGX_FORMAT_U8NORM);
+         agx_stop(b);
+
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         const bool ok = agx3_pack_binary(b->shader, &bin);
+         if (sc && sd) {
+            EXPECT_FALSE(ok);
+            util_dynarray_fini(&bin);
+            continue;
+         }
+         ASSERT_TRUE(ok) << agx3_last_pack_refusal();
+         if (t.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         const agx3_table *tab =
+            t.emit_agx3d ? &agx3d_table
+                         : (t.enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table
+                                                            : &agx3c_table);
+         const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+         const signed len =
+            t.emit_agx3d
+               ? agx3d_instr_length(code, bin.size, NULL)
+               : (t.enc == AGX_ISA_ENCODING_AGX3B
+                     ? agx3b_instr_length(code, bin.size, NULL)
+                     : agx3c_instr_length(code, bin.size, NULL));
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         ASSERT_GE(agx3_decode(tab, code, (unsigned)len, AGX3_MN_normflt, f), 0);
+         EXPECT_EQ(f[18], 2u);
+         EXPECT_EQ(f[27], sc ? 1u : 0u);
+         EXPECT_EQ(f[29], sd ? 1u : 0u);
+         util_dynarray_fini(&bin);
+      }
+   }
+}
+
+/* G18G inline-staged 2D and 2D_ARRAY LOD_GRAD samples write X into
+ * staging[16..17] (AGX3_TEX_G18G_GRADIENT_X). When a prior in-flight slot-3
+ * sample occupies staging[16..23], the inline producer writing staging[16..17]
+ * must retire or wait on slot 3 before overwriting staging[16..17]. */
+TEST_F(AGX3PackBinary, G18GInlineGradSampleWaitsForSlot3OccupyingStaging16)
+{
+   for (enum agx_dim grad_dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY}) {
+      SCOPED_TRACE(grad_dim);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 72;
+
+      /* Three in-flight 2D LOD_MIN samples with distinct coordinates claim
+       * slots 1, 2, 3 and hold staging blocks [0..7], [8..15], and [16..23]
+       * respectively without stage-cache reuse. */
+      for (unsigned s = 0; s < 3; ++s) {
+         agx_index dst = agx_register(24 + 8 * s, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_index coord = agx_register(4 + 4 * s, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *prior = agx_texture_sample_to(
+            b, dst, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+            false);
+         prior->mask = 15;
+      }
+
+      /* Inline-staged coordinate producers for the following LOD_GRAD sample:
+       * component 0 targets AGX3_TEX_G18G_GRADIENT_X (staging[16..17]). */
+      agx_instr *px = agx_fadd_to(b, agx_register(16, AGX_SIZE_32),
+                                  agx_register(0, AGX_SIZE_32),
+                                  agx_register(2, AGX_SIZE_32));
+      px->agx3_tex_coord_stage = true;
+      px->agx3_tex_coord_start = true;
+      px->agx3_tex_coord_component = 0;
+      px->agx3_inline_stage = true;
+
+      agx_instr *py = agx_fadd_to(b, agx_register(18, AGX_SIZE_32),
+                                  agx_register(0, AGX_SIZE_32),
+                                  agx_register(2, AGX_SIZE_32));
+      py->agx3_tex_coord_stage = true;
+      py->agx3_tex_coord_component = 1;
+      py->agx3_inline_stage = true;
+
+      agx_index gdst = agx_register(48, AGX_SIZE_32);
+      gdst.channels_m1 = 3;
+      agx_index grads = agx_register(56, AGX_SIZE_32);
+      grads.channels_m1 = 3;
+      agx_instr *grad = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      grad->dest[0] = gdst;
+      grad->src[0] = agx_null();
+      grad->src[1] = grads;
+      grad->src[2] = agx_immediate(0);
+      grad->src[3] = agx_immediate(0);
+      grad->src[4] = agx_immediate(0);
+      grad->src[5] = agx_null();
+      grad->src[6] = agx_null();
+      grad->src[7] =
+         grad_dim == AGX_DIM_2D_ARRAY ? agx_register(20, AGX_SIZE_32)
+                                      : agx_null();
+      grad->dim = grad_dim;
+      grad->lod_mode = AGX_LOD_MODE_LOD_GRAD;
+      grad->mask = 15;
+      grad->agx3_split_coords = true;
+      grad->agx3_inline_stage = true;
+      agx_builder_insert(&b->cursor, grad);
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+
+      /* Decode AGX3C before transcoding to verify slot-3 (bit 2, f54/f4) wait
+       * is retired prior to or on the f32add targeting staging[16..17]. */
+      bool saw_slot3_smp = false;
+      bool slot3_waited_before_stage16 = false;
+      bool saw_stage16_fadd = false;
+      const uint8_t *c_code = static_cast<const uint8_t *>(bin.data);
+      for (size_t at = 0; at < bin.size;) {
+         const signed len = agx3c_instr_length(c_code + at, bin.size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(&agx3c_table, c_code + at, (unsigned)len, AGX3_MN_NONE,
+                        f);
+         if (form >= 0) {
+            const uint16_t mn = agx3c_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_smp && f[12] == 3)
+               saw_slot3_smp = true;
+            if (saw_slot3_smp && !saw_stage16_fadd) {
+               if (mn == AGX3_MN_nop && f[4] == 1)
+                  slot3_waited_before_stage16 = true;
+               if (mn == AGX3_MN_f32add && f[54] == 1)
+                  slot3_waited_before_stage16 = true;
+               if (mn == AGX3_MN_f32add && f[9] == 5 &&
+                   f[5] == AGX3_TEX_G18G_GRADIENT_X) {
+                  saw_stage16_fadd = true;
+                  break;
+               }
+            }
+         }
+         at += len;
+      }
+      EXPECT_TRUE(saw_slot3_smp);
+      EXPECT_TRUE(saw_stage16_fadd);
+      EXPECT_TRUE(slot3_waited_before_stage16);
+
+      /* Must also transcode cleanly to AGX3D. */
+      const char *why = nullptr;
+      unsigned off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+         << (why ? why : "transcode failed");
+      util_dynarray_fini(&bin);
+   }
+}
+
+/* Verify AGX3 ballot immediate/zero encoding and optimizer guards:
+ * 1) M5/G18G AGX_ICOND_SEQ #0 encodes immediate #0 (f38=1, f30=0, f54=4),
+ *    never falling through to register ^r0 (f38=2, f42=1).
+ * 2) Inverted UGT #255 fails closed (f30 maxes at 255), while UGT #254 encodes
+ *    ULT #255.
+ * 3) agx_optimizer_ballot guards 16-bit non-eq0, signed nonzero imm, !(x < 0),
+ *    and !(x > 255) across AGX3B, M5 (AGX3C), and G18G (AGX3D) so every case
+ *    compiles cleanly without AGX3_REFUSE. */
+TEST_F(AGX3PackBinary, AGX3BallotSeqZeroAndOptimizerGuards)
+{
+   /* 1. Direct SEQ #0 decode check on M5 (AGX3C) and G18G (AGX3D). */
+   for (bool emit_agx3d : {false, true}) {
+      for (bool half_src : {false, true}) {
+         for (bool invert : {false, true}) {
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+            b->shader->key->dev.emit_agx3d = emit_agx3d;
+            b->shader->max_reg = 16;
+            agx_index src = agx_register(4, half_src ? AGX_SIZE_16 : AGX_SIZE_32);
+            agx_icmp_ballot_to(b, agx_register(0, AGX_SIZE_32), src,
+                               agx_immediate(0), AGX_ICOND_SEQ, invert);
+            agx_stop(b);
+
+            util_dynarray bin = UTIL_DYNARRAY_INIT;
+            ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+               << agx3_last_pack_refusal();
+            if (emit_agx3d) {
+               const char *why = nullptr;
+               unsigned off = 0;
+               ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+                  << (why ? why : "transcode failed");
+            }
+            const agx3_table *tab = emit_agx3d ? &agx3d_table : &agx3c_table;
+            const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+            const signed len =
+               emit_agx3d ? agx3d_instr_length(code, bin.size, NULL)
+                          : agx3c_instr_length(code, bin.size, NULL);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            ASSERT_GE(agx3_decode(tab, code, (unsigned)len,
+                                  AGX3_MN_simdiballot, f),
+                      0);
+            EXPECT_EQ(f[38], 1u); /* immediate, NOT register ^r0 (f38==2) */
+            EXPECT_EQ(f[30], 0u);
+            EXPECT_EQ(f[42], 0u); /* must NOT discard r0 */
+            EXPECT_EQ(f[24], half_src ? 1u : 2u);
+            EXPECT_EQ(f[54], 4u);
+            EXPECT_EQ(f[55], invert ? 1u : 0u);
+            EXPECT_EQ(f[27], 0u); /* src is live */
+            util_dynarray_fini(&bin);
+         }
+      }
+   }
+
+   /* 2. Inverted UGT #255 must refuse, while inverted UGT #254 -> ULT #255. */
+   for (unsigned t = 0; t < 3; ++t) {
+      const enum agx_isa_encoding enc =
+         t == 0 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+      const bool emit_agx3d = t == 2;
+      {
+         agx_builder *bad = builder(enc);
+         bad->shader->key->dev.emit_agx3d = emit_agx3d;
+         agx_icmp_ballot_to(bad, agx_register(0, AGX_SIZE_32),
+                            agx_register(2, AGX_SIZE_32), agx_immediate(255),
+                            AGX_ICOND_UGT, true);
+         agx_stop(bad);
+         pack(bad, /*expect_ok=*/false);
+      }
+      {
+         agx_builder *ok_b = builder(enc);
+         ok_b->shader->key->dev.emit_agx3d = emit_agx3d;
+         agx_icmp_ballot_to(ok_b, agx_register(0, AGX_SIZE_32),
+                            agx_register(2, AGX_SIZE_32), agx_immediate(254),
+                            AGX_ICOND_UGT, true);
+         agx_stop(ok_b);
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(ok_b->shader, &bin))
+            << agx3_last_pack_refusal();
+         const agx3_table *tab =
+            enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table : &agx3c_table;
+         const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+         const signed len = enc == AGX_ISA_ENCODING_AGX3B
+                               ? agx3b_instr_length(code, bin.size, NULL)
+                               : agx3c_instr_length(code, bin.size, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         ASSERT_GE(agx3_decode(tab, code, (unsigned)len, AGX3_MN_simdiballot, f),
+                   0);
+         EXPECT_EQ(f[38], 1u);
+         EXPECT_EQ(f[30], 255u);
+         EXPECT_EQ(f[54], 1u); /* ULT */
+         util_dynarray_fini(&bin);
+      }
+   }
+
+   /* 3. Optimizer + backend compile for tricky 16-bit, signed-imm, and boundary
+    *    ballot compares across AGX3B, M5 (AGX3C), and G18G (AGX3D). */
+   struct opt_case {
+      enum agx_size size;
+      enum agx_icond cond;
+      uint16_t imm;
+      bool invert;
+   };
+   const opt_case opt_cases[] = {
+      {AGX_SIZE_16, AGX_ICOND_UEQ, 5, false},
+      {AGX_SIZE_16, AGX_ICOND_ULT, 5, false},
+      {AGX_SIZE_16, AGX_ICOND_UGT, 0, false},
+      {AGX_SIZE_16, AGX_ICOND_SLT, 0, false},
+      {AGX_SIZE_16, AGX_ICOND_SGT, 0, false},
+      {AGX_SIZE_32, AGX_ICOND_SEQ, 5, false},
+      {AGX_SIZE_32, AGX_ICOND_SLT, 5, false},
+      {AGX_SIZE_32, AGX_ICOND_SGT, 5, false},
+      {AGX_SIZE_32, AGX_ICOND_UGT, 255, true},
+      {AGX_SIZE_32, AGX_ICOND_ULT, 0, true},
+   };
+   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G};
+   for (enum agx_chip chip : chips) {
+      for (const auto &oc : opt_cases) {
+         SCOPED_TRACE(testing::Message()
+                      << "chip=" << chip << " sz=" << oc.size
+                      << " cond=" << oc.cond << " imm=" << oc.imm
+                      << " inv=" << oc.invert);
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+         b->shader->nir->info.workgroup_size[0] = 32;
+         b->shader->nir->info.workgroup_size[1] = 1;
+         b->shader->nir->info.workgroup_size[2] = 1;
+
+         agx_index x = agx_preload(b, agx_register(0, oc.size));
+         agx_index cmp = agx_temp(b->shader, AGX_SIZE_16);
+         agx_icmp_to(b, cmp, x, agx_immediate(oc.imm), oc.cond, oc.invert);
+         agx_index mask = agx_temp(b->shader, AGX_SIZE_32);
+         agx_ballot_to(b, mask, cmp);
+         agx_export(b, mask, 8);
+         agx_stop(b);
+
+         agx_optimizer_forward(b->shader);
+         agx_dce(b->shader, true);
+         agx_optimizer_backward(b->shader);
+         agx_lower_m5_alu_operands(b->shader);
+         agx_materialize_agx3_alu_constants(b->shader);
+         agx_lower_agx3c_unsupported_operands(b->shader);
+         agx_lower_uniform_sources(b->shader);
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (key.dev.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         util_dynarray_fini(&bin);
+      }
+   }
+}
+
+/* 16-bit NOR/NAND/XNOR BITOP must reach agx3_alu_bit_named_gpu1 instead
+ * of being swallowed and refused by the 32-bit handler on M5 (AGX3C) and G18G
+ * (AGX3D). */
+TEST_F(AGX3PackBinary, AGX3CAndG18GBitop16NorNandXnor)
+{
+   struct op_case {
+      unsigned tt;
+      enum agx3_mnemonic mn;
+   };
+   const op_case ops[] = {
+      {0x1u, AGX3_MN_bit_nor},
+      {0x7u, AGX3_MN_bit_nand},
+      {0x9u, AGX3_MN_bit_xnor},
+   };
+
+   for (bool emit_agx3d : {false, true}) {
+      for (const auto &op : ops) {
+         SCOPED_TRACE(testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " tt=" << op.tt);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->key->dev.emit_agx3d = emit_agx3d;
+         b->shader->max_reg = 16;
+
+         agx_index dst = agx_register(3, AGX_SIZE_16);
+         agx_index s0 = agx_register(1, AGX_SIZE_16);
+         agx_index s1 = agx_register(5, AGX_SIZE_16);
+         s0.cache = true;
+         s1.discard = true;
+         agx_bitop_to(b, dst, s0, s1, op.tt);
+         agx_stop(b);
+
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         const agx3_table *tab = emit_agx3d ? &agx3d_table : &agx3c_table;
+         const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+         const signed len =
+            emit_agx3d ? agx3d_instr_length(code, bin.size, NULL)
+                       : agx3c_instr_length(code, bin.size, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         ASSERT_GE(agx3_decode(tab, code, (unsigned)len, op.mn, f), 0);
+         EXPECT_EQ(f[10], 1u);
+         EXPECT_EQ(f[24], 1u);
+         EXPECT_EQ(f[38], 1u);
+         EXPECT_EQ(f[2], 3u);
+         EXPECT_EQ(f[16], 1u);
+         EXPECT_EQ(f[30], 5u);
+         util_dynarray_fini(&bin);
+      }
+
+      /* Also verify full optimizer fusion NOT(OR/AND/XOR(h0, h1)) packs. */
+      for (unsigned base_tt :
+           {AGX3_SEL_TT_OR, AGX3_SEL_TT_AND, AGX3_SEL_TT_XOR}) {
+         agx_device_key_set_target(&key.dev,
+                                   emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+         b->shader->nir->info.workgroup_size[0] = 32;
+         b->shader->nir->info.workgroup_size[1] = 1;
+         b->shader->nir->info.workgroup_size[2] = 1;
+
+         agx_index a = agx_preload(b, agx_register(0, AGX_SIZE_16));
+         agx_index c = agx_preload(b, agx_register(1, AGX_SIZE_16));
+         agx_index mid = agx_temp(b->shader, AGX_SIZE_16);
+         agx_bitop_to(b, mid, a, c, base_tt);
+         agx_index inv = agx_temp(b->shader, AGX_SIZE_16);
+         agx_not_to(b, inv, mid);
+         agx_export(b, inv, 8);
+         agx_stop(b);
+
+         agx_optimizer_forward(b->shader);
+         agx_dce(b->shader, true);
+         agx_optimizer_backward(b->shader);
+         agx_dce(b->shader, true);
+         bool saw_fused_bitop = false;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BITOP && I->dest[0].size == AGX_SIZE_16 &&
+                I->truth_table == (base_tt ^ 0xfu))
+               saw_fused_bitop = true;
+         }
+         EXPECT_TRUE(saw_fused_bitop);
+         agx_lower_m5_alu_operands(b->shader);
+         agx_materialize_agx3_alu_constants(b->shader);
+         agx_lower_uniform_sources(b->shader);
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         util_dynarray_fini(&bin);
+      }
+   }
+}
+
+/* agx3c_negate_uniform_difference() must verify aligned 32-bit uniform
+ * < 512 and refuse consumers that cannot encode .neg (FADD.rtz, narrowing
+ * FMUL d16 r32/r16, narrowing FADD d16 #-0.0), while still optimizing valid
+ * 32-bit consumers. */
+TEST_F(AGX3PackBinary, AGX3CNegateUniformDifferenceGuardsNarrowConsumersAndUniform)
+{
+   enum consumer_kind {
+      CONS_NARROW_FMUL_R32,
+      CONS_NARROW_FMUL_R16,
+      CONS_FADD_RTZ,
+      CONS_FADD_NARROW_NEGZERO,
+      CONS_VALID_F32_FFMA,
+   };
+
+   struct uni_case {
+      uint16_t val;
+      enum agx_size size;
+      bool native_ok;
+   };
+   const uni_case uni_cases[] = {
+      {4, AGX_SIZE_32, true},
+      {4, AGX_SIZE_16, false},
+      {5, AGX_SIZE_32, false},
+   };
+
+   for (bool emit_agx3d : {false, true}) {
+      for (const auto &uc : uni_cases) {
+         for (enum consumer_kind kind :
+              {CONS_NARROW_FMUL_R32, CONS_NARROW_FMUL_R16, CONS_FADD_RTZ,
+               CONS_FADD_NARROW_NEGZERO, CONS_VALID_F32_FFMA}) {
+            SCOPED_TRACE(testing::Message()
+                         << "emit_agx3d=" << emit_agx3d
+                         << " u=" << uc.val << " usz=" << uc.size
+                         << " kind=" << kind);
+            agx_device_key_set_target(
+               &key.dev, emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S);
+            agx_builder *b = builder(key.dev.encoding);
+            b->shader->stage = MESA_SHADER_COMPUTE;
+            b->shader->nir = rzalloc(mem_ctx, nir_shader);
+            b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+            b->shader->nir->info.workgroup_size[0] = 32;
+            b->shader->nir->info.workgroup_size[1] = 1;
+            b->shader->nir->info.workgroup_size[2] = 1;
+
+            /* All preloads must precede non-preload instructions for RA. */
+            agx_index r = agx_preload(b, agx_register(0, AGX_SIZE_32));
+            agx_index rhs = agx_null();
+            if (kind == CONS_NARROW_FMUL_R32 || kind == CONS_VALID_F32_FFMA)
+               rhs = agx_preload(b, agx_register(2, AGX_SIZE_32));
+            else if (kind == CONS_NARROW_FMUL_R16)
+               rhs = agx_preload(b, agx_register(2, AGX_SIZE_16));
+
+            agx_index diff = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *fadd = agx_fadd_to(
+               b, diff, agx_uniform(uc.val, uc.size), agx_neg(r));
+            fadd->no_signed_zero = true;
+
+            agx_instr *cons = nullptr;
+            agx_index out;
+            if (kind == CONS_NARROW_FMUL_R32 || kind == CONS_NARROW_FMUL_R16) {
+               out = agx_temp(b->shader, AGX_SIZE_16);
+               cons = agx_fmul_to(b, out, diff, rhs);
+            } else if (kind == CONS_FADD_RTZ) {
+               out = agx_temp(b->shader, AGX_SIZE_16);
+               cons = agx_fadd_to(b, out, diff, agx_negzero());
+               cons->round_toward_zero = true;
+            } else if (kind == CONS_FADD_NARROW_NEGZERO) {
+               out = agx_temp(b->shader, AGX_SIZE_16);
+               cons = agx_fadd_to(b, out, diff, agx_negzero());
+            } else {
+               out = agx_temp(b->shader, AGX_SIZE_32);
+               cons = agx_ffma_to(b, out, diff, rhs, r);
+            }
+            agx_export(b, out, 8);
+            agx_stop(b);
+
+            agx_lower_uniform_sources(b->shader);
+            EXPECT_FALSE(cons->src[0].neg);
+            if (uc.native_ok) {
+               EXPECT_TRUE(fadd->src[0].type == AGX_INDEX_UNIFORM ||
+                           fadd->src[1].type == AGX_INDEX_UNIFORM);
+            } else {
+               EXPECT_NE(fadd->src[0].type, AGX_INDEX_UNIFORM);
+               EXPECT_NE(fadd->src[1].type, AGX_INDEX_UNIFORM);
+            }
+
+            /* Only pack valid aligned uniforms (unaligned/16-bit copy cases
+             * are covered in full compile when source legalization runs). */
+            if (uc.native_ok || uc.size == AGX_SIZE_16) {
+               agx_ra(b->shader);
+               agx_lower_pseudo(b->shader);
+               agx_opt_register_cache(b->shader);
+               util_dynarray bin = UTIL_DYNARRAY_INIT;
+               ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+                  << agx3_last_pack_refusal();
+               if (emit_agx3d) {
+                  const char *why = nullptr;
+                  unsigned off = 0;
+                  ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+                     << (why ? why : "transcode failed");
+               }
+               util_dynarray_fini(&bin);
+            }
+         }
+      }
+   }
+
+   /* Out-of-range uniform (>= 512) must not be negated in place or flip
+    * consumer .neg. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index r = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index rhs = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index diff = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index bad_u = agx_uniform(0, AGX_SIZE_32);
+      bad_u.value = 512;
+      agx_instr *fadd = agx_fadd_to(b, diff, bad_u, agx_neg(r));
+      fadd->no_signed_zero = true;
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *cons = agx_fmul_to(b, out, diff, rhs);
+      agx_export(b, out, 8);
+      agx_stop(b);
+
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_FALSE(cons->src[0].neg);
+      EXPECT_NE(fadd->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_NE(fadd->src[1].type, AGX_INDEX_UNIFORM);
    }
 }

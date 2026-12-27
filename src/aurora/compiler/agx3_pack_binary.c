@@ -7081,7 +7081,7 @@ agx3_emit_normflt(struct util_dynarray *emission, enum agx_isa_encoding enc,
       return false;
    const bool two_lanes = agx_channels(dest) == 2;
    if (!agx3_src_is_register(src) || src.memory || src.abs || src.neg ||
-       src.size != AGX_SIZE_16 ||
+       (src.cache && src.discard) || src.size != AGX_SIZE_16 ||
        agx_channels(src) != (norm16 && two_lanes ? 2 : 1))
       return false;
 
@@ -7090,6 +7090,8 @@ agx3_emit_normflt(struct util_dynarray *emission, enum agx_isa_encoding enc,
       .dest_16 = dest_16,
       .dest_hint = true,
       .src = src.value,
+      .src_cache = src.cache,
+      .src_discard = src.discard,
       .two_lanes = two_lanes,
       .snorm = I->format == AGX_FORMAT_S8NORM ||
                I->format == AGX_FORMAT_S16NORM,
@@ -8969,8 +8971,8 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
       case AGX_ICOND_UGT:
          compare_immediate = true;
          if (I->invert_cond) {
-            /* !(x > N) is x < N + 1. */
-            if (compare_value == UINT16_MAX)
+            /* !(x > N) is x < N + 1; f30 is 8 bits (0..255). */
+            if (compare_value >= UINT8_MAX)
                return false;
             compare_value++;
             condition = AGX_ICOND_ULT;
@@ -8980,7 +8982,7 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
          break;
       default: return false;
       }
-      if (compare_immediate && compare_value > UINT16_MAX)
+      if (compare_immediate && compare_value > UINT8_MAX)
          return false;
    }
 
@@ -9178,6 +9180,11 @@ agx3_emit_subgroup_ballot(struct util_dynarray *emission,
             condition = I->invert_cond ? AGX_ICOND_UGT : 4;
             break;
          }
+         if (!quad && enc == AGX_ISA_ENCODING_AGX3C) {
+            compare_immediate = true;
+            condition = 4;
+            break;
+         }
          condition = 4;
          break;
       case AGX_ICOND_SLT:
@@ -9207,8 +9214,8 @@ agx3_emit_subgroup_ballot(struct util_dynarray *emission,
       case AGX_ICOND_UGT:
          compare_immediate = true;
          if (I->invert_cond) {
-            /* !(x > N) is x < N + 1. */
-            if (compare_value == UINT16_MAX)
+            /* !(x > N) is x < N + 1; f30 is 8 bits (0..255). */
+            if (compare_value >= UINT8_MAX)
                return false;
             compare_value++;
             condition = AGX_ICOND_ULT;
@@ -9218,7 +9225,7 @@ agx3_emit_subgroup_ballot(struct util_dynarray *emission,
          break;
       default: return false;
       }
-      if (compare_immediate && compare_value > UINT16_MAX)
+      if (compare_immediate && compare_value > UINT8_MAX)
          return false;
    }
 
@@ -20401,7 +20408,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                  : 16)
                         : (C->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
                            C->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN)
-                           ? (C->dim == AGX_DIM_3D ? 32 : 16)
+                           ? (C->dim == AGX_DIM_3D
+                                 ? 32
+                                 : (g18g_inline ? AGX3_TEX_G18G_GRADIENT_X + 2
+                                                : 16))
                         : (c_staged_scalar || c_staged_offset ||
                            (C->dim == AGX_DIM_2D_ARRAY && !C->query_lod) ||
                            C->dim == AGX_DIM_3D)
@@ -21752,7 +21762,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                              : 16)
                     : (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
                        I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN)
-                         ? (I->dim == AGX_DIM_3D ? 32 : 16)
+                         ? (I->dim == AGX_DIM_3D
+                               ? 32
+                               : (ctx->key->dev.emit_agx3d
+                                     ? AGX3_TEX_G18G_GRADIENT_X + 2
+                                     : 16))
                     : (ctx->key->dev.emit_agx3d && I->query_lod &&
                        I->dim == AGX_DIM_3D)
                        ? 10
@@ -21909,7 +21923,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
                       (m5_banked_2d_grad ||
                        ((I->dim == AGX_DIM_2D || array) && bank_base == 0)) &&
-                      sample_span == 16) {
+                      sample_span == (ctx->key->dev.emit_agx3d
+                                         ? AGX3_TEX_G18G_GRADIENT_X + 2
+                                         : 16)) {
                      next_sample = agx3_m5_next_grad_sample(
                         enc, block, I,
                         !ctx->key->dev.emit_agx3d && allow_interleaved,
@@ -30300,6 +30316,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_BITOP &&
+             I->dest[0].size == AGX_SIZE_32 &&
              (bit_tt == 0x1u || bit_tt == 0x2u || bit_tt == 0x4u ||
               bit_tt == 0x7u || bit_tt == 0x9u || bit_tt == 0xbu ||
               bit_tt == 0xdu) &&
@@ -30357,7 +30374,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          /* The same seven tables on AGX3c, at either width: all halves or all
           * aligned 32-bit pairs (agx3_alu_bit_named_gpu1, m6-bitops). */
-         if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
+         if (enc == AGX_ISA_ENCODING_AGX3C &&
              I->op == AGX_OPCODE_BITOP &&
              (bit_tt == 0x1u || bit_tt == 0x2u || bit_tt == 0x4u ||
               bit_tt == 0x7u || bit_tt == 0x9u || bit_tt == 0xbu ||

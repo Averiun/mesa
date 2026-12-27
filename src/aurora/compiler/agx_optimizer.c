@@ -3073,28 +3073,41 @@ agx_optimizer_cmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
  *    ballot(cmp(x, y)) -> ballot_cmp(x, y)
  */
 
-/* Whether the AGX3B packer has an immediate form for a ballot of this
- * comparison (agx3_emit_subgroup_ballot, non-quad). */
+/* Whether the AGX3 packer has an immediate/zero-comparand form for a SIMD
+ * ballot of this comparison (agx3_emit_subgroup_ballot / _g18g, non-quad). */
 static bool
-agx3b_ballot_compare_encodable(const agx_instr *def)
+agx3_ballot_imm_compare_encodable(enum agx_isa_encoding enc, bool g18g,
+                                  const agx_instr *def)
 {
-   if (def->src[1].type != AGX_INDEX_IMMEDIATE)
+   if (def->src[0].type == AGX_INDEX_IMMEDIATE ||
+       def->src[1].type != AGX_INDEX_IMMEDIATE)
       return false;
    const uint32_t value = def->src[1].value;
-   /* A 16-bit source has only the equal-to-zero form. */
-   if (def->src[0].size == AGX_SIZE_16)
-      return def->op == AGX_OPCODE_ICMP && !def->invert_cond && value == 0 &&
-             (def->icond == AGX_ICOND_UEQ || def->icond == AGX_ICOND_SEQ);
    if (def->op == AGX_OPCODE_FCMP)
-      return value == 0;
+      return def->src[0].size == AGX_SIZE_32 && value == 0 &&
+             agx3_subgroup_float_ballot_zero_encodable(enc, g18g, def->fcond);
+   /* A 16-bit source has only the equal-to-zero form (non-inverted on AGX3B,
+    * where inverted UEQ/SEQ #0 remaps to UGT #0). */
+   if (def->src[0].size == AGX_SIZE_16)
+      return def->op == AGX_OPCODE_ICMP && value == 0 &&
+             (def->icond == AGX_ICOND_UEQ || def->icond == AGX_ICOND_SEQ) &&
+             (!def->invert_cond || enc == AGX_ISA_ENCODING_AGX3C);
+   if (def->op != AGX_OPCODE_ICMP || def->src[0].size != AGX_SIZE_32 ||
+       value > UINT8_MAX)
+      return false;
    switch (def->icond) {
-   case AGX_ICOND_UEQ: return !def->invert_cond || value == 0;
+   case AGX_ICOND_UEQ:
+      return !def->invert_cond || value == 0 || enc == AGX_ISA_ENCODING_AGX3C;
    case AGX_ICOND_SEQ:
    case AGX_ICOND_SLT:
-   case AGX_ICOND_SGT: return value == 0;
-   case AGX_ICOND_ULT: return !def->invert_cond || value != 0;
-   case AGX_ICOND_UGT: return !def->invert_cond || value != UINT16_MAX;
-   default: return false;
+   case AGX_ICOND_SGT:
+      return value == 0;
+   case AGX_ICOND_ULT:
+      return !def->invert_cond || value != 0;
+   case AGX_ICOND_UGT:
+      return !def->invert_cond || value < UINT8_MAX;
+   default:
+      return false;
    }
 }
 
@@ -3175,6 +3188,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (quad && I->dest[0].size == AGX_SIZE_16 && ctx->key &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (def->op != AGX_OPCODE_ICMP ||
+        def->src[0].type == AGX_INDEX_IMMEDIATE ||
         def->src[1].type != AGX_INDEX_IMMEDIATE || def->src[1].value != 0 ||
         (def->icond != AGX_ICOND_UEQ && def->icond != AGX_ICOND_SEQ)))
       return;
@@ -3217,16 +3231,20 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
         agx3_subgroup_float_ballot_zero_encodable(
            ctx->key->dev.encoding, agx_is_agx3d(&ctx->key->dev), def->fcond));
 
-   /* The AGX3C SIMD ballot accepts an immediate on the right only,
-    * and signed comparisons require zero there. Commute unsigned word
-    * forms locally so other users of the comparison are unaffected. */
+   /* The AGX3C SIMD ballot accepts an immediate on the right only, and
+    * non-equal-to-zero 16-bit sources, signed non-zero immediates, and
+    * out-of-range bounds cannot be encoded directly. Commute unsigned word
+    * forms locally on M5 so other users of the comparison are unaffected. */
    const bool agx3c_integer =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !agx_is_agx3d(&ctx->key->dev) && def->op == AGX_OPCODE_ICMP;
    const bool left_imm = agx3c_integer && def->src[0].type == AGX_INDEX_IMMEDIATE;
-   const bool signed_imm =
-      agx3c_integer && def->src[1].type == AGX_INDEX_IMMEDIATE &&
-      def->src[1].value != 0 && !agx_icond_is_unsigned(def->icond);
+   const bool agx3_imm_unencodable =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       def->src[1].type == AGX_INDEX_IMMEDIATE) &&
+      !agx3_ballot_imm_compare_encodable(ctx->key->dev.encoding,
+                                         agx_is_agx3d(&ctx->key->dev), def);
    if (quad && (agx3_modifiers || agx3c_float_immediate || left_imm))
       return;
 
@@ -3236,6 +3254,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (left_imm && !agx3_modifiers && !def->invert_cond &&
        def->src[1].size == AGX_SIZE_32 &&
        def->src[1].type != AGX_INDEX_IMMEDIATE &&
+       def->src[0].value <= UINT8_MAX &&
        agx_icond_is_unsigned(def->icond)) {
       enum agx_icond swapped = def->icond == AGX_ICOND_ULT ? AGX_ICOND_UGT :
                                def->icond == AGX_ICOND_UGT ? AGX_ICOND_ULT :
@@ -3252,18 +3271,15 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
     * ballot the lanes where it is zero: the witnessed simd_broadcast_first()
     * form.
     */
-   /* Likewise for a constant the immediate form cannot take (see
-    * agx3_emit_subgroup_ballot): `x != N` for a nonzero N (the register-zero
-    * equality form it would otherwise take is measured wrong on G17P), signed
-    * and float comparisons against anything but zero, `!(x < 0)`,
-    * `!(x > 0xffff)`, and any 16-bit source but `x == 0`. Ballot the opposite compare instead, exactly as for a
-    * register operand below. The same applies on every AGX3 encoder to a
-    * comparison with a source modifier, and on AGX3C to a float comparison
-    * against a constant. */
+   /* Likewise for any immediate comparison the target ballot form cannot
+    * encode (see agx3_emit_subgroup_ballot / _g18g): `x != N` for a nonzero N
+    * on G17P, signed and float comparisons against anything but zero,
+    * `!(x < 0)`, `!(x > 255)`, any 16-bit immediate form other than
+    * equal-to-zero, any comparison with a source modifier, and on AGX3C any
+    * unsupported float comparison against a constant. */
    if (!quad && ctx->key &&
-       ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         !agx3b_ballot_compare_encodable(def)) ||
-        agx3_modifiers || agx3c_float_immediate || left_imm || signed_imm)) {
+       (agx3_imm_unencodable || agx3_modifiers || agx3c_float_immediate ||
+        left_imm)) {
       agx_index opposite = agx_temp(ctx, AGX_SIZE_16);
 
       if (def->op == AGX_OPCODE_ICMP) {
