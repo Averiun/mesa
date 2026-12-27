@@ -4439,13 +4439,15 @@ agx3_sample_first_stage_multi_wait(enum agx_isa_encoding enc, bool g18g,
       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
       (level_word || I->src[1].type != AGX_INDEX_IMMEDIATE);
    if ((explicit_lod && !immediate_lod) || register_bias) {
+      /* On G18G, both packed level words (COPY) and unpacked float/array
+       * LOD/bias (PACK_SMPIR, f58..f65) carry all 8 wait slots directly. */
+      if (enc == AGX_ISA_ENCODING_AGX3C && g18g)
+         return true;
       const bool array = I->dim == AGX_DIM_2D_ARRAY;
       if (array)
          return false;
-      /* On G18G, a packed level word stages via COPY; unpacked float LOD/bias
-       * stages via PACK_SMPIR (1-bit wait). */
-      if (!(g18g && level_word))
-         return false;
+      /* On non-G18G, unpacked float LOD/bias stages via PACK_SMPIR. */
+      return false;
    }
    return true;
 }
@@ -8918,33 +8920,24 @@ agx3_emit_subgroup_reduce(struct util_dynarray *emission,
    enum agx3_subgroup_reduce_op op;
    if (!agx3_map_reduce_op(I->simd_op, &op))
       return false;
-   /* G18G only has a witnessed embedded wait for full-width SIMD iadd.
-    * Retire the full wait on our destination, whose pending producers and
-    * readers are covered by the scheduler. An identity preserves an in-place
-    * source; an unrelated r0 could still have an unretired producer. M6
-    * only: the M5 keeps the embedded wait. */
-   const bool retire_wait = g18g && enc == AGX_ISA_ENCODING_AGX3C && wait_mask &&
-      (quad || half || I->simd_op != AGX_SIMD_OP_IADD);
+   /* All AGX3C/AGX3D SIMD and quad reductions/prefixes carry all 8 scoreboard
+    * wait slots directly in their native wait bank (f44..f51 / f45..f52 /
+    * f48..f55 / f49..f56). */
    const struct agx3_subgroup_reduce_desc d = {
       .quad = quad,
       .prefix = prefix,
       .op = op,
       .dest = I->dest[0].value,
       .src = I->src[0].value,
-      .wait_mask = retire_wait ? 0 : wait_mask,
+      .wait_mask = wait_mask,
       .dest_hint = I->dest[0].cache,
       .src_live = !I->src[0].discard,
       .half = half,
    };
    uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;
-   uint8_t retire_bytes[AGX3_ALU_MAX_LENGTH], retire_length = 0;
    return (g18g
             ? agx3_subgroup_encode_reduce_g18g
             : agx3_subgroup_encode_reduce)(enc, &d, bytes, &length) &&
-          (!retire_wait ||
-           (agx3_band_carrier(enc, I->dest[0].value, wait_mask,
-                              retire_bytes, &retire_length) &&
-            agx3_append(emission, retire_bytes, retire_length))) &&
           agx3_append(emission, bytes, length);
 }
 
@@ -25639,12 +25632,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
               (agx3_plain_immediate(I->src[1]) && I->src[1].value == 0)) &&
              agx3_plain_immediate(I->src[2]) && I->src[2].value == 0 &&
              !I->src[2].neg) {
-            uint8_t lo[AGX3_STAGE_MAX_LENGTH], hi[AGX3_STAGE_MAX_LENGTH];
+            uint8_t lo[AGX3_ALU_MAX_LENGTH], hi[AGX3_STAGE_MAX_LENGTH];
             uint8_t lo_len = 0, hi_len = 0;
             const bool wide = I->dest[0].size == AGX_SIZE_64;
-            if ((wait && !agx3_retire_slots_noop(emission, enc, wait)) ||
-                !agx3_clr(enc, I->dest[0].value, false, I->dest[0].cache, lo,
-                          &lo_len) ||
+            const bool lo_ok =
+               wait
+                  ? agx3_alu_m5_ldimm(I->dest[0].value, false,
+                                      I->dest[0].cache, 0, wait, lo, &lo_len)
+                  : agx3_clr(enc, I->dest[0].value, false, I->dest[0].cache, lo,
+                             &lo_len);
+            if (!lo_ok ||
                 (wide && !agx3_clr(enc, I->dest[0].value + 2, false,
                                    I->dest[0].cache, hi, &hi_len)) ||
                 !agx3_append(emission, lo, lo_len) ||

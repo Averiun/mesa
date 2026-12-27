@@ -151,20 +151,23 @@ agx3_alu_popcount_g18g(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       if (hint == AGX3_ALU_HINT_NONE)
          hint = AGX3_ALU_HINT_CACHE;
       if (!out || !len || dest >= 256 || src >= 256 ||
-          (!half && ((dest | src) & 1)) || (wait_mask & ~129u) ||
+          (!half && ((dest | src) & 1)) || (wait_mask & ~0xffu) ||
           (hint != AGX3_ALU_HINT_DISCARD && hint != AGX3_ALU_HINT_CACHE))
          return false;
 
-      const struct agx3_field_kv fields[] = {
+      struct agx3_field_kv fields[19] = {
          {9, 2}, {10, half ? 1 : 2}, {2, dest}, {11, dest_cache},
          {23, 2}, {24, half ? 1 : 2}, {16, src},
          {25, hint == AGX3_ALU_HINT_CACHE},
          {27, hint == AGX3_ALU_HINT_DISCARD},
-         {29, 3}, {30, 23}, {31, wait_mask & 1}, {38, !!(wait_mask & 128)},
+         {29, 3}, {30, 23},
       };
-      return agx3_bind_compose(enc, AGX3_MN_cbs, 0, fields,
-                                 sizeof(fields) / sizeof(fields[0]),
-                                 NULL, 0, out, len);
+      unsigned n = 11;
+      for (unsigned i = 0; i < 8; ++i)
+         if (wait_mask & (1u << i))
+            fields[n++] = (struct agx3_field_kv){(uint16_t)(31 + i), 1};
+      return agx3_bind_compose(enc, AGX3_MN_cbs, 0, fields, n, NULL, 0, out,
+                               len);
    }
 
    /* Exact Apple G17P witnesses:
