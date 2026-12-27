@@ -5519,27 +5519,14 @@ agx_ilp_agx3b_vertex_ra_cap(signed program_peak, signed program_ra_peak,
    return bound - 4;
 }
 static int
-agx_ilp_agx3b_fragment_max_halves(const agx_context *ctx)
+agx_ilp_agx3b_fragment_max_halves(agx_context *ctx)
 {
-   /* Respect narrower AGX3B cube-sample register budgets (matching
-    * agx3_cube_register_budget in agx_register_allocate.c) so sample hoisting
-    * cannot push a cube shader above its reduced register file. Because
-    * agx3_reserve_cube_scratch runs after scheduling, cap cube-array and
-    * bias-min samples conservatively at 112 halves and plain cube samples at
-    * 160 halves (highest occupancy step inside the 176-half budget). */
-   int max_halves = AGX_ILP_AGX3B_MAX_HALVES;
-   agx_foreach_instr_global(ctx, I) {
-      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
-          (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
-         continue;
-
-      if (I->dim == AGX_DIM_CUBE_ARRAY ||
-          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN)
-         max_halves = MIN2(max_halves, 112);
-      else
-         max_halves = MIN2(max_halves, 160);
-   }
-   return max_halves;
+   /* Match RA's actual AGX3B hardware register budget (agx3_register_budget()),
+    * clamped to AGX_ILP_AGX3B_MAX_HALVES (184h): plain cube samples keep 184h
+    * (176h with packed array scratch), own-scratch cube/cube-array samples keep
+    * 184h, and unreserved 6-src cube-array or bias+min_lod samples stay at
+    * AGX3B_CUBE_ARRAY_MAX_REGS (112h). */
+   return MIN2(AGX_ILP_AGX3B_MAX_HALVES, (int)agx3_register_budget(ctx));
 }
 
 static bool
@@ -8462,9 +8449,8 @@ agx_ilp_schedule(agx_context *ctx)
                    (agx3b_frag_spilling || program_ra_peak <= agx3b_frag_max)) {
                   static const unsigned windows[] = {6, 4, 3, 2};
                   unsigned zg_device_loads = 0;
-                  if (agx3b_frag_spilling)
-                     ilp_block_compute_loads(block, &zg_device_loads);
-                  if (agx3b_frag_spilling && zg_device_loads >= 2 &&
+                  ilp_block_compute_loads(block, &zg_device_loads);
+                  if (zg_device_loads >= 2 &&
                       !ilp_block_writes_memory(block)) {
                      for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
                           ++w) {
