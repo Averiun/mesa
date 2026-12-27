@@ -2357,7 +2357,9 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_BALLOT ||
            I->op == AGX_OPCODE_QUAD_BALLOT ||
            I->op == AGX_OPCODE_ICMP_BALLOT ||
-           I->op == AGX_OPCODE_ICMP_QUAD_BALLOT))
+           I->op == AGX_OPCODE_ICMP_QUAD_BALLOT ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            I->op == AGX_OPCODE_FFS)))
          continue;
 
       /* M5's funnel extract takes two word registers. Only a zero-extended

@@ -1016,7 +1016,7 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
       limit = MIN2(limit, 64);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
-       (I->op == AGX_OPCODE_LOG2 ||
+       (I->op == AGX_OPCODE_LOG2 || I->op == AGX_OPCODE_FFS ||
         (d == 0 &&
          agx3b_uniform_unary_float_instruction(rctx->shader, I, false, NULL)) ||
         BITSET_TEST(rctx->log2_gpr, I->dest[d].value)))
@@ -6646,13 +6646,21 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* Both the result and source operands of G17P f32log2 are bounded to
-       * halves 0..191 by the recovered native form. dest_limit handles the
-       * instruction result directly; mark the defining SSA of its source so
-       * high register pressure cannot produce a post-RA refusal. */
+      /* Both the result and source operands of G17P f32log2 and ft1 are
+       * bounded to halves 0..191 by their recovered native forms. dest_limit
+       * handles the instruction result directly; mark the defining SSA of the
+       * operands in log2_gpr so high register pressure cannot assign or
+       * relocate them >= 192 and refuse at pack time. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FFS) {
+         if (I->nr_dests >= 1 && I->dest[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->dest[0].value);
+         if (I->nr_srcs >= 1 && I->src[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->src[0].value);
+      }
 
       /* AGX3B fltnorm names its register sources in halves 0..191 too. */
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
