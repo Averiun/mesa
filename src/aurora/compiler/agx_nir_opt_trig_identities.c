@@ -61,6 +61,11 @@ widen_for_bits(double v, unsigned bit_size, bool up)
       double scaled = v * 4.0;
       if (mag <= 2048.0 && floor(scaled) == scaled)
          return v;
+      /* Above the largest finite half the result is infinity, or that largest
+       * half when rounding toward zero. */
+      const double max_half = 65504.0;
+      if (mag > max_half)
+         return copysign(up == (v > 0.0) ? INFINITY : max_half, v);
       return up ? (v + eps) : (v - eps);
    }
 

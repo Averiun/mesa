@@ -233,6 +233,46 @@ TEST(OptTrigIdentities, IntervalGuardFoldingAndNaNSafety)
    ralloc_free(b.shader);
 }
 
+TEST(OptTrigIdentities, HalfOverflowReachesInfinity)
+{
+   for (float sign : {1.0f, -1.0f}) {
+      nir_builder b = make_compute_shader("half_overflow");
+      nir_def *x = load_in(&b, 0);
+      nir_def *inf = nir_imm_float16(&b, sign * INFINITY);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      auto to_half = [&](float limit) {
+         nir_def *lim = nir_imm_float(&b, sign * limit);
+         return nir_f2f16(&b, sign > 0.0f
+                                 ? nir_fmin(&b, nir_fmax(&b, x, zero), lim)
+                                 : nir_fmax(&b, nir_fmin(&b, x, zero), lim));
+      };
+
+      b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_def *may_overflow = nir_feq(&b, to_half(100000.0f), inf);
+      nir_def *finite = nir_feq(&b, to_half(65504.0f), inf);
+      nir_def *h = to_half(300.0f);
+      nir_def *product = nir_feq(&b, nir_fmul(&b, h, nir_fabs(&b, h)), inf);
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      store_out(&b, 0, nir_b2f32(&b, may_overflow));
+      store_out(&b, 1, nir_b2f32(&b, finite));
+      store_out(&b, 2, nir_b2f32(&b, product));
+      store_out(&b, 3, nir_frcp(&b, x)); /* ensure pass runs */
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, true));
+      nir_opt_dce(b.shader);
+
+      /* Only the comparison that can never be true is folded. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_feq), 2u);
+
+      auto out = eval_shader(b.shader, {sign * 100000.0f});
+      EXPECT_EQ(out[0], 1.0f) << "sign=" << sign;
+      EXPECT_EQ(out[1], 0.0f) << "sign=" << sign;
+      EXPECT_EQ(out[2], 1.0f) << "sign=" << sign;
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(OptTrigIdentities, Lanczos4TapNativeAndNonNative)
 {
    static void (*const native_passes[])(nir_shader *) = {
