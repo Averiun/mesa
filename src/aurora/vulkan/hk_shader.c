@@ -22450,11 +22450,32 @@ hk_fs_sample_variant_cache_key(struct hk_device *dev,
    struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
    if (!cache)
       return false;
+   const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
+   /* Dynamic-sample-count FS shader objects compile without device feature
+    * bits in src->features. Preserve every per-device toggle read by
+    * hk_compile_nir_impl() and hk_prepare_local_read_nir(). */
+   const enum hk_feature_key uab =
+      (src->features & HK_FEAT_DESCRIPTOR_BUFFER) ? 0 :
+      hk_image_uab_key(dev->dev.chip, &dev->vk.enabled_features,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, 0);
+   const uint32_t dev_flags =
+      ((uab & HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND) ? (1u << 0) : 0u) |
+      (dev->gen1_native_rq ? (1u << 1) : 0u) |
+      (dev->m5_rt.enabled ? (1u << 2) : 0u) |
+      (agx_dev_native_graphics_preamble(&dev->dev) ? (1u << 3) : 0u) |
+      (dev->m5_native_as ? (1u << 4) : 0u) |
+      (dev->vk.enabled_features.sparseResidencyBuffer ? (1u << 5) : 0u) |
+      ((dev->vk.enabled_features.rayTracingPositionFetch ||
+        dev->vk.enabled_features.rayTracingInvocationReorder)
+          ? (1u << 6)
+          : 0u);
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   static const char tag[] = "hk fs sample variant v4";
+   static const char tag[] = "hk fs sample variant v5";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
+   _mesa_blake3_update(&ctx, &dev_flags, sizeof(dev_flags));
    _mesa_blake3_update(&ctx, &samples, sizeof(samples));
    _mesa_blake3_update(&ctx, &src->key, sizeof(src->key));
    _mesa_blake3_update(&ctx, &src->flags, sizeof(src->flags));
@@ -30906,15 +30927,17 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
       ((obj->vk.stage == MESA_SHADER_VERTEX &&
         obj->variants[HK_VS_VARIANT_HW].info.vs.has_vertex_robustness)
           ? (1u << 7) : 0u);
+   const enum hk_feature_key uab =
+      (src->features & HK_FEAT_DESCRIPTOR_BUFFER) ? 0 :
+      hk_image_uab_key(dev->dev.chip, &dev->vk.enabled_features,
+                       mesa_to_vk_shader_stage(obj->vk.stage), 0);
    const uint8_t flags2 =
       (obj->mesh_source != NULL ? (1u << 0) : 0u) |
       (obj->late_desc_lazy_twin ? (1u << 1) : 0u) |
       (dev->vk.enabled_features.meshShader ? (1u << 2) : 0u) |
       (obj->clip_m1_1 ? (1u << 3) : 0u) |
       (dev->vk.enabled_features.sparseResidencyBuffer ? (1u << 4) : 0u) |
-      ((hk_image_uab_key(dev->dev.chip, &dev->vk.enabled_features,
-                          mesa_to_vk_shader_stage(obj->vk.stage), 0) &
-        HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND) ? (1u << 5) : 0u) |
+      ((uab & HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND) ? (1u << 5) : 0u) |
       (obj->border_source != NULL ? (1u << 6) : 0u) |
       (effective_lod_bias ? (1u << 7) : 0u);
    /* hk_compile_twin() compiles for these as well, and keeps sw_vs_source. */
@@ -30934,7 +30957,13 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
       (dev->vk.enabled_features.rayTracingPositionFetch ? (1u << 2) : 0u) |
       (obj->store_window_source != NULL ? (1u << 3) : 0u) |
       (obj->sparse_bda_deferred_store_window ? (1u << 4) : 0u) |
-      (twin_kind == HK_TWIN_STORE_WINDOW ? (1u << 5) : 0u);
+      (twin_kind == HK_TWIN_STORE_WINDOW ? (1u << 5) : 0u) |
+      ((uab & HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND) ? (1u << 6) : 0u) |
+      (dev->gen1_native_rq ? (1u << 7) : 0u);
+   const uint8_t flags5 =
+      (dev->m5_rt.enabled ? (1u << 0) : 0u) |
+      (dev->m5_native_as ? (1u << 1) : 0u) |
+      (dev->vk.enabled_features.rayTracingInvocationReorder ? (1u << 2) : 0u);
    const uint8_t per_vertex_twin = obj->per_vertex_twin;
    const uint8_t has_sw_vs_source = obj->sw_vs_source != NULL;
    const uint64_t per_vertex_slots =
@@ -30943,7 +30972,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   static const char tag[] = "hk emulation twin v8";
+   static const char tag[] = "hk emulation twin v9";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
    _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
    _mesa_blake3_update(&ctx, &stage, sizeof(stage));
@@ -30952,6 +30981,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    _mesa_blake3_update(&ctx, &flags2, sizeof(flags2));
    _mesa_blake3_update(&ctx, &flags3, sizeof(flags3));
    _mesa_blake3_update(&ctx, &flags4, sizeof(flags4));
+   _mesa_blake3_update(&ctx, &flags5, sizeof(flags5));
    _mesa_blake3_update(&ctx, &effective_min_lod_mask,
                        sizeof(effective_min_lod_mask));
    _mesa_blake3_update(&ctx, &effective_sw_mask,

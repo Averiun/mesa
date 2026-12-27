@@ -101,6 +101,20 @@ bool hk_sparse_alias_bind_buffer(struct hk_device *dev,
                                  struct hk_buffer *buffer,
                                  const VkSparseBufferMemoryBindInfo *bind,
                                  bool *deferred_drop);
+/* Two-phase sparse buffer bind for hk_sparse_buffer_bind_memory():
+ * prepare validates/pre-allocates and raises alias_live for any new alias
+ * before bo_bind() without mutating buffer->sparse_va_table; commit applies
+ * the bind to sparse_va_table only after bo_bind() succeeds; abort releases
+ * tentative refs and marks overflow while leaving sparse_va_table intact. */
+bool hk_sparse_alias_prepare_buffer(struct hk_device *dev,
+                                    struct hk_buffer *buffer,
+                                    const VkSparseBufferMemoryBindInfo *bind);
+void hk_sparse_alias_commit_buffer(struct hk_device *dev,
+                                   struct hk_buffer *buffer,
+                                   const VkSparseBufferMemoryBindInfo *bind);
+void hk_sparse_alias_abort_buffer(struct hk_device *dev,
+                                  struct hk_buffer *buffer,
+                                  const VkSparseBufferMemoryBindInfo *bind);
 void hk_sparse_alias_bind_ops(struct hk_device *dev,
                               struct hk_sparse_va_table *tbl,
                               uint64_t va_size_B,
