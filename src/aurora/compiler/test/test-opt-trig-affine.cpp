@@ -273,6 +273,30 @@ TEST(OptTrigIdentities, HalfOverflowReachesInfinity)
    }
 }
 
+TEST(OptTrigIdentities, SaturatedNaNIsZero)
+{
+   nir_builder b = make_compute_shader("saturated_nan");
+   nir_def *x = load_in(&b, 0);
+
+   /* fract(x) * 0.5 + 0.5 is in [0.5, 1] or NaN, and fsat(NaN) is 0. */
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *f =
+      nir_fadd_imm(&b, nir_fmul_imm(&b, nir_ffract(&b, x), 0.5f), 0.5f);
+   nir_def *m = nir_fmin(&b, nir_fsat(&b, f), nir_imm_float(&b, 0.9f));
+   nir_def *small = nir_fge(&b, nir_imm_float(&b, 0.25f), m);
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   store_out(&b, 0, nir_b2f32(&b, small));
+   store_out(&b, 1, nir_frcp(&b, x)); /* ensure pass runs */
+
+   agx_nir_opt_trig_identities(b.shader, true);
+   nir_opt_dce(b.shader);
+
+   EXPECT_EQ(eval_shader(b.shader, {NAN})[0], 1.0f);
+   EXPECT_EQ(eval_shader(b.shader, {0.3f})[0], 0.0f);
+   ralloc_free(b.shader);
+}
+
 TEST(OptTrigIdentities, Lanczos4TapNativeAndNonNative)
 {
    static void (*const native_passes[])(nir_shader *) = {

@@ -182,8 +182,9 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
       if (src->num_components != 1)
          return iv_unknown();
       struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      /* fsat(NaN) is 0, so a possible NaN pulls the lower bound down to 0. */
       return (struct fp_interval){
-         .lo = fmax(0.0, fmin(1.0, ia.lo)),
+         .lo = ia.may_be_nan ? 0.0 : fmax(0.0, fmin(1.0, ia.lo)),
          .hi = fmax(0.0, fmin(1.0, ia.hi)),
          .may_be_nan = ia.may_be_nan,
          .valid = true,
