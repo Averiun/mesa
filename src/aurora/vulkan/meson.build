@@ -4975,7 +4975,7 @@ if with_tests
       '-Wl,--wrap=hk_pool_alloc_from_slow',
       '-Wl,--wrap=hk_pool_cs_alloc',
       '-Wl,--wrap=hk_dispatch_precomp',
-      '-Wl,--wrap=hk_xfer_check_draw_slow']),
+      '-Wl,--wrap=hk_cmd_begin_generated_draws']),
     timeout : 30, suite : ['asahi'])
 endif
 

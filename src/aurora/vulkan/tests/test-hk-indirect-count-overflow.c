@@ -57,10 +57,10 @@ static uint32_t last_cs_alloc_size;
 static unsigned dispatch_precomp_calls;
 static enum libagx_program last_dispatch_precomp_prog;
 
-static bool capture_xfer_check;
-static unsigned xfer_check_calls;
-static uint64_t xfer_check_lo[4];
-static uint64_t xfer_check_hi[4];
+static bool capture_begin_generated_draws;
+static unsigned begin_generated_draws_calls;
+static uint64_t begin_generated_draws_args[4];
+static uint64_t begin_generated_draws_size[4];
 
 struct agx_ptr __real_hk_pool_alloc_from_slow(struct hk_cmd_buffer *cmd,
                                               struct hk_uploader *uploader,
@@ -123,24 +123,26 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
 }
 
-void __real_hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd,
-                                    uint64_t extra_lo, uint64_t extra_hi);
-void __wrap_hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd,
-                                    uint64_t extra_lo, uint64_t extra_hi);
+void __real_hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd,
+                                         uint64_t args, uint64_t args_size_B,
+                                         uint64_t count);
+void __wrap_hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd,
+                                         uint64_t args, uint64_t args_size_B,
+                                         uint64_t count);
 
 void
-__wrap_hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd, uint64_t extra_lo,
-                               uint64_t extra_hi)
+__wrap_hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
+                                    uint64_t args_size_B, uint64_t count)
 {
-   if (capture_xfer_check) {
-      if (xfer_check_calls < ARRAY_SIZE(xfer_check_lo)) {
-         xfer_check_lo[xfer_check_calls] = extra_lo;
-         xfer_check_hi[xfer_check_calls] = extra_hi;
+   if (capture_begin_generated_draws) {
+      if (begin_generated_draws_calls < ARRAY_SIZE(begin_generated_draws_args)) {
+         begin_generated_draws_args[begin_generated_draws_calls] = args;
+         begin_generated_draws_size[begin_generated_draws_calls] = args_size_B;
       }
-      xfer_check_calls++;
+      begin_generated_draws_calls++;
       return;
    }
-   __real_hk_xfer_check_draw_slow(cmd, extra_lo, extra_hi);
+   __real_hk_cmd_begin_generated_draws(cmd, args, args_size_B, count);
 }
 
 static void
@@ -154,10 +156,10 @@ reset_hooks(void)
    last_cs_alloc_size = 0;
    dispatch_precomp_calls = 0;
    last_dispatch_precomp_prog = 0;
-   capture_xfer_check = false;
-   xfer_check_calls = 0;
-   memset(xfer_check_lo, 0, sizeof(xfer_check_lo));
-   memset(xfer_check_hi, 0, sizeof(xfer_check_hi));
+   capture_begin_generated_draws = false;
+   begin_generated_draws_calls = 0;
+   memset(begin_generated_draws_args, 0, sizeof(begin_generated_draws_args));
+   memset(begin_generated_draws_size, 0, sizeof(begin_generated_draws_size));
 }
 
 struct fixture {
@@ -633,16 +635,16 @@ test_dgc_trailing_token_xfer_coverage(void)
    };
 
    const uint64_t base = 0x20000000ULL;
-   struct hk_cs dummy_xfer = {0};
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       struct fixture f;
       fixture_init(&f, AGX_CHIP_G14G);
       reset_hooks();
-      capture_xfer_check = true;
-      /* Mark a pending transfer so hk_xfer_check_draw() calls our wrapped
-       * hk_xfer_check_draw_slow() with the exact [lo, hi) range. */
-      f.cmd.sync.xfer_any = &dummy_xfer;
+      /* Intercept the cross-TU call from hk_generated_commands.c to
+       * hk_cmd_begin_generated_draws() so the exact [args, args + size_B)
+       * span passed into hk_xfer_check_draw() is checked regardless of
+       * compiler intra-TU inlining. */
+      capture_begin_generated_draws = true;
       /* Stop cleanly on the first pool allocation inside
        * hk_generated_token_sequences(). */
       f.cmd.uploader.main.offset = f.cmd.uploader.main.capacity;
@@ -687,9 +689,9 @@ test_dgc_trailing_token_xfer_coverage(void)
       hk_CmdExecuteGeneratedCommandsEXT(hk_cmd_buffer_to_handle(&f.cmd), false,
                                         &info);
 
-      CHECK(xfer_check_calls == 1);
-      CHECK(xfer_check_lo[0] == base);
-      CHECK(xfer_check_hi[0] == base + cases[i].expect_span);
+      CHECK(begin_generated_draws_calls == 1);
+      CHECK(begin_generated_draws_args[0] == base);
+      CHECK(begin_generated_draws_size[0] == cases[i].expect_span);
 
       hk_DestroyIndirectCommandsLayoutEXT(hk_device_to_handle(&f.dev), layout,
                                           NULL);
