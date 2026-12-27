@@ -4,8 +4,15 @@
 #include "agx3_binder.h"
 
 static bool
-source_valid(struct agx3_uniform_integer_src s, bool half, unsigned gprs)
+source_valid(struct agx3_uniform_integer_src s, bool m5, bool half, bool addend,
+             bool mad, unsigned gprs)
 {
+   const bool eff_half = half || s.half;
+   if (s.half && (!m5 || !mad || addend || s.kind != AGX3_UI_REGISTER))
+      return false;
+   if (s.sign_extend && (!m5 || !mad || addend || !s.half ||
+                         s.kind != AGX3_UI_REGISTER))
+      return false;
    if (s.kind == AGX3_UI_IMMEDIATE) {
       if (s.cache || s.discard)
          return false;
@@ -15,7 +22,7 @@ source_valid(struct agx3_uniform_integer_src s, bool half, unsigned gprs)
       return false;
    if (s.value >=
           (s.kind == AGX3_UI_REGISTER ? gprs : 512) ||
-       (!half && (s.value & 1)) || (s.cache && s.discard))
+       (!eff_half && (s.value & 1)) || (s.cache && s.discard))
       return false;
    return s.kind != AGX3_UI_UNIFORM || (!s.cache && !s.discard);
 }
@@ -41,7 +48,7 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    struct agx3_uniform_integer_src src[3];
    memcpy(src, d->src, sizeof(src));
    for (unsigned i = 0; i < count; ++i)
-      if (!source_valid(src[i], d->half, gprs))
+      if (!source_valid(src[i], m5, d->half, mad && i == 2, mad, gprs))
          return false;
 
    /* Canonicalize commutative unshifted AGX3B forms with a uniform multiplier
@@ -115,10 +122,13 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
       unsigned base = 15 + i * (bitwise ? 14 : 15);
       FIELD(base + src[i].kind - 1, src[i].value);
       FIELD(base + 8, src[i].kind);
-      FIELD(base + 9, src[i].kind == AGX3_UI_ZERO ? 1 : width);
+      FIELD(base + 9,
+            src[i].kind == AGX3_UI_ZERO ? 1 : (src[i].half ? 1 : width));
       if (src[i].kind == AGX3_UI_REGISTER) {
          FIELD(base + 10, src[i].cache);
          FIELD(base + 12, src[i].discard);
+         if (src[i].sign_extend)
+            FIELD(base + 13, 1);
       }
    }
    if (d->shift)

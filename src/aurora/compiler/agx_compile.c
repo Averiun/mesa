@@ -8532,8 +8532,12 @@ agx3_native_half_imad(const struct agx_device_key *dev, const agx_instr *I)
 
    const agx_index c = I->src[2];
    const bool no_addend = c.type == AGX_INDEX_IMMEDIATE && c.value == 0;
+   const bool uniform_addend =
+      agx_is_agx3d(dev) && halves == 2 && c.type == AGX_INDEX_UNIFORM &&
+      !c.memory && c.size == AGX_SIZE_32 && agx_channels(c) == 1 &&
+      !(c.value & 1) && c.value < 512;
    if (c.abs || c.neg ||
-       (!no_addend &&
+       (!no_addend && !uniform_addend &&
         (c.type != AGX_INDEX_NORMAL || c.memory ||
          c.size != AGX_SIZE_32 || agx_channels(c) != 1)))
       return false;

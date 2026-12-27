@@ -6,9 +6,10 @@
 
 /* Shared pre/post-RA domain check: preserve only encodable uniform operands. */
 static inline bool
-agx3_uniform_integer_for_encoding(enum agx_isa_encoding enc,
-                                  const agx_instr *I, bool post_ra,
-                                  struct agx3_uniform_integer_desc *d)
+agx3_uniform_integer_for_encoding_ext(enum agx_isa_encoding enc,
+                                      bool emit_agx3d, const agx_instr *I,
+                                      bool post_ra,
+                                      struct agx3_uniform_integer_desc *d)
 {
    if (enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C)
       return false;
@@ -77,15 +78,28 @@ agx3_uniform_integer_for_encoding(enum agx_isa_encoding enc,
       }
    }
 
+   /* On AGX3D, widening 16x16->32 IMAD admits a 32-bit uniform addend
+    * (`imadd32` with f24=1, f39=1, f54=2 and f28/f43 sign-extend bits). */
+   const enum agx_index_type reg_type =
+      post_ra ? AGX_INDEX_REGISTER : AGX_INDEX_NORMAL;
+   const bool narrow_imad_u32 =
+      enc == AGX_ISA_ENCODING_AGX3C && emit_agx3d &&
+      I->op == AGX_OPCODE_IMAD && I->dest[0].size == AGX_SIZE_32 &&
+      I->src[0].type == reg_type && I->src[0].size == AGX_SIZE_16 &&
+      I->src[1].type == reg_type && I->src[1].size == AGX_SIZE_16 &&
+      I->src[2].type == AGX_INDEX_UNIFORM && I->src[2].size == AGX_SIZE_32;
+
    for (unsigned i = 0; i < count; ++i) {
       const unsigned s = order[i];
       const agx_index src = I->src[s];
+      const bool narrow_mul = narrow_imad_u32 && i < 2;
       const bool imm =
          src.type == AGX_INDEX_IMMEDIATE && src.value <= 255;
-      if (src.memory || src.abs ||
+      if (src.memory || (src.abs && !narrow_mul) ||
           (src.neg && !(I->op == AGX_OPCODE_IADD && s == 1)) ||
           (post_ra && src.kill) || (src.cache && src.discard) ||
-          agx_channels(src) != 1 || (!imm && src.size != I->dest[0].size))
+          agx_channels(src) != 1 ||
+          (!imm && !narrow_mul && src.size != I->dest[0].size))
          return false;
       if (imm) {
          d->src[i].kind = AGX3_UI_IMMEDIATE;
@@ -96,21 +110,31 @@ agx3_uniform_integer_for_encoding(enum agx_isa_encoding enc,
             return false;
          d->src[i].kind = AGX3_UI_UNIFORM;
          d->src[i].value = src.value;
-      } else if (src.type ==
-                 (post_ra ? AGX_INDEX_REGISTER : AGX_INDEX_NORMAL)) {
+      } else if (src.type == reg_type) {
+         const bool src_half = d->half || narrow_mul;
          if (post_ra && (src.value >= gprs ||
-                         (!d->half && (src.value & 1))))
+                         (!src_half && (src.value & 1))))
             return false;
          d->src[i].kind = AGX3_UI_REGISTER;
          d->src[i].value = post_ra ? src.value : 0;
          d->src[i].cache = post_ra && src.cache;
          d->src[i].discard = post_ra && src.discard;
+         d->src[i].half = narrow_mul;
+         d->src[i].sign_extend = narrow_mul && !src.abs;
       } else {
          return false;
       }
    }
 
    return agx3_uniform_integer_operands_valid(enc, d);
+}
+
+static inline bool
+agx3_uniform_integer_for_encoding(enum agx_isa_encoding enc,
+                                  const agx_instr *I, bool post_ra,
+                                  struct agx3_uniform_integer_desc *d)
+{
+   return agx3_uniform_integer_for_encoding_ext(enc, false, I, post_ra, d);
 }
 
 static inline bool

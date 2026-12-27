@@ -799,3 +799,101 @@ TEST(AGX3IntegerLowering, Agx3bLowersIabsToCompareSelect)
    }
    glsl_type_singleton_decref();
 }
+
+TEST(AGX3UniformInteger, Agx3dNarrowImadUniformAddend)
+{
+   for (bool sign_a : {false, true}) {
+      for (bool sign_b : {false, true}) {
+         SCOPED_TRACE(testing::Message()
+                      << "sign_a=" << sign_a << " sign_b=" << sign_b);
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_index a = agx_temp(b->shader, AGX_SIZE_16);
+         agx_index m = agx_temp(b->shader, AGX_SIZE_16);
+         if (!sign_a)
+            a.abs = true;
+         if (!sign_b)
+            m.abs = true;
+         agx_index u = agx_uniform(508, AGX_SIZE_32);
+         agx_instr *I =
+            agx_imad_to(b, agx_temp(b->shader, AGX_SIZE_32), a, m, u, 0);
+
+         /* AGX3D accepts 16x16->32 IMAD with a 32-bit uniform addend;
+          * non-AGX3D AGX3C and AGX3B still keep the domain closed. */
+         agx3_uniform_integer_desc d;
+         ASSERT_TRUE(agx3_uniform_integer_for_encoding_ext(
+            AGX_ISA_ENCODING_AGX3C, true, I, false, &d));
+         EXPECT_FALSE(agx3_uniform_integer_for_encoding_ext(
+            AGX_ISA_ENCODING_AGX3C, false, I, false, &d));
+         EXPECT_FALSE(agx3_uniform_integer_for_encoding_ext(
+            AGX_ISA_ENCODING_AGX3B, false, I, false, &d));
+
+         agx_lower_uniform_sources(b->shader);
+         EXPECT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(I->src[2].value, 508u);
+
+         I->dest[0] = agx_register(10, AGX_SIZE_32);
+         I->src[0] = agx_register(7, AGX_SIZE_16);
+         I->src[0].abs = !sign_a;
+         I->src[0].discard = true;
+         I->src[1] = agx_register(9, AGX_SIZE_16);
+         I->src[1].abs = !sign_b;
+         I->src[1].cache = true;
+         ASSERT_TRUE(agx3_uniform_integer_for_encoding_ext(
+            AGX_ISA_ENCODING_AGX3C, true, I, true, &d));
+         EXPECT_TRUE(d.src[0].half);
+         EXPECT_TRUE(d.src[1].half);
+         EXPECT_FALSE(d.src[2].half);
+         EXPECT_EQ(d.src[0].sign_extend, sign_a);
+         EXPECT_EQ(d.src[1].sign_extend, sign_b);
+         d.wait_mask = 0x5;
+
+         uint8_t bytes[16] = {};
+         uint8_t length = 0;
+         ASSERT_TRUE(agx3_uniform_integer_encode(AGX_ISA_ENCODING_AGX3C, &d,
+                                                 bytes, &length));
+         ASSERT_GT(length, 0u);
+
+         uint64_t f_c[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(&agx3c_table, bytes, length, AGX3_MN_imadd32, f_c),
+                   0);
+         EXPECT_EQ(f_c[2], 10u);
+         EXPECT_EQ(f_c[10], 2u);
+         EXPECT_EQ(f_c[16], 7u);
+         EXPECT_EQ(f_c[24], 1u);
+         EXPECT_EQ(f_c[28], sign_a ? 1u : 0u);
+         EXPECT_EQ(f_c[31], 9u);
+         EXPECT_EQ(f_c[39], 1u);
+         EXPECT_EQ(f_c[43], sign_b ? 1u : 0u);
+         EXPECT_EQ(f_c[47], 508u);
+         EXPECT_EQ(f_c[53], 3u);
+         EXPECT_EQ(f_c[54], 2u);
+
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         memcpy(util_dynarray_grow_bytes(&bin, 1, length), bytes, length);
+         const char *why = nullptr;
+         unsigned fail_offset = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_offset))
+            << (why ? why : "unknown");
+         uint64_t f_d[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(&agx3d_table, (const uint8_t *)bin.data, bin.size,
+                               AGX3_MN_imadd32, f_d),
+                   0);
+         EXPECT_EQ(f_d[2], 10u);
+         EXPECT_EQ(f_d[10], 2u);
+         EXPECT_EQ(f_d[24], 1u);
+         EXPECT_EQ(f_d[28], sign_a ? 1u : 0u);
+         EXPECT_EQ(f_d[39], 1u);
+         EXPECT_EQ(f_d[43], sign_b ? 1u : 0u);
+         EXPECT_EQ(f_d[53], 3u);
+         EXPECT_EQ(f_d[54], 2u);
+         util_dynarray_fini(&bin);
+         ralloc_free(mem);
+      }
+   }
+}
