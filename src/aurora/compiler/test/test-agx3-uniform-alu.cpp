@@ -80,10 +80,20 @@ TEST(AGX3UniformALU, PackedUniformLoadPointerBoundaries)
       }
       ralloc_free(mem);
    }
-   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
       AGX_OPCODE_DEVICE_STORE, 1, 448, AGX_SIZE_64));
-   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
       AGX_OPCODE_ATOMIC, 1, 448, AGX_SIZE_64));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 508, AGX_SIZE_64));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_ATOMIC, 1, 508, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 450, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_ATOMIC, 1, 510, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 512, AGX_SIZE_64));
 }
 
 static uint32_t

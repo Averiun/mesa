@@ -39287,14 +39287,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                key->reserved_preamble, info->push_count);
       if (post_opt_progress)
          NIR_PASS(_, nir, nir_opt_dce);
-      /* The launch's copies, if any, sit above every export. On AGX3B, device
-       * loads, stores, and atomics all read four-half-aligned bases across
-       * u0..u508. On AGX3C, device loads read u0..u508 directly while device
-       * stores and atomics require u0..u252, so place store/atomic bases low
-       * without crowding the low file with load bases. */
+      /* The launch's copies, if any, sit above every export. On AGX3B and
+       * AGX3C (including G18G/AGX3D), device loads, stores, and atomics all
+       * read four-half-aligned bases across u0..u508, so keep the low uniform
+       * file uncrowded for texture/sampler handles and branch/select flags. */
       unsigned push_count = info->push_count;
-      const bool place_store_bases_low =
-         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
       /* Branch flags compare in place from the low file across all AGX3
        * encodings (AGX3B, AGX3C, AGX3D); select flags on AGX3B. */
       const bool place_branch_flags_low =
@@ -39308,8 +39305,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
                                             : push_count,
                &push_count, max_preamble_allocated, false,
-               place_store_bases_low, place_branch_flags_low, is_agx3b,
-               is_agx3b || place_store_bases_low);
+               false, place_branch_flags_low, is_agx3b, is_agx3);
       info->push_count = push_count;
       if (is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
          NIR_PASS(post_opt_progress, nir,
