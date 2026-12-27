@@ -1670,6 +1670,7 @@ static void
 agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
                         bool write)
 {
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_bo *bos[2] = {rsrc->bo,
                             rsrc->separate_stencil ? rsrc->separate_stencil->bo
@@ -1680,14 +1681,41 @@ agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
       if (!bo)
          continue;
 
-      const uint64_t writer = p_atomic_read(&bo->writer);
-      if (writer && agx_bo_writer_queue(writer) != ctx->queue_id) {
-         uint32_t syncobj = agx_bo_writer_syncobj(writer);
-         int ret;
-         do {
-            ret = drmSyncobjWait(dev->fd, &syncobj, 1, INT64_MAX,
-                                 DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-         } while (ret == -EINTR);
+      const uint64_t initial_writer = p_atomic_read(&bo->writer);
+      if (initial_writer &&
+          agx_bo_writer_queue(initial_writer) != ctx->queue_id) {
+         uint32_t wait_syncobj = 0;
+         bool pooled = false;
+
+         /* Hold screen->destroy_lock while cloning the foreign context's
+          * batch syncobj into a private pooled handle so concurrent context
+          * destruction cannot destroy or reuse the handle underneath the wait.
+          * Release the lock before the potentially blocking wait. */
+         u_rwlock_rdlock(&screen->destroy_lock);
+         const uint64_t writer = p_atomic_read(&bo->writer);
+         if (writer && agx_bo_writer_queue(writer) != ctx->queue_id) {
+            uint32_t syncobj = agx_bo_writer_syncobj(writer);
+            uint32_t tmp = 0;
+            if (agx_acquire_submit_syncobj(screen, &tmp) == 0) {
+               if (drmSyncobjTransfer(dev->fd, tmp, 0, syncobj, 0, 0) == 0) {
+                  wait_syncobj = tmp;
+                  pooled = true;
+               } else {
+                  agx_recycle_submit_syncobj(screen, tmp);
+               }
+            }
+            if (!pooled) {
+               agx_syncobj_wait_retry(dev->fd, &syncobj, 1, INT64_MAX,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+            }
+         }
+         u_rwlock_rdunlock(&screen->destroy_lock);
+
+         if (pooled) {
+            agx_syncobj_wait_retry(dev->fd, &wait_syncobj, 1, INT64_MAX,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+            agx_recycle_submit_syncobj(screen, wait_syncobj);
+         }
       }
 
       if ((bo->flags & AGX_BO_SHARED) && bo->prime_fd >= 0) {
@@ -4373,6 +4401,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    p_atomic_inc(&screen->num_contexts);
    ctx->last_screen_desc_gen =
       p_atomic_read(&agx_screen(screen)->desc_generation);
+   ctx->last_shader_delete_gen =
+      p_atomic_read(&agx_screen(screen)->shader_delete_gen);
 
    if (!(flags & PIPE_CONTEXT_PREFER_THREADED) ||
        (flags & PIPE_CONTEXT_COMPUTE_ONLY))

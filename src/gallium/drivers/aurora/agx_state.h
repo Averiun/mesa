@@ -1314,6 +1314,7 @@ struct agx_context {
    } linked;
    uint32_t dirty;
    uint64_t last_screen_desc_gen;
+   uint64_t last_shader_delete_gen;
 
    /* ASAHI_MESA_DEBUG=perf, accumulated until PIPE_FLUSH_END_OF_FRAME. */
    struct {
@@ -1450,6 +1451,7 @@ struct agx_context {
    struct draw_context *xfb_draw;
    struct vbuf_render *xfb_render;
    struct hash_table_u64 *xfb_shaders;
+   bool xfb_cpu_done;
 
    /* G17G renders one colour attachment at a time: while an application draw
     * is split, the bound framebuffer holds attachment g17g_mrt_rt alone at
@@ -1921,6 +1923,10 @@ struct agx_screen {
    /* Monotonic generation bumped on every resource BO/layout swap so peer
     * share-group contexts re-upload descriptors and VBOs. */
    uint64_t desc_generation;
+   /* Monotonic generation bumped when any shader CSO is deleted while multiple
+    * contexts exist on this screen, so peer contexts clear cached compiled or
+    * linked shader pointers before an allocator ABA reuse. */
+   uint64_t shader_delete_gen;
    /* Monotonic counter bumped whenever any context is created or destroyed on
     * this screen, paired with agx_resource::create_context_seq to prove no
     * second context could have touched or bound a resource. */
@@ -2086,6 +2092,54 @@ agx_sync_screen_desc_gen(struct agx_context *ctx)
          AGX_STAGE_DIRTY_IMAGE | AGX_STAGE_DIRTY_CONST | AGX_STAGE_DIRTY_SSBO;
    }
    ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS;
+}
+
+static inline void
+agx_clear_active_batch_shader_caches(struct agx_context *ctx)
+{
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      batch->g17p_fragment_shader = NULL;
+      batch->g17p_fragment_linked = NULL;
+      batch->g17p_fragment_program = 0;
+      batch->g17p_latched_vs_shader = NULL;
+      batch->g17p_have_latched_vs = false;
+      batch->g17p_bind_tail_latched = false;
+      batch->repeat.valid = false;
+      batch->repeat.program_ok = false;
+      batch->repeat.vs = NULL;
+      batch->repeat.linked_vs = NULL;
+      batch->repeat.fs = NULL;
+      batch->repeat.linked_fs = NULL;
+      batch->repeat.plan = NULL;
+   }
+}
+
+static inline void
+agx_sync_screen_shader_delete_gen(struct agx_context *ctx)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   const uint64_t gen = p_atomic_read(&screen->shader_delete_gen);
+   if (likely(ctx->last_shader_delete_gen == gen))
+      return;
+
+   ctx->last_shader_delete_gen = gen;
+   if (ctx->vs || ctx->linked.vs) {
+      ctx->vs = NULL;
+      ctx->linked.vs = NULL;
+      ctx->dirty |= AGX_DIRTY_VS_PROG;
+   }
+   if (ctx->fs || ctx->linked.fs) {
+      ctx->fs = NULL;
+      ctx->linked.fs = NULL;
+      ctx->dirty |= AGX_DIRTY_FS_PROG;
+   }
+   ctx->gs = NULL;
+   ctx->linked.gs_copy = NULL;
+   ctx->tcs = NULL;
+
+   agx_clear_active_batch_shader_caches(ctx);
 }
 
 /* Under u_threaded_context, PIPE_MAP_THREAD_SAFE unmaps update
@@ -2719,6 +2773,8 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
                                       struct agx_bo *bo, uint64_t address);
 
 void agx_batch_init_state(struct agx_batch *batch);
+bool agx_update_vs(struct agx_batch *batch, unsigned index_size_B);
+bool agx_update_fs(struct agx_batch *batch);
 void agx_flush_shader_readers(struct agx_context *ctx);
 void agx_batch_record_barriers(struct agx_batch *batch);
 

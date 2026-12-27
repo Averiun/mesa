@@ -19,6 +19,8 @@
 #include "draw/draw_private.h"
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
+#include "draw/draw_vs.h"
+#include "tgsi/tgsi_exec.h"
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "util/blob.h"
@@ -181,6 +183,19 @@ agx_xfb_cpu_init(struct agx_context *ctx)
 }
 
 static void
+agx_xfb_delete_dvs(struct draw_context *draw, struct draw_vertex_shader *dvs)
+{
+   if (draw->vs.vertex_shader == dvs)
+      draw_bind_vertex_shader(draw, NULL);
+   /* vs_exec_delete() frees dvs->state.tokens without clearing
+    * machine->Tokens, allowing allocator ABA reuse to skip rebinding. */
+   if (!draw->llvm && draw->vs.tgsi.machine &&
+       draw->vs.tgsi.machine->Tokens == dvs->state.tokens)
+      draw->vs.tgsi.machine->Tokens = NULL;
+   draw_delete_vertex_shader(draw, dvs);
+}
+
+static void
 agx_xfb_cpu_clear_shaders_locked(struct agx_context *ctx)
 {
    if (!ctx->xfb_shaders)
@@ -188,10 +203,7 @@ agx_xfb_cpu_clear_shaders_locked(struct agx_context *ctx)
 
    if (ctx->xfb_draw) {
       hash_table_u64_foreach(ctx->xfb_shaders, entry) {
-         struct draw_vertex_shader *dvs = entry.data;
-         if (ctx->xfb_draw->vs.vertex_shader == dvs)
-            draw_bind_vertex_shader(ctx->xfb_draw, NULL);
-         draw_delete_vertex_shader(ctx->xfb_draw, dvs);
+         agx_xfb_delete_dvs(ctx->xfb_draw, entry.data);
       }
    }
    _mesa_hash_table_u64_clear(ctx->xfb_shaders);
@@ -239,9 +251,7 @@ agx_xfb_cpu_build_vs_locked(struct agx_context *ctx,
    struct draw_vertex_shader *prev =
       _mesa_hash_table_u64_search(ctx->xfb_shaders, key);
    if (prev) {
-      if (ctx->xfb_draw->vs.vertex_shader == prev)
-         draw_bind_vertex_shader(ctx->xfb_draw, NULL);
-      draw_delete_vertex_shader(ctx->xfb_draw, prev);
+      agx_xfb_delete_dvs(ctx->xfb_draw, prev);
       _mesa_hash_table_u64_remove(ctx->xfb_shaders, key);
    }
 
@@ -332,11 +342,8 @@ agx_xfb_cpu_delete_vs(struct agx_context *ctx, struct agx_uncompiled_shader *so)
          _mesa_hash_table_u64_search(ctx->xfb_shaders, key);
       if (dvs) {
          _mesa_hash_table_u64_remove(ctx->xfb_shaders, key);
-         if (ctx->xfb_draw) {
-            if (ctx->xfb_draw->vs.vertex_shader == dvs)
-               draw_bind_vertex_shader(ctx->xfb_draw, NULL);
-            draw_delete_vertex_shader(ctx->xfb_draw, dvs);
-         }
+         if (ctx->xfb_draw)
+            agx_xfb_delete_dvs(ctx->xfb_draw, dvs);
       }
    }
    simple_mtx_unlock(&ctx->xfb_cpu_lock);
