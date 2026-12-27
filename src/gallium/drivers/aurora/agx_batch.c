@@ -17,6 +17,7 @@
 #include "drm-uapi/dma-buf.h"
 #include "util/bitset.h"
 #include "util/libsync.h"
+#include "util/os_time.h"
 #include "util/u_dynarray.h"
 #include "util/u_range.h"
 #include "agx_device.h"
@@ -621,6 +622,9 @@ agx_batch_init(struct agx_context *ctx,
    batch->clear_stencil = 0;
    batch->varyings = 0;
    batch->heap = 0;
+   batch->heap_cpu = NULL;
+   assert(!batch->heap_rsrc);
+   batch->heap_rsrc = NULL;
    batch->initialized = false;
    batch->native_rejected = false;
    batch->compute_dropped = false;
@@ -716,6 +720,98 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
                 zs->texture ? util_format_short_name(zs->format) : "-",
                 batch->clear, batch->load, batch->last_fs_source);
    }
+}
+
+static void
+agx_batch_check_geometry_heap(struct agx_context *ctx, struct agx_batch *batch,
+                              bool reset)
+{
+   if (!batch->heap_rsrc)
+      return;
+
+   const uint32_t heap_B = batch->heap_rsrc->width0;
+   if (!reset && batch->heap_cpu && !batch->pool.failed &&
+       !batch->compute_dropped && heap_B >= POLY_HEAP_UNIT_B) {
+      struct agx_device *dev = agx_device(ctx->base.screen);
+      const uint32_t max_B = agx_geometry_heap_max_size_B(dev->total_ram_B);
+      const struct poly_heap h = *batch->heap_cpu;
+      const uint32_t size_B = h.size ? MIN2(h.size, heap_B) : heap_B;
+      const uint32_t capacity = size_B / POLY_HEAP_UNIT_B;
+      const uint32_t max_large = capacity / POLY_HEAP_LARGE_QUANTUM;
+      const bool overflowed =
+         h.bottom > capacity || h.large_demand > max_large ||
+         (h.refused & POLY_HEAP_REFUSED_ROOM) != 0;
+
+      if (overflowed) {
+         const uint32_t cur_B = MAX2(ctx->heap_size_B, size_B);
+         if (cur_B < max_B) {
+            const uint32_t next_B = MIN2(cur_B * 2u, max_B);
+            ctx->heap_size_B = next_B;
+            mesa_logw("aurora: geometry heap: a geometry, tessellation or "
+                      "index pass needed more than %u MiB; growing next "
+                      "batch heap to %u MiB",
+                      size_B >> 20, next_B >> 20);
+         } else if (!ctx->heap_drop_logged) {
+            ctx->heap_drop_logged = true;
+            mesa_logw("aurora: geometry heap: a geometry, tessellation or "
+                      "index pass needed more than %u MiB, the maximum on "
+                      "this context (reported once)",
+                      size_B >> 20);
+         }
+      }
+   }
+
+   assert(ctx->heap_batch_refs > 0);
+   ctx->heap_batch_refs--;
+   pipe_resource_reference(&batch->heap_rsrc, NULL);
+   batch->heap_cpu = NULL;
+
+   if (ctx->heap_batch_refs == 0) {
+      ctx->heap_last_used_ns = os_time_get_nano();
+      /* Release an undersized cached heap right away so it returns to the BO
+       * cache instead of sitting unused until the next draw allocates larger.
+       */
+      if (ctx->heap && ctx->heap->width0 < ctx->heap_size_B)
+         pipe_resource_reference(&ctx->heap, NULL);
+   }
+}
+
+bool
+agx_context_trim_heap_if_idle(struct agx_context *ctx, int64_t now_ns,
+                              int64_t idle_ns)
+{
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   if (!ctx->heap || ctx->heap_batch_refs != 0 || ctx->submit_quarantined ||
+       p_atomic_read(&ctx->any_faults) || agx_device_vm_failed(dev))
+      return false;
+
+   if (idle_ns > 0 && (now_ns < ctx->heap_last_used_ns ||
+                       now_ns - ctx->heap_last_used_ns < idle_ns))
+      return false;
+
+   pipe_resource_reference(&ctx->heap, NULL);
+   return true;
+}
+
+size_t
+agx_context_trim_scratch_if_idle(struct agx_context *ctx, int64_t now_ns,
+                                 int64_t idle_ns)
+{
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   if (ctx->submit_quarantined || p_atomic_read(&ctx->any_faults) ||
+       agx_device_vm_failed(dev))
+      return 0;
+
+   if (!BITSET_IS_EMPTY(ctx->batches.active) ||
+       !BITSET_IS_EMPTY(ctx->batches.queued) ||
+       !BITSET_IS_EMPTY(ctx->batches.submitted))
+      return 0;
+
+   size_t freed = 0;
+   freed += agx_scratch_trim_if_idle(&ctx->scratch_vs, now_ns, idle_ns);
+   freed += agx_scratch_trim_if_idle(&ctx->scratch_fs, now_ns, idle_ns);
+   freed += agx_scratch_trim_if_idle(&ctx->scratch_cs, now_ns, idle_ns);
+   return freed;
 }
 
 static void
@@ -820,6 +916,18 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
 
          agx_bo_unreference(dev, bo);
       }
+   }
+
+   agx_batch_check_geometry_heap(ctx, batch, reset);
+
+   if (!reset && (batch->vs_scratch || batch->fs_scratch || batch->cs_scratch)) {
+      const int64_t now_ns = os_time_get_nano();
+      if (batch->vs_scratch)
+         ctx->scratch_vs.last_used_ns = now_ns;
+      if (batch->fs_scratch)
+         ctx->scratch_fs.last_used_ns = now_ns;
+      if (batch->cs_scratch)
+         ctx->scratch_cs.last_used_ns = now_ns;
    }
 
    agx_bo_unreference(dev, screen->rodata);
@@ -989,6 +1097,24 @@ agx_cleanup_batches(struct agx_context *ctx)
    agx_retire_batch_group(ctx, batches[first], true);
 
    return freed;
+}
+
+unsigned
+agx_reap_completed_batches(struct agx_context *ctx)
+{
+   unsigned reaped = 0;
+
+   while (agx_cleanup_batches(ctx) >= 0)
+      reaped++;
+
+   if (ctx->heap || ctx->scratch_vs.buf || ctx->scratch_fs.buf ||
+       ctx->scratch_cs.buf) {
+      const int64_t now_ns = os_time_get_nano();
+      agx_context_trim_heap_if_idle(ctx, now_ns, AGX_GEOMETRY_HEAP_IDLE_NS);
+      agx_context_trim_scratch_if_idle(ctx, now_ns, AGX_SCRATCH_IDLE_TRIM_NS);
+   }
+
+   return reaped;
 }
 
 static struct agx_batch *
@@ -4042,9 +4168,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (ctx->batch == batch)
       ctx->batch = NULL;
 
-   /* Try to clean up up to two batches, to keep memory usage down */
-   if (agx_cleanup_batches(ctx) >= 0)
-      agx_cleanup_batches(ctx);
+   /* Reap all already-completed batches so retired encoders, pools, and BO
+    * references return to the BO cache promptly without accumulating. */
+   agx_reap_completed_batches(ctx);
 }
 
 static void
@@ -4501,8 +4627,7 @@ agx_submit_pending(struct agx_context *ctx)
    if (point_published)
       ctx->flush_last_seqid = seqid;
 
-   if (agx_cleanup_batches(ctx) >= 0)
-      agx_cleanup_batches(ctx);
+   agx_reap_completed_batches(ctx);
 }
 
 /* Return true if every shared dma-buf fd in @pfds has all fences relevant to

@@ -82,6 +82,7 @@
 #include "util/hash_table.h"
 #include "util/mesa-blake3.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/u_inlines.h"
 #include "util/u_index_modify.h"
@@ -19307,37 +19308,106 @@ agx_ia_update_without_draw(struct agx_context *ctx,
                  ib, ib_range_el);
 }
 
-static uint64_t
-agx_batch_heap(struct agx_batch *batch)
+uint32_t
+agx_geometry_heap_max_size_B(uint64_t total_ram_B)
+{
+   /* Match Borealis hk_geometry_heap_max_size_B(): allow growth above the
+    * 128 MiB default up to the largest power of two <= RAM/32 (capped at
+    * 512 MiB), never below 128 MiB.
+    */
+   uint64_t max_B = total_ram_B / 32;
+   max_B = max_B ? (1ull << util_logbase2_64(max_B)) : 0;
+   return (uint32_t)CLAMP(max_B, AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B,
+                          AGX_GEOMETRY_HEAP_MAX_SIZE_B);
+}
+
+uint32_t
+agx_geometry_heap_target_size(uint64_t total_ram_B, uint32_t current_B,
+                              uint32_t min_size_B)
+{
+   const uint32_t max_B = agx_geometry_heap_max_size_B(total_ram_B);
+   uint32_t target_B =
+      current_B ? current_B : AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B;
+
+   if (min_size_B > target_B) {
+      if (min_size_B >= max_B)
+         target_B = max_B;
+      else
+         target_B = (uint32_t)util_next_power_of_two64(min_size_B);
+   }
+
+   return CLAMP(target_B, AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B, max_B);
+}
+
+uint64_t
+agx_batch_heap_sized(struct agx_batch *batch, uint32_t min_size_B)
 {
    struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   const uint32_t target_B =
+      agx_geometry_heap_target_size(dev->total_ram_B, ctx->heap_size_B,
+                                    min_size_B);
+
+   if (target_B > ctx->heap_size_B)
+      ctx->heap_size_B = target_B;
 
    if (!batch->heap) {
-      uint32_t size = 128 * 1024 * 1024;
+      if (!ctx->heap || ctx->heap->width0 < target_B) {
+         struct pipe_resource *new_heap = pipe_buffer_create(
+            ctx->base.screen, PIPE_BIND_INDEX_BUFFER | PIPE_BIND_SHADER_BUFFER,
+            PIPE_USAGE_DEFAULT, target_B);
 
-      if (!ctx->heap) {
-         ctx->heap = pipe_buffer_create(ctx->base.screen, PIPE_BIND_GLOBAL,
-                                        PIPE_USAGE_DEFAULT, size);
-
-         /* The batch is dropped (agx_batch_alloc_failed) */
-         if (!ctx->heap) {
+         if (new_heap) {
+            pipe_resource_reference(&ctx->heap, NULL);
+            ctx->heap = new_heap;
+         } else if (!ctx->heap) {
+            /* The batch is dropped (agx_batch_alloc_failed) */
             batch->pool.failed = true;
             return 0;
          }
+         /* On growth OOM with an existing smaller heap, keep the smaller heap
+          * for this batch rather than failing the draw. */
       }
 
+      /* Hold a local reference across agx_batch_writes() so a hazard-driven
+       * flush or retirement cannot replace or free the resource underneath us.
+       */
+      struct pipe_resource *heap_rsrc = NULL;
+      pipe_resource_reference(&heap_rsrc, ctx->heap);
+      struct agx_resource *rsrc = agx_resource(heap_rsrc);
+      const uint32_t actual_size =
+         (uint32_t)MIN2((uint64_t)heap_rsrc->width0, (uint64_t)rsrc->bo->size);
+
       struct poly_heap heap = {
-         .base = agx_resource(ctx->heap)->bo->va->addr,
-         .size = size,
+         .base = rsrc->bo->va->addr,
+         .size = actual_size,
       };
 
-      agx_batch_writes(batch, agx_resource(ctx->heap), 0);
+      agx_batch_writes(batch, rsrc, 0);
 
-      batch->heap =
-         agx_pool_upload_aligned(&batch->pool, &heap, sizeof(heap), 8);
+      struct agx_ptr ptr =
+         agx_pool_alloc_aligned(&batch->pool, sizeof(heap), 8);
+      if (unlikely(!ptr.gpu || agx_batch_alloc_failed(batch))) {
+         batch->pool.failed = true;
+         pipe_resource_reference(&heap_rsrc, NULL);
+         return 0;
+      }
+
+      memcpy(ptr.cpu, &heap, sizeof(heap));
+      batch->heap = ptr.gpu;
+      batch->heap_cpu = ptr.cpu;
+      batch->heap_rsrc = heap_rsrc;
+      ctx->heap_batch_refs++;
+      ctx->heap_last_used_ns = os_time_get_nano();
    }
 
    return batch->heap;
+}
+
+static uint64_t
+agx_batch_heap(struct agx_batch *batch)
+{
+   return agx_batch_heap_sized(batch, 0);
 }
 
 static uint64_t
@@ -19634,8 +19704,21 @@ agx_draw_without_restart(struct agx_batch *batch,
     * a direct draw (necessarily only one). This unifies the code paths.
     */
    struct pipe_draw_indirect_info indirect_synthesized = {.draw_count = 1};
+   uint32_t min_heap_B = 0;
 
    if (!indirect) {
+      /* Upper bound on unrolled index buffer bytes (matches
+       * poly_setup_unroll_for_draw), letting direct draws that exceed the
+       * 128 MiB default request a larger heap up front when system RAM allows.
+       */
+      uint64_t max_prims =
+         u_decomposed_prims_for_vertices(info->mode, draw->count);
+      uint64_t max_verts = max_prims * mesa_vertices_per_prim(info->mode);
+      uint64_t need_B = max_verts * info->index_size;
+      min_heap_B = need_B >= AGX_GEOMETRY_HEAP_MAX_SIZE_B
+                      ? AGX_GEOMETRY_HEAP_MAX_SIZE_B
+                      : (uint32_t)need_B;
+
       /* Adds in the offset so set to 0 in the desc */
       ib = agx_index_buffer_direct_ptr(batch, draw, info, &ib_extent);
 
@@ -19668,7 +19751,7 @@ agx_draw_without_restart(struct agx_batch *batch,
       &out_draws_rsrc.bo);
 
    struct libagx_unroll_restart_args unroll = {
-      .heap = agx_batch_heap(batch),
+      .heap = agx_batch_heap_sized(batch, min_heap_B),
       .index_buffer = ib,
       .out_draw = out_draws.gpu,
       .restart_index = info->restart_index,
@@ -19680,7 +19763,8 @@ agx_draw_without_restart(struct agx_batch *batch,
 
    /* Out of memory, there is no heap or descriptor to draw from. The batch is
     * dropped. */
-   if (unlikely(agx_batch_alloc_failed(batch)))
+   if (unlikely(!unroll.heap || !batch->heap_rsrc ||
+                agx_batch_alloc_failed(batch)))
       goto out;
 
    /* Unroll the index buffer for each draw */
@@ -19692,7 +19776,7 @@ agx_draw_without_restart(struct agx_batch *batch,
    struct pipe_draw_info new_info = {
       .mode = u_decomposed_prim(info->mode),
       .index_size = info->index_size,
-      .index.resource = ctx->heap,
+      .index.resource = batch->heap_rsrc,
       .increment_draw_id = info->increment_draw_id,
       .index_bias_varies = info->index_bias_varies,
    };
@@ -20396,7 +20480,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    assert((tcs->tess.output_stride & 3) == 0 && "must be aligned");
 
    /* Out of memory, there may be no heap to point at. The batch is dropped. */
-   if (unlikely(agx_batch_alloc_failed(batch)))
+   if (unlikely(!heap || !batch->heap_rsrc || agx_batch_alloc_failed(batch)))
       goto out;
 
    struct poly_tess_params params = {
@@ -20408,11 +20492,12 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       .output_patch_size = tcs->tess.output_patch_size,
       .tcs_patch_constants = tcs->tess.nr_patch_outputs,
       .tcs_per_vertex_outputs = tcs->tess.per_vertex_outputs,
-      .patch_coord_buffer = agx_resource(ctx->heap)->bo->va->addr,
+      .patch_coord_buffer = agx_resource(batch->heap_rsrc)->bo->va->addr,
       .partitioning = partitioning,
       .points_mode = point_mode,
       .isolines = mode == TESS_PRIMITIVE_ISOLINES,
       .first_patch = ctx->tess_split.first_patch,
+      .no_abort_on_overflow = true,
    };
 
    if (!point_mode && tes->tess.primitive != TESS_PRIMITIVE_ISOLINES) {
@@ -20577,7 +20662,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct pipe_draw_info draw_info = {
       .mode = out_prim,
       .index_size = 4,
-      .index.resource = ctx->heap,
+      .index.resource = batch->heap_rsrc,
       .instance_count = 1,
    };
 
@@ -24612,7 +24697,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
       /* Out of memory, the parameters, the heap or the index buffer that the
        * draw below reads may be missing. The batch is dropped. */
-      if (unlikely(agx_batch_alloc_failed(batch)))
+      if (unlikely(agx_batch_alloc_failed(batch) ||
+                   (indirect && !batch->heap_rsrc)))
          return;
 
       /* Setup to rasterize the GS results */
@@ -24637,7 +24723,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
          indirect = &indirect_gs;
 
-         batch->geom_index_bo = agx_resource(batch->ctx->heap)->bo;
+         batch->geom_index_bo = agx_resource(batch->heap_rsrc)->bo;
          batch->geom_index = batch->geom_index_bo->va->addr;
       } else {
          unsigned prims =
@@ -24906,6 +24992,7 @@ agx_texture_barrier(struct pipe_context *pipe, unsigned flags)
 
    agx_flush_all(ctx, "Texture barrier");
    ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+   agx_reap_completed_batches(ctx);
 }
 
 void

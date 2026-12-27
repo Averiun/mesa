@@ -594,8 +594,11 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    handle->modifier = rsrc->modifier;
 
    /* The frontend passes its context, which may be a u_threaded_context. */
-   if (ctx)
-      agx_submit_pending(agx_context(threaded_context_unwrap_sync(ctx)));
+   if (ctx) {
+      struct agx_context *actx = agx_context(threaded_context_unwrap_sync(ctx));
+      agx_submit_pending(actx);
+      agx_reap_completed_batches(actx);
+   }
 
    return true;
 }
@@ -2913,6 +2916,7 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
       agx_flush_writer(ctx, rsrc, "flush_resource");
       agx_submit_pending(ctx);
       ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+      agx_reap_completed_batches(ctx);
       return;
    }
 
@@ -2925,10 +2929,11 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    if (!(old->flags & AGX_BO_SHAREABLE)) {
       if (pres->target == PIPE_BUFFER || rsrc->layout.levels != 1 ||
           rsrc->layout.sample_count_sa != 1) {
-         agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
-         agx_submit_pending(agx_context(pctx));
-         agx_context(pctx)->batches.barrier_seqnum =
-            agx_context(pctx)->batches.seqnum;
+         struct agx_context *ctx = agx_context(pctx);
+         agx_flush_writer(ctx, rsrc, "flush_resource");
+         agx_submit_pending(ctx);
+         ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+         agx_reap_completed_batches(ctx);
          return;
       }
 
@@ -2946,9 +2951,10 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    }
    rsrc->base.is_shared = true;
 
-   agx_submit_pending(agx_context(pctx));
-   agx_context(pctx)->batches.barrier_seqnum =
-      agx_context(pctx)->batches.seqnum;
+   struct agx_context *ctx = agx_context(pctx);
+   agx_submit_pending(ctx);
+   ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+   agx_reap_completed_batches(ctx);
 }
 
 /* Native G18 ZLS arrays use either 16-KiB pages (bit 0) or 128-byte
@@ -3386,13 +3392,11 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
 
    agx_flush_all(ctx, "Gallium flush");
 
-   /* On async-submit queues, retire any already-completed batches so fence
-    * error statuses are observed promptly even when a flush submits no new
-    * work. */
-   if (ctx->async_submit) {
-      while (agx_cleanup_batches(ctx) >= 0)
-         ;
-   }
+   /* Retire all already-completed batches and trim idle context buffers so
+    * fence error statuses are observed promptly and finished frames return
+    * encoders, pools, and referenced BOs to the BO cache on both async and
+    * synchronous queues. */
+   agx_reap_completed_batches(ctx);
 
    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
@@ -4086,6 +4090,7 @@ agx_destroy_context(struct pipe_context *pctx)
 
    u_rwlock_wrunlock(&screen->destroy_lock);
 
+   assert(ctx->heap_batch_refs == 0);
    pipe_resource_reference(&ctx->heap, NULL);
 
    agx_scratch_fini(&ctx->scratch_vs);
@@ -4108,6 +4113,12 @@ agx_destroy_context(struct pipe_context *pctx)
    simple_mtx_destroy(&ctx->query_lock);
 
    ralloc_free(ctx);
+}
+
+bool
+agx_is_pipe_context(const struct pipe_context *pctx)
+{
+   return pctx && pctx->destroy == agx_destroy_context;
 }
 
 /* Whether @batch drew the source of a late resolve, recorded or decided. Any
