@@ -220,6 +220,20 @@ req_for_mask(const struct hk_cmd_buffer *cmd, uint16_t mask,
    req_collect_mask(cmd, mask, dep);
 }
 
+/* For a 3D transfer render (HK_SYNC_XFER without HK_SYNC_GFX, e.g. meta
+ * blit/resolve/clear renders), the vertex/tiling half only projects the
+ * driver-uploaded blit quad while the transfer source read and destination
+ * write execute in the fragment/attachment half. When stage-prefix splitting
+ * is available (image_class), omit HK_SYNC_XFER from the vertex half so TA
+ * overlaps prior transfer producers while FRAG still waits on HK_SYNC_XFER. */
+static inline uint16_t
+render_ta_base_kind(uint16_t kind, bool image_class)
+{
+   if (image_class && (kind & HK_SYNC_XFER) && !(kind & HK_SYNC_GFX))
+      return kind & ~HK_SYNC_XFER;
+   return kind;
+}
+
 /* The part of req_for_kinds() a render's vertex (tiling) half needs: not the
  * fragment-only requirements. */
 static void
@@ -2158,10 +2172,13 @@ usc_inval_update_coverage(struct hk_cs *cs)
       hk_sync_prior_cover(cs->sync.dep_ta[0].prior),
       cs->sync.dep_ta[1].prior,
    };
+   const uint16_t ta_kind =
+      cs->type == HK_CS_VDM ? render_ta_base_kind(cs->sync.kind, true)
+                            : cs->sync.kind;
    uint16_t ta_carry =
       cs->sync.brl_transition
          ? cs->sync.brl_carry
-         : (cs->sync.kind |
+         : (ta_kind |
             (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
             (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
             hk_sync_stream_vtx_gates(&cs->sync));
@@ -6515,7 +6532,9 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (st->brl_transition_active)
          memcpy(ta, dep, sizeof(ta));
       else
-         req_for_kinds_ta(cmd, cs->sync.kind, ta);
+         req_for_kinds_ta(
+            cmd,
+            render_ta_base_kind(cs->sync.kind, hk_sync_image_class(cmd)), ta);
       if (cs->sync.kind & HK_SYNC_GFX) {
          barrier_skip_wait(cmd, cs,
                            cs->sync.kind & HK_SYNC_GFX_MEM ? UINT64_MAX
@@ -10377,7 +10396,8 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * tile-hazard wait it would compute is on itself. */
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ], ta[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, cs->sync.kind, dep);
-   req_for_kinds_ta(cmd, cs->sync.kind, ta);
+   req_for_kinds_ta(
+      cmd, render_ta_base_kind(cs->sync.kind, hk_sync_image_class(cmd)), ta);
    barrier_skip_wait(cmd, cs,
                      cs->sync.kind & HK_SYNC_GFX_MEM
                         ? UINT64_MAX
@@ -12492,10 +12512,14 @@ resolve_submit_single_stream(struct hk_queue *queue,
    r->index = 1;
    const uint16_t kind = cs->sync.kind;
    const uint16_t carry = hk_sync_stream_carry(&cs->sync, kind);
+   const uint16_t ta_kind =
+      cs->type == HK_CS_VDM
+         ? render_ta_base_kind(kind, hk_sync_image_class(cmd))
+         : kind;
    const uint16_t ta_carry =
       cs->sync.brl_transition
          ? cs->sync.brl_carry
-         : kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+         : ta_kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
               (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
               hk_sync_stream_vtx_gates(&cs->sync);
 
@@ -13189,10 +13213,12 @@ resolve_submit_general(struct hk_queue *queue,
                const bool cdm_img_matches =
                   !exact_cdm_bloom || ss.carry_cdm_img_bloom == UINT64_MAX ||
                   (ss.carry_cdm_img_bloom & cs->sync.vtx_img_bloom) != 0;
+               const uint16_t ta_kind =
+                  render_ta_base_kind(kind, hk_sync_image_class(cmd));
                const uint16_t ta_carry =
                   cs->sync.brl_transition
                      ? cs->sync.brl_carry
-                     : kind |
+                     : ta_kind |
                           ((cs->sync.vtx_images &&
                             (sq != HK_SYNC_CDM || cdm_img_matches))
                               ? HK_SYNC_GFX_IMG
@@ -13202,7 +13228,7 @@ resolve_submit_general(struct hk_queue *queue,
                if (exact_vdm_bloom) {
                   const uint64_t v_need = resolve_exact_vdm_ta_bloom(
                      &ss, cs,
-                     kind | hk_sync_stream_vtx_gates(&cs->sync) |
+                     ta_kind | hk_sync_stream_vtx_gates(&cs->sync) |
                         stream_chain(cs, t.prior),
                      &t, cross_type_img_alias);
                   const uint64_t base = queue->sync.submitted[HK_SYNC_VDM];

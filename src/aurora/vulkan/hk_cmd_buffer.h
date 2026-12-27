@@ -11971,7 +11971,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            (cs->sync.vtx_vb_def_gen != cmd->sync.def_buf_barrier_gen ||
             (cmd->sync.def_buf_barrier_vb_mask & ~cs->sync.vtx_vb_def_mask))))
          hk_sync_vertex_vb(cmd, cs);
-   } else if ((indexed || hw_vs->info.vs.attribs_read != 0) &&
+   } else if ((indexed || (!cmd->in_meta && hw_vs->info.vs.attribs_read != 0)) &&
               (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch ||
                hk_sync_vtx_vb_ranges_need_check(cmd, cs, indexed))) {
       hk_sync_vertex_vb_ranges(cmd, cs, indexed);

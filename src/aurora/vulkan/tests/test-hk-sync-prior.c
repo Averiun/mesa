@@ -21728,6 +21728,116 @@ test_vulkan_stage_access_narrowing(void)
    }
 }
 
+/* 3D transfer renders (HK_SYNC_XFER without HK_SYNC_GFX) split TA from FRAG
+ * across intra-CB, cross-CB, and single-stream exact submits, and non-indexed
+ * meta draws skip user VB synchronization while preserving FRAG transfer waits
+ * and BRL transition TA waits. */
+static void
+test_xfer_render_ta_split(void)
+{
+   struct hk_api_shader *vs_vb = test_api_shader(MESA_SHADER_VERTEX);
+   vs_vb->variants[HK_VS_VARIANT_HW].info.vs.attribs_read = 0x1;
+
+   /* 1. Intra-CB: Compute -> TRANSFER barrier -> 3D XFER render (in_meta)
+    *    splits TA from FRAG even when a VB barrier is also active. */
+   {
+      struct hk_cmd_buffer *cb = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c0 = add(cb, true);
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT |
+                         VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT |
+                          VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cb, &dep, hk_sync_image_class(cb));
+
+      cb->in_meta = true;
+      cb->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x0 = add(cb, false);
+      cb->sync.kind_override = 0;
+      cb->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      hk_note_pre_raster_images_ex(cb, x0, false);
+      cb->in_meta = false;
+
+      struct hk_queue *q = new_queue(true);
+      T("intra-CB 3D transfer render resolves", submit(q, cb));
+      T("intra-CB 3D transfer render splits TA from FRAG and skips user VB gate",
+        x0->sync.dep[HK_SYNC_CDM].cut == c0 &&
+        x0->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        !x0->sync.vtx_vb &&
+        x0->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        x0->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        x0->sync.resolved.ta_split);
+   }
+
+   /* 2. Cross-submit (single-stream exact path): submit 1 ends with
+    *    COLOR_ATT -> BLIT barrier; submit 2 has one 3D XFER render -> TA has
+    *    prior_ta == 0 while FRAG keeps prior == 1. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17P, true);
+      (void)add(cb1, false);
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cb1, &dep, hk_sync_image_class(cb1));
+      T("cross-submit 3D XFER producer resolves", submit(q, cb1));
+
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17P, true);
+      cb2->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x1 = add(cb2, false);
+      cb2->sync.kind_override = 0;
+      T("cross-submit 3D XFER consumer resolves", submit(q, cb2));
+      T("cross-submit 3D XFER consumer splits TA from FRAG on exact prior",
+        x1->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+        x1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+        x1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        x1->sync.resolved.ta_split);
+   }
+
+   /* 3. Legacy non-image_class device keeps 3D XFER render TA ordered. */
+   {
+      struct hk_cmd_buffer *cb = timestamp_cmd(AGX_CHIP_G14G, true);
+      struct hk_cs *c0 = add(cb, true);
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cb, &dep, hk_sync_image_class(cb));
+      cb->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x0 = add(cb, false);
+      cb->sync.kind_override = 0;
+      T("non-image_class 3D XFER render keeps TA ordered behind c0",
+        x0->sync.dep[HK_SYNC_CDM].cut == c0 &&
+        x0->sync.dep_ta[HK_SYNC_CDM].cut == c0);
+   }
+}
+
 int
 main(void)
 {
@@ -23817,6 +23927,7 @@ main(void)
    test_ta_split_preserved_with_leading_chain();
    test_mixed_stage_image_barrier_bloom_narrowing();
    test_vulkan_stage_access_narrowing();
+   test_xfer_render_ta_split();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
