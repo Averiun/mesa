@@ -3705,28 +3705,31 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
             : nir_channel(b, addr, storage_address_has_map(ctx) ? 4 : 3);
       nir_def *has_map = nir_ine_imm(b, map_page, 0);
 
-      /* Ordinary buffers have no residency map. Keep their loads on the
-       * direct path instead of executing the sparse address translation and
-       * reading the zero page for every access. */
+      /* Ordinary buffers have no residency map. Keep their accesses on the
+       * direct path via a dont_flatten guard and do not mark the map header or
+       * bitmap loads ACCESS_CAN_SPECULATE: conditional simplification folds
+       * `has_map` to true inside the branch, so ACCESS_CAN_SPECULATE would let
+       * preamble/LICM hoist a raw `map_page << 14` load (VA 0x0 for ordinary
+       * buffers) out of the branch. Without ACCESS_CAN_SPECULATE, uniform
+       * top-level checks still hoist inside a reconstructed `if (has_map)`. */
       nir_if *map_if = nir_push_if(b, has_map);
+      map_if->control = nir_selection_control_dont_flatten;
       nir_def *map_base =
          nir_ishl_imm(b, nir_u2u64(b, map_page), 14);
-      nir_def *safe_map_base = nir_bcsel(
-         b, has_map, map_base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
       nir_def *resource_base = nir_load_global_constant(
          b, 1, 64,
-         nir_iadd_imm(b, safe_map_base,
+         nir_iadd_imm(b, map_base,
                       offsetof(struct hk_sparse_buffer_map_header,
                                resource_base)),
          .align_mul = alignof(uint64_t),
-         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+         .access = ACCESS_CAN_REORDER);
       nir_def *page_count = nir_load_global_constant(
          b, 1, 32,
-         nir_iadd_imm(b, safe_map_base,
+         nir_iadd_imm(b, map_base,
                       offsetof(struct hk_sparse_buffer_map_header,
                                page_count)),
          .align_mul = alignof(uint32_t),
-         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+         .access = ACCESS_CAN_REORDER);
       nir_def *cur_addr =
          storage_address_is_64bit(ctx)
             ? nir_vector_insert_imm(b, addr, nir_imm_int64(b, 0), 3)
@@ -3747,17 +3750,25 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *resource_offset = nir_isub(b, access_addr, resource_base);
       nir_def *page = nir_ushr_imm(b, resource_offset, 14);
       nir_def *page_in_range = nir_ult(b, page, nir_u2u64(b, page_count));
-      nir_def *valid_map = nir_iand(b, has_map, page_in_range);
-      nir_def *word = nir_ushr_imm(b, page, 5);
-      nir_def *map_addr = nir_iadd_imm(
-         b, nir_iadd(b, map_base,
-                     nir_imul_imm(b, word, sizeof(uint32_t))),
-         sizeof(struct hk_sparse_buffer_map_header));
+      /* When page_in_range holds, page < page_count <= UINT32_MAX fits in
+       * 32 bits, so ((page32 >> 5) + header_words) << 2 fits in 30 bits
+       * (<= 0x2000000c) with no 64-bit shift or carry, and avoids hoisting a
+       * separate 64-bit map_base + header add (with carry) per sparse buffer
+       * into @preamble. */
+      static_assert((sizeof(struct hk_sparse_buffer_map_header) % 4) == 0 &&
+                       sizeof(struct hk_sparse_buffer_map_header) <= 64,
+                    "bitmap header offset fits in 32-bit word offset");
+      nir_def *page32 = nir_u2u32(b, page);
+      nir_def *word_idx = nir_iadd_imm(
+         b, nir_ushr_imm(b, page32, 5),
+         sizeof(struct hk_sparse_buffer_map_header) / 4);
+      nir_def *map_addr =
+         nir_iadd(b, map_base, nir_u2u64(b, nir_ishl_imm(b, word_idx, 2)));
       nir_def *safe_map_addr = nir_bcsel(
-         b, valid_map, map_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+         b, page_in_range, map_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
       nir_def *resident_word = nir_load_global_constant(
          b, 1, 32, safe_map_addr, .align_mul = sizeof(uint32_t),
-         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+         .access = ACCESS_CAN_REORDER);
       /* A variable MASK, not `(word >> (page & 31)) & 1`: that shape folds
        * into a one-bit ubitfield_extract whose offset never gets AGX's shift
        * mask back, so a buffer past the first bitmap word (512 KB) reads its
@@ -3765,11 +3776,8 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
        * agx_nir_lower_texture.c's lower_sparse_buffer_texture(). */
       nir_def *resident_bit = nir_iand(
          b, resident_word,
-         nir_ishl(b, nir_imm_int(b, 1),
-                  nir_iand_imm(b, nir_u2u32(b, page), 31)));
-      resident = nir_ior(
-         b, nir_inot(b, has_map),
-         nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0)));
+         nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, page32, 31)));
+      resident = nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0));
 
       if (is_load) {
          nir_def *zero_base = nir_ior_imm(b, base, ctx->sparse_ro_offset);

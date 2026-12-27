@@ -938,7 +938,7 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
  */
 static nir_def *
 buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *sparse,
-                      nir_def *has_map, nir_def *element,
+                      nir_def *element,
                       const struct agx_texture_lower_options *options)
 {
    nir_def *map_page =
@@ -946,21 +946,25 @@ buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *sparse,
    nir_def *elsize_log2 =
       nir_iand_imm(b, sparse, AGX_G17P_BUFFER_TEXTURE_SPARSE_ELSIZE_MASK);
 
-   /* The map's header is the same for every texel, so a preamble may read it
-    * ahead of the branch: without a map, it reads the zero page rather than
-    * whatever the packed word happens to hold. */
+   /* Callers guard this helper with a dont_flatten `if (has_map)`. Do not mark
+    * the map header loads ACCESS_CAN_SPECULATE: conditional simplification
+    * folds `has_map` to true inside the branch (stripping any inner zero-page
+    * select), so ACCESS_CAN_SPECULATE would let preamble/LICM hoist a raw
+    * `map_page << 14` load (VA 0x0 for ordinary non-sparse buffers) out of the
+    * branch, causing hard page faults on non-soft-fault targets and spurious
+    * VA 0x0 soft faults plus wasted preamble slots under soft faults. Without
+    * ACCESS_CAN_SPECULATE, nir_opt_preamble still hoists uniform top-level
+    * map headers inside a reconstructed `if (has_map)`. */
    static_assert(AIL_PAGESIZE == (1u << 14), "update the page shift");
    nir_def *map_base = nir_ishl_imm(b, nir_u2u64(b, map_page), 14);
-   nir_def *safe_map_base = nir_bcsel(b, has_map, map_base,
-                                      nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
    nir_def *resource_base = nir_load_global_constant(
       b, 1, 64,
-      nir_iadd_imm(b, safe_map_base, AGX_SPARSE_BUFFER_MAP_RESOURCE_BASE_OFFSET),
-      .align_mul = 8, .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+      nir_iadd_imm(b, map_base, AGX_SPARSE_BUFFER_MAP_RESOURCE_BASE_OFFSET),
+      .align_mul = 8, .access = ACCESS_CAN_REORDER);
    nir_def *page_count = nir_load_global_constant(
       b, 1, 32,
-      nir_iadd_imm(b, safe_map_base, AGX_SPARSE_BUFFER_MAP_PAGE_COUNT_OFFSET),
-      .align_mul = 4, .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+      nir_iadd_imm(b, map_base, AGX_SPARSE_BUFFER_MAP_PAGE_COUNT_OFFSET),
+      .align_mul = 4, .access = ACCESS_CAN_REORDER);
 
    nir_def *view_base = nir_iand_imm(
       b, load_buffer_metadata(b, desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET,
@@ -980,14 +984,18 @@ buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *sparse,
    nir_def *in_range = nir_ult(b, page, nir_u2u64(b, page_count));
 
    /* When in_range holds, page < page_count <= UINT32_MAX fits in 32 bits, so
-    * (page32 >> 5) << 2 fits in 29 bits with no 64-bit shift/carry. Keep
-    * map_base + BITMAP_OFFSET uniform so it hoists out of the guard. */
+    * ((page32 >> 5) + BITMAP_OFFSET / 4) << 2 fits in 30 bits (<= 0x2000000c)
+    * with no 64-bit shift or carry, and avoids hoisting a separate 64-bit
+    * map_base + BITMAP_OFFSET add (with carry) per sparse buffer into
+    * @preamble. */
+   static_assert((AGX_SPARSE_BUFFER_MAP_BITMAP_OFFSET % 4) == 0 &&
+                    AGX_SPARSE_BUFFER_MAP_BITMAP_OFFSET <= 64,
+                 "bitmap header offset fits in 32-bit word offset");
    nir_def *page32 = nir_u2u32(b, page);
-   nir_def *bitmap_base =
-      nir_iadd_imm(b, map_base, AGX_SPARSE_BUFFER_MAP_BITMAP_OFFSET);
-   nir_def *word_addr = nir_iadd(
-      b, bitmap_base,
-      nir_ishl_imm(b, nir_u2u64(b, nir_ushr_imm(b, page32, 5)), 2));
+   nir_def *word_idx = nir_iadd_imm(
+      b, nir_ushr_imm(b, page32, 5), AGX_SPARSE_BUFFER_MAP_BITMAP_OFFSET / 4);
+   nir_def *word_addr =
+      nir_iadd(b, map_base, nir_u2u64(b, nir_ishl_imm(b, word_idx, 2)));
    nir_def *safe_word_addr = nir_bcsel(
       b, in_range, word_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
    nir_def *word = nir_load_global_constant(b, 1, 32, safe_word_addr,
@@ -1043,7 +1051,7 @@ mask_unbound_buffer_texel(nir_builder *b, nir_def *desc, nir_def *sparse,
    nif->control = nir_selection_control_dont_flatten;
 
    nir_def *bound =
-      buffer_texel_resident(b, desc, sparse, has_map, element, options);
+      buffer_texel_resident(b, desc, sparse, element, options);
    if (oob)
       bound = nir_ior(b, oob, bound);
    nir_def *masked = nir_bcsel(
@@ -1078,7 +1086,7 @@ buffer_texel_write_resident(nir_builder *b, nir_def *desc, nir_def *element,
    nif->control = nir_selection_control_dont_flatten;
 
    nir_def *bound =
-      buffer_texel_resident(b, desc, sparse, has_map, element, options);
+      buffer_texel_resident(b, desc, sparse, element, options);
 
    nir_pop_if(b, nif);
    return nir_if_phi(b, bound, always);

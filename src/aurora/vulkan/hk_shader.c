@@ -10465,6 +10465,7 @@ hk_nir_lower_physical_sparse_stores(nir_shader *nir)
             nir_def *count =
                nir_load_global_constant(&b, 1, 32, map, .align_mul = 4);
             nir_if *map_if = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+            map_if->control = nir_selection_control_dont_flatten;
             nir_def *mapped_res = nir_inot(
                &b, build_physical_sparse_nonresident(&b, map, heap_base,
                                                      heap_size, address));
@@ -10530,6 +10531,7 @@ hk_nir_lower_physical_sparse_stores(nir_shader *nir)
                nir_def *count =
                   nir_load_global_constant(&b, 1, 32, map, .align_mul = 4);
                nir_if *map_if = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+               map_if->control = nir_selection_control_dont_flatten;
                nir_def *mapped_res = nir_inot(
                   &b, build_physical_sparse_nonresident(&b, map, heap_base,
                                                         heap_size, address));
@@ -10551,6 +10553,7 @@ hk_nir_lower_physical_sparse_stores(nir_shader *nir)
                nir_def *count =
                   nir_load_global_constant(&b, 1, 32, map, .align_mul = 4);
                nir_if *map_if = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+               map_if->control = nir_selection_control_dont_flatten;
                for (unsigned c = 0; c < num_comps; c++) {
                   if (!(write_mask & BITFIELD_BIT(c)))
                      continue;

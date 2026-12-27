@@ -590,8 +590,8 @@ TEST(BufferResidency, BranchControlAndDominance)
    nir_metadata_require(impl, nir_metadata_dominance);
 
    unsigned dont_flatten_ifs = 0;
-   unsigned bitmap_loads = 0;
-   unsigned speculative_header_loads = 0;
+   unsigned header_and_bitmap_loads = 0;
+   unsigned speculative_map_loads = 0;
    auto inspect = [&](auto &self, struct exec_list *list,
                       bool in_guard) -> void {
       foreach_list_typed(nir_cf_node, node, node, list) {
@@ -610,12 +610,14 @@ TEST(BufferResidency, BranchControlAndDominance)
                if (intr->intrinsic != nir_intrinsic_load_global_constant)
                   continue;
                unsigned acc = nir_intrinsic_access(intr);
-               if (intr->def.num_components == 1 && intr->def.bit_size == 32 &&
-                   !(acc & ACCESS_CAN_SPECULATE)) {
-                  EXPECT_NE(acc & ACCESS_CAN_REORDER, 0u);
-                  ++bitmap_loads;
-               } else if (acc & ACCESS_CAN_SPECULATE) {
-                  ++speculative_header_loads;
+               /* Map header and bitmap loads inside `if (has_map)` must remain
+                * reorderable without ACCESS_CAN_SPECULATE so conditional
+                * simplification + preamble/LICM never hoists VA 0x0 reads out
+                * of the guard. */
+               if (acc & ACCESS_CAN_SPECULATE) {
+                  ++speculative_map_loads;
+               } else if (acc & ACCESS_CAN_REORDER) {
+                  ++header_and_bitmap_loads;
                }
             }
          }
@@ -624,8 +626,8 @@ TEST(BufferResidency, BranchControlAndDominance)
    inspect(inspect, &impl->body, false);
 
    EXPECT_EQ(dont_flatten_ifs, 4u);
-   EXPECT_EQ(bitmap_loads, 4u);
-   EXPECT_GE(speculative_header_loads, 4u);
+   EXPECT_EQ(speculative_map_loads, 0u);
+   EXPECT_EQ(header_and_bitmap_loads, 12u);
 
    BufferGraphEvaluator plain, sparse;
    plain.index = sparse.index = texels_per_page;
@@ -3435,5 +3437,358 @@ TEST(BufferResidency, SingleFetchUniformClampedRawPreservesOobUnderSparseResiden
          }
       }
       ralloc_free(b.shader);
+   }
+}
+
+static bool
+addr_has_page_shift(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (depth == 0 || !nir_scalar_is_alu(s))
+      return false;
+
+   nir_alu_instr *alu = nir_scalar_as_alu(s);
+   switch (alu->op) {
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(sh) && nir_scalar_as_uint(sh) == 14)
+         return true;
+      return addr_has_page_shift(nir_scalar_chase_alu_src(s, 0), depth - 1);
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(sh) && nir_scalar_as_uint(sh) == 18)
+         return true;
+      return addr_has_page_shift(nir_scalar_chase_alu_src(s, 0), depth - 1);
+   }
+   case nir_op_pack_64_2x32:
+      return addr_has_page_shift(
+                nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]),
+                depth - 1) ||
+             addr_has_page_shift(
+                nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[1]),
+                depth - 1);
+   case nir_op_pack_64_2x32_split:
+   case nir_op_iadd:
+   case nir_op_u2u64:
+   case nir_op_u2u32: {
+      unsigned n = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < n; ++i) {
+         if (addr_has_page_shift(nir_scalar_chase_alu_src(s, i), depth - 1))
+            return true;
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static unsigned
+count_page_shift_loads_in_list(struct exec_list *list, bool recurse_cf)
+{
+   unsigned count = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_constant_agx &&
+                intr->intrinsic != nir_intrinsic_load_global_constant)
+               continue;
+            if (intr->src[0].ssa->bit_size == 64 &&
+                addr_has_page_shift(nir_get_scalar(intr->src[0].ssa, 0), 8))
+               ++count;
+         }
+      } else if (recurse_cf && node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         count += count_page_shift_loads_in_list(&nif->then_list, true);
+         count += count_page_shift_loads_in_list(&nif->else_list, true);
+      } else if (recurse_cf && node->type == nir_cf_node_loop) {
+         count += count_page_shift_loads_in_list(&nir_cf_node_as_loop(node)->body,
+                                                 true);
+      }
+   }
+   return count;
+}
+
+static unsigned
+count_preamble_page_shift_loads(nir_shader *nir, bool top_level_only)
+{
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   if (!entry->preamble || !entry->preamble->impl)
+      return 0;
+   return count_page_shift_loads_in_list(&entry->preamble->impl->body,
+                                         !top_level_only);
+}
+
+/* Verify across all AGX3 targets (non-soft-fault G15S/G16G and soft-fault
+ * G17P/G17S/G18G) that guarded sparse-map header loads (`map_page << 14`)
+ * never speculate out of `dont_flatten` non-zero guards into unconditional
+ * `@preamble` top-level blocks (VA 0x0 on ordinary buffers), while:
+ *  - top-level uniform guards still hoist inside a reconstructed `if` in
+ *    `@preamble`,
+ *  - divergent-guarded sparse checks emit zero map loads in `@preamble`, and
+ *  - unrelated uniform loads inside an application `dont_flatten` branch under
+ *    soft-fault still speculate and hoist into `@preamble`. */
+TEST(BufferResidency, NoNullMapPreambleSpeculationAcrossChips)
+{
+   struct chip_cfg {
+      enum agx_chip chip;
+      bool soft_fault;
+   };
+   const chip_cfg targets[] = {
+      {AGX_CHIP_G15S, false},
+      {AGX_CHIP_G16G, false},
+      {AGX_CHIP_G17P, true},
+      {AGX_CHIP_G17S, true},
+      {AGX_CHIP_G18G, true},
+   };
+
+   for (const chip_cfg &cfg : targets) {
+      SCOPED_TRACE(cfg.chip);
+
+      /* 1. Top-level uniform guard (both `ine(map_page, 0)` and
+       *    `uge(sparse, 16)` forms). */
+      for (bool texel_form : {false, true}) {
+         SCOPED_TRACE(texel_form);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "top_level_sparse_guard");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *desc = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *tid =
+            nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+         nir_def *hdr = nir_load_global_constant(
+            &b, 4, 32, desc,
+            .access = (enum gl_access_qualifier)(ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE),
+            .align_mul = 16);
+         nir_def *base = nir_pack_64_2x32_split(
+            &b, nir_channel(&b, hdr, 0), nir_channel(&b, hdr, 1));
+         nir_def *word3 = nir_channel(&b, hdr, 3);
+         nir_def *has_map =
+            texel_form
+               ? nir_uge_imm(&b, word3,
+                             1u << AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT)
+               : nir_ine_imm(&b, word3, 0);
+
+         nir_if *nif = nir_push_if(&b, has_map);
+         nif->control = nir_selection_control_dont_flatten;
+         nir_def *map_page =
+            texel_form
+               ? nir_ushr_imm(&b, word3,
+                              AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT)
+               : word3;
+         nir_def *map_base = nir_ishl_imm(&b, nir_u2u64(&b, map_page), 14);
+         nir_def *resource_base = nir_load_global_constant(
+            &b, 1, 64, map_base, .access = ACCESS_CAN_REORDER, .align_mul = 8);
+         nir_def *page_count = nir_load_global_constant(
+            &b, 1, 32, nir_iadd_imm(&b, map_base, 8),
+            .access = ACCESS_CAN_REORDER, .align_mul = 4);
+         nir_def *access =
+            nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+         nir_def *page =
+            nir_ushr_imm(&b, nir_isub(&b, access, resource_base), 14);
+         nir_def *in_range = nir_ult(&b, page, nir_u2u64(&b, page_count));
+         nir_def *page32 = nir_u2u32(&b, page);
+         nir_def *bitmap_base = nir_iadd_imm(&b, map_base, 16);
+         nir_def *map_addr = nir_iadd(
+            &b, bitmap_base,
+            nir_u2u64(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, page32, 5), 2)));
+         nir_def *safe_addr = nir_bcsel(
+            &b, in_range, map_addr, nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
+         nir_def *bword = nir_load_global_constant(
+            &b, 1, 32, safe_addr, .access = ACCESS_CAN_REORDER, .align_mul = 4);
+         nir_def *bit = nir_iand(
+            &b, bword,
+            nir_ishl(&b, nir_imm_int(&b, 1), nir_iand_imm(&b, page32, 31)));
+         nir_def *mapped_res =
+            nir_iand(&b, in_range, nir_ine_imm(&b, bit, 0));
+         nir_push_else(&b, nif);
+         nir_def *direct_res = nir_imm_true(&b);
+         nir_pop_if(&b, nif);
+
+         nir_def *res = nir_if_phi(&b, mapped_res, direct_res);
+         nir_store_global(
+            &b, nir_b2i32(&b, res),
+            nir_iadd(&b, out, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)),
+            .align_mul = 4);
+
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, cfg.chip);
+         key.dev.soft_fault = cfg.soft_fault;
+         key.agx3_native_cprog = agx_isa_is_agx3(key.dev.encoding);
+         key.reserved_preamble = 8;
+
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(count_preamble_page_shift_loads(b.shader, true), 0u);
+         EXPECT_GE(count_preamble_page_shift_loads(b.shader, false), 1u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Divergent-guarded sparse checks: zero sparse map loads hoisted
+       *    anywhere into `@preamble`. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "divergent_sparse_guards");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *desc = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *tid =
+            nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+         nir_if *div_if = nir_push_if(&b, nir_ult_imm(&b, tid, 16));
+         nir_def *acc = nir_imm_int(&b, 0);
+         for (unsigned s = 0; s < 3; ++s) {
+            nir_def *hdr = nir_load_global_constant(
+               &b, 4, 32, nir_iadd_imm(&b, desc, s * 16u),
+               .access = (enum gl_access_qualifier)(ACCESS_CAN_REORDER |
+                                                    ACCESS_CAN_SPECULATE),
+               .align_mul = 16);
+            nir_def *base = nir_pack_64_2x32_split(
+               &b, nir_channel(&b, hdr, 0), nir_channel(&b, hdr, 1));
+            nir_def *map_page = nir_channel(&b, hdr, 3);
+            nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, map_page, 0));
+            nif->control = nir_selection_control_dont_flatten;
+            nir_def *map_base = nir_ishl_imm(&b, nir_u2u64(&b, map_page), 14);
+            nir_def *resource_base = nir_load_global_constant(
+               &b, 1, 64, map_base, .access = ACCESS_CAN_REORDER,
+               .align_mul = 8);
+            nir_def *page_count = nir_load_global_constant(
+               &b, 1, 32, nir_iadd_imm(&b, map_base, 8),
+               .access = ACCESS_CAN_REORDER, .align_mul = 4);
+            nir_def *access =
+               nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+            nir_def *page =
+               nir_ushr_imm(&b, nir_isub(&b, access, resource_base), 14);
+            nir_def *in_range = nir_ult(&b, page, nir_u2u64(&b, page_count));
+            nir_def *page32 = nir_u2u32(&b, page);
+            nir_def *bitmap_base = nir_iadd_imm(&b, map_base, 16);
+            nir_def *map_addr = nir_iadd(
+               &b, bitmap_base,
+               nir_u2u64(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, page32, 5), 2)));
+            nir_def *safe_addr = nir_bcsel(
+               &b, in_range, map_addr,
+               nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
+            nir_def *bword = nir_load_global_constant(
+               &b, 1, 32, safe_addr, .access = ACCESS_CAN_REORDER,
+               .align_mul = 4);
+            nir_def *bit = nir_iand(
+               &b, bword,
+               nir_ishl(&b, nir_imm_int(&b, 1), nir_iand_imm(&b, page32, 31)));
+            nir_def *mapped_res =
+               nir_iand(&b, in_range, nir_ine_imm(&b, bit, 0));
+            nir_push_else(&b, nif);
+            nir_def *direct_res = nir_imm_true(&b);
+            nir_pop_if(&b, nif);
+            acc = nir_iadd(&b, acc,
+                           nir_b2i32(&b, nir_if_phi(&b, mapped_res, direct_res)));
+         }
+         nir_store_global(
+            &b, acc,
+            nir_iadd(&b, out, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)),
+            .align_mul = 4);
+         nir_pop_if(&b, div_if);
+
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, cfg.chip);
+         key.dev.soft_fault = cfg.soft_fault;
+         key.agx3_native_cprog = agx_isa_is_agx3(key.dev.encoding);
+         key.reserved_preamble = 8;
+
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(count_preamble_page_shift_loads(b.shader, false), 0u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+
+      /* 3. Negative control on soft-fault chips: an unrelated uniform constant
+       *    buffer load inside a divergent outer `if` + application
+       *    `dont_flatten` branch (`if (flag != 0)`) still speculates and hoists
+       *    to `@preamble`. */
+      if (cfg.soft_fault) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options,
+            "unrelated_dont_flatten_hoists");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *flag_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *ubo_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 8);
+         nir_def *tid =
+            nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+         nir_def *flag = nir_load_global_constant(
+            &b, 1, 32, flag_ptr, .access = ACCESS_CAN_REORDER, .align_mul = 4);
+
+         nir_if *div_if = nir_push_if(&b, nir_ult_imm(&b, tid, 16));
+         nir_if *df_if = nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+         df_if->control = nir_selection_control_dont_flatten;
+         nir_def *c0 = nir_load_global_constant(
+            &b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 16),
+            .access = ACCESS_CAN_REORDER, .align_mul = 16);
+         nir_def *c1 = nir_load_global_constant(
+            &b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 32),
+            .access = ACCESS_CAN_REORDER, .align_mul = 16);
+         nir_def *sum = nir_iadd(
+            &b,
+            nir_iadd(&b, nir_channel(&b, c0, 0), nir_channel(&b, c0, 1)),
+            nir_iadd(&b, nir_channel(&b, c1, 2), nir_channel(&b, c1, 3)));
+         nir_store_global(
+            &b, nir_iadd(&b, sum, tid),
+            nir_iadd(&b, out, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)),
+            .align_mul = 4);
+         nir_pop_if(&b, df_if);
+         nir_pop_if(&b, div_if);
+
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, cfg.chip);
+         key.dev.soft_fault = true;
+         key.agx3_native_cprog = agx_isa_is_agx3(key.dev.encoding);
+         key.reserved_preamble = 12;
+
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx3_last_pack_refusal();
+         EXPECT_TRUE(part.info.has_preamble);
+         unsigned hoisted_ubo_loads = 0;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_preamble &&
+                   nir_intrinsic_base(intr) >= 12)
+                  ++hoisted_ubo_loads;
+            }
+         }
+         /* flag + sum (or c0/c1) must hoist out of the divergent dont_flatten
+          * branch into @preamble. */
+         EXPECT_GE(hoisted_ubo_loads, 2u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
    }
 }
