@@ -2394,8 +2394,9 @@ agx_lower_uniform_sources(agx_context *ctx)
       agx_instr *at = I;
       struct agx3_uniform_integer_desc integer_desc;
       const bool native_integer =
-         agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
-                                           I, false, &integer_desc) ||
+         agx3_uniform_integer_for_encoding_ext(ctx->key->dev.encoding,
+                                               ctx->key->dev.emit_agx3d,
+                                               I, false, &integer_desc) ||
          agx3b_uniform_shift_instruction(ctx, I, false, NULL);
       if (!agx3c_native_float_uniform(ctx, I)) {
          agx_instr *orig_I = I;

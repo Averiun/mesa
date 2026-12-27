@@ -686,8 +686,9 @@ agx3_integer_accepts_uniform(const agx_context *ctx, const agx_instr *I,
    candidate.src = sources;
    sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
    struct agx3_uniform_integer_desc desc;
-   return agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
-                                            &candidate, false, &desc) ||
+   return agx3_uniform_integer_for_encoding_ext(ctx->key->dev.encoding,
+                                                ctx->key->dev.emit_agx3d,
+                                                &candidate, false, &desc) ||
           agx3b_uniform_shift_instruction(ctx, &candidate, false, NULL);
 }
 

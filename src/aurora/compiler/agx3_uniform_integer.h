@@ -31,6 +31,7 @@ struct agx3_uniform_integer_src {
    enum agx3_uniform_integer_kind kind;
    uint16_t value;
    bool cache, discard;
+   bool half, sign_extend;
 };
 struct agx3_uniform_integer_desc {
    enum agx3_uniform_integer_op op;

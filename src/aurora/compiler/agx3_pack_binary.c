@@ -667,11 +667,11 @@ agx3_mod_src_any_width(agx_index s)
  */
 static int
 agx3_try_uniform_integer(struct util_dynarray *emission,
-                         enum agx_isa_encoding enc, const agx_instr *I,
-                         unsigned wait)
+                         enum agx_isa_encoding enc, bool emit_agx3d,
+                         const agx_instr *I, unsigned wait)
 {
    struct agx3_uniform_integer_desc d;
-   if (!agx3_uniform_integer_for_encoding(enc, I, true, &d))
+   if (!agx3_uniform_integer_for_encoding_ext(enc, emit_agx3d, I, true, &d))
       return 0;
    if (wait >= (enc == AGX_ISA_ENCODING_AGX3C ? 256 : 64))
       return -1;
@@ -24512,7 +24512,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * every index-derived address (`gid * stride + base`); the
           * multiplier goes in the immediate field, not a register field.
           */
-         const int uniform_integer = agx3_try_uniform_integer(emission, enc, I, wait);
+         const int uniform_integer = agx3_try_uniform_integer(
+            emission, enc, ctx->key->dev.emit_agx3d, I, wait);
          if (uniform_integer < 0)
             AGX3_REFUSE(I);
          if (uniform_integer > 0)
