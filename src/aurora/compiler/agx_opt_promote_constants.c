@@ -878,7 +878,7 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
         I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
         I->op == AGX_OPCODE_ASR ||
         ((I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) &&
-         (size == AGX_SIZE_16 || I->shift ||
+         (size == AGX_SIZE_16 || I->shift || I->saturate ||
           (I->op == AGX_OPCODE_IADD &&
            ((I->src[1].neg && s == 0) ||
             (has_late_round(ctx) &&
@@ -1356,7 +1356,9 @@ static bool
 late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
-   if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD ||
+   if (I->op == AGX_OPCODE_BITOP ||
+       (I->op == AGX_OPCODE_IADD &&
+        !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && I->saturate)) ||
        I->op == AGX_OPCODE_IMAD ||
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
         (I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||

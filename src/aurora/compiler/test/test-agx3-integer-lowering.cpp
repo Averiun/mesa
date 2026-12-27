@@ -897,3 +897,117 @@ TEST(AGX3UniformInteger, Agx3dNarrowImadUniformAddend)
       }
    }
 }
+
+TEST(AGX3UniformInteger, Agx3dSaturatingUniformAddSub)
+{
+   enum shape_kind { SHAPE_UR, SHAPE_RU, SHAPE_UI };
+   for (bool is_sub : {false, true}) {
+      for (bool is_signed : {false, true}) {
+         for (shape_kind shape : {SHAPE_UR, SHAPE_RU, SHAPE_UI}) {
+            SCOPED_TRACE(testing::Message()
+                         << "sub=" << is_sub << " signed=" << is_signed
+                         << " shape=" << shape);
+            void *mem = ralloc_context(NULL);
+            agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            b->shader->stage = MESA_SHADER_COMPUTE;
+
+            const uint16_t imm_val = is_signed ? 127u : 255u;
+            agx_index u = agx_uniform(508, AGX_SIZE_32);
+            agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+            agx_index k = agx_immediate(imm_val);
+            if (!is_signed) {
+               u.abs = true;
+               r.abs = true;
+            }
+            agx_index s0 = (shape == SHAPE_RU) ? r : u;
+            agx_index s1 = (shape == SHAPE_UR) ? r : (shape == SHAPE_RU ? u : k);
+            if (is_sub)
+               s1 = agx_neg(s1);
+            agx_instr *I =
+               agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), s0, s1, 0);
+            I->saturate = true;
+
+            agx3_uniform_integer_desc d;
+            ASSERT_TRUE(agx3_uniform_integer_for_encoding_ext(
+               AGX_ISA_ENCODING_AGX3C, true, I, false, &d));
+            EXPECT_TRUE(d.saturate);
+            EXPECT_FALSE(agx3_uniform_integer_for_encoding_ext(
+               AGX_ISA_ENCODING_AGX3C, false, I, false, &d));
+            EXPECT_FALSE(agx3_uniform_integer_for_encoding_ext(
+               AGX_ISA_ENCODING_AGX3B, false, I, false, &d));
+
+            agx_lower_uniform_sources(b->shader);
+            const unsigned u_slot = (shape == SHAPE_RU) ? 1u : 0u;
+            EXPECT_EQ(I->src[u_slot].type, AGX_INDEX_UNIFORM);
+            EXPECT_EQ(I->src[u_slot].value, 508u);
+
+            I->dest[0] = agx_register(10, AGX_SIZE_32);
+            if (shape == SHAPE_UR) {
+               I->src[1] = agx_register(12, AGX_SIZE_32);
+               I->src[1].abs = !is_signed;
+               I->src[1].neg = is_sub;
+               I->src[1].discard = true;
+            } else if (shape == SHAPE_RU) {
+               I->src[0] = agx_register(12, AGX_SIZE_32);
+               I->src[0].abs = !is_signed;
+               I->src[0].cache = true;
+            }
+            ASSERT_TRUE(agx3_uniform_integer_for_encoding_ext(
+               AGX_ISA_ENCODING_AGX3C, true, I, true, &d));
+            EXPECT_TRUE(d.saturate);
+            EXPECT_EQ(d.src[0].sign_extend, is_signed);
+            EXPECT_EQ(d.src[1].sign_extend, is_signed);
+            d.wait_mask = 0x5;
+
+            uint8_t bytes[16] = {};
+            uint8_t length = 0;
+            ASSERT_TRUE(agx3_uniform_integer_encode(AGX_ISA_ENCODING_AGX3C, &d,
+                                                    bytes, &length));
+            ASSERT_GT(length, 0u);
+
+            const enum agx3_mnemonic mn =
+               is_sub ? AGX3_MN_isub32 : AGX3_MN_iadd32;
+            uint64_t f_c[AGX3_MAX_FIELDS] = {};
+            ASSERT_GE(agx3_decode(&agx3c_table, bytes, length, mn, f_c), 0);
+            EXPECT_EQ(f_c[2], 10u);
+            EXPECT_EQ(f_c[10], 2u);
+            EXPECT_EQ(f_c[28], is_signed ? 1u : 0u);
+            EXPECT_EQ(f_c[43], is_signed ? 1u : 0u);
+            EXPECT_EQ(f_c[54], 1u);
+
+            struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+            memcpy(util_dynarray_grow_bytes(&bin, 1, length), bytes, length);
+            const char *why = nullptr;
+            unsigned fail_offset = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_offset))
+               << (why ? why : "unknown");
+            uint64_t f_d[AGX3_MAX_FIELDS] = {};
+            ASSERT_GE(agx3_decode(&agx3d_table, (const uint8_t *)bin.data,
+                                  bin.size, mn, f_d),
+                      0);
+            EXPECT_EQ(f_d[2], 10u);
+            EXPECT_EQ(f_d[28], is_signed ? 1u : 0u);
+            EXPECT_EQ(f_d[43], is_signed ? 1u : 0u);
+            EXPECT_EQ(f_d[54], 1u);
+            util_dynarray_fini(&bin);
+
+            /* Signed immediate >127, shifted saturating, and 16-bit saturating
+             * must reject cleanly. */
+            if (is_signed && shape == SHAPE_UI) {
+               I->src[1] = is_sub ? agx_neg(agx_immediate(128))
+                                  : agx_immediate(128);
+               EXPECT_FALSE(agx3_uniform_integer_for_encoding_ext(
+                  AGX_ISA_ENCODING_AGX3C, true, I, true, &d));
+            }
+            I->shift = 1;
+            EXPECT_FALSE(agx3_uniform_integer_for_encoding_ext(
+               AGX_ISA_ENCODING_AGX3C, true, I, true, &d));
+
+            ralloc_free(mem);
+         }
+      }
+   }
+}

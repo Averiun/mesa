@@ -5,18 +5,18 @@
 
 static bool
 source_valid(struct agx3_uniform_integer_src s, bool m5, bool half, bool addend,
-             bool mad, unsigned gprs)
+             bool mad, bool saturate, unsigned gprs)
 {
    const bool eff_half = half || s.half;
    if (s.half && (!m5 || !mad || addend || s.kind != AGX3_UI_REGISTER))
       return false;
-   if (s.sign_extend && (!m5 || !mad || addend || !s.half ||
-                         s.kind != AGX3_UI_REGISTER))
+   if (s.sign_extend && !saturate &&
+       (!m5 || !mad || addend || !s.half || s.kind != AGX3_UI_REGISTER))
       return false;
    if (s.kind == AGX3_UI_IMMEDIATE) {
       if (s.cache || s.discard)
          return false;
-      return s.value <= 255;
+      return s.value <= (saturate && s.sign_extend ? 127u : 255u);
    }
    if (s.kind != AGX3_UI_REGISTER && s.kind != AGX3_UI_UNIFORM)
       return false;
@@ -39,6 +39,10 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
        d->op > AGX3_UI_ANDC || (int)d->op < 0 ||
        d->dest >= gprs || (!d->half && (d->dest & 1)) ||
        (!m5 && d->wait_mask >= 64) ||
+       (d->saturate &&
+        (!m5 || d->half || d->shift ||
+         (d->op != AGX3_UI_ADD && d->op != AGX3_UI_SUB) ||
+         d->src[0].sign_extend != d->src[1].sign_extend)) ||
        !agx3_uniform_integer_operands_valid(encoding, d))
       return false;
 
@@ -48,7 +52,8 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    struct agx3_uniform_integer_src src[3];
    memcpy(src, d->src, sizeof(src));
    for (unsigned i = 0; i < count; ++i)
-      if (!source_valid(src[i], m5, d->half, mad && i == 2, mad, gprs))
+      if (!source_valid(src[i], m5, d->half, mad && i == 2, mad, d->saturate,
+                        gprs))
          return false;
 
    /* Canonicalize commutative unshifted AGX3B forms with a uniform multiplier
@@ -127,12 +132,14 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
       if (src[i].kind == AGX3_UI_REGISTER) {
          FIELD(base + 10, src[i].cache);
          FIELD(base + 12, src[i].discard);
-         if (src[i].sign_extend)
-            FIELD(base + 13, 1);
       }
+      if (!bitwise && src[i].sign_extend)
+         FIELD(base + 13, 1);
    }
    if (d->shift)
       FIELD(m5 ? 55 : 54, d->shift);
+   else if (d->saturate)
+      FIELD(54, 1);
    if (m5) {
       if (bitwise) {
          const unsigned table =
