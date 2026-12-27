@@ -1473,6 +1473,13 @@ src_is_in_fetch_or_outside(nir_src *src, void *data)
 }
 
 static bool
+src_not_mid_phi(nir_src *src, void *mid_blk)
+{
+   nir_instr *di = nir_def_instr(src->ssa);
+   return di->type != nir_instr_type_phi || di->block != mid_blk;
+}
+
+static bool
 def_only_external_use_is(const nir_def *def, nir_block *blk,
                          const nir_instr *target1, const nir_instr *target2)
 {
@@ -1559,6 +1566,8 @@ partition_tex_block(nir_block *blk, nir_block *forbidden_blk,
             continue;
          if (!nir_foreach_src(instr, src_is_in_fetch_or_outside, blk))
             continue;
+         if (mid_blk && !nir_foreach_src(instr, src_not_mid_phi, mid_blk))
+            continue;
 
          nir_alu_instr *alu = nir_instr_as_alu(instr);
          const unsigned out_h = used_def_halves(&alu->def);
@@ -1598,8 +1607,10 @@ partition_tex_block(nir_block *blk, nir_block *forbidden_blk,
             if (u2->block == blk && u2->type == nir_instr_type_alu &&
                 !(u2->pass_flags & (SPLIT_IN_FETCH | SPLIT_TEX_DEP))) {
                nir_alu_instr *alu2 = nir_instr_as_alu(u2);
-               bool u2_ready = true;
-               for (unsigned s = 0; s < nir_op_infos[alu2->op].num_inputs; ++s) {
+               bool u2_ready =
+                  !mid_blk || nir_foreach_src(u2, src_not_mid_phi, mid_blk);
+               for (unsigned s = 0;
+                    u2_ready && s < nir_op_infos[alu2->op].num_inputs; ++s) {
                   nir_instr *di = nir_def_instr(alu2->src[s].src.ssa);
                   if (di == instr || di->block != blk)
                      continue;

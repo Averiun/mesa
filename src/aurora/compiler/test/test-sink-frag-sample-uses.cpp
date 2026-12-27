@@ -608,6 +608,7 @@ TEST(SinkFragSampleUses, SplitFlatGuardedTexPair)
 
    EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
    nir_validate_shader(b.shader, "after split flat pair");
+   nir_validate_ssa_dominance(b.shader, "after split flat pair");
    assert_all_phis_scalar(b.shader);
 
    nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
@@ -700,6 +701,7 @@ TEST(SinkFragSampleUses, SplitNestedGuardedTexPairAndCompileAgx3b)
 
       EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
       nir_validate_shader(b.shader, "after split nested");
+      nir_validate_ssa_dominance(b.shader, "after split nested");
       assert_all_phis_scalar(b.shader);
 
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
@@ -907,6 +909,84 @@ TEST(SinkFragSampleUses, CrossIfHoistAndSplitRejectUnsafePatterns)
 
       nir_validate_shader(b.shader, "before neg 5");
       EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test for cut-shrinking SSA dominance: when `then2` contains a
+ * 1-op or 2-op cut-shrinking candidate whose sources include a phi of
+ * `mid_blk` (which only exists after `use1`), `partition_tex_block` must keep
+ * that ALU in `use2` rather than hoisting it into `fetch2` ahead of the phi. */
+TEST(SinkFragSampleUses, SplitCutShrinkingRefusesMidBlockPhiSources)
+{
+   for (unsigned two_op = 0; two_op < 2; ++two_op) {
+      SCOPED_TRACE(two_op ? "two_op_cut_shrink" : "one_op_cut_shrink");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs_split_mid_phi_cut");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *c1 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0);
+      nir_def *c2 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0);
+
+      nir_push_if(&b, c1);
+      nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+      nir_def *u1 = nir_channel(&b, t0, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         u1 = nir_ffma(&b, u1, nir_channel(&b, t0, i & 3),
+                       nir_imm_float(&b, 0.125f * (float)(i + 1)));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *acc = nir_if_phi(&b, u1, zero);
+
+      nir_push_if(&b, c2);
+      nir_def *cx = nir_fmul_imm(&b, nir_channel(&b, lid, 0), 0.75);
+      nir_def *cy = nir_fmul_imm(&b, nir_channel(&b, lid, 1), 0.5);
+      nir_def *t1 = emit_tex2d(&b, nir_vec2(&b, cx, cy), 32, 1);
+
+      /* Both `cx` and `cy` are killed if `w` (or `neg_cy` + `w`) is pulled into
+       * `fetch2` (`out_h = 2 < killed_h = 4`), so cut-shrinking would hoist it
+       * ahead of `acc` unless `src_not_mid_phi` refuses `acc`. */
+      nir_def *mid_op = two_op ? nir_fneg(&b, cy) : cy;
+      nir_def *w = nir_ffma(&b, cx, mid_op, acc);
+      nir_def *u2 = nir_fadd(&b, nir_channel(&b, t1, 0), w);
+      for (unsigned i = 0; i < 8; ++i)
+         u2 = nir_ffma(&b, u2, nir_channel(&b, t1, i & 3),
+                       nir_imm_float(&b, 0.25f * (float)(i + 1)));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p2 = nir_if_phi(&b, u2, acc);
+
+      nir_store_global(&b, p2, out_addr, .align_mul = 4);
+      nir_validate_shader(b.shader, "before mid_blk phi cut test");
+      nir_validate_ssa_dominance(b.shader, "before mid_blk phi cut test");
+
+      EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after mid_blk phi cut test");
+      nir_validate_ssa_dominance(b.shader, "after mid_blk phi cut test");
+      assert_all_phis_scalar(b.shader);
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
+
+      /* Fetch2 overlaps with fetch1 before u1, while `w` (and `mid_op` in the
+       * 2-op case) stay in `use2`, strictly dominated by `acc`. */
+      EXPECT_LT(nir_def_block(t1)->index, nir_def_block(u1)->index);
+      EXPECT_NE(nir_def_block(w), nir_def_block(t1));
+      if (two_op) {
+         EXPECT_NE(nir_def_block(mid_op), nir_def_block(t1));
+      }
+      EXPECT_TRUE(nir_block_dominates(nir_def_block(acc), nir_def_block(w)));
+      EXPECT_LT(nir_def_block(acc)->index, nir_def_block(w)->index);
+
       ralloc_free(b.shader);
    }
 }
