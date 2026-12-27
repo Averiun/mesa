@@ -12394,12 +12394,25 @@ hk_vdm_render_bounds(const struct agx_device *dev, const struct hk_cs *cs,
    }
 }
 
+bool hk_agx3_decompress_layout_level_rect(
+   struct hk_cmd_buffer *cmd, VkImageType image_type,
+   const struct ail_layout *layout_in, uint64_t base, unsigned level,
+   unsigned layer, uint32_t layer_count, uint16_t tile_x_off,
+   uint16_t tile_y_off, uint16_t rect_width_tl, uint16_t rect_height_tl,
+   bool reset_only, unsigned barrier);
+
 bool hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
                                      VkImageType image_type,
                                      const struct ail_layout *layout_in,
                                      uint64_t base, unsigned level,
                                      unsigned layer, uint32_t layer_count,
                                      bool reset_only, unsigned barrier);
+
+bool hk_agx3_decompress_image_level_rect(
+   struct hk_cmd_buffer *cmd, const struct hk_image *image, unsigned plane,
+   unsigned level, unsigned layer, uint32_t layer_count, uint16_t tile_x_off,
+   uint16_t tile_y_off, uint16_t rect_width_tl, uint16_t rect_height_tl,
+   bool reset_only, unsigned barrier);
 
 bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
                                     const struct hk_image *image,

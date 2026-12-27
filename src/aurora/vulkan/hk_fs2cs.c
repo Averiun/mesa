@@ -2710,6 +2710,10 @@ hk_fs2cs_reset_agx2_compressed_meta(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .metadata_layer_stride_tl = layout->compression_layer_stride_B / 8,
          .metadata_width_tl = width_tl,
          .metadata_height_tl = height_tl,
+         .tile_x_off = 0,
+         .tile_y_off = 0,
+         .rect_width_tl = width_tl,
+         .rect_height_tl = height_tl,
       };
       if (!hk_fs2cs_dispatch_precomp_agx2(
              cmd, cs, width_tl, height_tl, 1,
