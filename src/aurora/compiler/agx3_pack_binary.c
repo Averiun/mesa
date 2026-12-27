@@ -26999,21 +26999,45 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx_channels(reg) == 1 &&
                (reg.size == AGX_SIZE_16 ||
                 (reg.size == AGX_SIZE_32 && !(reg.value & 1)));
-            const bool imm_ok = agx3_plain_immediate(imm) && !imm.neg &&
-                                imm.value <= 255;
-            /* The immediate carries no sign, so ABS on it is a no-op. */
-            const bool unsigned_sat = I->saturate &&
-                                      reg.size == AGX_SIZE_32 && reg.abs;
-            const bool sign_extend = !I->saturate &&
+            const bool imm_ok = agx3_plain_immediate(imm) &&
+                                imm.value <= 255 &&
+                                (!imm.neg || !imm_first);
+            /* The immediate carries no sign, so ABS on it is a no-op. With
+             * signed saturation (f43=1), hardware sign-extends the 8-bit
+             * immediate, so signed forms admit only 0..127. */
+            const bool sat_imm = I->saturate && reg.size == AGX_SIZE_32 &&
+                                 imm.value <= (reg.abs ? 255u : 127u);
+            const bool sign_extend = !I->saturate && !imm.neg &&
                                      reg.size == AGX_SIZE_16 && !reg.abs &&
                                      imm_ok && imm.value == 0;
-            if (reg_ok && imm_ok && (unsigned_sat || sign_extend)) {
+            if (reg_ok && imm_ok && (sat_imm || sign_extend)) {
+               if (sat_imm) {
+                  const struct agx3_isub_imm_desc d = {
+                     .dest = I->dest[0].value,
+                     .src = reg.value,
+                     .immediate = (uint16_t)imm.value,
+                     .dest_cache = I->dest[0].cache,
+                     .sign_extend = !reg.abs,
+                     .src_cache = reg.cache,
+                     .src_kill = reg.discard,
+                     .saturate = true,
+                     .imm_signed = !reg.abs,
+                     .wait_mask = wait,
+                  };
+                  uint8_t bytes[AGX3_IADD_MAX_LENGTH], len;
+                  if (!(imm.neg ? agx3_isub_immediate_encode
+                                : agx3_iadd_immediate_encode)(enc, &d, bytes,
+                                                              &len) ||
+                      !agx3_append(emission, bytes, len))
+                     AGX3_REFUSE(I);
+                  continue;
+               }
                uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
                if (!agx3_alu_iadd32_reg_imm_gpu1(
                       I->dest[0].value, I->dest[0].cache, reg.value,
                       reg.size == AGX_SIZE_16, sign_extend,
                       agx3_post_ra_hint(reg), (uint8_t)imm.value,
-                      unsigned_sat, wait, bytes, &len) ||
+                      false, wait, bytes, &len) ||
                    !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
                continue;

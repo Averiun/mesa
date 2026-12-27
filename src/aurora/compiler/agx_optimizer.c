@@ -1377,7 +1377,17 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (agx_preserve_g17p_tied_fcmpsel(ctx, I, s) &&
           !(s < 2 && agx_g17p_tied_minmax(ctx, I)))
          continue;
-      if (src.neg)
+      /* AGX3D natively encodes 32-bit saturating register-minus-immediate
+       * subtraction (isub32 with f54=1 and 8-bit immediate in slot B). Allow
+       * folding a small non-negative subtrahend while keeping its negation. */
+      const bool agx3d_sat_sub_imm =
+         ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_IADD && I->saturate &&
+         I->shift == 0 && I->nr_dests == 1 && I->nr_srcs == 2 &&
+         I->dest[0].size == AGX_SIZE_32 && s == 1 && src.neg &&
+         !I->src[0].neg && I->src[0].type != AGX_INDEX_IMMEDIATE &&
+         I->src[0].size == AGX_SIZE_32 && src.abs == I->src[0].abs;
+      if (src.neg && !agx3d_sat_sub_imm)
          continue;
       if (I->op == AGX_OPCODE_ALLOCATE_UVB_M5 ||
           I->op == AGX_OPCODE_STORE_UVB_M5 ||
@@ -1677,7 +1687,10 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
          I->src[s] = agx_immediate_f(f);
       } else if (value == def->imm) {
-         I->src[s] = agx_immediate(value);
+         if (agx3d_sat_sub_imm && !src.abs && value > 127)
+            continue;
+         I->src[s] = agx3d_sat_sub_imm ? agx_neg(agx_immediate(value))
+                                       : agx_immediate(value);
       } else if (value_u16 == def->imm &&
                  agx_allows_16bit_immediate(I, ctx->key->dev.encoding)) {
          I->src[s] = agx_abs(agx_immediate(value_u16));
