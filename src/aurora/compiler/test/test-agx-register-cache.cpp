@@ -1862,3 +1862,78 @@ TEST(RegisterCache, PostRaDeadCopiesForwardIntoMemoryAndAcrossFills)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST(RegisterCache, RedundantCopiesAcrossSafeTextureOps)
+{
+   /* Plain 2D TEXTURE_LOAD and non-scratch 2D TEXTURE_SAMPLE write only their
+    * explicit destination registers on AGX3, so redundant physical copies of
+    * unrelated registers (such as bindless descriptor high-word zero) are
+    * eliminated across them, while CUBE samples and 2D_MS_ARRAY loads still
+    * reset the physical-copy table. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_mov_imm_to(b, reg(20), 0u);
+      agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+      agx_texture_load_to(b, reg(12), reg(0), agx_immediate(0),
+                          agx_immediate(0), reg(10), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                          false, false);
+      /* Redundant copy across safe 2D TEXTURE_LOAD: must be removed. */
+      agx_instr *dup_after_load =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+      agx_texture_sample_to(b, reg(14), reg(0), agx_immediate(0),
+                            agx_immediate(0), reg(10), agx_immediate(0),
+                            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0x1,
+                            false, false, false, AGX_GATHER_NONE, false);
+      /* Redundant copy across safe 2D TEXTURE_SAMPLE: must be removed. */
+      agx_instr *dup_after_sample =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+
+      /* Contrasting 1: CUBE sample may clobber scratch GPRs -> must keep. */
+      agx_texture_sample_to(b, reg(16), reg(0), agx_immediate(0),
+                            agx_immediate(0), reg(10), agx_immediate(0),
+                            agx_null(), AGX_DIM_CUBE, AGX_LOD_MODE_AUTO_LOD,
+                            0x1, false, false, false, AGX_GATHER_NONE, false);
+      agx_instr *after_cube =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+
+      /* Contrasting 2: 2D_MS_ARRAY load may clobber scratch GPRs -> must keep. */
+      agx_texture_load_to(b, reg(18), reg(0), agx_immediate(0),
+                          agx_immediate(0), reg(10), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D_MS_ARRAY,
+                          AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      agx_instr *after_ms_array =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+
+      agx_unit_test(b, reg(10));
+      agx_unit_test(b, reg(12));
+      agx_unit_test(b, reg(14));
+      agx_unit_test(b, reg(16));
+      agx_unit_test(b, reg(18));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+
+      bool saw_dup_load = false, saw_dup_sample = false;
+      bool saw_cube = false, saw_ms_array = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I == dup_after_load)
+            saw_dup_load = true;
+         if (I == dup_after_sample)
+            saw_dup_sample = true;
+         if (I == after_cube)
+            saw_cube = true;
+         if (I == after_ms_array)
+            saw_ms_array = true;
+      }
+      EXPECT_FALSE(saw_dup_load);
+      EXPECT_FALSE(saw_dup_sample);
+      EXPECT_TRUE(saw_cube);
+      EXPECT_TRUE(saw_ms_array);
+   }
+}

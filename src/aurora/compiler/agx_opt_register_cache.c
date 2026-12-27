@@ -424,7 +424,8 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
 
             const bool tex_staged = I->agx3_tex_coord_stage ||
                                     I->agx3_tex_coord_component ||
-                                    I->agx3_tex_coord_start;
+                                    I->agx3_tex_coord_start ||
+                                    I->agx3_inline_stage;
             if (all_known && !tex_staged) {
                /* 1. Redundant self-load: destination already holds this value. */
                bool same_dst = true;
@@ -536,20 +537,48 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
             continue;
          }
 
-         /* Non-TPS device/local stores do not touch GPRs or TPS. */
+         /* Non-TPS device/local/image stores and pure staging/publication ops
+          * write no physical GPRs and never touch TPS. */
          if (track_tps &&
              (I->op == AGX_OPCODE_DEVICE_STORE ||
-              I->op == AGX_OPCODE_LOCAL_STORE)) {
+              I->op == AGX_OPCODE_LOCAL_STORE ||
+              I->op == AGX_OPCODE_IMAGE_WRITE ||
+              I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+              I->op == AGX_OPCODE_ST_VARY ||
+              I->op == AGX_OPCODE_ST_VARY_MUL_AGX3 ||
+              I->op == AGX_OPCODE_ST_VARY_FMA_AGX3)) {
             continue;
          }
 
-         /* Non-TPS device/local loads write only their explicit destination
-          * register and never alias TPS. */
+         /* Non-TPS loads, safe texture/image reads, and scalar input reads
+          * write only their explicit destination registers and never alias TPS.
+          * Cube samples, 2D-MS-array fetches, runtime-offset 2D-array samples,
+          * and min-LOD samples may clobber undeclared scratch GPRs during
+          * packing, so keep resetting the physical-copy table across those. */
+         const bool safe_tex_read =
+            ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+              I->op == AGX_OPCODE_IMAGE_LOAD) &&
+             I->dim != AGX_DIM_2D_MS_ARRAY) ||
+            (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->dim != AGX_DIM_CUBE &&
+             I->dim != AGX_DIM_CUBE_ARRAY &&
+             !(I->dim == AGX_DIM_2D_ARRAY && I->offset && !I->offset_xyz) &&
+             I->lod_mode != AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
+             I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+             I->lod_mode != AGX_LOD_MODE_LOD_GRAD_MIN);
          if (track_tps &&
              (I->op == AGX_OPCODE_DEVICE_LOAD ||
-              I->op == AGX_OPCODE_LOCAL_LOAD)) {
+              I->op == AGX_OPCODE_LOCAL_LOAD ||
+              safe_tex_read ||
+              I->op == AGX_OPCODE_ITER ||
+              I->op == AGX_OPCODE_ITERPROJ ||
+              I->op == AGX_OPCODE_LDCF ||
+              I->op == AGX_OPCODE_GET_SR ||
+              I->op == AGX_OPCODE_LD_TILE)) {
             agx_foreach_dest(I, d) {
                const agx_index dest = I->dest[d];
+               if (agx_is_null(dest))
+                  continue;
                const unsigned n = agx_index_size_16(dest);
                if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
                    dest.value + n > AGX_NUM_REGS) {
@@ -593,7 +622,8 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
             count >= 1 && count <= 4 && dst.value + count <= AGX_NUM_REGS;
          const bool tex_staged = I->agx3_tex_coord_stage ||
                                  I->agx3_tex_coord_component ||
-                                 I->agx3_tex_coord_start;
+                                 I->agx3_tex_coord_start ||
+                                 I->agx3_inline_stage;
 
          if (plain_dst && I->op == AGX_OPCODE_MOV_IMM && count <= 2) {
             for (unsigned c = 0; c < count; ++c)
