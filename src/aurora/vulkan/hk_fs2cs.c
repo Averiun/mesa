@@ -908,6 +908,7 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       open_cs->pending_gfx_visibility_flush = false;
       open_cs->pending_gfx_visibility_alias = false;
       open_cs->pending_image_write_flush = false;
+      open_cs->pending_img_flush_bloom = 0;
       return false;
    }
 

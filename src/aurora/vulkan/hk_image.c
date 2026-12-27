@@ -2241,6 +2241,15 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    if (image->is_linear_shader_image)
       hk_device_memory_note_linear_image_destroy(dev, image);
 
+   if (image->tracked_3d_2d_compat) {
+      image->tracked_3d_2d_compat = false;
+      p_atomic_dec(&dev->live_3d_image_2d_view_compat);
+   }
+   if (image->tracked_untracked_non2d) {
+      image->tracked_untracked_non2d = false;
+      p_atomic_dec(&dev->live_untracked_non2d_images);
+   }
+
    if (image->g17p_storage_decomp ||
        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
       hk_g17p_storage_dev_forget_image(dev, image);
@@ -2347,6 +2356,24 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
          image->vk.external_handle_types != 0;
       hk_device_memory_note_linear_image_create(dev, image,
                                                 conservative_untracked);
+   }
+
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+       (image->vk.create_flags &
+        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT))) {
+      image->tracked_3d_2d_compat = true;
+      p_atomic_inc(&dev->live_3d_image_2d_view_compat);
+   }
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D &&
+       ((image->vk.create_flags &
+         (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+          VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+          VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) != 0 ||
+        image->vk.external_handle_types != 0 ||
+        pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL)) {
+      image->tracked_untracked_non2d = true;
+      p_atomic_inc(&dev->live_untracked_non2d_images);
    }
 
    *pImage = hk_image_to_handle(image);

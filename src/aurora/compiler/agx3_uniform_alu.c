@@ -63,9 +63,7 @@ uniform_float_encode(enum agx_isa_encoding encoding,
    for (unsigned i = 0; i < count; ++i) {
       const bool source_half = half || src[i].half;
       const bool allow_half_reg =
-         !half && !uniform_dest && src[i].kind == AGX3_FLOAT_REGISTER &&
-         (m5 || (op == AGX3_UNIFORM_FMA && !saturate &&
-                 !src[i].abs && !src[i].neg));
+         !half && !uniform_dest && src[i].kind == AGX3_FLOAT_REGISTER;
       if (src[i].half && !half && src[i].kind != AGX3_FLOAT_UNIFORM &&
           !allow_half_reg)
          return false;
@@ -74,8 +72,6 @@ uniform_float_encode(enum agx_isa_encoding encoding,
             if (++half_uniforms > 1 || saturate)
                return false;
          } else {
-            if (!m5 && half_regs >= 1)
-               return false;
             half_regs++;
          }
       }
@@ -281,7 +277,7 @@ agx3_uniform_minmax_encode(enum agx_isa_encoding encoding, uint16_t dest,
    if (encoding != AGX_ISA_ENCODING_AGX3B || !output || !length ||
        dest >= 256 || reg >= 256 || uniform >= 512 ||
        (!half && ((dest | reg | uniform) & 1)) || (cache && discard) ||
-       wait_mask > 0x3f || (wait_mask & (wait_mask - 1)))
+       wait_mask > 0x3f)
       return false;
 
    const unsigned width = half ? 1 : 2;
@@ -297,7 +293,7 @@ agx3_uniform_minmax_encode(enum agx_isa_encoding encoding, uint16_t dest,
    unsigned n = 21;
    for (unsigned i = 0; i < 6; ++i)
       fields[n++] = (struct agx3_field_kv){102 + i, (wait_mask >> i) & 1};
-   for (unsigned ep = half ? 5 : 7; ep < 28; ++ep) {
+   for (unsigned ep = half ? 5 : 7; ep < 36; ++ep) {
       uint8_t candidate[16], size;
       if (agx3_bind_compose(encoding, AGX3_MN_fsel, ep, NULL, 0, fields, n, candidate,
                             &size)) {

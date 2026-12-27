@@ -1310,7 +1310,7 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
       {"neg_u32_with_r32", agx_register(2, AGX_SIZE_32),
        agx_neg(agx_uniform(4, AGX_SIZE_32)), false, true},
       {"h16_with_u32", agx_register(3, AGX_SIZE_16),
-       agx_uniform(4, AGX_SIZE_32), false, false},
+       agx_uniform(4, AGX_SIZE_32), false, true},
    };
 
    for (const LowerCase &lc : lower_cases) {
@@ -1365,6 +1365,10 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
       {"gpr_abs_u32", agx_abs(agx_register(2, AGX_SIZE_32)),
        agx_uniform(6, AGX_SIZE_32), false, false, false},
       {"gpr_neg_u32", agx_neg(agx_register(2, AGX_SIZE_32)),
+       agx_uniform(6, AGX_SIZE_32), false, false, false},
+      {"h16_u32", agx_register(3, AGX_SIZE_16),
+       agx_uniform(4, AGX_SIZE_32), false, false, false},
+      {"neg_h16_u32", agx_neg(agx_register(3, AGX_SIZE_16)),
        agx_uniform(6, AGX_SIZE_32), false, false, false},
    };
 
@@ -2920,8 +2924,10 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFadd)
        false, false, false, true, false, false, false},
       {"agx3b_fadd_imm_blocked", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FADD,
        false, false, false, false, true, false, false},
-      {"agx3b_fadd_uniform_blocked", AGX_ISA_ENCODING_AGX3B, false,
-       AGX_OPCODE_FADD, false, false, false, false, false, true, false},
+      {"agx3b_fadd_uniform_half", AGX_ISA_ENCODING_AGX3B, false,
+       AGX_OPCODE_FADD, false, false, false, false, false, true, true},
+      {"agx3b_fadd_uniform_half_sat_neg", AGX_ISA_ENCODING_AGX3B, false,
+       AGX_OPCODE_FADD, false, false, true, true, false, true, true},
       {"agx3b_fmul_half", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FMUL,
        false, false, false, false, false, false, true},
       {"g18g_fadd_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD,
@@ -5358,5 +5364,127 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
       EXPECT_GT(part.info.main_size, 0u);
       free(part.binary);
       ralloc_free(b.shader);
+   }
+}
+
+TEST_F(Optimizer, Agx3bMinifloatSelectGuardsAndLateFold)
+{
+   /* 1. Early agx_optimizer folds 32-bit minifloat select arm on AGX3B when
+    *    comparands are plain GPRs or inlineable minifloats, and skips folding
+    *    when a comparand is uniform or a non-minifloat MOV_IMM (so constant
+    *    promotion can still promote the comparand to a uniform). */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, wx);
+      agx_index y = agx_preload(b, wy);
+      agx_index c_one = agx_mov_imm(b, 32, fui(1.0f));
+      agx_index c_half = agx_mov_imm(b, 32, fui(0.5f));
+      agx_index c_eps = agx_mov_imm(b, 32, fui(0.000001f));
+
+      agx_instr *fold_rr = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                          x, y, c_one, x, AGX_FCOND_LT);
+      agx_instr *fold_rm = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                          x, c_half, c_one, y, AGX_FCOND_LT);
+      agx_instr *skip_uni = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                           x, agx_uniform(4, AGX_SIZE_32),
+                                           c_one, y, AGX_FCOND_LT);
+      agx_instr *skip_eps = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                           x, c_eps, c_one, y, AGX_FCOND_LT);
+      agx_unit_test(b, fold_rr->dest[0]);
+      agx_unit_test(b, fold_rm->dest[0]);
+      agx_unit_test(b, skip_uni->dest[0]);
+      agx_unit_test(b, skip_eps->dest[0]);
+
+      agx_optimizer_forward(b->shader);
+
+      EXPECT_TRUE(fold_rr->fcmpsel_minifloat_select);
+      EXPECT_EQ(fold_rr->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(fold_rr->src[2].value, agx_minifloat_encode(1.0f));
+
+      EXPECT_TRUE(fold_rm->fcmpsel_minifloat_select);
+      EXPECT_EQ(fold_rm->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(fold_rm->src[2].value, agx_minifloat_encode(1.0f));
+
+      EXPECT_FALSE(skip_uni->fcmpsel_minifloat_select);
+      EXPECT_EQ(skip_uni->src[2].type, AGX_INDEX_NORMAL);
+
+      EXPECT_FALSE(skip_eps->fcmpsel_minifloat_select);
+      EXPECT_EQ(skip_eps->src[2].type, AGX_INDEX_NORMAL);
+   }
+
+   /* 2. Late agx_opt_agx3_fsel_immediates on AGX3B:
+    *    - folds single-use unpromoted 32-bit minifloat select arm when
+    *      neither comparand was promoted to uniform;
+    *    - skips select-arm fold if a comparand IS uniform or if the constant
+    *      is still needed in a register elsewhere;
+    *    - folds minifloat comparands on FCMP (16/32-bit, LT/LTN) and extended
+    *      FCMPSEL (16/32-bit, imm8, uniform16, uniform32, GTN). */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, wx);
+      agx_index y = agx_preload(b, wy);
+      agx_index h = agx_preload(b, hx);
+
+      agx_index c_eps = agx_mov_imm(b, 32, fui(0.000001f));
+      agx_index c_sel_dead = agx_mov_imm(b, 32, fui(2.0f));
+      agx_index c_sel_keep = agx_mov_imm(b, 32, fui(4.0f));
+      agx_index c_sel_uni = agx_mov_imm(b, 32, fui(8.0f));
+
+      agx_instr *late_fold = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                            x, c_eps, c_sel_dead, y,
+                                            AGX_FCOND_LT);
+      agx_instr *late_keep = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                            x, c_eps, c_sel_keep, y,
+                                            AGX_FCOND_LT);
+      agx_instr *late_uni = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                           x, agx_uniform(4, AGX_SIZE_32),
+                                           c_sel_uni, y, AGX_FCOND_LT);
+
+      agx_index c_fcmp16 = agx_mov_imm(b, 32, fui(1.0f));
+      agx_index c_fcmp32 = agx_mov_imm(b, 32, fui(0.5f));
+      agx_index c_sel16u = agx_mov_imm(b, 32, fui(0.25f));
+      agx_instr *fcmp16 = agx_fcmp_to(b, agx_temp(b->shader, AGX_SIZE_16), x,
+                                      c_fcmp16, AGX_FCOND_LTN, false);
+      agx_instr *fcmp32 = agx_fcmp_to(b, agx_temp(b->shader, AGX_SIZE_32), x,
+                                      c_fcmp32, AGX_FCOND_GE, false);
+      agx_instr *fsel16u = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                          x, c_sel16u, h,
+                                          agx_uniform(7, AGX_SIZE_16),
+                                          AGX_FCOND_GTN);
+
+      agx_unit_test(b, c_sel_keep);
+      agx_unit_test(b, late_fold->dest[0]);
+      agx_unit_test(b, late_keep->dest[0]);
+      agx_unit_test(b, late_uni->dest[0]);
+      agx_unit_test(b, fcmp16->dest[0]);
+      agx_unit_test(b, fcmp32->dest[0]);
+      agx_unit_test(b, fsel16u->dest[0]);
+
+      EXPECT_TRUE(agx_opt_agx3_fsel_immediates(b->shader));
+
+      EXPECT_TRUE(late_fold->fcmpsel_minifloat_select);
+      EXPECT_EQ(late_fold->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(late_fold->src[2].value, agx_minifloat_encode(2.0f));
+
+      EXPECT_FALSE(late_keep->fcmpsel_minifloat_select);
+      EXPECT_EQ(late_keep->src[2].type, AGX_INDEX_NORMAL);
+
+      EXPECT_FALSE(late_uni->fcmpsel_minifloat_select);
+      EXPECT_EQ(late_uni->src[2].type, AGX_INDEX_NORMAL);
+
+      EXPECT_EQ(fcmp16->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(fcmp16->src[1].value, agx_minifloat_encode(1.0f));
+      EXPECT_EQ(fcmp32->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(fcmp32->src[1].value, agx_minifloat_encode(0.5f));
+      EXPECT_EQ(fsel16u->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(fsel16u->src[1].value, agx_minifloat_encode(0.25f));
    }
 }

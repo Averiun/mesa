@@ -410,6 +410,11 @@ struct hk_queue {
    struct util_dynarray fused_prod_mask;
    struct util_dynarray fused_skip_mask;
    struct util_dynarray fused_vdm_remap;
+   /* Scratch for submit-time dead zero-draw clear VDM stripping. */
+   struct util_dynarray dead_clear_vdm_mask;
+   struct util_dynarray dead_clear_pet_mask;
+   struct util_dynarray dead_clear_skip_mask;
+   struct util_dynarray dead_clear_vdm_remap;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it
@@ -1005,6 +1010,19 @@ bool hk_queue_route_ts_aliases(struct hk_queue *queue,
                                unsigned stream_count, const bool *strip_mask,
                                bool host_ok, bool *mat_mask,
                                unsigned *copy_count);
+
+/* Submit-time selection of standalone/coalesced zero-draw clear VDM streams
+ * whose stored attachment planes are wholly overwritten by later render passes
+ * in the same submission before any non-attachment exposure or read. Marks
+ * stripped producers in dead_clear_vdm_mask[] and consumers needing
+ * PROCESS_EMPTY_TILES | SPLIT_EMPTY_TILES in dead_clear_pet_mask[]. */
+unsigned hk_queue_select_dead_clear_vdms(
+   struct hk_device *dev, const struct vk_queue_submit *submit,
+   const struct hk_cs *uts_cs, bool clear_bindings_ready,
+   unsigned stripped_total, const bool *combined_strip_mask,
+   unsigned fused_vdm_stripped, const bool *fused_prod_mask,
+   const bool *fused_vdm_mask, unsigned stream_count,
+   bool *dead_clear_vdm_mask, bool *dead_clear_pet_mask);
 
 VkResult hk_queue_materialize_ts_aliases(
    struct hk_device *dev, struct hk_queue *queue,

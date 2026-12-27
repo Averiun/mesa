@@ -2306,34 +2306,48 @@ TEST_F(AGX3UniformComparands, AGX3BLatePromotesFcmpselAndIcmpselConstants)
 
       agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
       agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
-      /* Populate rodata with 1.0f during the early promotion round. */
-      agx_index sum = agx_fadd(b, x, agx_mov_imm(b, 32, fui(1.0f)));
+      /* Populate rodata with a non-minifloat (3.14159f) during the early
+       * promotion round. */
+      agx_index sum = agx_fadd(b, x, agx_mov_imm(b, 32, fui(3.14159f)));
       agx_opt_promote_constants(ctx);
       ASSERT_EQ(ctx->out->rodata.base_uniform, 16u);
       ASSERT_EQ(ctx->out->rodata.size_16, 2u);
 
-      /* Simulate agx_materialize_agx3_alu_constants materializing 1.0f / -1.0f
-       * on FCMPSEL and 0x1234 / 0x5678 on ICMPSEL. */
-      agx_index c_one = agx_mov_imm(b, 32, fui(1.0f));
+      /* Simulate agx_materialize_agx3_alu_constants materializing 3.14159f /
+       * -1.0f on FCMPSEL, 1.0f (exact minifloat) on a non-loop FCMPSEL
+       * comparand, and 0x1234 / 0x5678 on ICMPSEL. */
+      agx_index c_pi = agx_mov_imm(b, 32, fui(3.14159f));
       agx_index c_neg_one = agx_mov_imm(b, 32, fui(-1.0f));
       agx_instr *fsel = agx_fcmpsel_to(b, agx_temp(ctx, AGX_SIZE_32), sum,
-                                       c_one, c_neg_one, y, AGX_FCOND_LT);
+                                       c_pi, c_neg_one, y, AGX_FCOND_LT);
+
+      agx_index c_one = agx_mov_imm(b, 32, fui(1.0f));
+      agx_instr *fsel_mf = agx_fcmpsel_to(b, agx_temp(ctx, AGX_SIZE_32), sum,
+                                          c_one, x, y, AGX_FCOND_LT);
 
       agx_index c_thr = agx_mov_imm(b, 32, 0x1234u);
       agx_index c_arm = agx_mov_imm(b, 32, 0x5678u);
       agx_instr *isel = agx_icmpsel_to(b, agx_temp(ctx, AGX_SIZE_32), x, c_thr,
                                        c_arm, y, AGX_ICOND_ULT);
       agx_unit_test(b, fsel->dest[0]);
+      agx_unit_test(b, fsel_mf->dest[0]);
       agx_unit_test(b, isel->dest[0]);
 
       agx_opt_promote_m5_float_constants(ctx);
 
-      /* 1.0f reused u16 from rodata; -1.0f, 0x1234, 0x5678 appended. */
+      /* 3.14159f reused u16 from rodata; -1.0f, 0x1234, 0x5678 appended.
+       * Non-loop exact minifloat 1.0f is left for agx_opt_agx3_fsel_immediates
+       * to fold inline instead of spending a uniform read. */
       EXPECT_EQ(fsel->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(fsel->src[1].value, 16u);
       EXPECT_EQ(fsel->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(fsel_mf->src[1].type, AGX_INDEX_NORMAL);
       EXPECT_EQ(isel->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(isel->src[2].type, AGX_INDEX_UNIFORM);
+
+      EXPECT_TRUE(agx_opt_agx3_fsel_immediates(ctx));
+      EXPECT_EQ(fsel_mf->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(fsel_mf->src[1].value, agx_minifloat_encode(1.0f));
 
       agx_lower_uniform_sources(ctx);
       EXPECT_EQ(fsel->src[1].type, AGX_INDEX_UNIFORM);
@@ -2611,4 +2625,91 @@ TEST_F(AGX3UniformComparands, M5LatePromotesStandaloneFcmpAndIcmp)
       EXPECT_GT(bin.size, 0u);
       util_dynarray_fini(&bin);
    }
+}
+
+TEST_F(AGX3UniformComparands, AGX3BLatePromotesIfFcmpAndIfIcmpHighUniforms)
+{
+   /* Late constant promotion on AGX3B promotes IF_FCMP and IF_ICMP comparands
+    * even into high uniform slots (>= 256) and packs cleanly. */
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_context *ctx = b->shader;
+   ctx->out->push_count = 260;
+
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *body1 = agx_test_block(ctx);
+   agx_block *mid = agx_test_block(ctx);
+   agx_block *body2 = agx_test_block(ctx);
+   agx_block *end = agx_test_block(ctx);
+   agx_block_add_successor(entry, body1);
+   agx_block_add_successor(entry, mid);
+   agx_block_add_successor(body1, mid);
+   agx_block_add_successor(mid, body2);
+   agx_block_add_successor(mid, end);
+   agx_block_add_successor(body2, end);
+
+   b->cursor = agx_after_block(entry);
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index f_thr = agx_mov_imm(b, 32, fui(3.14159f));
+   agx_index i_thr = agx_mov_imm(b, 32, 0x12345678u);
+
+   agx_instr *if_f = agx_if_fcmp(b, x, f_thr, 1, AGX_FCOND_LT, false, mid);
+   b->cursor = agx_after_block(body1);
+   agx_unit_test(b, x);
+   b->cursor = agx_after_block(mid);
+   agx_pop_exec(b, 1);
+   agx_instr *if_i = agx_if_icmp(b, x, i_thr, 1, AGX_ICOND_ULT, false, end);
+   b->cursor = agx_after_block(body2);
+   agx_unit_test(b, x);
+   b->cursor = agx_after_block(end);
+   agx_pop_exec(b, 1);
+   agx_unit_test(b, x);
+
+   agx_opt_promote_m5_float_constants(ctx);
+   EXPECT_EQ(if_f->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_GE(if_f->src[1].value, 260u);
+   EXPECT_EQ(if_i->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_GE(if_i->src[1].value, 260u);
+
+   agx_lower_uniform_sources(ctx);
+   EXPECT_EQ(if_f->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(if_i->src[1].type, AGX_INDEX_UNIFORM);
+
+   agx_builder *pb = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+   key.dev.chip = AGX_CHIP_G17P;
+   pb->shader->max_reg = 31;
+   agx_block *p_entry = agx_start_block(pb->shader);
+   agx_block *p_b1 = agx_test_block(pb->shader);
+   agx_block *p_mid = agx_test_block(pb->shader);
+   agx_block *p_b2 = agx_test_block(pb->shader);
+   agx_block *p_end = agx_test_block(pb->shader);
+   agx_block_add_successor(p_entry, p_b1);
+   agx_block_add_successor(p_entry, p_mid);
+   agx_block_add_successor(p_b1, p_mid);
+   agx_block_add_successor(p_mid, p_b2);
+   agx_block_add_successor(p_mid, p_end);
+   agx_block_add_successor(p_b2, p_end);
+
+   pb->cursor = agx_after_block(p_entry);
+   agx_if_fcmp(pb, agx_register(0, AGX_SIZE_32), if_f->src[1], 1,
+               AGX_FCOND_LT, false, p_mid);
+   pb->cursor = agx_after_block(p_b1);
+   agx_iadd_to(pb, agx_register(2, AGX_SIZE_32), agx_register(0, AGX_SIZE_32),
+               agx_immediate(1), 0);
+   pb->cursor = agx_after_block(p_mid);
+   agx_pop_exec(pb, 1);
+   agx_if_icmp(pb, agx_register(0, AGX_SIZE_32), if_i->src[1], 1,
+               AGX_ICOND_ULT, false, p_end);
+   pb->cursor = agx_after_block(p_b2);
+   agx_iadd_to(pb, agx_register(4, AGX_SIZE_32), agx_register(0, AGX_SIZE_32),
+               agx_immediate(2), 0);
+   pb->cursor = agx_after_block(p_end);
+   agx_pop_exec(pb, 1);
+   agx_stop(pb);
+   util_dynarray bin;
+   util_dynarray_init(&bin, mem);
+   EXPECT_TRUE(agx3_pack_binary(pb->shader, &bin))
+      << agx3_last_pack_refusal();
+   EXPECT_GT(bin.size, 0u);
+   util_dynarray_fini(&bin);
 }

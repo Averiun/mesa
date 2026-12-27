@@ -8155,8 +8155,10 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    disp->CmdDispatch(cb, groups[0], groups[1], groups[2]);
    cmd->state.xfer_global_store_recording = was_global_store;
    cmd->state.meta_overlap = was_meta_overlap;
-   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+      cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+   }
 }
 
 static_assert(sizeof(struct hk_tiled_upload_region) == 64,
@@ -8494,8 +8496,10 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
 
-   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+      cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+   }
 
    if (pending.crossed_barrier) {
       const VkMemoryBarrier2 barrier = {
@@ -8734,8 +8738,10 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       AGX_BARRIER_OVERLAP, args, variant);
    cmd->state.xfer_global_store_recording = was_global_store;
    if (args.dest_tiled && cmd->current_cs.cs &&
-       cmd->current_cs.cs->has_unflushed_xfer_write)
+       cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+      cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+   }
 }
 
 static void
@@ -14380,6 +14386,8 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pBlitImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_cclear_note_image_non_att_use(cmd, src);
+      hk_cclear_note_image_non_att_use(cmd, dst);
    }
 
    /* Transfer stage: the streams recorded here belong to the transfer
@@ -14402,6 +14410,8 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pResolveImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_cclear_note_image_non_att_use(cmd, src);
+      hk_cclear_note_image_non_att_use(cmd, dst);
       hk_zclear_write_image(cmd, dst);
       hk_undef_contents_note_write(cmd, dst);
    }
@@ -15283,6 +15293,7 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    hk_cmd_note_alias_fd_buffer(cmd, src_buf);
    hk_cmd_note_alias_fd_image(cmd, dst_image);
+   hk_cclear_note_image_non_att_use(cmd, dst_image);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, src_buf));
 
@@ -15327,6 +15338,7 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    hk_cover_buffer_write(dst_buf, HK_COVER_WRITE_COPY);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    hk_cmd_note_alias_fd_image(cmd, src_image);
+   hk_cclear_note_image_non_att_use(cmd, src_image);
    const bool img2buf_track =
       dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, dst_buf);
    const bool img2buf_write =
@@ -15386,6 +15398,8 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pCopyImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_cclear_note_image_non_att_use(cmd, src);
+      hk_cclear_note_image_non_att_use(cmd, dst);
       hk_zclear_write_image(cmd, dst);
       hk_undef_contents_note_write(cmd, dst);
    }

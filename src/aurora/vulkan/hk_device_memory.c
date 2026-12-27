@@ -1777,11 +1777,120 @@ hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
    return recorded;
 }
 
+#define HK_LINEAR_ALIAS_ALIGN_B 128ull
+
+static bool
+hk_linear_alias_align_range(uint64_t offset, uint64_t size, uint64_t *lo_out,
+                            uint64_t *hi_out, struct uinterval *units_out)
+{
+   if (size == 0 || offset > UINT64_MAX - size)
+      return false;
+
+   const uint64_t lo = offset & ~(HK_LINEAR_ALIAS_ALIGN_B - 1u);
+   const uint64_t raw_hi = offset + size;
+   if (raw_hi > UINT64_MAX - (HK_LINEAR_ALIAS_ALIGN_B - 1u))
+      return false;
+   const uint64_t hi =
+      (raw_hi + HK_LINEAR_ALIAS_ALIGN_B - 1u) & ~(HK_LINEAR_ALIAS_ALIGN_B - 1u);
+   if (lo >= hi)
+      return false;
+
+   const uint64_t start_u = lo >> 7;
+   const uint64_t end_u = (hi - 1u) >> 7;
+   if (end_u > (uint64_t)UINT_MAX)
+      return false;
+
+   *lo_out = lo;
+   *hi_out = hi;
+   *units_out = (struct uinterval){
+      .start = (unsigned)start_u,
+      .end = (unsigned)end_u,
+   };
+   return true;
+}
+
+static bool
+hk_mem_linear_alias_buf_overlaps_img_locked(struct hk_device_memory *mem,
+                                            uint64_t lo, uint64_t hi,
+                                            struct uinterval units)
+{
+   uinterval_tree_foreach(struct hk_linear_alias_image_node, img, units,
+                          &mem->linear_alias_img_tree, node) {
+      if (img->lo < hi && lo < img->hi)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_mem_linear_alias_img_overlaps_buf_locked(struct hk_device_memory *mem,
+                                            uint64_t lo, uint64_t hi,
+                                            struct uinterval units)
+{
+   uinterval_tree_foreach(struct hk_buffer, buf, units,
+                          &mem->linear_alias_buf_tree, linear_alias_node) {
+      if (buf->linear_alias_lo < hi && lo < buf->linear_alias_hi)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_mem_has_linear_alias_overlap_locked(struct hk_device_memory *mem)
+{
+   if (p_atomic_read(&mem->bound_buffers) == 0 ||
+       p_atomic_read(&mem->bound_linear_shader_images) == 0)
+      return false;
+   if (mem->sparse_buffer_bound ||
+       mem->linear_alias_unbounded_buffers > 0 ||
+       mem->linear_alias_unbounded_images > 0)
+      return true;
+   if (!mem->linear_alias_images.next)
+      return false;
+
+   list_for_each_entry(struct hk_linear_alias_image_node, img,
+                       &mem->linear_alias_images, link) {
+      if (!img->bounded)
+         return true;
+      if (hk_mem_linear_alias_img_overlaps_buf_locked(mem, img->lo, img->hi,
+                                                      img->node.interval))
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_linear_buffer_detach_locked(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   struct hk_device_memory *old = buffer->linear_alias_mem;
+   if (!old)
+      return;
+
+   list_del(&buffer->linear_alias_link);
+   if (buffer->linear_alias_bounded) {
+      uinterval_tree_remove(&old->linear_alias_buf_tree,
+                            &buffer->linear_alias_node);
+      buffer->linear_alias_bounded = false;
+   } else {
+      assert(old->linear_alias_unbounded_buffers > 0);
+      old->linear_alias_unbounded_buffers--;
+   }
+   buffer->linear_alias_mem = NULL;
+   p_atomic_dec(&old->bound_buffers);
+   if (old->linear_image_buffer_aliased &&
+       !hk_mem_has_linear_alias_overlap_locked(old)) {
+      old->linear_image_buffer_aliased = false;
+      p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+   }
+}
+
 void
 hk_device_memory_init_linear_alias(struct hk_device_memory *mem)
 {
    list_inithead(&mem->linear_alias_buffers);
    list_inithead(&mem->linear_alias_images);
+   rb_tree_init(&mem->linear_alias_buf_tree);
+   rb_tree_init(&mem->linear_alias_img_tree);
 }
 
 static bool
@@ -1800,33 +1909,54 @@ hk_device_memory_is_external_for_linear_alias(const struct hk_device_memory *mem
 }
 
 void
-hk_device_memory_note_buffer_bind(struct hk_device *dev,
-                                  struct hk_device_memory *mem,
-                                  struct hk_buffer *buffer)
+hk_device_memory_note_buffer_bind_range(struct hk_device *dev,
+                                        struct hk_device_memory *mem,
+                                        struct hk_buffer *buffer,
+                                        uint64_t offset, uint64_t size)
 {
    if (!dev || !mem || !buffer)
       return;
 
+   uint64_t lo = 0, hi = 0;
+   struct uinterval units = {0};
+   const bool bounded =
+      !buffer->va && hk_linear_alias_align_range(offset, size, &lo, &hi, &units);
+
    bool should_patch = false;
    simple_mtx_lock(&dev->linear_alias_lock);
-   if (buffer->linear_alias_mem != mem) {
-      if (buffer->linear_alias_mem) {
-         struct hk_device_memory *old = buffer->linear_alias_mem;
-         list_del(&buffer->linear_alias_link);
-         buffer->linear_alias_mem = NULL;
-         if (p_atomic_dec_return(&old->bound_buffers) == 0 &&
-             old->linear_image_buffer_aliased) {
-            old->linear_image_buffer_aliased = false;
-            p_atomic_dec(&dev->live_linear_image_buffer_aliases);
-         }
-      }
-      buffer->linear_alias_mem = mem;
-      if (!mem->linear_alias_buffers.next)
-         list_inithead(&mem->linear_alias_buffers);
-      list_addtail(&buffer->linear_alias_link, &mem->linear_alias_buffers);
-      p_atomic_inc(&mem->bound_buffers);
-      if (!mem->linear_image_buffer_aliased &&
-          p_atomic_read(&mem->bound_linear_shader_images) > 0) {
+   if (buffer->linear_alias_mem == mem &&
+       buffer->linear_alias_bounded == bounded &&
+       (!bounded ||
+        (buffer->linear_alias_lo == lo && buffer->linear_alias_hi == hi))) {
+      simple_mtx_unlock(&dev->linear_alias_lock);
+      return;
+   }
+
+   hk_linear_buffer_detach_locked(dev, buffer);
+
+   buffer->linear_alias_mem = mem;
+   if (!mem->linear_alias_buffers.next)
+      list_inithead(&mem->linear_alias_buffers);
+   list_addtail(&buffer->linear_alias_link, &mem->linear_alias_buffers);
+   if (bounded) {
+      buffer->linear_alias_lo = lo;
+      buffer->linear_alias_hi = hi;
+      buffer->linear_alias_bounded = true;
+      buffer->linear_alias_node.interval = units;
+      uinterval_tree_insert(&mem->linear_alias_buf_tree,
+                            &buffer->linear_alias_node);
+   } else {
+      buffer->linear_alias_bounded = false;
+      mem->linear_alias_unbounded_buffers++;
+   }
+   p_atomic_inc(&mem->bound_buffers);
+
+   if (!mem->linear_image_buffer_aliased &&
+       p_atomic_read(&mem->bound_linear_shader_images) > 0) {
+      const bool overlaps =
+         !bounded || mem->linear_alias_unbounded_images > 0 ||
+         hk_mem_linear_alias_buf_overlaps_img_locked(mem, lo, hi, units);
+      if (overlaps) {
          mem->linear_image_buffer_aliased = true;
          if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
             should_patch = true;
@@ -1839,6 +1969,14 @@ hk_device_memory_note_buffer_bind(struct hk_device *dev,
 }
 
 void
+hk_device_memory_note_buffer_bind(struct hk_device *dev,
+                                  struct hk_device_memory *mem,
+                                  struct hk_buffer *buffer)
+{
+   hk_device_memory_note_buffer_bind_range(dev, mem, buffer, 0, 0);
+}
+
+void
 hk_device_memory_note_buffer_destroy(struct hk_device *dev,
                                      struct hk_buffer *buffer)
 {
@@ -1846,16 +1984,7 @@ hk_device_memory_note_buffer_destroy(struct hk_device *dev,
       return;
 
    simple_mtx_lock(&dev->linear_alias_lock);
-   struct hk_device_memory *mem = buffer->linear_alias_mem;
-   if (mem) {
-      list_del(&buffer->linear_alias_link);
-      buffer->linear_alias_mem = NULL;
-      if (p_atomic_dec_return(&mem->bound_buffers) == 0 &&
-          mem->linear_image_buffer_aliased) {
-         mem->linear_image_buffer_aliased = false;
-         p_atomic_dec(&dev->live_linear_image_buffer_aliases);
-      }
-   }
+   hk_linear_buffer_detach_locked(dev, buffer);
    simple_mtx_unlock(&dev->linear_alias_lock);
 }
 
@@ -1916,13 +2045,55 @@ hk_linear_image_detach_slot_locked(struct hk_device *dev,
    struct hk_device_memory *mem = image->linear_alias_mems[slot];
    if (!mem)
       return;
-   list_del(&image->linear_alias_nodes[slot].link);
+
+   struct hk_linear_alias_image_node *node = &image->linear_alias_nodes[slot];
+   list_del(&node->link);
+   if (node->bounded) {
+      uinterval_tree_remove(&mem->linear_alias_img_tree, &node->node);
+      node->bounded = false;
+   } else {
+      assert(mem->linear_alias_unbounded_images > 0);
+      mem->linear_alias_unbounded_images--;
+   }
    image->linear_alias_mems[slot] = NULL;
-   if (p_atomic_dec_return(&mem->bound_linear_shader_images) == 0 &&
-       mem->linear_image_buffer_aliased) {
+   p_atomic_dec(&mem->bound_linear_shader_images);
+   if (mem->linear_image_buffer_aliased &&
+       !hk_mem_has_linear_alias_overlap_locked(mem)) {
       mem->linear_image_buffer_aliased = false;
       p_atomic_dec(&dev->live_linear_image_buffer_aliases);
    }
+}
+
+static bool
+hk_linear_image_slot_range(const struct hk_image *image,
+                           const struct hk_device_memory *mem, uint8_t slot,
+                           uint64_t *lo_out, uint64_t *hi_out,
+                           struct uinterval *units_out)
+{
+   if (image->ax03 || image->plane_count == 0 ||
+       image->plane_count > ARRAY_SIZE(image->planes))
+      return false;
+
+   uint64_t raw_lo = UINT64_MAX;
+   uint64_t raw_hi = 0;
+   const uint8_t first = image->disjoint ? slot : 0;
+   const uint8_t last = image->disjoint ? slot + 1 : image->plane_count;
+   if (first >= image->plane_count || last > image->plane_count)
+      return false;
+
+   for (uint8_t p = first; p < last; ++p) {
+      const struct hk_image_plane *plane = &image->planes[p];
+      if (plane->mem != mem || plane->va || plane->layout.size_B == 0 ||
+          plane->bo_offset_B > UINT64_MAX - plane->layout.size_B)
+         return false;
+      raw_lo = MIN2(raw_lo, plane->bo_offset_B);
+      raw_hi = MAX2(raw_hi, plane->bo_offset_B + plane->layout.size_B);
+   }
+
+   if (raw_lo >= raw_hi)
+      return false;
+   return hk_linear_alias_align_range(raw_lo, raw_hi - raw_lo, lo_out, hi_out,
+                                      units_out);
 }
 
 void
@@ -1949,21 +2120,49 @@ hk_device_memory_note_linear_image_bind(struct hk_device *dev,
       image->linear_alias_untracked = true;
       if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
          should_patch = true;
-   } else if (image->linear_alias_mems[slot] != mem) {
+   } else {
+      uint64_t lo = 0, hi = 0;
+      struct uinterval units = {0};
+      const bool bounded =
+         hk_linear_image_slot_range(image, mem, slot, &lo, &hi, &units);
+      struct hk_linear_alias_image_node *node = &image->linear_alias_nodes[slot];
+
+      if (image->linear_alias_mems[slot] == mem && node->bounded == bounded &&
+          (!bounded || (node->lo == lo && node->hi == hi))) {
+         simple_mtx_unlock(&dev->linear_alias_lock);
+         return;
+      }
+
       hk_linear_image_detach_slot_locked(dev, image, slot);
       image->linear_alias_mems[slot] = mem;
-      image->linear_alias_nodes[slot].image = image;
-      image->linear_alias_nodes[slot].slot = slot;
+      node->image = image;
+      node->slot = slot;
       if (!mem->linear_alias_images.next)
          list_inithead(&mem->linear_alias_images);
-      list_addtail(&image->linear_alias_nodes[slot].link,
-                   &mem->linear_alias_images);
+      list_addtail(&node->link, &mem->linear_alias_images);
+      if (bounded) {
+         node->lo = lo;
+         node->hi = hi;
+         node->bounded = true;
+         node->node.interval = units;
+         uinterval_tree_insert(&mem->linear_alias_img_tree, &node->node);
+      } else {
+         node->bounded = false;
+         mem->linear_alias_unbounded_images++;
+      }
       p_atomic_inc(&mem->bound_linear_shader_images);
+
       if (!mem->linear_image_buffer_aliased &&
           p_atomic_read(&mem->bound_buffers) > 0) {
-         mem->linear_image_buffer_aliased = true;
-         if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
-            should_patch = true;
+         const bool overlaps =
+            !bounded || mem->sparse_buffer_bound ||
+            mem->linear_alias_unbounded_buffers > 0 ||
+            hk_mem_linear_alias_img_overlaps_buf_locked(mem, lo, hi, units);
+         if (overlaps) {
+            mem->linear_image_buffer_aliased = true;
+            if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+               should_patch = true;
+         }
       }
    }
    simple_mtx_unlock(&dev->linear_alias_lock);
@@ -2007,6 +2206,7 @@ hk_device_memory_note_free_linear_alias(struct hk_device *dev,
                                &mem->linear_alias_buffers, linear_alias_link) {
          list_del(&buf->linear_alias_link);
          buf->linear_alias_mem = NULL;
+         buf->linear_alias_bounded = false;
       }
    }
    if (mem->linear_alias_images.next) {
@@ -2014,8 +2214,13 @@ hk_device_memory_note_free_linear_alias(struct hk_device *dev,
                                &mem->linear_alias_images, link) {
          list_del(&node->link);
          node->image->linear_alias_mems[node->slot] = NULL;
+         node->bounded = false;
       }
    }
+   rb_tree_init(&mem->linear_alias_buf_tree);
+   rb_tree_init(&mem->linear_alias_img_tree);
+   mem->linear_alias_unbounded_buffers = 0;
+   mem->linear_alias_unbounded_images = 0;
    p_atomic_set(&mem->bound_buffers, 0);
    p_atomic_set(&mem->bound_linear_shader_images, 0);
    mem->sparse_buffer_bound = false;
