@@ -1422,10 +1422,19 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
             hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_cs,
                                        need_cs, view->vk.image,
                                        view->vk.aspects);
-         const struct hk_image *image =
+         struct hk_image *image =
             container_of(view->vk.image, struct hk_image, vk);
          if (unlikely(image->alias_fd))
             hk_descriptor_set_note_alias_fd_image(set, view->vk.image);
+         if (unlikely(!(view->vk.create_flags &
+                        VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+                      image->sparse_lazy_storage_ro &&
+                      __atomic_load_n(&image->sparse_ro_only,
+                                      __ATOMIC_ACQUIRE) != 0)) {
+            struct hk_device *dev =
+               container_of(view->vk.base.device, struct hk_device, vk);
+            hk_sparse_alias_promote_image_rw(dev, image);
+         }
       }
 
       if (write_size > 0 && available >= write_size) {
@@ -4403,10 +4412,17 @@ hk_get_descriptor(struct hk_device *dev,
                  pDescriptorInfo->data.pStorageImage->imageView)
             : NULL;
       if (view && view->vk.image) {
-         const struct hk_image *img =
+         struct hk_image *img =
             container_of(view->vk.image, struct hk_image, vk);
          if (unlikely(img->alias_fd))
             hk_image_promote_alias_fd(dev, img);
+         if (unlikely(!(view->vk.create_flags &
+                        VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+                      img->sparse_lazy_storage_ro &&
+                      __atomic_load_n(&img->sparse_ro_only,
+                                      __ATOMIC_ACQUIRE) != 0)) {
+            hk_sparse_alias_promote_image_rw(dev, img);
+         }
       }
       const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
       const struct hk_storage_image_descriptor_layout native =

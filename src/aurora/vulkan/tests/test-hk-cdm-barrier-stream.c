@@ -17284,6 +17284,289 @@ test_fs2cs_color_att_write_bloom_scoping(void)
    }
 }
 
+static uint32_t
+strong_flush_record(const struct fixture *f)
+{
+   uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+   uint32_t word;
+   static_assert(sizeof(packed) == sizeof(word), "one-word CDM barrier");
+   assert(hk_cdm_pack_visibility_flush(&f->dev, false, packed));
+   memcpy(&word, packed, sizeof(word));
+   assert(word != WEAK_RECORD);
+   return word;
+}
+
+static uint32_t
+tail_word(const struct fixture *f)
+{
+   return *((const uint32_t *)f->cs.current - 1);
+}
+
+static void
+test_opt_img_alias_scoping_and_selective_sites(void)
+{
+   struct fixture f;
+
+   /* 1. Under alias_live == 0 && opt_img_alias_live == 1 on G17S/G17P/G16G:
+    *    - Pure-SSBO compute stream keeps weak 0x60000160 across memory
+    *      barriers, does NOT emit FLUSH_MEMORY at stream close, and does NOT
+    *      set has_opt_img_alias_sites.
+    *    - Non-sparse optimal image write (concrete bloom != UINT64_MAX) does
+    *      NOT set pending_opt_img_alias_flush.
+    *    - Sparse optimal image write (bloom == UINT64_MAX) sets
+    *      pending_opt_img_alias_flush: defer_optimal_image_writes keeps weak
+    *      0x60000160 across a pure-SSBO dispatch (without tagging the weak
+    *      barrier HK_ALIAS_SITE_OPT_IMG), then materializes FLUSH_MEMORY
+    *      before the first image-accessing dispatch or at stream close!
+    *    - A non-sparse VkImageMemoryBarrier2 after a sparse optimal image
+    *      write emits plain strong flush while preserving
+    *      pending_opt_img_alias_flush, so a subsequent VkMemoryBarrier2 (even
+    *      through pure_ssbo_weak) or stream close STILL materializes
+    *      FLUSH_MEMORY! */
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      unsigned rev;
+      unsigned var;
+   } chips[] = {
+      {AGX_CHIP_G17S, 17, 4, 0},
+      {AGX_CHIP_G17P, 17, 2, 0},
+      {AGX_CHIP_G16G, 16, 0, 0},
+   };
+
+   const VkMemoryBarrier2 ssbo_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo ssbo_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ssbo_mb,
+   };
+
+   const VkMemoryBarrier2 img_read_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo img_read_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &img_read_mb,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      /* 1a. Pure-SSBO stream under opt_img_alias_live == 1 stays weak and
+       *     never emits FLUSH_MEMORY at stream close. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      const uint32_t mem_word = memory_flush_record(&f);
+      const uint32_t plain_word = strong_flush_record(&f);
+
+      emit_native_launch(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &ssbo_dep);
+      assert(tail_word(&f) == WEAK_RECORD);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      assert(!f.cmd.has_opt_img_alias_sites);
+
+      emit_native_launch(&f);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(tail_word(&f) != mem_word);
+      assert(!f.cmd.has_opt_img_alias_sites);
+      alias_copy_fixture_fini(&f);
+
+      /* 1b. Non-sparse optimal image write (concrete bloom) does NOT trigger
+       *     pending_opt_img_alias_flush or FLUSH_MEMORY. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      emit_native_launch(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_C(1) << 7);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(tail_word(&f) != mem_word);
+      alias_copy_fixture_fini(&f);
+
+      /* 1c. Sparse optimal image write (bloom == UINT64_MAX) keeps weak across
+       *     a pure-SSBO dispatch via defer_optimal_image_writes, then emits
+       *     FLUSH_MEMORY before an image-accessing dispatch! */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      emit_native_launch(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_MAX);
+      assert(f.cs.pending_opt_img_alias_flush);
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &img_read_dep);
+      uint32_t *weak_slot = (uint32_t *)f.cs.current - 1;
+      assert(*weak_slot == WEAK_RECORD);
+      assert(f.cs.pending_image_write_flush);
+      assert(!f.cmd.has_opt_img_alias_sites);
+
+      /* Pure-SSBO dispatch skips the flush and leaves the barrier weak. */
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, 0, 0);
+      assert(*weak_slot == WEAK_RECORD);
+      assert(f.cs.pending_opt_img_alias_flush);
+      emit_native_launch(&f);
+
+      /* Image-accessing dispatch materializes FLUSH_MEMORY and clears
+       * pending_opt_img_alias_flush! */
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, UINT64_MAX, 0);
+      assert(tail_word(&f) == mem_word);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      assert(*weak_slot == WEAK_RECORD);
+      alias_copy_fixture_fini(&f);
+
+      /* 1d. Non-sparse VkImageMemoryBarrier2 after a sparse optimal image
+       *     write emits plain strong flush while preserving
+       *     pending_opt_img_alias_flush, so a subsequent VkMemoryBarrier2
+       *     followed by image read or stream close still emits FLUSH_MEMORY. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      struct hk_image non_sparse = {0};
+      non_sparse.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      non_sparse.vk.base.device = &f.dev.vk;
+      non_sparse.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      non_sparse.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      non_sparse.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      non_sparse.vk.mip_levels = 1;
+      non_sparse.vk.array_layers = 1;
+      non_sparse.planes[0].addr = UINT64_C(0x123400000);
+      non_sparse.plane_count = 1;
+
+      emit_native_launch(&f);
+      /* writes_texel_buffers=true disables defer_optimal_image_writes so the
+       * non-sparse VkImageMemoryBarrier2 below takes the plain strong-flush
+       * path (0x60001560), clearing cdm_stream_has_images while preserving
+       * pending_opt_img_alias_flush for the follow-up VkMemoryBarrier2. */
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, true, UINT64_MAX);
+      assert(f.cs.pending_opt_img_alias_flush);
+
+      const VkImageMemoryBarrier2 non_sparse_imb = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = hk_image_to_handle(&non_sparse),
+         .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                              .levelCount = 1,
+                              .layerCount = 1},
+      };
+      const VkDependencyInfo non_sparse_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &non_sparse_imb,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &non_sparse_dep);
+      assert(tail_word(&f) == plain_word);
+      assert(f.cs.pending_opt_img_alias_flush);
+
+      /* Follow with a pure_ssbo_weak VkMemoryBarrier2 (no dispatch in between)
+       * and then an image-reading dispatch: MUST upgrade to FLUSH_MEMORY! */
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &img_read_dep);
+      assert(f.cs.pending_image_write_flush);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, UINT64_MAX, 0);
+      assert(tail_word(&f) == mem_word);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      alias_copy_fixture_fini(&f);
+
+      /* 1e. Image transfer write sets pending_opt_img_alias_flush (stream end
+       *     emits FLUSH_MEMORY), while pure-buffer transfer does not. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      emit_native_launch(&f);
+      f.cmd.sync.xfer_dst.img_bloom_known = true;
+      f.cmd.sync.xfer_dst.img_bloom = 0;
+      hk_cs_note_xfer_write_flags(&f.cmd, &f.cs);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(tail_word(&f) != mem_word);
+      alias_copy_fixture_fini(&f);
+
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      emit_native_launch(&f);
+      f.cmd.sync.xfer_dst.img_bloom_known = false;
+      f.cmd.sync.xfer_dst.img_bloom = UINT64_MAX;
+      hk_cs_note_xfer_write_flags(&f.cmd, &f.cs);
+      assert(f.cs.pending_opt_img_alias_flush);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(tail_word(&f) == mem_word);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* 2. Selective late patching via HK_ALIAS_SITE_OPT_IMG and
+    *    hk_submit_patch_opt_img_alias_sites() + hk_render_stores_barrier(). */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   emit_native_launch(&f);
+   uint32_t *mid_word = (uint32_t *)f.cs.current - 1;
+   hk_cdm_note_alias_site(&f.cmd, &f.cs);
+   emit_native_launch(&f);
+   uint32_t *opt_word = (uint32_t *)f.cs.current - 1;
+   hk_cdm_note_alias_site_flags(&f.cmd, &f.cs, HK_ALIAS_SITE_OPT_IMG);
+   assert(f.cmd.has_opt_img_alias_sites);
+   assert(f.cs.alias_sites == 2);
+   /* Re-tagging the top word deduplicates. */
+   hk_cdm_note_alias_site_flags(&f.cmd, &f.cs, HK_ALIAS_SITE_OPT_IMG);
+   assert(f.cs.alias_sites == 2);
+
+   struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+   hk_submit_patch_opt_img_alias_sites(&f.dev, cmds, 1);
+   assert(*opt_word == f.dev.host_alias.flush_word);
+   assert(*mid_word == WEAK_RECORD);
+   assert(p_atomic_read(&f.cmd.opt_img_alias_patched) == 1);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 0);
+
+   /* Device-wide alias escalation still upgrades mid_word afterwards. */
+   hk_submit_patch_alias_sites(&f.dev, cmds, 1);
+   assert(*mid_word == f.dev.host_alias.flush_word);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 1);
+
+   /* hk_render_stores_barrier() tracks opt_img_alias_live independently. */
+   const VkMemoryBarrier2 rs_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo rs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &rs_bar,
+   };
+   f.cmd.sync.in_pass = true;
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores == HK_RENDER_STORES_PENDING);
+
+   p_atomic_set(&f.dev.opt_img_alias_live, 1);
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_AVAILABLE));
+   p_atomic_set(&f.dev.opt_img_alias_live, 0);
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores == HK_RENDER_STORES_PENDING);
+   alias_copy_fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -17368,6 +17651,7 @@ main(void)
    test_fs2cs_preserves_optimal_images_only();
    test_agx2_reads_only_and_deferred_vis_flushes();
    test_agx2_copy_pending_and_hoist();
+   test_opt_img_alias_scoping_and_selective_sites();
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
    test_ro_shadow_merge_and_selective_sites();

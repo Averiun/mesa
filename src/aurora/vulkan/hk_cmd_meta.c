@@ -8187,6 +8187,7 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
    }
 }
 
@@ -8528,6 +8529,7 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
    }
 
    if (pending.crossed_barrier) {
@@ -8770,6 +8772,7 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
        cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
    }
 }
 
@@ -12181,7 +12184,10 @@ hk_m5_r11_b2i_region_conflicts(struct hk_cmd_buffer *cmd,
                                const VkCopyBufferToImageInfo2 *info,
                                uint32_t r)
 {
-   if (hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write)
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
+       (hk_cdm_opt_img_alias_active(dev) &&
+        (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)))
       return true;
 
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
@@ -12325,9 +12331,13 @@ hk_m5_r11_prepare_compressed_dst_rect(struct hk_cmd_buffer *cmd,
 
    const bool all_tiles_covered = op_count == 1 && ops[0].reset_only;
    const enum agx_barrier inter_barrier = hk_meta_overlap_barrier(dev);
+   const bool opt_img_sparse_overlap =
+      src_dst_may_overlap ||
+      (hk_cdm_opt_img_alias_active(dev) &&
+       (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT));
    const enum agx_barrier final_barrier =
       hk_meta_r11_decompress_barrier(cmd, all_tiles_covered,
-                                     src_dst_may_overlap);
+                                     opt_img_sparse_overlap);
    const uint64_t dst_base = hk_image_base_address(dst, 0);
 
    for (unsigned i = 0; i < op_count; ++i) {
@@ -12778,9 +12788,14 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
             : vk_image_subresource_layer_count(&dst->vk,
                                                &region->dstSubresource);
 
+      const bool opt_img_sparse_conflict =
+         hk_cdm_opt_img_alias_active(dev) &&
+         ((src->vk.create_flags | dst->vk.create_flags) &
+          VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
       if (r > 0) {
          bool conflict = hk_cmd_alias_scope(cmd) ||
                          cmd->state.sparse_ro_xfer_write ||
+                         opt_img_sparse_conflict ||
                          cross_image_va_overlap;
          for (uint32_t j = 0; j < r && !conflict; ++j) {
             const VkImageCopy2 *prev = &info->pRegions[j];
@@ -12824,7 +12839,8 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       const bool same_mem = src_base == dst_base && src_level == dst_level;
       const bool src_dst_may_overlap =
          same_mem || hk_cmd_alias_scope(cmd) ||
-         cmd->state.sparse_ro_xfer_write || cross_image_va_overlap;
+         cmd->state.sparse_ro_xfer_write || opt_img_sparse_conflict ||
+         cross_image_va_overlap;
 
       if (dst_layout->compressed &&
           ail_is_level_logically_compressed(dst_layout, dst_level)) {
