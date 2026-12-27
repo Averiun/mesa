@@ -31572,13 +31572,18 @@ TEST_F(AGX3PackBinary, ResourceLoweringRespectsIfElseFallbackWrites)
          EXPECT_EQ(ops[0].coord, 0u);
          if (consume_between) {
             EXPECT_EQ(ops[1].coord, 0u);
-            EXPECT_EQ(b->shader->agx3_staging_halfs, m5 ? 8u : 4u);
+            /* M5 3D scalar publications span 6 halves on 8-half alignment
+             * ([0..5]); G17P 2D publications span 4 halves on 4-half alignment
+             * ([0..3]). */
+            EXPECT_EQ(b->shader->agx3_staging_halfs, m5 ? 6u : 4u);
          } else {
             EXPECT_EQ(ops[1].coord, m5 ? 8u : 4u);
             EXPECT_NE(ops[0].slot, ops[1].slot);
             EXPECT_EQ(ops[0].wait, 1u << (ops[0].slot - 1));
             EXPECT_EQ(ops[1].wait, 1u << (ops[1].slot - 1));
-            EXPECT_EQ(b->shader->agx3_staging_halfs, m5 ? 16u : 8u);
+            /* Second publication sits at bank 8 ([8..13]) on M5 and bank 4
+             * ([4..7]) on G17P. */
+            EXPECT_EQ(b->shader->agx3_staging_halfs, m5 ? 14u : 8u);
          }
       }
    }
