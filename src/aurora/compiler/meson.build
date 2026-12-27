@@ -1188,6 +1188,7 @@ if with_tests
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
          'test/test-opt-log-sqrt-sink-varyings.cpp',
+         'test/test-ra-mov-modifiers.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
          # in libasahi_lib, which this test does not link.
          '../lib/agx_chip.c',

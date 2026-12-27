@@ -251,21 +251,31 @@ struct hk_device_memory {
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
    bool buf_va_binds_all_aliased;
+   /* Bitmask of enum hk_img_dim_bits ever bound to this memory object
+    * (HK_IMG_DIM_2D is also set when image_va_binds_all_aliased becomes true),
+    * guarded by hk_device::image_va_binds_lock. */
+   uint8_t bound_image_dims;
    /* True when allocated from a VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT type
     * (immutable after hk_AllocateMemory). */
    bool host_visible;
 
-   /* Atomic counters and live binding lists for linear-shader-image / buffer
-    * memory-alias tracking, guarded by hk_device::linear_alias_lock.
+   /* Atomic counters, live binding lists, and 128B-quantized byte-range interval
+    * trees for linear-shader-image / buffer memory-alias tracking, guarded by
+    * hk_device::linear_alias_lock.
     * linear_image_buffer_aliased is true while this memory contributes +1 to
-    * hk_device::live_linear_image_buffer_aliases (bound_buffers > 0 &&
-    * bound_linear_shader_images > 0). */
+    * hk_device::live_linear_image_buffer_aliases (at least one bound buffer
+    * overlaps at least one bound linear shader image, or either side is
+    * unbounded/sparse). */
    uint32_t bound_buffers;
    uint32_t bound_linear_shader_images;
+   uint32_t linear_alias_unbounded_buffers;
+   uint32_t linear_alias_unbounded_images;
    bool linear_image_buffer_aliased;
    bool sparse_buffer_bound;
    struct list_head linear_alias_buffers;
    struct list_head linear_alias_images;
+   struct rb_tree linear_alias_buf_tree;
+   struct rb_tree linear_alias_img_tree;
 
    struct hk_memory_shader_reach shader_reach;
 
@@ -420,6 +430,10 @@ void hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
                                              struct hk_device_memory *mem);
 
 void hk_device_memory_init_linear_alias(struct hk_device_memory *mem);
+void hk_device_memory_note_buffer_bind_range(struct hk_device *dev,
+                                             struct hk_device_memory *mem,
+                                             struct hk_buffer *buffer,
+                                             uint64_t offset, uint64_t size);
 void hk_device_memory_note_buffer_bind(struct hk_device *dev,
                                        struct hk_device_memory *mem,
                                        struct hk_buffer *buffer);

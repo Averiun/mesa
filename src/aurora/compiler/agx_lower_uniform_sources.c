@@ -321,8 +321,7 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
              size == AGX_SIZE_64 && !(value & 1) && value < 512;
    case AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3:
    case AGX_OPCODE_SCS_STORE_UNIFORM_INDEXED_AGX3:
-      return (encoding == AGX_ISA_ENCODING_AGX3C ||
-              (encoding == AGX_ISA_ENCODING_AGX3B && !high)) &&
+      return agx_isa_is_agx3(encoding) &&
              src_index == (op == AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3 ? 0 : 1) &&
              size == AGX_SIZE_64 && !(value & 1) && value < 512;
    case AGX_OPCODE_DEVICE_LOAD:
@@ -694,7 +693,7 @@ static void
 agx3c_fold_constant_lods(agx_context *ctx)
 {
    const bool g18g = ctx->key->dev.emit_agx3d;
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || !ctx->alloc ||
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || !ctx->alloc ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
         ctx->stage != MESA_SHADER_COMPUTE))
       return;
@@ -965,8 +964,7 @@ agx3b_native_float_uniform(const agx_context *ctx, const agx_instr *I)
       const agx_index v = I->src[s];
       const bool uniform = v.type == AGX_INDEX_UNIFORM;
       const bool allow_half_reg =
-         !half && fma && !I->saturate && v.type == AGX_INDEX_NORMAL &&
-         v.size == AGX_SIZE_16 && !v.abs && !v.neg;
+         !half && v.type == AGX_INDEX_NORMAL && v.size == AGX_SIZE_16;
       if (v.memory || v.kill || agx_channels(v) != 1 ||
           (v.type == AGX_INDEX_IMMEDIATE ? v.value > 255
                                          : (v.type != AGX_INDEX_NORMAL && !uniform)) ||
@@ -1655,23 +1653,27 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
    const bool imm1_ok =
       I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value <= UINT8_MAX &&
       !I->src[1].abs && !I->src[1].neg && !I->src[1].memory;
-   if ((imm0_ok && imm1_ok) ||
-       (!imm0_ok && I->src[0].size != AGX_SIZE_32) ||
-       (!imm1_ok && I->src[1].size != AGX_SIZE_32))
+   if (imm0_ok && imm1_ok)
       return;
+   const enum agx_size cmp_size = imm0_ok ? I->src[1].size : I->src[0].size;
+   if ((cmp_size != AGX_SIZE_32 && cmp_size != AGX_SIZE_16) ||
+       (!imm0_ok && !imm1_ok && I->src[1].size != cmp_size))
+      return;
+   const bool cmp16 = cmp_size == AGX_SIZE_16;
 
    bool cmp_u_ok[2] = {false}, sel_u_ok[4] = {false};
-   bool reg32[2] = {false}, will_be_reg32[2] = {false}, sel_ok[4] = {false};
+   bool reg_ok[2] = {false}, will_be_reg[2] = {false}, sel_ok[4] = {false};
    for (unsigned j = 0; j < 2; ++j) {
       const agx_index x = I->src[j];
-      cmp_u_ok[j] = x.type == AGX_INDEX_UNIFORM &&
-                    x.size == AGX_SIZE_32 && !(x.value & 1) &&
-                    x.value + 2 <= 512 && !x.abs && !x.neg && !x.memory;
-      reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
-                 !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
-      will_be_reg32[j] =
-         reg32[j] || (x.type == AGX_INDEX_UNIFORM && x.size == AGX_SIZE_32 &&
-                      !x.abs && !x.neg && !x.memory && agx_channels(x) == 1);
+      cmp_u_ok[j] = x.type == AGX_INDEX_UNIFORM && x.size == cmp_size &&
+                    (cmp16 ? x.value < 512
+                           : (!(x.value & 1) && x.value + 2 <= 512)) &&
+                    !x.abs && !x.neg && !x.memory;
+      reg_ok[j] = x.type == AGX_INDEX_NORMAL && x.size == cmp_size &&
+                  !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
+      will_be_reg[j] =
+         reg_ok[j] || (x.type == AGX_INDEX_UNIFORM && x.size == cmp_size &&
+                       !x.abs && !x.neg && !x.memory && agx_channels(x) == 1);
    }
    for (unsigned j = 2; j < I->nr_srcs; ++j) {
       const agx_index x = I->src[j];
@@ -1690,19 +1692,19 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
       sel_ok[2] = sel_ok[3] = true;
    }
    const bool cmp_valid =
-      (will_be_reg32[0] && will_be_reg32[1]) ||
-      (will_be_reg32[0] && imm1_ok) ||
-      (imm0_ok && will_be_reg32[1]);
+      (will_be_reg[0] && will_be_reg[1]) ||
+      (will_be_reg[0] && imm1_ok) ||
+      (imm0_ok && will_be_reg[1]);
    if (!cmp_valid || !sel_ok[2] || !sel_ok[3])
       return;
 
-   /* Keep at most one uniform comparand (beside a 32-bit register or 8-bit
+   /* Keep at most one uniform comparand (beside a same-width register or 8-bit
     * immediate) and independently keep any valid uniform select arms. */
-   if (cmp_u_ok[0] && (reg32[1] || imm1_ok))
+   if (cmp_u_ok[0] && (reg_ok[1] || imm1_ok))
       keep[0] = true;
-   else if (cmp_u_ok[1] && (reg32[0] || imm0_ok || will_be_reg32[0]))
+   else if (cmp_u_ok[1] && (reg_ok[0] || imm0_ok || will_be_reg[0]))
       keep[1] = true;
-   else if (cmp_u_ok[0] && will_be_reg32[1])
+   else if (cmp_u_ok[0] && will_be_reg[1])
       keep[0] = true;
 
    if (is_icmpsel) {
@@ -2441,20 +2443,14 @@ agx_lower_uniform_sources(agx_context *ctx)
          copy_float_uniforms = I->nr_dests != 1 || I->dest[0].size != size;
          bool has_gpr = false;
          unsigned half_gprs = 0;
-         bool any_mod = false;
          unsigned half_uniforms = 0;
-         agx_foreach_src(I, s) {
-            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
-               any_mod |= I->src[s].abs || I->src[s].neg;
-         }
          agx_foreach_src(I, s) {
             const bool native_half_uniform =
                full_float && I->src[s].type == AGX_INDEX_UNIFORM &&
                I->src[s].size == AGX_SIZE_16 && !I->src[s].abs &&
                !I->src[s].neg;
             const bool native_half_gpr =
-               full_float && I->op == AGX_OPCODE_FFMA && !I->saturate &&
-               !any_mod &&
+               full_float &&
                (I->src[s].type == AGX_INDEX_NORMAL ||
                 I->src[s].type == AGX_INDEX_REGISTER) &&
                !I->src[s].memory && agx_channels(I->src[s]) == 1 &&
@@ -2476,7 +2472,7 @@ agx_lower_uniform_sources(agx_context *ctx)
          else if (half_uniforms)
             copy_float_uniforms = true;
          copy_float_uniforms |=
-            half_uniforms > 1 || half_gprs > 1 ||
+            half_uniforms > 1 ||
             (half_uniforms && (I->saturate || half_gprs));
       }
 

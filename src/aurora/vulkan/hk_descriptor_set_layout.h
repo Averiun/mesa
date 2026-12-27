@@ -78,6 +78,10 @@ struct hk_descriptor_set_layout {
     * binding permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
    bool has_uab_gfx_images;
 
+   /* Precomputed at layout creation: true if any compute-visible image
+    * binding permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
+   bool has_uab_cs_images;
+
    /* Precomputed at layout creation: true if any single-element STORAGE_BUFFER
     * binding without layout or binding flags is visible to compute shaders and
     * needs CPU backing provenance (hk_descriptor_set::storage_backings). */

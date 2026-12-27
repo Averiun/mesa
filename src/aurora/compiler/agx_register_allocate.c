@@ -20,6 +20,7 @@
 #include "agx3_compute_program.h"
 #include "agx3_copy_core.h"
 #include "agx3_matrix_core.h"
+#include "agx3_uniform_integer_instr.h"
 #include "agx_builder.h"
 #include "agx_compile.h"
 #include "agx_compiler.h"
@@ -1015,7 +1016,7 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
       limit = MIN2(limit, 64);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
-       (I->op == AGX_OPCODE_LOG2 ||
+       (I->op == AGX_OPCODE_LOG2 || I->op == AGX_OPCODE_FFS ||
         (d == 0 &&
          agx3b_uniform_unary_float_instruction(rctx->shader, I, false, NULL)) ||
         BITSET_TEST(rctx->log2_gpr, I->dest[d].value)))
@@ -3827,6 +3828,7 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
             goto done;
          moves += proxy.src[0].type != AGX_INDEX_NORMAL ||
                   proxy.src[0].size != proxy.dest[0].size ||
+                  proxy.src[0].abs || proxy.src[0].neg ||
                   model.ssa_to_reg[proxy.dest[0].value] != source_regs[0];
       }
       agx_foreach_ssa_src(proxy_ptr, q) {
@@ -6644,13 +6646,21 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* Both the result and source operands of G17P f32log2 are bounded to
-       * halves 0..191 by the recovered native form. dest_limit handles the
-       * instruction result directly; mark the defining SSA of its source so
-       * high register pressure cannot produce a post-RA refusal. */
+      /* Both the result and source operands of G17P f32log2 and ft1 are
+       * bounded to halves 0..191 by their recovered native forms. dest_limit
+       * handles the instruction result directly; mark the defining SSA of the
+       * operands in log2_gpr so high register pressure cannot assign or
+       * relocate them >= 192 and refuse at pack time. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FFS) {
+         if (I->nr_dests >= 1 && I->dest[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->dest[0].value);
+         if (I->nr_srcs >= 1 && I->src[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->src[0].value);
+      }
 
       /* AGX3B fltnorm names its register sources in halves 0..191 too. */
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -6685,6 +6695,40 @@ agx_ra(agx_context *ctx)
             BITSET_SET(log2_gpr, I->src[1].value);
             if (split_source[I->src[1].value])
                BITSET_SET(log2_gpr, split_source[I->src[1].value] - 1);
+         }
+      }
+
+      /* AGX3B uniform-source integer ops (iadd/isub/imadd/bit_*) encode their
+       * GPR destination and sources in halves 0..191 (AGX3_UNIFORM_INTEGER_GPRS).
+       * Bound them in RA so >192-GPR shaders cannot fail-close at pack time. */
+      struct agx3_uniform_integer_desc ui_desc;
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          agx3_uniform_integer_for_encoding(AGX_ISA_ENCODING_AGX3B, I, false,
+                                            &ui_desc)) {
+         if (I->dest[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->dest[0].value);
+         agx_foreach_ssa_src(I, s) {
+            BITSET_SET(log2_gpr, I->src[s].value);
+            if (split_source[I->src[s].value])
+               BITSET_SET(log2_gpr, split_source[I->src[s].value] - 1);
+         }
+      }
+
+      /* AGX3B inline-staged CONVERT, unary float, IADD, and IMAD encode their
+       * GPR sources in halves 0..191 (whereas staged BITOP/FCMPSEL/ICMPSEL/FMA
+       * reach the full 256-half file). Bound those sources in RA. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->agx3_inline_stage &&
+          (I->op == AGX_OPCODE_CONVERT || I->op == AGX_OPCODE_FLOOR ||
+           I->op == AGX_OPCODE_CEIL || I->op == AGX_OPCODE_TRUNC ||
+           I->op == AGX_OPCODE_ROUNDEVEN || I->op == AGX_OPCODE_LOG2 ||
+           I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_RSQRT ||
+           I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_IADD ||
+           I->op == AGX_OPCODE_IMAD)) {
+         agx_foreach_ssa_src(I, s) {
+            BITSET_SET(log2_gpr, I->src[s].value);
+            if (split_source[I->src[s].value])
+               BITSET_SET(log2_gpr, split_source[I->src[s].value] - 1);
          }
       }
 
@@ -7144,7 +7188,8 @@ agx_ra(agx_context *ctx)
          if (I->src[0].type == AGX_INDEX_REGISTER &&
              I->dest[0].size == I->src[0].size &&
              I->src[0].value == I->dest[0].value &&
-             I->src[0].memory == I->dest[0].memory) {
+             I->src[0].memory == I->dest[0].memory &&
+             !I->src[0].abs && !I->src[0].neg) {
 
             assert(I->dest[0].type == AGX_INDEX_REGISTER);
             agx_remove_instruction(I);

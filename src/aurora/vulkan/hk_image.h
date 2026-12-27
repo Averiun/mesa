@@ -49,8 +49,12 @@ struct hk_physical_device;
 
 struct hk_linear_alias_image_node {
    struct list_head link;
+   struct uinterval_node node;
+   uint64_t lo;
+   uint64_t hi;
    struct hk_image *image;
    uint8_t slot;
+   bool bounded;
 };
 
 static VkFormatFeatureFlags2
@@ -157,6 +161,10 @@ struct hk_image {
     * dev->live_linear_image_buffer_aliases (sparse, external, or untracked
     * memory). */
    bool linear_alias_untracked;
+   /* True while this image holds +1 on dev->live_3d_image_2d_view_compat or
+    * dev->live_untracked_non2d_images. */
+   bool tracked_3d_2d_compat;
+   bool tracked_untracked_non2d;
    /* Per-plane (disjoint) or slot-0 (non-disjoint) private memory bindings for
     * linear-image/buffer alias tracking, guarded by hk_device::linear_alias_lock. */
    struct hk_device_memory *linear_alias_mems[3];

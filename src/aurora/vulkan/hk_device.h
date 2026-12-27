@@ -148,8 +148,12 @@ struct hk_gen1_as_slot {
    uint32_t next_free;
    uint32_t window;
    uint32_t window_base;
+   bool table_dirty;
    uint64_t base;
+   uint64_t synced_base;
 };
+
+#define HK_GEN1_AS_PATCH_RING 4u
 
 /* 256 consecutive 16 KiB base pages; see hk_gen1_as_window_assign(). */
 struct hk_gen1_as_window {
@@ -282,6 +286,20 @@ struct hk_device {
    uint32_t had_linear_shader_image;
    uint32_t live_linear_image_buffer_aliases;
    simple_mtx_t linear_alias_lock;
+
+   /* Atomic cross-dimension image-aliasing guards for pre-rasterization
+    * HK_SYNC_GFX_IMG and pure-image CDM TA narrowing:
+    * - live_3d_image_2d_view_compat: live VK_IMAGE_TYPE_3D images created with
+    *   2D_ARRAY_COMPATIBLE or 2D_VIEW_COMPATIBLE (so 2D views may alias 3D).
+    * - live_untracked_non2d_images: live 1D/3D images whose memory aliasing is
+    *   not tracked in hk_device_memory::image_va_binds (sparse, external, or
+    *   non-optimal tiling).
+    * - had_cross_type_image_alias: sticky 0->1 flag set if any two images of
+    *   different VkImageType ever overlap in device memory or alias an
+    *   untracked/all-aliased memory object. */
+   uint32_t live_3d_image_2d_view_compat;
+   uint32_t live_untracked_non2d_images;
+   uint32_t had_cross_type_image_alias;
 
    /* Multi-queue packed-atomic submission coordination: serializes kernel
     * submissions that carry packed global atomics against other non-emulated
@@ -559,6 +577,25 @@ struct hk_device {
    struct agx_bo *gen1_as_window_roots;
    struct util_dynarray gen1_as_windows; /* struct hk_gen1_as_window */
    uint32_t gen1_as_window_hint;
+   /* GPU-patched Gen1 AS table state when gen1_as_table_pages is mapped
+    * GPU-cached (AGX_BO_GPU_CACHED + AGX_BIND_CACHED). Dirty slot indices are
+    * deduplicated via slot->table_dirty under gen1_as_lock and flushed on a
+    * wait-free unlisted internal queue before any queue submission runs. */
+   bool gen1_as_table_gpu_patched;
+   struct util_dynarray gen1_as_table_dirty_ids; /* uint32_t slot index */
+   uint32_t gen1_as_table_dirty_count;           /* atomic */
+   uint64_t gen1_as_table_patch_gen;             /* atomic */
+   struct {
+      simple_mtx_t lock;
+      bool lock_ready;
+      struct hk_queue *queue;
+      VkCommandPool pool;
+      VkCommandBuffer cmds[HK_GEN1_AS_PATCH_RING];
+      uint64_t slot_gen[HK_GEN1_AS_PATCH_RING];
+      uint32_t ring_cursor;
+      struct vk_sync *sync;
+      uint64_t gen;
+   } gen1_as_patch;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
    /* Immutable generated user images, shared by candidate (304 B/thread) and
     * compact (88 B/thread) query launches. */

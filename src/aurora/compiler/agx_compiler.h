@@ -1905,6 +1905,8 @@ bool agx3b_compute_occ_preserves_sample_overlap(
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
+bool agx_remat_split_sibling_better(const struct agx_shader_info *base,
+                                    const struct agx_shader_info *cand);
 unsigned agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs);
 
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
@@ -2180,6 +2182,11 @@ bool agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
                                 bool ssa, uint16_t staging_dest,
                                 uint8_t staging_slot,
                                 struct agx3_fsel32_gpu1_desc *d);
+bool agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
+                                  bool ssa, bool allow_uniform,
+                                  uint16_t stage_dest, uint8_t stage_slot,
+                                  uint16_t wait_mask, uint8_t out[16],
+                                  uint8_t *len);
 bool agx3c_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
                                    bool ssa, bool allow_uniform,
                                    uint16_t stage_dest, uint8_t stage_slot,

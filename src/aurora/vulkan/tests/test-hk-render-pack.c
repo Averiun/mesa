@@ -6677,6 +6677,60 @@ test_slice_propagates_summary_flags(void)
         slice->uses_heap && slice->has_fused_copy);
 }
 
+static void
+test_packed_vtx_img_dims_narrowing(void)
+{
+   /* Two packed CBs: CB1 has a 3D bindless VS skipping prior 2D VDM (so
+    * vtx_img_dims=3D and vtx_dim_vdm_fallback=r0); CB2 widens to 2D VS ->
+    * packed render MUST restore r0 into dep_ta_img_prior so TA waits on r0. */
+   struct hk_cmd_buffer *cb_a = split(4);
+   struct hk_cmd_buffer *cb_b = split(4);
+   struct hk_device *dev = hk_cmd_buffer_device(cb_a);
+   cb_b->vk.base.device = &dev->vk;
+
+   struct hk_cs *ra = first_cs(cb_a);
+   struct hk_cs *rb = first_cs(cb_b);
+   ra->sync.att_img_dims = HK_IMG_DIM_2D;
+   rb->sync.att_img_dims = HK_IMG_DIM_2D;
+
+   /* Prefix 2D VDM inside cb_a before ra. */
+   struct hk_cs *r0 = test_alloc(sizeof(*r0));
+   r0->type = HK_CS_VDM;
+   r0->cmd = cb_a;
+   r0->sync.kind = HK_SYNC_GFX;
+   r0->sync.att_img_dims = HK_IMG_DIM_2D;
+   list_add(&r0->node, &cb_a->control_streams);
+
+   ra->sync.vtx_images = true;
+   ra->sync.vtx_img_unsafe = true;
+   ra->sync.vtx_img_dims = HK_IMG_DIM_3D;
+   ra->sync.vtx_dim_vdm_fallback = r0;
+   ra->sync.dep[HK_SYNC_VDM].cut = r0;
+   ra->sync.dep_ta[HK_SYNC_VDM].cut = NULL;
+
+   rb->sync.vtx_images = true;
+   rb->sync.vtx_img_unsafe = true;
+   rb->sync.vtx_img_dims = HK_IMG_DIM_2D;
+
+   struct hk_cmd_buffer *pkt = new_cmd();
+   pkt->vk.base.device = &dev->vk;
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   util_dynarray_init(&pcs->render_resources, NULL);
+   struct hk_cmd_buffer *pair[] = {cb_a, cb_b};
+   hk_render_pack_init(pkt, pcs, pair, 2);
+   uint16_t preceding = 0;
+   T("packed 3D+2D VS packet builds cleanly",
+     hk_render_pack_add(pkt, pcs, cb_a, ra, true, false, &preceding) &&
+        hk_render_pack_add(pkt, pcs, cb_b, rb, false, true, &preceding));
+   hk_render_pack_finish(pkt, pcs);
+
+   T("packed render unions att_img_dims and vtx_img_dims and propagates fallback",
+     pcs->sync.att_img_dims == HK_IMG_DIM_2D &&
+        pcs->sync.vtx_img_dims == (HK_IMG_DIM_3D | HK_IMG_DIM_2D) &&
+        pcs->sync.dep_ta_img_prior == HK_SYNC_GFX &&
+        pcs->sync.vtx_dim_vdm_fallback == NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6754,6 +6808,7 @@ main(int argc, char **argv)
       test_zclear_cclear_render_pack();
       test_slice_preserves_usc_inval_elided();
       test_slice_propagates_summary_flags();
+      test_packed_vtx_img_dims_narrowing();
    }
 
    ralloc_free(test_context);
