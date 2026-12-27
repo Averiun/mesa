@@ -2578,7 +2578,8 @@ inline_staging_consumer(const agx_context *ctx, const agx_instr *I)
          I->src[3].type == AGX_INDEX_UNIFORM ||
          (g18g && I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value == 0);
       return ctx->stage == MESA_SHADER_COMPUTE &&
-             I->agx3_split_write_data && I->nr_srcs == AGX3_SPLIT_WRITE_SRCS &&
+             (I->agx3_split_write_data || I->agx3_split_write_coords) &&
+             I->nr_srcs == AGX3_SPLIT_WRITE_SRCS &&
              heap_ok && g18g_fmt &&
              (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
               I->dim == AGX_DIM_3D);
@@ -2709,23 +2710,35 @@ agx3_fuse_inline_staging(agx_context *ctx)
          const bool g18g_one = is_write && agx_is_agx3d(&ctx->key->dev) &&
                                consumer->format == AGX_FORMAT_I32 &&
                                consumer->dim == AGX_DIM_2D;
+         const unsigned data_ncomps =
+            is_write
+               ? (consumer->agx3_split_write_data ? (g18g_one ? 1u : 4u) : 0u)
+               : (consumer->dim == AGX_DIM_3D ? 3u : 2u);
+         const unsigned coord_ncomps =
+            is_write && consumer->agx3_split_write_coords
+               ? (consumer->dim == AGX_DIM_3D ? 3u : 2u)
+               : 0u;
          const unsigned ncomps =
-            is_write ? (g18g_one ? 1u : 4u)
-                     : (consumer->dim == AGX_DIM_3D ? 3u : 2u);
+            is_write ? (coord_ncomps ? 4u + coord_ncomps : data_ncomps)
+                     : data_ncomps;
          const bool can_sink_pred =
             is_write && single_pred && single_pred != consumer_block &&
             !consumer_block->loop_header &&
             single_pred->index < consumer_block->index;
 
-         agx_instr *producer[4] = {NULL, NULL, NULL, NULL};
-         unsigned src_slot[4] = {0, 0, 0, 0};
+         agx_instr *producer[7] = {NULL};
+         unsigned src_slot[7] = {0};
          unsigned eligible_mask = 0;
          unsigned pred_mask = 0;
          unsigned same_mask = 0;
 
          for (unsigned c = 0; c < ncomps; ++c) {
-            const unsigned s = is_write ? agx3_image_write_data_src(consumer, c)
-                                        : (c ? c + 5 : 0);
+            if (is_write && c < 4 && c >= data_ncomps)
+               continue;
+            const unsigned s =
+               is_write ? (c < 4 ? agx3_image_write_data_src(consumer, c)
+                                 : agx3_image_write_coord_src(consumer, c - 4))
+                        : (c ? c + 5 : 0);
             src_slot[c] = s;
             const agx_index src = consumer->src[s];
             if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
@@ -2929,8 +2942,8 @@ agx3_fuse_inline_staging(agx_context *ctx)
          /* Identify 32->2x16 SPLITs that become completely dead when their
           * 16->32 zero-extend MOV consumer(s) are rewritten to direct 32-bit
           * BFEIL inline stages, avoiding RA split-copy penalties. */
-         agx_instr *mov_split[4] = {NULL, NULL, NULL, NULL};
-         unsigned mov_split_half[4] = {0, 0, 0, 0};
+         agx_instr *mov_split[7] = {NULL};
+         unsigned mov_split_half[7] = {0};
          for (unsigned c = 0; c < ncomps; ++c) {
             if (!(eligible_mask & BITFIELD_BIT(c)))
                continue;
@@ -2956,9 +2969,9 @@ agx3_fuse_inline_staging(agx_context *ctx)
 
          /* Record original positions in block order (producers and dead
           * splits) for exact rollback. */
-         agx_instr *orig_order[8] = {NULL};
-         struct list_head *orig_prev[8] = {NULL};
-         bool orig_is_split[8] = {false};
+         agx_instr *orig_order[14] = {NULL};
+         struct list_head *orig_prev[14] = {NULL};
+         bool orig_is_split[14] = {false};
          unsigned norig = 0;
          unsigned nfused = 0;
          if (pred_mask) {
@@ -3025,15 +3038,15 @@ agx3_fuse_inline_staging(agx_context *ctx)
                list_del(&orig_order[i]->link);
          }
 
-         agx_index saved_dest[4];
-         agx_index saved_src[4];
-         agx_instr *rewritten[4] = {NULL, NULL, NULL, NULL};
+         agx_index saved_dest[7];
+         agx_index saved_src[7];
+         agx_instr *rewritten[7] = {NULL};
          bool started = false;
          agx_builder rb = agx_init_builder(ctx, agx_before_instr(consumer));
          for (unsigned c = 0; c < ncomps; ++c) {
-            saved_src[c] = consumer->src[src_slot[c]];
             if (!(eligible_mask & BITFIELD_BIT(c)))
                continue;
+            saved_src[c] = consumer->src[src_slot[c]];
             agx_instr *P = producer[c];
             saved_dest[c] = P->dest[0];
             list_del(&P->link);

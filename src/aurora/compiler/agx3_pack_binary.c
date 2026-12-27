@@ -3299,7 +3299,8 @@ agx3_image_write_operands_ok(const agx_instr *I, unsigned coords,
        agx_channels(I->src[0]) != (I->agx3_split_write_data ? 1u : 4u) ||
        agx_channels(I->src[1]) != (I->agx3_split_write_coords ? 1 : coords) ||
        (I->agx3_split_write_coords && coords == 2 && !agx_is_null(I->src[9])) ||
-       (inline_staged_mask && !I->agx3_split_write_data))
+       ((inline_staged_mask & 0xfu) && !I->agx3_split_write_data) ||
+       ((inline_staged_mask & 0x70u) && !I->agx3_split_write_coords))
       return false;
 
    for (unsigned c = 0; c < 4; ++c) {
@@ -3317,6 +3318,11 @@ agx3_image_write_operands_ok(const agx_instr *I, unsigned coords,
    }
    for (unsigned c = 0; c < coords; ++c) {
       const agx_index r = agx3_image_write_coord(I, c);
+      if ((c < 2 || three_d) && (inline_staged_mask & BITFIELD_BIT(4 + c))) {
+         if (!agx_is_null(r))
+            return false;
+         continue;
+      }
       if (I->agx3_split_write_coords && (c < 2 || three_d) &&
           agx3_stage_direct_src_ok(r))
          continue;
@@ -3331,9 +3337,13 @@ agx3_image_write_operands_ok(const agx_instr *I, unsigned coords,
  * sources can repeat, so only the last read of a register by the write
  * discards it: its descriptor index, the later data components and the first
  * `coords_after` coordinates (those staged after the data) all follow. */
+/* Data copies precede the image write (and, on G18G or array writes with
+ * PACK_IMGWIR, later coordinate/layer reads); do not discard a register that a
+ * later data channel, a coordinate in [coord_first, coord_end), or the
+ * descriptor index still reads. */
 static bool
 agx3_image_write_data_discard(const agx_instr *I, unsigned c,
-                              unsigned coords_after)
+                              unsigned coord_first, unsigned coord_end)
 {
    const agx_index v = agx3_image_write_data(I, c);
    if (!agx3_tex_plain_reg(v))
@@ -3346,7 +3356,7 @@ agx3_image_write_data_discard(const agx_instr *I, unsigned c,
       const agx_index later = agx3_image_write_data(I, i);
       discard &= !agx3_tex_plain_reg(later) || later.value != value;
    }
-   for (unsigned i = 0; i < coords_after; ++i) {
+   for (unsigned i = coord_first; i < coord_end; ++i) {
       const agx_index coord = agx3_image_write_coord(I, i);
       discard &= !agx3_tex_plain_reg(coord) || coord.value != value;
    }
@@ -3614,63 +3624,91 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
    const agx_index c1 = agx3_image_write_coord(I, 1);
    const agx_index c2 = (three_d || array) ? agx3_image_write_coord(I, 2)
                                            : agx_null();
-   const bool ok_c0 = agx3_stage_direct_src_ok(c0)
-      ? agx3_stage_direct_src(enc, bank, c0, slot, wait_mask, coord_bytes,
-                              &coord_len)
-      : agx3_image_write_copy(enc, bank, c0.value, false, slot, wait_mask,
-                              coord_bytes, &coord_len);
-   if (!ok_c0 || !agx3_append(&staged, coord_bytes, coord_len)) {
-      if (agx_compiler_debug & AGX_DBG_SHADERS)
-         fprintf(stderr, "G17P imgwci coordinate 0 compose refusal\n");
-      goto fail;
+   uint16_t pending_wait = wait_mask;
+   if (!(inline_staged_mask & BITFIELD_BIT(4))) {
+      const bool ok_c0 = agx3_stage_direct_src_ok(c0)
+         ? agx3_stage_direct_src(enc, bank, c0, slot, pending_wait,
+                                 coord_bytes, &coord_len)
+         : agx3_image_write_copy(enc, bank, c0.value, false, slot,
+                                 pending_wait, coord_bytes, &coord_len);
+      if (!ok_c0 || !agx3_append(&staged, coord_bytes, coord_len)) {
+         if (agx_compiler_debug & AGX_DBG_SHADERS)
+            fprintf(stderr, "G17P imgwci coordinate 0 compose refusal\n");
+         goto fail;
+      }
+      pending_wait = 0;
    }
-   const bool ok_c1 = agx3_stage_direct_src_ok(c1)
-      ? agx3_stage_direct_src(enc, bank + 2, c1, slot, 0, coord_bytes,
-                              &coord_len)
-      : agx3_image_write_copy(enc, bank + 2, c1.value, false, slot, 0,
-                              coord_bytes, &coord_len);
-   if (!ok_c1 || !agx3_append(&staged, coord_bytes, coord_len)) {
-      if (agx_compiler_debug & AGX_DBG_SHADERS)
-         fprintf(stderr, "G17P imgwci coordinate 1 compose refusal\n");
-      goto fail;
+   if (!(inline_staged_mask & BITFIELD_BIT(5))) {
+      const bool ok_c1 = agx3_stage_direct_src_ok(c1)
+         ? agx3_stage_direct_src(enc, bank + 2, c1, slot, pending_wait,
+                                 coord_bytes, &coord_len)
+         : agx3_image_write_copy(enc, bank + 2, c1.value, false, slot,
+                                 pending_wait, coord_bytes, &coord_len);
+      if (!ok_c1 || !agx3_append(&staged, coord_bytes, coord_len)) {
+         if (agx_compiler_debug & AGX_DBG_SHADERS)
+            fprintf(stderr, "G17P imgwci coordinate 1 compose refusal\n");
+         goto fail;
+      }
+      pending_wait = 0;
    }
-   if (three_d) {
+   if (three_d && !(inline_staged_mask & BITFIELD_BIT(6))) {
       const bool ok_c2 = agx3_stage_direct_src_ok(c2)
-         ? agx3_stage_direct_src(enc, bank + 4, c2, slot, 0, coord_bytes,
-                                 &coord_len)
-         : agx3_image_write_copy(enc, bank + 4, c2.value, false, slot, 0,
-                                 coord_bytes, &coord_len);
+         ? agx3_stage_direct_src(enc, bank + 4, c2, slot, pending_wait,
+                                 coord_bytes, &coord_len)
+         : agx3_image_write_copy(enc, bank + 4, c2.value, false, slot,
+                                 pending_wait, coord_bytes, &coord_len);
       if (!ok_c2 || !agx3_append(&staged, coord_bytes, coord_len)) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
             fprintf(stderr, "G17P imgwci 3D coordinate compose refusal\n");
          goto fail;
       }
+      pending_wait = 0;
    }
-   if (array &&
-       (!agx3_tex_stage_image_write_layer(enc, c2.value, bank + 6, slot, 0,
-                                          false, false, layer_bytes,
-                                          &layer_len) ||
-        !agx3_append(&staged, layer_bytes, layer_len))) {
-      if (agx_compiler_debug & AGX_DBG_SHADERS)
-         fprintf(stderr, "G17P imgwci array layer compose refusal\n");
-      goto fail;
-   }
-
    for (unsigned c = 0; c < 4; ++c) {
       if (inline_staged_mask & BITFIELD_BIT(c))
          continue;
       const agx_index v = agx3_image_write_data(I, c);
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
       const bool ok_data = agx3_stage_direct_src_ok(v)
-         ? agx3_stage_direct_src(enc, data_dest[c], v, slot, 0, bytes, &len)
+         ? agx3_stage_direct_src(enc, data_dest[c], v, slot, pending_wait,
+                                 bytes, &len)
          : agx3_image_write_copy(enc, data_dest[c], v.value,
-                                 agx3_image_write_data_discard(I, c, 0), slot,
-                                 0, bytes, &len);
+                                 agx3_image_write_data_discard(
+                                    I, c, 2, array ? 3 : 2),
+                                 slot, pending_wait, bytes, &len);
       if (!ok_data || !agx3_append(&staged, bytes, len)) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
             fprintf(stderr, "G17P imgwci data compose refusal: component=%u\n", c);
          goto fail;
       }
+      pending_wait = 0;
+   }
+   uint16_t retired_pending = 0;
+   if (array) {
+      /* On AGX3C, PACK_IMGWIR cannot carry a scoreboard wait mask; retire any
+       * remaining dependency before it reads c2. On AGX3B, PACK_IMGWIR can
+       * absorb pending_wait directly. */
+      if (pending_wait && m5) {
+         if (!agx3_retire_slots_noop(&staged, enc, pending_wait))
+            goto fail;
+         retired_pending = pending_wait;
+         pending_wait = 0;
+      }
+      if (!agx3_tex_stage_image_write_layer(enc, c2.value, bank + 6, slot,
+                                            pending_wait, false, false,
+                                            layer_bytes, &layer_len) ||
+          !agx3_append(&staged, layer_bytes, layer_len)) {
+         if (agx_compiler_debug & AGX_DBG_SHADERS)
+            fprintf(stderr, "G17P imgwci array layer compose refusal\n");
+         goto fail;
+      }
+      pending_wait = 0;
+   }
+   if (pending_wait) {
+      if (!agx3_retire_slots_noop(&staged, enc, pending_wait))
+         goto fail;
+      retired_pending = pending_wait;
+      pending_wait = 0;
    }
 
    uint8_t imgwci[AGX3_TEX_MAX_LENGTH], imgwci_len = 0;
@@ -3729,6 +3767,11 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
                  d.image_kill, d.normalized, d.wait_mask, d.dim, encoded, imgwci_len);
       }
       goto fail;
+   }
+   if (retired_pending) {
+      *outstanding &= (uint16_t)~retired_pending;
+      if (banks)
+         agx3_staging_forget(banks, retired_pending);
    }
    *write_slot = slot;
    util_dynarray_fini(&staged);
@@ -3940,13 +3983,15 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
                ? agx3_stage_direct_src(enc, bank + 2 * c, v, slot, pending_wait,
                                        bytes, &len)
                : agx3_stage_copy_source(enc, bank + 2 * c, v.value,
-                                        agx3_image_write_data_discard(I, c,
+                                        agx3_image_write_data_discard(I, c, 0,
                                                                       coords),
                                         slot, pending_wait, bytes, &len)) &&
            agx3_append(&staged, bytes, len);
       pending_wait = 0;
    }
    for (unsigned c = 0; c < 2 + three_d && ok; ++c) {
+      if (inline_staged_mask & BITFIELD_BIT(4 + c))
+         continue;
       const agx_index v = agx3_image_write_coord(I, c);
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
       ok = (agx3_stage_direct_src_ok(v)
@@ -3955,6 +4000,10 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
                : agx3_stage_copy_source(enc, x_half + 2 * c, v.value, false,
                                         slot, pending_wait, bytes, &len)) &&
            agx3_append(&staged, bytes, len);
+      pending_wait = 0;
+   }
+   if (ok && pending_wait) {
+      retire |= pending_wait;
       pending_wait = 0;
    }
    /* The layer is the coordinate vector's last read, and takes its liveness
@@ -3988,6 +4037,7 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
          util_dynarray_fini(&staged);
          return false;
       }
+      agx3_staging_forget(banks, retire);
    }
    *outstanding &= (uint16_t)~(retire | copy_wait);
    ok = agx3_append(emission, staged.data, staged.size) &&
@@ -21090,13 +21140,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   AGX3_REFUSE(I);
                if (inline_consumer->op == AGX_OPCODE_TEXTURE_SAMPLE ||
                    inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD ||
-                   inline_consumer->op == AGX_OPCODE_IMAGE_LOAD) {
+                   inline_consumer->op == AGX_OPCODE_IMAGE_LOAD ||
+                   inline_consumer->op == AGX_OPCODE_IMAGE_WRITE) {
                   /* When this is the last inline producer before a fully
-                   * inline-staged sample or fetch (no remaining unfused
-                   * staging op to absorb the consumer's wait) and no
-                   * intervening async producer sits before it, fold the
-                   * consumer's already-outstanding wait bits onto this
-                   * producer to avoid an extra wait carrier. */
+                   * inline-staged consumer (no remaining unfused staging op to
+                   * absorb the consumer's wait) and no intervening async
+                   * producer sits before it, fold the consumer's
+                   * already-outstanding wait bits onto this producer to avoid
+                   * an extra wait carrier. */
                   bool last_inline = true;
                   bool async_between = false;
                   for (unsigned j = instr_index + 1; j < inline_consumer_idx;
@@ -21112,14 +21163,31 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   const uint8_t next_mask =
                      inline_staged_mask |
                      (uint8_t)BITFIELD_BIT(I->agx3_tex_coord_component);
+                  const bool c_is_write =
+                     inline_consumer->op == AGX_OPCODE_IMAGE_WRITE;
+                  const bool c_g18g_one =
+                     c_is_write && g18g_inline &&
+                     inline_consumer->format == AGX_FORMAT_I32 &&
+                     inline_consumer->dim == AGX_DIM_2D;
                   const uint8_t full_coord_mask =
-                     inline_consumer->dim == AGX_DIM_3D ? 0x7u : 0x3u;
+                     c_is_write
+                        ? (uint8_t)((c_g18g_one ? 0x1u : 0xfu) |
+                                    (inline_consumer->dim == AGX_DIM_3D ? 0x70u
+                                                                        : 0x30u))
+                        : (inline_consumer->dim == AGX_DIM_3D ? 0x7u : 0x3u);
+                  const bool c_array_wait_stage =
+                     inline_consumer->dim == AGX_DIM_2D_ARRAY &&
+                     (!m5_pub || !agx_chip_m5_layer_operand(ctx->key->dev.chip)) &&
+                     !g18g_inline;
                   const bool c_extra_stage =
-                     inline_consumer->op != AGX_OPCODE_TEXTURE_SAMPLE &&
-                     (inline_consumer->dim == AGX_DIM_2D_ARRAY ||
-                      (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD &&
-                       inline_consumer->lod_mode == AGX_LOD_MODE_LOD_MIN &&
-                       inline_consumer->src[1].type == AGX_INDEX_REGISTER));
+                     c_is_write
+                        ? c_array_wait_stage
+                        : (inline_consumer->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+                           (inline_consumer->dim == AGX_DIM_2D_ARRAY ||
+                            (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD &&
+                             inline_consumer->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                             inline_consumer->src[1].type ==
+                                AGX_INDEX_REGISTER)));
                   const bool can_fold_c_wait =
                      enc == AGX_ISA_ENCODING_AGX3C ||
                      (enc == AGX_ISA_ENCODING_AGX3B &&
@@ -21144,9 +21212,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   }
                }
                if (inline_consumer->op == AGX_OPCODE_IMAGE_WRITE) {
+                  const unsigned comp = I->agx3_tex_coord_component;
                   if (g18g_inline) {
-                     staging_dest =
-                        inline_bank + 2 * (uint16_t)I->agx3_tex_coord_component;
+                     const bool one =
+                        inline_consumer->format == AGX_FORMAT_I32 &&
+                        inline_consumer->dim == AGX_DIM_2D;
+                     const uint16_t x_half = inline_bank + (one ? 2u : 8u);
+                     staging_dest = comp < 4
+                        ? inline_bank + 2 * (uint16_t)comp
+                        : x_half + 2 * (uint16_t)(comp - 4);
                   } else {
                      const bool layer_op =
                         !m5_pub || agx_chip_m5_layer_operand(ctx->key->dev.chip);
@@ -21155,13 +21229,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      const bool three_d =
                         inline_consumer->dim == AGX_DIM_3D ||
                         (!layer_op && inline_consumer->dim == AGX_DIM_2D_ARRAY);
-                     const uint16_t data_dest[4] = {
-                        inline_bank + (three_d ? 8 : 4),
-                        inline_bank + (array || three_d ? 10 : 6),
-                        inline_bank + 12,
-                        inline_bank + 14,
-                     };
-                     staging_dest = data_dest[I->agx3_tex_coord_component];
+                     if (comp >= 4) {
+                        staging_dest = inline_bank + 2 * (uint16_t)(comp - 4);
+                     } else {
+                        const uint16_t data_dest[4] = {
+                           inline_bank + (three_d ? 8 : 4),
+                           inline_bank + (array || three_d ? 10 : 6),
+                           inline_bank + 12,
+                           inline_bank + 14,
+                        };
+                        staging_dest = data_dest[comp];
+                     }
                   }
                } else if (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD ||
                           inline_consumer->op == AGX_OPCODE_IMAGE_LOAD) {
