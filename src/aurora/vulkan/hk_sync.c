@@ -3806,6 +3806,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
          image->va_bind_mem = NULL;
       }
       image->va_bind_tracked = false;
+      image->va_bind_checked = true;
+      image->bound_va_aliased = true;
       __atomic_store_n(&image->has_va_alias, 1, __ATOMIC_RELEASE);
       __atomic_store_n(&image->has_buf_va_alias, 1, __ATOMIC_RELEASE);
    } else {
@@ -3855,6 +3857,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       __atomic_store_n(&image->has_buf_va_alias, buf_overlaps ? 1 : 0,
                        __ATOMIC_RELEASE);
       image->va_bind_tracked = true;
+      image->va_bind_checked = true;
+      image->bound_va_aliased = overlaps;
       image->va_bind_node.interval = units;
       uinterval_tree_insert(&mem->image_va_binds, &image->va_bind_node);
       p_atomic_set(&mem->has_image_va_binds, true);
@@ -3904,6 +3908,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
          poison_buf_all = true;
       }
       buffer->va_bind_tracked = false;
+      buffer->va_bind_checked = true;
    } else if (mem->image_va_binds_all_aliased) {
       /* Buffer is not inserted into buffer_va_binds once image_va_binds is
        * poisoned: fall back to memory-wide buffer aliasing for tracked images. */
@@ -3912,6 +3917,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
          poison_buf_all = true;
       }
       buffer->va_bind_tracked = false;
+      buffer->va_bind_checked = true;
    } else {
       const struct uinterval units = hk_va_bind_units(lo, hi);
       uinterval_tree_foreach(struct hk_image, img, units, &mem->image_va_binds,
@@ -3935,6 +3941,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       buffer->va_bind_hi = hi;
       buffer->va_bind_mem = mem;
       buffer->va_bind_tracked = true;
+      buffer->va_bind_checked = true;
       buffer->va_bind_node.interval = units;
       uinterval_tree_insert(&mem->buffer_va_binds, &buffer->va_bind_node);
       p_atomic_set(&mem->has_buffer_va_binds, true);

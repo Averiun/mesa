@@ -4090,6 +4090,30 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          hk_sync_pass_prune_zs_footprints(cmd);
    }
 
+   /* FS2CS accesses attachments that are still in attachment-only layouts from
+    * a CDM stream. Record non-attachment uses for every touched color/stencil
+    * image so submit-time dead-clear VDM stripping cancels any prior clear on
+    * those planes across both AGX2 and AGX3. */
+   for (unsigned i = 0; i < rt_count; ++i) {
+      const struct hk_image_view *iv = render->color_att[i].iview;
+      if (iv && iv->vk.image) {
+         hk_cclear_note_image_non_att_use(
+            cmd, container_of(iv->vk.image, struct hk_image, vk));
+      }
+   }
+   if (any_uses_stencil && render->stencil_att.iview &&
+       render->stencil_att.iview->vk.image) {
+      hk_cclear_note_image_non_att_use(
+         cmd, container_of(render->stencil_att.iview->vk.image,
+                           struct hk_image, vk));
+   }
+   if (target_cs && target_cs->node.next == &cmd->control_streams) {
+      target_cs->att_only_expose_mark =
+         MAX2(target_cs->att_only_expose_mark, cmd->cclear.att_only_expose_count);
+      target_cs->att_only_expose_gen = MAX2(target_cs->att_only_expose_gen,
+                                            cmd->cclear.att_only_expose_all_gen);
+   }
+
    for (uint32_t d = 0; d < draw_count; ++d) {
       if (unlikely(!cmd->in_meta &&
                    (!prep[d].vs_api->no_physical_access ||
