@@ -2949,6 +2949,7 @@ run_g18_compute_resources(struct pipe_screen *screen)
          struct agx_batch_timestamp qts = {.cpu = qvals};
          util_dynarray_append(&mixed->timestamps, qts);
          mixed->has_cdm_end_ts = true;
+         CHECK(agx_ensure_timestamps(ctx));
          struct agx_timestamps *ts_map =
             ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
          CHECK(ts_map);
@@ -2991,6 +2992,7 @@ run_g18_compute_resources(struct pipe_screen *screen)
       uint64_t rqvals[2] = {0, UINT64_MAX};
       struct agx_batch_timestamp rqts = {.cpu = rqvals};
       util_dynarray_append(&rejected->timestamps, rqts);
+      CHECK(agx_ensure_timestamps(ctx));
       struct agx_timestamps *rts_map =
          ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
       CHECK(rts_map);

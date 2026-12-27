@@ -3355,14 +3355,17 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
     * a context uses PIPE_QUERY_TIMESTAMP, record frag_end on every render so a
     * glQueryCounter(GL_TIMESTAMP) issued after glFlush() can still fold the
     * flushed batch's GPU completion time. */
-   const bool stats = (dev->debug & AGX_DBG_STATS) && batch->ctx->timestamps;
-   if ((batch->timestamps.size > 0 && batch->ctx->timestamps) || stats) {
+   const bool has_timestamps =
+      __atomic_load_n(&batch->ctx->timestamps, __ATOMIC_ACQUIRE) != NULL;
+   const bool stats = (dev->debug & AGX_DBG_STATS) && has_timestamps;
+   if ((batch->timestamps.size > 0 && has_timestamps) || stats) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
       c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
       batch->has_vdm_end_ts = true;
-   } else if (batch->ctx->uses_timestamp_queries && batch->ctx->timestamps) {
+   } else if (p_atomic_read(&batch->ctx->uses_timestamp_queries) &&
+              has_timestamps) {
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
       batch->has_vdm_end_ts = true;
@@ -3586,8 +3589,10 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   const bool stats = (dev->debug & AGX_DBG_STATS) && ctx->timestamps;
-   if ((batch->timestamps.size > 0 && ctx->timestamps) || stats) {
+   const bool has_timestamps =
+      __atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE) != NULL;
+   const bool stats = (dev->debug & AGX_DBG_STATS) && has_timestamps;
+   if ((batch->timestamps.size > 0 && has_timestamps) || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
@@ -3596,7 +3601,7 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
       batch->has_cdm_end_ts = true;
-   } else if (ctx->uses_timestamp_queries && ctx->timestamps) {
+   } else if (p_atomic_read(&ctx->uses_timestamp_queries) && has_timestamps) {
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
       batch->has_cdm_end_ts = true;
@@ -4281,6 +4286,47 @@ agx_set_debug_callback(struct pipe_context *pctx,
    u_default_set_debug_callback(pctx, cb);
 }
 
+bool
+agx_ensure_timestamps(struct agx_context *ctx)
+{
+   if (likely(__atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE)))
+      return true;
+
+   struct pipe_screen *screen = ctx->base.screen;
+   struct agx_device *dev = agx_device(screen);
+   if (!screen->caps.query_timestamp && !screen->caps.query_time_elapsed)
+      return false;
+
+   simple_mtx_lock(&ctx->query_lock);
+   if (__atomic_load_n(&ctx->timestamps, __ATOMIC_RELAXED)) {
+      simple_mtx_unlock(&ctx->query_lock);
+      return true;
+   }
+
+   size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
+   /* The kernel requires that timestamp buffers are SHARED. */
+   struct agx_bo *bo =
+      agx_bo_create(dev, timestamps_size, 0,
+                    AGX_BO_WRITEBACK | AGX_BO_SHARED, "Timestamp buffer");
+   uint32_t handle = 0;
+   if (!bo || agx_bind_timestamps(dev, bo, &handle)) {
+      agx_bo_unreference(dev, bo);
+      simple_mtx_unlock(&ctx->query_lock);
+      return false;
+   }
+
+   /* Zero every slot before publishing so already-initialized batches cannot
+    * observe recycled BO contents. */
+   struct agx_timestamps *map = agx_bo_map(bo);
+   if (map)
+      memset(map, 0, timestamps_size);
+
+   ctx->timestamp_handle = handle;
+   __atomic_store_n(&ctx->timestamps, bo, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&ctx->query_lock);
+   return true;
+}
+
 static struct pipe_context *
 agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 {
@@ -4319,22 +4365,6 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    ctx->upload_last_active_ns = os_time_get_nano();
 
    struct agx_device *dev = agx_device(screen);
-   if (screen->caps.query_timestamp || screen->caps.query_time_elapsed) {
-      size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
-
-      /* The kernel requires that timestamp buffers are SHARED. */
-      ctx->timestamps =
-         agx_bo_create(dev, timestamps_size, 0,
-                       AGX_BO_WRITEBACK | AGX_BO_SHARED, "Timestamp buffer");
-      if (!ctx->timestamps ||
-          agx_bind_timestamps(dev, ctx->timestamps, &ctx->timestamp_handle)) {
-         agx_bo_unreference(dev, ctx->timestamps);
-         u_upload_destroy(pctx->stream_uploader);
-         ralloc_free(ctx);
-         return NULL;
-      }
-   }
-
    enum drm_asahi_priority priority = DRM_ASAHI_PRIORITY_MEDIUM;
 
    if (flags & PIPE_CONTEXT_LOW_PRIORITY)
@@ -4411,6 +4441,25 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    simple_mtx_init(&ctx->oq_lock, mtx_plain);
    simple_mtx_init(&ctx->xfb_cpu_lock, mtx_plain);
    simple_mtx_init(&ctx->query_lock, mtx_plain);
+
+   /* Lazily allocate ctx->timestamps on first timer query; only allocate
+    * eagerly when AGX_DBG_STATS profiles every batch. */
+   if ((dev->debug & AGX_DBG_STATS) &&
+       (screen->caps.query_timestamp || screen->caps.query_time_elapsed) &&
+       !agx_ensure_timestamps(ctx)) {
+      if (ctx->sib.anchor)
+         drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
+      if (ctx->queue_id != UINT32_MAX)
+         agx_destroy_command_queue(dev, ctx->queue_id);
+      slab_destroy_child(&ctx->transfer_pool);
+      slab_destroy_child(&ctx->transfer_pool_unsync);
+      simple_mtx_destroy(&ctx->oq_lock);
+      simple_mtx_destroy(&ctx->xfb_cpu_lock);
+      simple_mtx_destroy(&ctx->query_lock);
+      u_upload_destroy(pctx->stream_uploader);
+      ralloc_free(ctx);
+      return NULL;
+   }
 
    pctx->destroy = agx_destroy_context;
    pctx->flush = agx_flush;

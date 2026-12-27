@@ -441,10 +441,12 @@ agx_append_m5_render_resources(struct agx_device *dev, struct agx_batch *batch,
 static struct agx_timestamps *
 agx_batch_timestamps(struct agx_batch *batch)
 {
-   if (!batch->ctx->timestamps)
+   struct agx_bo *ts_bo =
+      __atomic_load_n(&batch->ctx->timestamps, __ATOMIC_ACQUIRE);
+   if (!ts_bo)
       return NULL;
 
-   struct agx_timestamps *ts = agx_bo_map(batch->ctx->timestamps);
+   struct agx_timestamps *ts = agx_bo_map(ts_bo);
    return ts ? ts + agx_batch_idx(batch) : NULL;
 }
 
@@ -680,7 +682,8 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
       abort();
    }
 
-   if (likely(!(dev->debug & AGX_DBG_STATS)) || !batch->ctx->timestamps)
+   if (likely(!(dev->debug & AGX_DBG_STATS)) ||
+       !__atomic_load_n(&batch->ctx->timestamps, __ATOMIC_ACQUIRE))
       return;
 
    struct agx_timestamps *ts = agx_batch_timestamps(batch);
@@ -4823,7 +4826,7 @@ agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q)
          util_dynarray_top_ptr(&ctx->pending.batches, struct agx_pending_batch);
       agx_batch_add_timestamp_query(last->batch, q);
 
-      if (ctx->timestamps) {
+      if (__atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE)) {
          if (last->has_compute) {
             last->compute.ts.start.handle = ctx->timestamp_handle;
             last->compute.ts.end.handle = ctx->timestamp_handle;

@@ -2587,6 +2587,7 @@ void agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
 
 bool agx_context_trim_idle_upload(struct agx_context *ctx, int64_t now_ns,
                                   int64_t idle_ns);
+bool agx_ensure_timestamps(struct agx_context *ctx);
 
 bool agx_any_batch_uses_resource(struct agx_context *ctx,
                                  struct agx_resource *rsrc);
