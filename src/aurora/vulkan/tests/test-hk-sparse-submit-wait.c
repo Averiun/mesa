@@ -147,13 +147,19 @@ run(unsigned mode)
    struct vk_device *dev = &f.dev->vk;
    vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
    dev->_lost.reported = true;
-   f.dev->dev.chip = mode == 4   ? AGX_CHIP_G17P
-                     : mode == 5 ? AGX_CHIP_G15S
-                     : mode == 6 ? AGX_CHIP_G16G
-                     : mode == 7 ? AGX_CHIP_G15G
-                     : mode == 8 ? AGX_CHIP_G18G
-                     : mode == 9 ? AGX_CHIP_G15C
-                                 : AGX_CHIP_G17C;
+   f.dev->dev.chip = mode == 4    ? AGX_CHIP_G17P
+                     : mode == 5  ? AGX_CHIP_G15S
+                     : mode == 6  ? AGX_CHIP_G16G
+                     : mode == 7  ? AGX_CHIP_G15G
+                     : mode == 8  ? AGX_CHIP_G18G
+                     : mode == 9  ? AGX_CHIP_G15C
+                     : mode == 10 ? AGX_CHIP_G13G
+                     : mode == 11 ? AGX_CHIP_G13X
+                     : mode == 12 ? AGX_CHIP_G14G
+                     : mode == 13 ? AGX_CHIP_G14X
+                     : mode == 14 ? AGX_CHIP_G13G
+                     : mode == 15 ? AGX_CHIP_G14G
+                                  : AGX_CHIP_G17C;
    f.dev->dev.ops.bo_bind = bo_bind;
    f.dev->dev.sparse_ro_offset = 1ull << 38;
    struct agx_va va = {.addr = 0x10000};
@@ -183,11 +189,12 @@ run(unsigned mode)
    thrd_t thread;
    CHECK(thrd_create(&thread, submit, &f) == thrd_success);
    await(&entered);
+   const bool lose_on_wait = mode == 1 || mode == 14 || mode == 15;
    if (mode < 2 || mode >= 4) {
       /* The bind thread is inside the completion wait, and the wait cannot
        * return until this thread lets it: nothing may be bound yet. */
       CHECK(!p_atomic_read(&binds));
-      if (mode == 0 || mode >= 4) {
+      if (!lose_on_wait) {
          set(&complete);
       } else {
          /* Lose the device, then end the bounded wait in progress: the bind
@@ -197,10 +204,10 @@ run(unsigned mode)
       }
    }
    CHECK(thrd_join(thread, NULL) == thrd_success);
-   CHECK(f.result == (mode == 1   ? VK_ERROR_DEVICE_LOST
-                      : mode == 2 ? VK_ERROR_UNKNOWN
-                                  : VK_SUCCESS));
-   CHECK(p_atomic_read(&binds) == (mode == 0 || mode >= 3));
+   CHECK(f.result == (lose_on_wait ? VK_ERROR_DEVICE_LOST
+                      : mode == 2  ? VK_ERROR_UNKNOWN
+                                   : VK_SUCCESS));
+   CHECK(p_atomic_read(&binds) == (!lose_on_wait && mode != 2));
    /* Only a bind that reached VM_BIND aliases the allocation here.
     * Even a different page can no longer rely on VA-only clear tracking.
     */
@@ -220,7 +227,7 @@ main(void)
 {
    CHECK(mtx_init(&lock, mtx_plain) == thrd_success);
    CHECK(cnd_init(&cond) == thrd_success);
-   for (unsigned mode = 0; mode < 10; mode++)
+   for (unsigned mode = 0; mode < 16; mode++)
       run(mode);
    cnd_destroy(&cond);
    mtx_destroy(&lock);

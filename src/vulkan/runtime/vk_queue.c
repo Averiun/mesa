@@ -637,6 +637,9 @@ vk_queue_submits_merge(struct vk_queue *queue,
    if (vk_queue_submit_has_bind(first) != vk_queue_submit_has_bind(second))
       return NULL;
 
+   if (first->is_bind_sparse != second->is_bind_sparse)
+      return NULL;
+
    if (first->perf_pass_index != second->perf_pass_index)
       return NULL;
 
@@ -723,6 +726,8 @@ vk_queue_submits_merge(struct vk_queue *queue,
 
    merged->perf_pass_index = first->perf_pass_index;
    assert(second->perf_pass_index == merged->perf_pass_index);
+   merged->is_bind_sparse = first->is_bind_sparse;
+   assert(second->is_bind_sparse == merged->is_bind_sparse);
 
    assert(merged->_bind_entry_count ==
           first->_bind_entry_count + second->_bind_entry_count);
@@ -1781,6 +1786,7 @@ struct vulkan_submit_info {
    struct vk_fence *fence;
 
    bool is_protected;
+   bool is_bind_sparse;
 
    /* This is the only batch of the vkQueueSubmit2/vkQueueBindSparse call */
    bool single_batch;
@@ -1830,6 +1836,7 @@ vk_queue_submit_create(struct vk_queue *queue,
    const VkPerformanceQuerySubmitInfoKHR *perf_info =
       vk_find_struct_const(info->pNext, PERFORMANCE_QUERY_SUBMIT_INFO_KHR);
    submit->perf_pass_index = perf_info ? perf_info->counterPassIndex : 0;
+   submit->is_bind_sparse = info->is_bind_sparse;
 
    for (uint32_t i = 0; i < info->wait_count; i++)
       vk_queue_submit_add_semaphore_wait(queue, submit, &info->waits[i]);
@@ -2418,7 +2425,8 @@ vk_queue_signal_submit_alloc(struct vk_queue *queue, struct vk_sync *sync,
 }
 
 static VkResult
-vk_queue_signal_sync(struct vk_queue *queue, struct vk_sync *sync)
+vk_queue_signal_sync_ex(struct vk_queue *queue, struct vk_sync *sync,
+                        bool is_bind_sparse)
 {
    struct vk_queue_submit *submit =
       vk_queue_signal_submit_alloc(queue, sync,
@@ -2426,7 +2434,14 @@ vk_queue_signal_sync(struct vk_queue *queue, struct vk_sync *sync)
    if (unlikely(submit == NULL))
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   submit->is_bind_sparse = is_bind_sparse;
    return vk_queue_submit_signal(queue, submit);
+}
+
+static VkResult
+vk_queue_signal_sync(struct vk_queue *queue, struct vk_sync *sync)
+{
+   return vk_queue_signal_sync_ex(queue, sync, false);
 }
 
 void
@@ -2670,7 +2685,8 @@ vk_queue_bind_sparse(struct vk_queue *queue, uint32_t bindInfoCount,
       if (fence == NULL) {
          return VK_SUCCESS;
       } else {
-         return vk_queue_signal_sync(queue, vk_fence_get_active_sync(fence));
+         return vk_queue_signal_sync_ex(queue, vk_fence_get_active_sync(fence),
+                                        true);
       }
    }
 
@@ -2762,6 +2778,7 @@ vk_queue_bind_sparse(struct vk_queue *queue, uint32_t bindInfoCount,
          .image_bind_count = pBindInfo[i].imageBindCount,
          .image_binds = pBindInfo[i].pImageBinds,
          .fence = i == bindInfoCount - 1 ? fence : NULL,
+         .is_bind_sparse = true,
          .single_batch = bindInfoCount == 1,
       };
       struct vk_queue_submit *submit;

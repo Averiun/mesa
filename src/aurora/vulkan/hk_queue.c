@@ -79,6 +79,29 @@
 #include "vk_semaphore.h"
 #include "vk_sync.h"
 
+static VkResult
+queue_signal_from_syncobj(struct hk_device *dev, struct vk_queue_submit *submit,
+                          uint32_t src_handle, uint64_t src_point)
+{
+   int fd = dev->dev.fd;
+
+   for (unsigned i = 0; i < submit->signal_count; ++i) {
+      struct vk_sync_signal *signal = &submit->signals[i];
+
+      assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
+      const struct vk_drm_syncobj *syncobj =
+         vk_sync_as_drm_syncobj(signal->sync);
+
+      int ret = drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
+                                   src_handle, src_point, 0);
+      if (ret)
+         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+   }
+
+   return VK_SUCCESS;
+}
+
 /* Signal scope includes all earlier commands on this Vulkan queue. A DRM
  * timeline point retains its predecessor fence chain; an individual submit's
  * aggregate fence covers only that submit. Transferring the queue point orders
@@ -88,27 +111,31 @@ static VkResult
 queue_signal_timeline(struct hk_device *dev, struct hk_queue *queue,
                       struct vk_queue_submit *submit)
 {
-   int fd = dev->dev.fd;
-
    /* Each output becomes signalled only when this queue point and its
     * predecessor chain complete.
     */
-   for (unsigned i = 0; i < submit->signal_count; ++i) {
-      struct vk_sync_signal *signal = &submit->signals[i];
+   return queue_signal_from_syncobj(dev, submit, queue->drm.syncobj,
+                                    queue->drm.timeline_value);
+}
 
-      assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
-      const struct vk_drm_syncobj *syncobj =
-         vk_sync_as_drm_syncobj(signal->sync);
+/* Signal outputs directly from sparse_wait_syncobj without pulling unrelated
+ * prior vkQueueSubmit() work from queue->drm.syncobj into sparse batches. */
+static VkResult
+queue_signal_sparse_wait(struct hk_device *dev, struct hk_queue *queue,
+                         struct vk_queue_submit *submit)
+{
+   return queue_signal_from_syncobj(dev, submit, queue->drm.sparse_wait_syncobj,
+                                    queue->drm.sparse_wait_point);
+}
 
-      int ret = drmSyncobjTransfer(
-         fd, syncobj->syncobj, signal->signal_value,
-         queue->drm.syncobj, queue->drm.timeline_value, 0);
-      if (ret)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
-                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
-   }
-
-   return VK_SUCCESS;
+/* Signal outputs immediately from the always-signalled bootstrap point (1) of
+ * queue->drm.syncobj when a sparse batch has no pending waits or SSTT flushes. */
+static VkResult
+queue_signal_immediate(struct hk_device *dev, struct hk_queue *queue,
+                       struct vk_queue_submit *submit)
+{
+   return queue_signal_from_syncobj(dev, submit, queue->drm.syncobj,
+                                    queue->drm.timeline_value ? 1 : 0);
 }
 
 #define HK_HOST_SEQ_STACK_SIGNALS 16
@@ -435,6 +462,28 @@ hk_queue_empty_wait_pending(struct hk_device *dev, struct hk_queue *queue)
    return false;
 }
 
+/* Query whether an earlier empty vkQueueBindSparse() batch's waits on
+ * sparse_wait_syncobj are still pending, clearing sparse_wait_point once
+ * observed complete. */
+static bool
+hk_queue_sparse_wait_pending(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (!queue->drm.sparse_wait_point)
+      return false;
+
+   uint64_t done = 0;
+   const bool queried =
+      queue->drm.sparse_wait_syncobj &&
+      drmSyncobjQuery(dev->dev.fd, &queue->drm.sparse_wait_syncobj, &done,
+                      1) == 0;
+   if (hk_drm_empty_wait_pending(queue->drm.sparse_wait_point, queried, done))
+      return true;
+
+   queue->drm.sparse_wait_point = 0;
+   queue->drm.sparse_wait_external_point = 0;
+   return false;
+}
+
 bool
 hk_queue_has_pending_external_wait(struct hk_device *dev,
                                    struct hk_queue *queue)
@@ -450,6 +499,19 @@ hk_queue_has_pending_external_wait(struct hk_device *dev,
       queue->drm.empty_wait_external_point = 0;
       if (queue->drm.empty_wait_point && done >= queue->drm.empty_wait_point)
          queue->drm.empty_wait_point = 0;
+   }
+
+   if (queue->drm.sparse_wait_external_point) {
+      uint64_t done = 0;
+      const bool queried =
+         queue->drm.sparse_wait_syncobj &&
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.sparse_wait_syncobj, &done,
+                         1) == 0;
+      if (!queried || done < queue->drm.sparse_wait_external_point)
+         return true;
+      queue->drm.sparse_wait_external_point = 0;
+      if (queue->drm.sparse_wait_point && done >= queue->drm.sparse_wait_point)
+         queue->drm.sparse_wait_point = 0;
    }
 
    if (queue->drm.external_wait_point) {
@@ -485,6 +547,19 @@ hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
       queue->drm.empty_wait_external_point = 0;
       if (queue->drm.empty_wait_point && done >= queue->drm.empty_wait_point)
          queue->drm.empty_wait_point = 0;
+   }
+
+   if (queue->drm.sparse_wait_external_point) {
+      uint64_t done = 0;
+      const bool queried =
+         queue->drm.sparse_wait_syncobj &&
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.sparse_wait_syncobj, &done,
+                         1) == 0;
+      if (!queried || done < queue->drm.sparse_wait_external_point)
+         return true;
+      queue->drm.sparse_wait_external_point = 0;
+      if (queue->drm.sparse_wait_point && done >= queue->drm.sparse_wait_point)
+         queue->drm.sparse_wait_point = 0;
    }
 
    if (queue->drm.ext_wait_pending_point) {
@@ -859,41 +934,105 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       submit->signal_count > 0 &&
       !hk_queue_has_pending_external_wait(dev, queue);
 
-   /* Transfer unresolved waits into the dedicated empty-wait timeline so they
-    * never chain onto queue->drm.syncobj's own in-flight GPU work. */
-   for (unsigned i = 0; i < submit->wait_count; ++i) {
-      struct vk_sync_wait *wait = &submit->waits[i];
-      const bool wait_internal =
-         hk_queue_wait_is_internal(dev, queue, submit, i);
-      if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
-         continue;
+   const bool has_bind = vk_queue_submit_has_bind(submit);
+   const bool is_sparse = submit->is_bind_sparse || has_bind;
 
-      assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
-      const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
-
-      if (queue->drm.empty_wait_value == UINT64_MAX) {
-         if (host_job)
-            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
-         return vk_device_set_lost(&dev->vk,
-                                   "Borealis empty-wait timeline overflow");
+   /* Transfer unresolved waits into empty_wait_syncobj (or sparse_wait_syncobj
+    * for empty vkQueueBindSparse() batches) so they never chain onto
+    * queue->drm.syncobj's own in-flight GPU work. A batch that performed
+    * synchronous CPU-side sparse binds already waited for all of its waits to
+    * complete in hk_queue_submit_bind_sparse_memory_ex(); only consume their
+    * gpu_waits records. */
+   if (has_bind) {
+      for (unsigned i = 0; i < submit->wait_count; ++i) {
+         hk_gpu_waits_take(dev, NULL, submit->waits[i].sync,
+                           submit->waits[i].wait_value, NULL);
       }
+   } else if (is_sparse) {
+      for (unsigned i = 0; i < submit->wait_count; ++i) {
+         struct vk_sync_wait *wait = &submit->waits[i];
+         const bool wait_internal =
+            hk_queue_wait_is_internal(dev, queue, submit, i);
+         if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
+            continue;
 
-      const uint64_t next_point = queue->drm.empty_wait_value + 1;
-      int ret = drmSyncobjTransfer(
-         fd, queue->drm.empty_wait_syncobj, next_point,
-         syncobj->syncobj, wait->wait_value, 0);
-      if (ret) {
-         if (host_job)
-            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
-                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+         assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
+         const struct vk_drm_syncobj *syncobj =
+            vk_sync_as_drm_syncobj(wait->sync);
+
+         if (!queue->drm.sparse_wait_syncobj) {
+            uint32_t handle = 0;
+            if (drmSyncobjCreate(fd, 0, &handle)) {
+               if (host_job)
+                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+               return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                                "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+            }
+            __atomic_store_n(&queue->drm.sparse_wait_syncobj, handle,
+                             __ATOMIC_RELEASE);
+         }
+
+         if (queue->drm.sparse_wait_value == UINT64_MAX) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            return vk_device_set_lost(&dev->vk,
+                                      "Borealis sparse-wait timeline overflow");
+         }
+
+         const uint64_t next_point = queue->drm.sparse_wait_value + 1;
+         int ret = drmSyncobjTransfer(fd, queue->drm.sparse_wait_syncobj,
+                                      next_point, syncobj->syncobj,
+                                      wait->wait_value, 0);
+         if (ret) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+         }
+
+         queue->drm.sparse_wait_value = next_point;
+         queue->drm.sparse_wait_point = next_point;
+         if (!wait_internal) {
+            pure_gpu_internal = false;
+            queue->drm.sparse_wait_external_point = next_point;
+         }
       }
+   } else {
+      for (unsigned i = 0; i < submit->wait_count; ++i) {
+         struct vk_sync_wait *wait = &submit->waits[i];
+         const bool wait_internal =
+            hk_queue_wait_is_internal(dev, queue, submit, i);
+         if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
+            continue;
 
-      queue->drm.empty_wait_value = next_point;
-      queue->drm.empty_wait_point = next_point;
-      if (!wait_internal) {
-         pure_gpu_internal = false;
-         queue->drm.empty_wait_external_point = next_point;
+         assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
+         const struct vk_drm_syncobj *syncobj =
+            vk_sync_as_drm_syncobj(wait->sync);
+
+         if (queue->drm.empty_wait_value == UINT64_MAX) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            return vk_device_set_lost(&dev->vk,
+                                      "Borealis empty-wait timeline overflow");
+         }
+
+         const uint64_t next_point = queue->drm.empty_wait_value + 1;
+         int ret = drmSyncobjTransfer(
+            fd, queue->drm.empty_wait_syncobj, next_point,
+            syncobj->syncobj, wait->wait_value, 0);
+         if (ret) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+         }
+
+         queue->drm.empty_wait_value = next_point;
+         queue->drm.empty_wait_point = next_point;
+         if (!wait_internal) {
+            pure_gpu_internal = false;
+            queue->drm.empty_wait_external_point = next_point;
+         }
       }
    }
 
@@ -903,6 +1042,26 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       queue->host_qcopy.foreign_wait_unflushed = true;
 
    if (host_job) {
+      if (queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point &&
+          hk_queue_sparse_wait_pending(dev, queue)) {
+         if (queue->drm.timeline_value == UINT64_MAX) {
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            return vk_device_set_lost(&dev->vk,
+                                      "Borealis queue timeline overflow");
+         }
+         const uint64_t next_point = queue->drm.timeline_value + 1;
+         int ret = drmSyncobjTransfer(fd, queue->drm.syncobj, next_point,
+                                      queue->drm.sparse_wait_syncobj,
+                                      queue->drm.sparse_wait_point, 0);
+         if (ret) {
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+         }
+         queue->drm.timeline_value = next_point;
+         queue->drm.sparse_wait_folded_point = queue->drm.sparse_wait_point;
+         p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
+      }
       hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
       const uint64_t tok =
          hk_gpu_waits_begin_submit(dev, submit->signal_count, submit->signals);
@@ -916,12 +1075,79 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       return VK_SUCCESS;
    }
 
+   if (is_sparse) {
+      if (submit->signal_count == 0)
+         return VK_SUCCESS;
+
+      bool sparse_timeline_pending = false;
+      if (queue->drm.last_sstt_flush_point || queue->drm.sparse_signal_point) {
+         uint64_t done = p_atomic_read(&queue->drm.signalled_value);
+         const uint64_t needed = MAX2(queue->drm.last_sstt_flush_point,
+                                      queue->drm.sparse_signal_point);
+         if (done < needed)
+            hk_queue_query_syncobj_done(dev, queue, &done);
+         if (queue->drm.last_sstt_flush_point &&
+             done >= queue->drm.last_sstt_flush_point) {
+            queue->drm.last_sstt_flush_point = 0;
+            queue->drm.last_sstt_flush_cdm_ord = 0;
+         }
+         if (queue->drm.sparse_signal_point &&
+             done >= queue->drm.sparse_signal_point)
+            queue->drm.sparse_signal_point = 0;
+         sparse_timeline_pending =
+            queue->drm.last_sstt_flush_point != 0 ||
+            queue->drm.sparse_signal_point != 0;
+      }
+
+      const bool sparse_wait_pending = hk_queue_sparse_wait_pending(dev, queue);
+      if (submit->signal_count > 0 && !pure_gpu_internal)
+         hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
+
+      const unsigned sparse_ordered =
+         pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0;
+      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
+                                NULL, 0);
+
+      if (!sparse_timeline_pending) {
+         return hk_queue_finish_submit_signals(
+            dev, queue, submit, 0, VK_SUCCESS, sparse_ordered, 0,
+            sparse_wait_pending ? queue_signal_sparse_wait
+                                : queue_signal_immediate);
+      }
+
+      /* An earlier sparse SSTT flush or timeline-ordered sparse signal is still
+       * in flight on queue->drm.syncobj. Fold any pending sparse waits onto
+       * queue->drm.syncobj and record sparse_signal_point so later sparse
+       * signals and non-cumulative flush_sstt waits stay ordered after it. */
+      if (sparse_wait_pending &&
+          queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point) {
+         if (queue->drm.timeline_value == UINT64_MAX)
+            return vk_device_set_lost(&dev->vk,
+                                      "Borealis queue timeline overflow");
+         const uint64_t next_point = queue->drm.timeline_value + 1;
+         int ret = drmSyncobjTransfer(fd, queue->drm.syncobj, next_point,
+                                      queue->drm.sparse_wait_syncobj,
+                                      queue->drm.sparse_wait_point, 0);
+         if (ret)
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+         queue->drm.timeline_value = next_point;
+         queue->drm.sparse_wait_folded_point = queue->drm.sparse_wait_point;
+         p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
+      }
+      queue->drm.sparse_signal_point =
+         MAX2(queue->drm.sparse_signal_point, queue->drm.timeline_value);
+      return hk_queue_finish_submit_signals(
+         dev, queue, submit, 0, VK_SUCCESS, sparse_ordered, 0,
+         queue_signal_timeline);
+   }
+
    /* A signal on this queue must wait for both all earlier work on
-    * queue->drm.syncobj and any still-pending waits on empty_wait_syncobj
-    * (from this or earlier empty submissions). Fold empty_wait_point into
-    * queue->drm.syncobj only when signalling (and at most once per point),
-    * keeping empty_wait_point armed so later kernel submissions still carry
-    * empty_wait_syncobj until it is observed complete. */
+    * queue->drm.syncobj and any still-pending waits on empty_wait_syncobj or
+    * sparse_wait_syncobj (from this or earlier empty submissions). Fold them
+    * into queue->drm.syncobj only when signalling (and at most once per
+    * point), keeping their points armed so later kernel submissions still
+    * carry them until observed complete. */
    if (submit->signal_count > 0 &&
        queue->drm.empty_wait_point > queue->drm.empty_wait_folded_point &&
        hk_queue_empty_wait_pending(dev, queue)) {
@@ -939,6 +1165,25 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
       queue->drm.timeline_value = next_point;
       queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
+      p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
+   }
+   if (submit->signal_count > 0 &&
+       queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point &&
+       hk_queue_sparse_wait_pending(dev, queue)) {
+      if (queue->drm.timeline_value == UINT64_MAX)
+         return vk_device_set_lost(&dev->vk,
+                                   "Borealis queue timeline overflow");
+
+      const uint64_t next_point = queue->drm.timeline_value + 1;
+      int ret = drmSyncobjTransfer(
+         fd, queue->drm.syncobj, next_point,
+         queue->drm.sparse_wait_syncobj, queue->drm.sparse_wait_point, 0);
+      if (ret)
+         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+
+      queue->drm.timeline_value = next_point;
+      queue->drm.sparse_wait_folded_point = queue->drm.sparse_wait_point;
       p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
    }
 
@@ -3363,6 +3608,7 @@ hk_sparse_image_bind_memory(struct hk_device *device,
 
 static VkResult
 hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
+                                      struct hk_queue *queue,
                                       struct vk_queue_submit *submission,
                                       bool *sstt_updated_out)
 {
@@ -3370,15 +3616,49 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
    if (sstt_updated_out)
       *sstt_updated_out = false;
 
-   /* VM_BIND and residency metadata updates execute on the CPU. The common
-    * queue runtime only waits for input fences to be submitted; passing those
-    * fences to a later GPU submit cannot order these host updates. On AGX3
-    * path chips, wait for completion before changing any mapping: no GPU work
-    * waits on the host, so inputs that are already submitted complete without
-    * host action. Bound each wait so device loss can cancel it even
-    * when a semaphore will never become signalled.
+   /* VM_BIND and residency metadata updates execute synchronously on the CPU
+    * across every architecture. The common queue runtime only waits for input
+    * fences to be submitted; passing those fences to a later GPU submit cannot
+    * order these host updates. Wait for completion of any pending earlier-batch
+    * sparse waits and this submission's own waits before changing any mapping:
+    * no GPU work waits on the host, so inputs that are already submitted
+    * complete without host action. Bound each wait so device loss can cancel
+    * it even when a semaphore will never become signalled.
     */
-   while (agx_chip_agx3_path(device->dev.chip)) {
+   VkResult status = vk_device_check_status(&device->vk);
+   if (status != VK_SUCCESS)
+      return status;
+
+   if (queue && queue->drm.sparse_wait_point && queue->drm.sparse_wait_syncobj) {
+      uint32_t handle = queue->drm.sparse_wait_syncobj;
+      uint64_t point = queue->drm.sparse_wait_point;
+      for (;;) {
+         status = vk_device_check_status(&device->vk);
+         if (status != VK_SUCCESS)
+            return status;
+
+         const int64_t timeout = (int64_t)MIN2(
+            os_time_get_absolute_timeout(100000000), (uint64_t)INT64_MAX);
+         int ret = drmSyncobjTimelineWait(
+            device->dev.fd, &handle, &point, 1, timeout,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+         if (ret == 0)
+            break;
+         if (ret == -EINTR || (ret == -1 && errno == EINTR) ||
+             ret == -ETIME || (ret == -1 && errno == ETIME))
+            continue;
+         const int error = ret == -1 ? errno : -ret;
+         return vk_errorf(device, VK_ERROR_DEVICE_LOST,
+                          "Sparse wait syncobj timeline wait failed: %s",
+                          strerror(error));
+      }
+      if (queue->drm.sparse_wait_point == point)
+         queue->drm.sparse_wait_point = 0;
+      if (queue->drm.sparse_wait_external_point <= point)
+         queue->drm.sparse_wait_external_point = 0;
+   }
+
+   while (submission->wait_count > 0) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
@@ -3424,7 +3704,7 @@ VkResult
 hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                    struct vk_queue_submit *submission)
 {
-   return hk_queue_submit_bind_sparse_memory_ex(device, submission, NULL);
+   return hk_queue_submit_bind_sparse_memory_ex(device, NULL, submission, NULL);
 }
 
 /* The render stages (HK_RENDER_RQ_*) in which a command buffer runs ray
@@ -3584,6 +3864,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    queue->sib.packed_atomic_point = 0;
    queue->drm.last_sstt_flush_cdm_ord = 0;
    queue->drm.last_sstt_flush_point = 0;
+   queue->drm.sparse_signal_point = 0;
 }
 
 /* Kernel queues come from a machine-wide pool shared by every client, so
@@ -3812,6 +4093,7 @@ hk_QueueWaitIdle(VkQueue _queue)
 
    uint64_t target = queue->drm.timeline_value;
    uint64_t empty_target = queue->drm.empty_wait_point;
+   uint64_t sparse_target = queue->drm.sparse_wait_point;
 
    /* A parked submission that another thread flushed may have failed after
     * taking a timeline point, which then never materializes. The loss is
@@ -3838,6 +4120,16 @@ hk_QueueWaitIdle(VkQueue _queue)
 
       if (queue->drm.empty_wait_point == empty_target)
          queue->drm.empty_wait_point = 0;
+   }
+
+   if (sparse_target > 0 && queue->drm.sparse_wait_syncobj) {
+      VkResult res = hk_queue_wait_timeline_point(
+         dev, queue, queue->drm.sparse_wait_syncobj, sparse_target);
+      if (res != VK_SUCCESS)
+         return res;
+
+      if (queue->drm.sparse_wait_point == sparse_target)
+         queue->drm.sparse_wait_point = 0;
    }
 
    if (dev->host_qcopy_enabled &&
@@ -6877,7 +7169,8 @@ hk_host_qcopy_can_elide_host_flush(const struct hk_queue *queue,
 {
    if (!queue->sync.exact_prior || queue->sync.serialize || queue->sib.used ||
        queue->host_qcopy.foreign_wait_unflushed ||
-       queue->sync.wait_floor[HK_SYNC_CDM] > queue->sync.host_flushed_cdm)
+       queue->sync.wait_floor[HK_SYNC_CDM] > queue->sync.host_flushed_cdm ||
+       queue->sync.sem_wait_floor[HK_SYNC_CDM] > queue->sync.host_flushed_cdm)
       return false;
 
    u_foreach_bit(k, host_flush_kinds) {
@@ -8230,7 +8523,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    if (bound) {
       bool sstt_updated = false;
       VkResult result =
-         hk_queue_submit_bind_sparse_memory_ex(dev, submit, &sstt_updated);
+         hk_queue_submit_bind_sparse_memory_ex(dev, queue, submit, &sstt_updated);
       if (result != VK_SUCCESS)
          return result;
 
@@ -8982,10 +9275,11 @@ check_ts_aliases:
       }
    }
    const bool empty_wait_pending = hk_queue_empty_wait_pending(dev, queue);
+   const bool sparse_wait_pending = hk_queue_sparse_wait_pending(dev, queue);
    const bool ts_carrier =
       uts_cs != NULL &&
       (submit->wait_count > 0 || prior_busy ||
-       empty_wait_pending ||
+       empty_wait_pending || sparse_wait_pending ||
        (queue->drm.id != UINT32_MAX && (render_rq & ~queue->drm.render_rq)) ||
        queue->sync.serialize || !queue->sync.exact_prior);
    const bool prepend_cdm = flush_sstt || ts_carrier;
@@ -9331,20 +9625,23 @@ check_ts_aliases:
       }
    }
 
-   /* Reserve +5 slots: optional own-timeline wait, optional empty-wait
-    * timeline wait, queue timeline signal, optional in-place pending
-    * binary completion signal, and optional async-submit status binary
-    * syncobj (single-ioctl and split-submission paths), plus up to one
-    * timeline wait per other non-emulated queue, which the geometry heap
-    * slots and packed atomics share (hk_drm_insert_timeline_wait()).
+   /* Reserve +6 slots: optional own-timeline wait, optional empty-wait
+    * timeline wait, optional sparse-wait timeline wait, queue timeline signal,
+    * optional in-place pending binary completion signal, and optional
+    * async-submit status binary syncobj (single-ioctl and split-submission
+    * paths), plus up to one timeline wait per other non-emulated queue, which
+    * the geometry heap slots and packed atomics share
+    * (hk_drm_insert_timeline_wait()).
     * Use a stack buffer for the common <= 32-sync case to avoid VLA/alloca
     * overhead and stack risk, and allocate any heap fallback before queue
     * replacement or synchronization state changes so host OOM stays retryable. */
    const size_t async_sync_slot =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_ASYNC_SUBMIT) ? 1u : 0u;
+   const size_t sparse_wait_slot =
+      (sparse_wait_pending && !flush_sstt) ? 1u : 0u;
    const size_t sync_cap =
       (size_t)submit->wait_count + kernel_signal_count + 4 + async_sync_slot +
-      other_non_emulated_queues;
+      sparse_wait_slot + other_non_emulated_queues;
    struct drm_asahi_sync syncs_stack[32];
    struct drm_asahi_sync *syncs_heap = NULL;
    struct drm_asahi_sync *syncs = syncs_stack;
@@ -9434,6 +9731,8 @@ check_ts_aliases:
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
    const uint64_t undo_timeline_value = queue->drm.timeline_value;
    const uint32_t undo_sib_next = queue->sib.next;
+   const uint64_t undo_wait_floor_render_point =
+      queue->drm.wait_floor_render_point;
 
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
@@ -9462,7 +9761,11 @@ check_ts_aliases:
    const bool gpu_waits_ok = queue->sync.exact_prior && !queue->sib.used;
    const bool gpu_waits = hk_queue_submit_can_lower_gpu_waits(
       gpu_waits_ok, allow_gpu_waits, replaced, flush_sstt);
-   uint64_t wait_floor[HK_SYNC_NUM_SQ] = {0};
+   uint64_t wait_any_floor[HK_SYNC_NUM_SQ] = {0};
+   uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   bool has_wait_tail = false;
+   uint64_t wait_vdm_point = 0;
+   uint64_t wait_stamp_point = 0;
 
    /* At most one wait on the queue's own timeline: the kernel refuses two
     * points of one timeline in a submission. own_wait is its index. */
@@ -9472,18 +9775,42 @@ check_ts_aliases:
                                queue->drm.syncobj, replaced_point);
    }
 
+   /* If an earlier empty sparse batch signalled from queue->drm.syncobj (for
+    * example, while a prior SSTT flush was still pending), order this
+    * non-cumulative flush_sstt after that point so its final fence cannot
+    * signal ahead of the earlier batch's outputs. */
+   if (flush_sstt && queue->drm.sparse_signal_point) {
+      uint64_t done = 0;
+      if (hk_queue_query_progress(dev, queue, queue->drm.sparse_signal_point,
+                                  done_cache, &done) &&
+          done >= queue->drm.sparse_signal_point) {
+         queue->drm.sparse_signal_point = 0;
+      } else {
+         hk_drm_wait_own_timeline(syncs, &wait_count, 0, &own_wait,
+                                  queue->drm.syncobj,
+                                  queue->drm.sparse_signal_point);
+      }
+   }
+
    /* Waits an earlier empty submission transferred into empty_wait_syncobj
     * (queue_submit_empty()) order this submission too, until they are known
     * complete: work sent to a sibling kernel queue or in a later chunk is not
-    * ordered after the kernel job that first carried them. Sparse binds on
-    * AGX3 wait for their own waits on the CPU before VM_BIND, so any pending
-    * empty_wait_point belongs to an earlier vkQueueSubmit() that flush_sstt
-    * does not depend on. */
+    * ordered after the kernel job that first carried them. Sparse binds wait
+    * for their own waits and any pending sparse_wait_syncobj on the CPU before
+    * VM_BIND, so any pending empty_wait_point belongs to an earlier
+    * vkQueueSubmit() that flush_sstt does not depend on. */
    if (empty_wait_pending && !flush_sstt) {
       syncs[wait_count++] = (struct drm_asahi_sync){
          .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
          .handle = queue->drm.empty_wait_syncobj,
          .timeline_value = queue->drm.empty_wait_point,
+      };
+   }
+   if (sparse_wait_pending && !flush_sstt) {
+      syncs[wait_count++] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = queue->drm.sparse_wait_syncobj,
+         .timeline_value = queue->drm.sparse_wait_point,
       };
    }
 
@@ -9537,22 +9864,21 @@ check_ts_aliases:
                                                submit->wait_count, wait_skip);
    }
 
-   bool wait_taken_stack[64];
-   bool *wait_taken_heap = NULL;
-   bool *wait_taken = NULL;
-   if (submit->wait_count > 0 &&
-       (submit->wait_count == 1 || wait_skip != NULL)) {
-      if (submit->wait_count <= ARRAY_SIZE(wait_taken_stack)) {
-         wait_taken = wait_taken_stack;
+   struct hk_gpu_wait_lowered wait_lowered_stack[64];
+   struct hk_gpu_wait_lowered *wait_lowered_heap = NULL;
+   struct hk_gpu_wait_lowered *wait_lowered = NULL;
+   if (submit->wait_count > 0) {
+      if (submit->wait_count <= ARRAY_SIZE(wait_lowered_stack)) {
+         wait_lowered = wait_lowered_stack;
       } else {
-         wait_taken_heap =
-            malloc(submit->wait_count * sizeof(*wait_taken_heap));
-         wait_taken = wait_taken_heap;
+         wait_lowered_heap =
+            malloc(submit->wait_count * sizeof(*wait_lowered_heap));
+         wait_lowered = wait_lowered_heap;
       }
-      if (wait_taken) {
-         hk_gpu_waits_take_batch(dev, gpu_waits ? queue : NULL,
-                                 submit->wait_count, submit->waits, wait_skip,
-                                 wait_floor, wait_taken);
+      if (wait_lowered) {
+         hk_gpu_waits_take_batch_detailed(dev, gpu_waits ? queue : NULL,
+                                          submit->wait_count, submit->waits,
+                                          NULL, wait_lowered);
       }
    }
 
@@ -9562,6 +9888,56 @@ check_ts_aliases:
       const bool stages_block_vtx =
          !wait_stages ||
          (hk_sync_kinds_dst(wait_stages) & (HK_SYNC_GFX | HK_SYNC_XFER)) != 0;
+
+      /* Same-queue waits lower into stage-scoped persistent queue tails so
+       * subsequent submissions on other subqueues retain the semaphore's
+       * second synchronization scope until retirement. Without gpu_waits a
+       * binary wait still consumes its record, and needs no input sync once
+       * its producer has been observed complete. */
+      struct hk_gpu_wait_lowered lowered;
+      if (likely(wait_lowered != NULL)) {
+         lowered = wait_lowered[i];
+      } else {
+         hk_gpu_waits_take_batch_detailed(dev, gpu_waits ? queue : NULL, 1,
+                                          &submit->waits[i], NULL, &lowered);
+      }
+      if (lowered.taken) {
+         if (lowered.floor[HK_SYNC_VDM] || lowered.floor[HK_SYNC_CDM]) {
+            const uint16_t dst_kinds = hk_sync_wait_dst_kinds(wait_stages);
+            if (dst_kinds) {
+               if (!has_wait_tail) {
+                  memset(wait_tail, 0, sizeof(wait_tail));
+                  has_wait_tail = true;
+               }
+               for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+                  if (lowered.floor[sq] > wait_any_floor[sq])
+                     wait_any_floor[sq] = lowered.floor[sq];
+                  u_foreach_bit(k, dst_kinds) {
+                     if (lowered.floor[sq] > wait_tail[k][sq])
+                        wait_tail[k][sq] = lowered.floor[sq];
+                  }
+               }
+               if (lowered.floor[HK_SYNC_VDM]) {
+                  const uint64_t pt =
+                     lowered.point ? lowered.point
+                                   : queue->drm.last_sq_point[HK_SYNC_VDM];
+                  if (pt > wait_vdm_point)
+                     wait_vdm_point = pt;
+               }
+               if ((dst_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) ==
+                   (HK_SYNC_COMPUTE | HK_SYNC_XFER)) {
+                  const uint64_t pt =
+                     lowered.point
+                        ? lowered.point
+                        : MAX2(queue->drm.last_sq_point[HK_SYNC_VDM],
+                               queue->drm.last_sq_point[HK_SYNC_CDM]);
+                  if (pt > wait_stamp_point)
+                     wait_stamp_point = pt;
+               }
+            }
+         }
+         continue;
+      }
 
       /* The kernel rejects the submission if we try to wait on the same
        * timeline semaphore at multiple points: only the largest value of
@@ -9584,28 +9960,18 @@ check_ts_aliases:
          }
 
          if (skip) {
-            if (stages_block_vtx && !gpu_waits)
+            if (stages_block_vtx)
                wait_blocks_vtx = true;
             continue;
          }
       }
-
-      /* Same-queue waits become prior floors. Without gpu_waits a binary
-       * wait still consumes its record, and needs no input sync once its
-       * producer has been observed complete. */
-      if (likely(wait_taken != NULL)
-             ? wait_taken[i]
-             : hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
-                                 submit->waits[i].sync,
-                                 submit->waits[i].wait_value, wait_floor))
-         continue;
 
       if (stages_block_vtx)
          wait_blocks_vtx = true;
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
    }
-   free(wait_taken_heap);
+   free(wait_lowered_heap);
    free(wait_skip_heap);
 
    for (unsigned i = 0; i < kernel_signal_count; ++i) {
@@ -9639,11 +10005,10 @@ check_ts_aliases:
       }
    }
 
-   /* All work from here on follows the renders behind a wait that became a
-    * floor. The floor itself is of this submission alone. */
-   if (wait_floor[HK_SYNC_VDM]) {
+   /* Track the producer render point ahead of any lowered same-queue wait. */
+   if (wait_any_floor[HK_SYNC_VDM]) {
       queue->drm.wait_floor_render_point =
-         queue->drm.last_sq_point[HK_SYNC_VDM];
+         MAX2(queue->drm.wait_floor_render_point, wait_vdm_point);
    }
 
    /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
@@ -9777,7 +10142,7 @@ check_ts_aliases:
           submit->command_buffer_count) ||
        hk_sync_submit_needs_prior_prune(
           queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
-          submit->command_buffer_count, wait_floor, host_flush));
+          submit->command_buffer_count, wait_any_floor, host_flush));
    if (need_query &&
        !(prior_point - completed == 1 && queue->sync.evicted <= completed)) {
       uint64_t point = 0;
@@ -9804,15 +10169,19 @@ check_ts_aliases:
    unsigned absorbed_cdm = 0;
    unsigned emitted_command_count = post_strip_command_count;
    bool tail_raised = false;
+   bool wait_stamp_raised = false;
    if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
+   if (resolve && has_wait_tail) {
+      hk_sync_apply_wait_tails(&queue->sync, completed, wait_tail,
+                               wait_any_floor, &wait_stamp_raised);
+   }
    struct hk_sync_cdm_pre_state pre_cdm;
    if (resolve && can_absorb_bare_cdm)
       hk_sync_capture_cdm_pre_state(&queue->sync, &pre_cdm);
    struct hk_sync_vdm_pre_state pre_vdm;
    if (resolve && dead_clear_vdm_stripped > 0)
       hk_sync_capture_vdm_pre_state(&queue->sync, &pre_vdm);
-   memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
    bool sync_ok;
@@ -9913,10 +10282,9 @@ check_ts_aliases:
          }
       }
    }
-   if (may_refuse)
+   if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
-      memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
       hk_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
@@ -9939,7 +10307,6 @@ check_ts_aliases:
    const bool flush_ok = !host_flush ||
       hk_sync_host_flush_prefix(&queue->sync, host_flush_kinds, prior_base,
                                 sq_count, flush_barrier, flush_prior);
-   memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
    if (!flush_ok) {
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
       hk_queue_reset_submit_payload(queue);
@@ -9965,7 +10332,7 @@ check_ts_aliases:
        !fused_vdm_stripped && !dead_clear_vdm_stripped && !absorbed_cdm &&
        !unlikely(anatomy) &&
        !extra_bo_count &&
-       !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
+       !wait_any_floor[HK_SYNC_VDM] && !wait_any_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
        !(host_flush &&
          hk_host_flush_names_earlier(flush_barrier, flush_prior, prior_base)) &&
@@ -10036,8 +10403,8 @@ check_ts_aliases:
          /* The carrier covers every lowered binary wait, including before
           * the timestamp write. The resolver chains the following work
           * after the carrier and applies the same floor to it. */
-         assert(wait_floor[HK_SYNC_VDM] <= prior_base[HK_SYNC_VDM]);
-         assert(wait_floor[HK_SYNC_CDM] <= prior_base[HK_SYNC_CDM]);
+         assert(wait_any_floor[HK_SYNC_VDM] <= prior_base[HK_SYNC_VDM]);
+         assert(wait_any_floor[HK_SYNC_CDM] <= prior_base[HK_SYNC_CDM]);
          uint64_t prior[HK_SYNC_NUM_SQ] = {
             prior_base[HK_SYNC_VDM],
             prior_base[HK_SYNC_CDM],
@@ -11064,6 +11431,7 @@ check_ts_aliases:
             hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
             queue->drm.timeline_value = undo_timeline_value;
             queue->sib.next = undo_sib_next;
+            queue->drm.wait_floor_render_point = undo_wait_floor_render_point;
             for (unsigned i = 0; i < original->command_buffer_count; ++i) {
                hk_query_forget_submit(
                   (struct hk_cmd_buffer *)original->command_buffers[i], queue,
@@ -11292,6 +11660,7 @@ check_ts_aliases:
          hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
          queue->drm.timeline_value = undo_timeline_value;
          queue->sib.next = undo_sib_next;
+         queue->drm.wait_floor_render_point = undo_wait_floor_render_point;
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
             hk_query_forget_submit(
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
@@ -11337,6 +11706,7 @@ check_ts_aliases:
       if (flush_sstt) {
          queue->drm.last_sstt_flush_cdm_ord = kq_base[HK_SYNC_CDM] + 1;
          queue->drm.last_sstt_flush_point = queue->drm.timeline_value;
+         queue->drm.sparse_signal_point = 0;
          if (!aurora_progress_anchor &&
              agx_aurora_v2_has_progress_timeline(&dev->dev)) {
             p_atomic_set(&queue->drm.non_kick_timeline_point,
@@ -11351,8 +11721,12 @@ check_ts_aliases:
          queue->drm.unpublished_cdm_point = queue->drm.timeline_value;
       if (has_query_reset)
          queue->drm.last_query_reset_point = queue->drm.timeline_value;
-      if (tail_raised)
+      if (tail_raised) {
          queue->drm.last_tail_point = queue->drm.timeline_value;
+      } else if (wait_stamp_raised && wait_stamp_point) {
+         queue->drm.last_tail_point =
+            MAX2(queue->drm.last_tail_point, wait_stamp_point);
+      }
       if (!waits_gpu_internal) {
          hk_queue_note_external_wait_submit(queue, ext_wait_tracked,
                                             ext_wait_new_point);
@@ -19540,26 +19914,50 @@ static bool
 hk_single_queue_wait_points_pending(struct hk_device *dev,
                                     struct hk_queue *queue,
                                     uint64_t *point_field,
-                                    uint64_t *empty_point_field)
+                                    uint64_t *empty_point_field,
+                                    uint64_t *sparse_point_field)
 {
    if (hk_single_queue_timeline_point_pending(dev, queue, point_field))
       return true;
 
    const uint64_t ept = p_atomic_read(empty_point_field);
-   if (likely(!ept))
-      return false;
-   uint64_t done = 0;
-   if (queue->drm.empty_wait_syncobj &&
-       drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done,
-                       1) == 0 &&
-       done >= ept) {
-      uint64_t expected = ept;
-      if (__atomic_compare_exchange_n(empty_point_field, &expected, 0, false,
-                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-         return false;
-      return expected != 0;
+   if (unlikely(ept)) {
+      uint64_t done = 0;
+      if (queue->drm.empty_wait_syncobj &&
+          drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done,
+                          1) == 0 &&
+          done >= ept) {
+         uint64_t expected = ept;
+         if (!__atomic_compare_exchange_n(empty_point_field, &expected, 0,
+                                          false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_RELAXED) &&
+             expected != 0)
+            return true;
+      } else {
+         return true;
+      }
    }
-   return true;
+
+   const uint64_t spt = p_atomic_read(sparse_point_field);
+   if (unlikely(spt)) {
+      uint32_t sparse_syncobj =
+         __atomic_load_n(&queue->drm.sparse_wait_syncobj, __ATOMIC_ACQUIRE);
+      uint64_t done = 0;
+      if (sparse_syncobj &&
+          drmSyncobjQuery(dev->dev.fd, &sparse_syncobj, &done, 1) == 0 &&
+          done >= spt) {
+         uint64_t expected = spt;
+         if (!__atomic_compare_exchange_n(sparse_point_field, &expected, 0,
+                                          false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_RELAXED) &&
+             expected != 0)
+            return true;
+      } else {
+         return true;
+      }
+   }
+
+   return false;
 }
 
 static bool
@@ -19568,7 +19966,8 @@ hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
 {
    return hk_single_queue_wait_points_pending(
       dev, queue, &queue->drm.pending_external_wait_point,
-      &queue->drm.pending_empty_external_wait_point);
+      &queue->drm.pending_empty_external_wait_point,
+      &queue->drm.pending_sparse_external_wait_point);
 }
 
 static bool
@@ -19577,7 +19976,8 @@ hk_single_queue_has_unsignalled_wait(struct hk_device *dev,
 {
    return hk_single_queue_wait_points_pending(
       dev, queue, &queue->drm.unsignalled_wait_point,
-      &queue->drm.unsignalled_empty_wait_point);
+      &queue->drm.unsignalled_empty_wait_point,
+      &queue->drm.unsignalled_sparse_wait_point);
 }
 
 bool
@@ -19959,12 +20359,18 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             ? queue->drm.timeline_value : 0;
       const uint64_t empty_point =
          result == VK_SUCCESS ? queue->drm.empty_wait_external_point : 0;
+      const uint64_t sparse_point =
+         result == VK_SUCCESS ? queue->drm.sparse_wait_external_point : 0;
       hk_atomic_max_u64(&queue->drm.unsignalled_wait_point, point);
       hk_atomic_max_u64(&queue->drm.unsignalled_empty_wait_point, empty_point);
+      hk_atomic_max_u64(&queue->drm.unsignalled_sparse_wait_point,
+                        sparse_point);
       if (submit_has_unmaterialized_wait) {
-         /* The mark goes last: its readers check the empty point after it. */
+         /* The mark goes last: its readers check the empty/sparse points after it. */
          hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
                            empty_point);
+         hk_atomic_max_u64(&queue->drm.pending_sparse_external_wait_point,
+                           sparse_point);
          hk_queue_end_pending_wait(&queue->drm.pending_external_wait_point,
                                    prev_external_wait, point);
       }
@@ -19990,6 +20396,17 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
          if (!err && queue->drm.empty_wait_point == empty_target)
             queue->drm.empty_wait_point = 0;
+      }
+
+      if (!err && queue->drm.sparse_wait_point &&
+          queue->drm.sparse_wait_syncobj) {
+         uint64_t sparse_target = queue->drm.sparse_wait_point;
+         err = drmSyncobjTimelineWait(
+            dev->dev.fd, &queue->drm.sparse_wait_syncobj,
+            &sparse_target, 1, INT64_MAX,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+         if (!err && queue->drm.sparse_wait_point == sparse_target)
+            queue->drm.sparse_wait_point = 0;
       }
 
       if (err) {
@@ -20621,6 +21038,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
       drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
    if (queue->drm.empty_wait_syncobj)
       drmSyncobjDestroy(dev->dev.fd, queue->drm.empty_wait_syncobj);
+   if (queue->drm.sparse_wait_syncobj)
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.sparse_wait_syncobj);
    if (queue->drm.ext_wait_syncobj)
       drmSyncobjDestroy(dev->dev.fd, queue->drm.ext_wait_syncobj);
    if (queue->drm.id != UINT32_MAX)
