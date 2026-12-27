@@ -2195,11 +2195,12 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (def == NULL)
          continue; /* happens for phis in loops */
 
-      /* Preserve an aligned 64-bit device-load/store base assembled from
+      /* Preserve an aligned 64-bit device-load/store/atomic base assembled from
        * adjacent uniform words. The native form reads those same words. */
       if (ctx->key &&
           ((I->op == AGX_OPCODE_DEVICE_LOAD && s == 0) ||
-           (I->op == AGX_OPCODE_DEVICE_STORE && s == 1)) &&
+           (I->op == AGX_OPCODE_DEVICE_STORE && s == 1) ||
+           (I->op == AGX_OPCODE_ATOMIC && s == 1)) &&
           src.size == AGX_SIZE_64 && agx_channels(src) == 1 &&
           !src.abs && !src.neg && !src.memory &&
           def->op == AGX_OPCODE_COLLECT && def->nr_srcs == 2 &&
@@ -2208,46 +2209,56 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
           !def->saturate) {
          const agx_index lo = def->src[0], hi = def->src[1];
          const bool is_store = I->op == AGX_OPCODE_DEVICE_STORE;
+         const bool is_atomic = I->op == AGX_OPCODE_ATOMIC;
          const bool m5_uniform_base =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !is_store;
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            ((!is_store && !is_atomic) ||
+             (!ctx->is_preamble &&
+              (!ctx->nir || !ctx->nir->info.internal) &&
+              !ctx->key->secondary && (is_atomic || !I->coherent) &&
+              !src.kill && !src.cache && !src.discard &&
+              !lo.kill && !lo.cache && !lo.discard &&
+              !hi.kill && !hi.cache && !hi.discard));
 
-         /* On AGX3B the LDDEV/STDEV base operand is orthogonal to element
-          * width and component mask and reads any four-half-aligned uniform
-          * across 0..508 directly. Keep the non-internal, non-secondary,
-          * non-coherent scope, and match agx3_translate_mem data and mask
-          * invariants across I8/I16/F16/I32. */
-         const bool data_present = is_store ? I->nr_srcs >= 3 : I->nr_dests == 1;
+         /* On AGX3B the LDDEV/STDEV/ATOMICDEV base operand is orthogonal to
+          * element width and component mask and reads any four-half-aligned
+          * uniform across 0..508 directly. Keep the non-internal,
+          * non-secondary, non-coherent (for load/store) scope, and match
+          * agx3_translate_mem data and mask invariants across I8/I16/F16/I32. */
+         const bool data_present =
+            (is_store || is_atomic) ? I->nr_srcs >= 3 : I->nr_dests == 1;
          const agx_index data =
             data_present ? (is_store ? I->src[0] : I->dest[0]) : agx_null();
          const bool agx3b_fmt_ok =
-            data_present && !data.memory &&
-            ((I->format == AGX_FORMAT_I8 &&
-              ((!I->memory_is_packed && I->mask == 0x1 &&
-                (data.size == AGX_SIZE_32 || data.size == AGX_SIZE_16) &&
-                agx_channels(data) == 1) ||
-               (I->memory_is_packed && !is_store &&
-                data.size == AGX_SIZE_32 && agx_channels(data) == 1 &&
-                I->mask >= 0x1 && I->mask <= 0xf) ||
-               (I->memory_is_packed && is_store &&
-                data.size == AGX_SIZE_16 &&
-                I->mask >= 0x1 && I->mask <= 0xf &&
-                agx_channels(data) == DIV_ROUND_UP(util_bitcount(I->mask), 2)))) ||
-             ((I->format == AGX_FORMAT_I16 || I->format == AGX_FORMAT_F16) &&
-              !I->memory_is_packed &&
-              (data.size == AGX_SIZE_16 || data.size == AGX_SIZE_32) &&
-              I->mask >= 0x1 && I->mask <= 0xf &&
-              util_last_bit(I->mask) <= agx_channels(data)) ||
-             (I->format == AGX_FORMAT_I32 &&
-              !I->memory_is_packed &&
-              data.size == AGX_SIZE_32 &&
-              I->mask >= 0x1 && I->mask <= 0xf &&
-              util_last_bit(I->mask) <= agx_channels(data)));
+            is_atomic ||
+            (data_present && !data.memory &&
+             ((I->format == AGX_FORMAT_I8 &&
+               ((!I->memory_is_packed && I->mask == 0x1 &&
+                 (data.size == AGX_SIZE_32 || data.size == AGX_SIZE_16) &&
+                 agx_channels(data) == 1) ||
+                (I->memory_is_packed && !is_store &&
+                 data.size == AGX_SIZE_32 && agx_channels(data) == 1 &&
+                 I->mask >= 0x1 && I->mask <= 0xf) ||
+                (I->memory_is_packed && is_store &&
+                 data.size == AGX_SIZE_16 &&
+                 I->mask >= 0x1 && I->mask <= 0xf &&
+                 agx_channels(data) == DIV_ROUND_UP(util_bitcount(I->mask), 2)))) ||
+              ((I->format == AGX_FORMAT_I16 || I->format == AGX_FORMAT_F16) &&
+               !I->memory_is_packed &&
+               (data.size == AGX_SIZE_16 || data.size == AGX_SIZE_32) &&
+               I->mask >= 0x1 && I->mask <= 0xf &&
+               util_last_bit(I->mask) <= agx_channels(data)) ||
+              (I->format == AGX_FORMAT_I32 &&
+               !I->memory_is_packed &&
+               data.size == AGX_SIZE_32 &&
+               I->mask >= 0x1 && I->mask <= 0xf &&
+               util_last_bit(I->mask) <= agx_channels(data))));
 
          const bool agx3b_uniform_base =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             !ctx->is_preamble &&
             (!ctx->nir || !ctx->nir->info.internal) && !ctx->key->secondary &&
-            !I->coherent && agx3b_fmt_ok &&
+            (is_atomic || !I->coherent) && agx3b_fmt_ok &&
             !src.kill && !src.cache && !src.discard &&
             !lo.kill && !lo.cache && !lo.discard &&
             !hi.kill && !hi.cache && !hi.discard;
