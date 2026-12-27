@@ -170,6 +170,10 @@ struct hk_device_memory {
    /* Protected by dev->sparse_alias.lock: true once this memory's non-sparse
     * binding has been counted in its BO's direct_bind_count. */
    bool sparse_direct_bind_counted;
+   /* Protected by dev->sparse_alias.lock: epoch of the hk_sparse_bo_entry
+    * where this memory object is currently counted in mem_owner_count
+    * (0 when not registered on any live entry). */
+   uint64_t sparse_bo_owner_epoch;
 
    /* Dedicated buffer handle from VkMemoryDedicatedAllocateInfo, if any.
     * Per VUID-vkBindBufferMemory-memory-01508, no other buffer or image may

@@ -40,6 +40,7 @@ struct hk_sparse_bo_entry {
    uint64_t total_bound;
    uint64_t aliased_pages;
    uint32_t direct_bind_count;
+   uint32_t mem_owner_count;
    bool direct_alias_on;
    uint32_t *page_refs;
    struct agx_bo *bo;
@@ -277,6 +278,16 @@ hk_sparse_drop_sparse_locked(struct hk_device *dev)
       fprintf(stderr, "M5_SPARSE_ALIAS sparse_ended live=%u\n",
               p_atomic_read(&dev->alias_live));
    }
+}
+
+static void
+hk_sparse_register_mem_owner_locked(struct hk_device_memory *mem,
+                                    struct hk_sparse_bo_entry *e)
+{
+   if (mem->sparse_bo_owner_epoch == e->epoch)
+      return;
+   mem->sparse_bo_owner_epoch = e->epoch;
+   e->mem_owner_count++;
 }
 
 static void
@@ -521,6 +532,7 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
          new_e->bo = mem->bo;
          new_e->uapi_handle = mem->bo->uapi_handle;
          new_e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
+         hk_sparse_register_mem_owner_locked(mem, new_e);
          /* Catch direct non-sparse bindings that existed before any tracked
           * sparse resource was created. Use has_direct_image_binding rather
           * than has_image_binding so shared sparse tile heaps do not look like
@@ -705,6 +717,7 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
          new_e->bo = mem->bo;
          new_e->uapi_handle = mem->bo->uapi_handle;
          new_e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
+         hk_sparse_register_mem_owner_locked(mem, new_e);
          /* Catch direct non-sparse bindings that existed before any tracked
           * sparse resource was created. */
          if (p_atomic_read(&mem->has_buffer_binding) ||
@@ -973,6 +986,7 @@ hk_sparse_alias_note_direct_bind(struct hk_device *dev,
          e->bo = mem->bo;
          e->uapi_handle = mem->bo->uapi_handle;
          e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
+         hk_sparse_register_mem_owner_locked(mem, e);
          hk_sparse_mark_direct_locked(dev, mem, e);
          if (sa->alias_events > 0)
             first = hk_sparse_raise_sparse_locked(dev);
@@ -1007,13 +1021,20 @@ hk_sparse_alias_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
             sa->alias_events--;
          }
       }
-      /* Retire the BO entry when the final owning VkDeviceMemory is freed even
-       * if sparse VA slots still refer to it: the BO cache or kernel may reuse
-       * this GEM handle immediately, and per-entry epochs prevent stale slots
-       * from touching the new BO on later unbind or buffer destruction. */
-      const bool last_bo_owner =
-         !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) ||
-         p_atomic_read(&mem->bo->refcnt) <= 1;
+      /* Retire the BO entry when the final registered VkDeviceMemory owner is
+       * freed even if sparse VA slots still refer to it or transient BO
+       * references (such as hk_sparse_alias_collect_ro_binds()) are in flight:
+       * the BO cache or kernel may reuse this GEM handle as soon as all
+       * references drop, and per-entry epochs prevent stale slots from
+       * touching a future BO on later unbind or buffer destruction. */
+      bool was_owner = false;
+      if (mem->sparse_bo_owner_epoch == e->epoch) {
+         mem->sparse_bo_owner_epoch = 0;
+         was_owner = true;
+         if (e->mem_owner_count > 0)
+            e->mem_owner_count--;
+      }
+      const bool last_bo_owner = was_owner && e->mem_owner_count == 0;
       if (last_bo_owner) {
          e->bo = NULL;
          e->uapi_handle = 0;
@@ -1028,6 +1049,9 @@ hk_sparse_alias_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
       }
       hk_sparse_bo_maybe_remove_locked(sa, e);
       hk_sparse_drop_sparse_locked(dev);
+   } else {
+      mem->sparse_direct_bind_counted = false;
+      mem->sparse_bo_owner_epoch = 0;
    }
    simple_mtx_unlock(&sa->lock);
 }
