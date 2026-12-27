@@ -964,6 +964,12 @@ enum class DirectGemmCase {
    DirectCPreLoopWrite,
    DirectCPostLoopRead,
    DirectCNonAdjacentGuardedIfs,
+   DirectCBiasRowRestrict,
+   DirectCBiasColRestrict,
+   DirectCBiasConstant,
+   DirectCBiasMutable,
+   DirectCBiasAliasedRO,
+   DirectCBiasSameBaseAsC,
 };
 
 static nir_builder
@@ -1117,10 +1123,53 @@ build_direct_gemm_shader(DirectGemmCase tc, bool sign_extend = false)
       tc == DirectGemmCase::GuardedClampC ||
       tc == DirectGemmCase::DirectCNonAdjacentGuardedIfs;
 
+   const bool has_bias =
+      tc == DirectGemmCase::DirectCBiasRowRestrict ||
+      tc == DirectGemmCase::DirectCBiasColRestrict ||
+      tc == DirectGemmCase::DirectCBiasConstant ||
+      tc == DirectGemmCase::DirectCBiasMutable ||
+      tc == DirectGemmCase::DirectCBiasAliasedRO ||
+      tc == DirectGemmCase::DirectCBiasSameBaseAsC;
+   nir_def *bias_base =
+      tc == DirectGemmCase::DirectCBiasSameBaseAsC ? c_base : aux_base;
+   nir_def *col_bias = NULL;
+   if (tc == DirectGemmCase::DirectCBiasColRestrict) {
+      col_bias = nir_load_agx(
+         &b, 1, 32, bias_base, col,
+         .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_RESTRICT),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = sign_extend);
+   }
+
    for (unsigned row = 0; row < AGX_GEMM_ROWS_PER_LANE; ++row) {
       nir_def *c_row = nir_iadd_imm(&b, c_row_base, row);
       nir_def *c_idx = nir_iadd(&b, nir_imul(&b, c_row, c_stride), col);
       nir_def *val = &exit_phi[row]->def;
+      if (has_bias) {
+         nir_def *bv = col_bias;
+         if (!bv) {
+            if (tc == DirectGemmCase::DirectCBiasConstant) {
+               bv = nir_load_constant_agx(&b, 1, 32, bias_base, c_row,
+                                          .access = (gl_access_qualifier)0,
+                                          .base = 0,
+                                          .format = PIPE_FORMAT_R32_UINT,
+                                          .sign_extend = sign_extend);
+            } else {
+               gl_access_qualifier bacc = (gl_access_qualifier)0;
+               if (tc == DirectGemmCase::DirectCBiasRowRestrict ||
+                   tc == DirectGemmCase::DirectCBiasSameBaseAsC) {
+                  bacc = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                               ACCESS_RESTRICT);
+               } else if (tc == DirectGemmCase::DirectCBiasAliasedRO) {
+                  bacc = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                               ACCESS_CAN_REORDER);
+               }
+               bv = nir_load_agx(&b, 1, 32, bias_base, c_row, .access = bacc,
+                                 .base = 0, .format = PIPE_FORMAT_R32_UINT,
+                                 .sign_extend = sign_extend);
+            }
+         }
+         val = nir_fadd(&b, val, bv);
+      }
       if (tc == DirectGemmCase::GuardedClampC) {
          val = nir_fmin_agx(&b, nir_fmax_agx(&b, val, nir_imm_float(&b, 0.0f)),
                             nir_imm_float(&b, 6.0f));
@@ -1274,6 +1323,46 @@ TEST(GemmMatch, DirectCRejectsNonAdjacentGuardedIfs)
    EXPECT_TRUE(match.b_direct);
    EXPECT_FALSE(match.c_direct);
    ralloc_free(b.shader);
+}
+
+TEST(GemmMatch, DirectCBiasAliasSafetyAndRestrictPreservation)
+{
+   /* Provably non-aliased bias loads (distinct restrict NonWritable load_agx or
+    * load_constant_agx) keep c_direct and lower cleanly. */
+   for (DirectGemmCase tc : {DirectGemmCase::DirectCBiasRowRestrict,
+                             DirectGemmCase::DirectCBiasColRestrict,
+                             DirectGemmCase::DirectCBiasConstant}) {
+      SCOPED_TRACE((int)tc);
+      nir_builder b = build_direct_gemm_shader(tc);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_TRUE(match.b_direct);
+      EXPECT_TRUE(match.c_direct);
+      ASSERT_EQ(match.c_group_count, 1u);
+      EXPECT_EQ(match.c_groups[0].bias_kind,
+                tc == DirectGemmCase::DirectCBiasColRestrict
+                   ? AGX_GEMM_BIAS_COL
+                   : AGX_GEMM_BIAS_ROW);
+      ASSERT_TRUE(agx_nir_lower_gemm(b.shader, &match));
+      nir_validate_shader(b.shader, "gemm-direct bias lowered");
+      ralloc_free(b.shader);
+   }
+
+   /* Mutable bias loads, NonWritable loads without ACCESS_RESTRICT, or bias
+    * sharing the C store base must reject c_direct (falling back to the safe
+    * shared-staged C epilogue) rather than reordering bias loads across C
+    * stores. */
+   for (DirectGemmCase tc : {DirectGemmCase::DirectCBiasMutable,
+                             DirectGemmCase::DirectCBiasAliasedRO,
+                             DirectGemmCase::DirectCBiasSameBaseAsC}) {
+      SCOPED_TRACE((int)tc);
+      nir_builder b = build_direct_gemm_shader(tc);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_TRUE(match.b_direct);
+      EXPECT_FALSE(match.c_direct);
+      ralloc_free(b.shader);
+   }
 }
 
 /* G18G (AGX3C with emit_agx3d) supports 8x8 f32 matmad and runs the 32x32

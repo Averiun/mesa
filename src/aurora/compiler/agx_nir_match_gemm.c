@@ -1480,7 +1480,7 @@ try_match_b_direct(nir_shader *shader, struct agx_gemm_match *m)
       if (ld->def.num_components != 1 || ld->def.bit_size != 32 ||
           nir_intrinsic_format(ld) != PIPE_FORMAT_R32_UINT ||
           nir_intrinsic_base(ld) != 0 ||
-          (ld_access & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+          (ld_access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) ||
           (ld->intrinsic == nir_intrinsic_load_agx &&
            !(ld_access & ACCESS_NON_WRITEABLE)) ||
           ld->src[0].ssa->divergent)
@@ -1714,7 +1714,8 @@ match_c_store_use(nir_shader *shader, nir_src *use_src, unsigned r,
    if (st->num_components != 1 || st->src[0].ssa->bit_size != 32 ||
        nir_intrinsic_format(st) != PIPE_FORMAT_R32_UINT ||
        nir_intrinsic_base(st) != 0 ||
-       (nir_intrinsic_access(st) & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+       (nir_intrinsic_access(st) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) ||
        st->src[1].ssa->divergent)
       return false;
 
@@ -1820,10 +1821,19 @@ match_c_store_use(nir_shader *shader, nir_src *use_src, unsigned r,
       if (bld->intrinsic != nir_intrinsic_load_agx &&
           bld->intrinsic != nir_intrinsic_load_constant_agx)
          return false;
+      const enum gl_access_qualifier bld_access = nir_intrinsic_access(bld);
       if (bld->def.bit_size != 32 ||
           nir_intrinsic_format(bld) != PIPE_FORMAT_R32_UINT ||
-          (nir_intrinsic_access(bld) & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+          (bld_access &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) ||
           bld->src[0].ssa->divergent)
+         return false;
+      /* Direct-C reorders bias loads across C stores and across lanes.
+       * Require bias to come from constant memory or a NonWritable+Restrict
+       * buffer so it cannot alias C. */
+      if (bld->intrinsic == nir_intrinsic_load_agx &&
+          (bld_access & (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT)) !=
+             (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT))
          return false;
       uint32_t b_base = nir_intrinsic_base(bld);
       if (b_base & 0xffffu)
@@ -2121,9 +2131,14 @@ try_match_c_direct(nir_shader *shader, struct agx_gemm_match *m)
           !can_materialize_uniform_def(groups[g].c_base, ib) ||
           !can_materialize_uniform_def(groups[g].c_stride.def, ib))
          return;
-      if (groups[g].bias_kind != AGX_GEMM_BIAS_NONE &&
-          !can_materialize_uniform_def(groups[g].bias_base, ib))
-         return;
+      if (groups[g].bias_kind != AGX_GEMM_BIAS_NONE) {
+         if (!can_materialize_uniform_def(groups[g].bias_base, ib))
+            return;
+         for (unsigned h = 0; h < ngroups; ++h) {
+            if (same_preamble_or_def_64(groups[g].bias_base, groups[h].c_base))
+               return;
+         }
+      }
       if (groups[g].guarded &&
           (!can_materialize_uniform_def(groups[g].m_limit.def, ib) ||
            !can_materialize_uniform_def(groups[g].n_limit.def, ib)))
