@@ -91,6 +91,12 @@ struct hk_descriptor_set_layout {
     * samplers that must be initialized on vkAllocateDescriptorSets(). */
    bool has_immutable_samplers;
 
+   /* Descriptor-level hash of immutable samplers (0 when none), covering
+    * hardware sampler heap indices and border values excluded from the
+    * shader-cache vk.blake3 key so push descriptor layout switches always
+    * refresh immutable sampler bytes. */
+   uint64_t immutable_samplers_hash;
+
    /* Precomputed at layout creation: true if any immutable sampler requires
     * software MIN/MAX reduction emulation (sampler->minmax_flags != 0). */
    bool has_minmax_immutable_sampler;
