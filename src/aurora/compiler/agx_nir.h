@@ -169,6 +169,12 @@ bool agx_nir_has_pack_disjoint_phi_candidate(struct nir_shader *shader);
 bool agx_nir_opt_pack_disjoint_phis(struct nir_shader *shader);
 bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
 bool agx_nir_opt_phi_loads(struct nir_shader *shader);
+bool agx_nir_has_phi_vertex_outputs(struct nir_shader *shader,
+                                    bool allow_before_tex);
+bool agx_nir_all_vertex_outputs_phi_trapped(struct nir_shader *shader,
+                                            bool allow_before_tex);
+bool agx_nir_opt_split_phi_vertex_outputs(struct nir_shader *shader,
+                                          bool allow_before_tex);
 bool agx_nir_fold_u16_layer(struct nir_shader *shader);
 bool agx_nir_fuse_algebraic_late(struct nir_shader *shader);
 bool agx_nir_fuse_doubled_add(struct nir_shader *shader);

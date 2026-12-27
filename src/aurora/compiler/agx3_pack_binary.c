@@ -10908,15 +10908,21 @@ agx3_cf_non_compare_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
 
 static bool
 agx3_cf_op_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
-                    uint16_t wait_mask, bool after_loop_backedge, bool g18g)
+                    uint16_t wait_mask, bool after_loop_backedge, bool g18g,
+                    bool early_vertex_outputs)
 {
    if (agx3_cf_compare_can_wait(enc, I, wait_mask, g18g))
       return true;
    /* AGX3B and G18G (AGX3D) carry scoreboard waits directly on cndst/cndef/
     * cndend/b/bn via agx3_cf_compose_cnd_wait() / agx3_cf_branch_wait(),
-    * eliminating standalone 12-byte wait-carrier instructions. */
+    * eliminating standalone 12-byte wait-carrier instructions. On AGX3C (M5),
+    * folding into cndef/cndend under early_vertex_outputs retires arm-end UVSW
+    * writes in a single 6B instruction instead of emitting a standalone band-r0
+    * wait carrier before the 4B CF op (8B total), while leaving non-early M5
+    * CF scheduling unchanged. */
    return (enc == AGX_ISA_ENCODING_AGX3B ||
-           (enc == AGX_ISA_ENCODING_AGX3C && g18g)) &&
+           (enc == AGX_ISA_ENCODING_AGX3C && g18g) ||
+           early_vertex_outputs) &&
           agx3_cf_non_compare_can_wait(enc, I, wait_mask, after_loop_backedge);
 }
 
@@ -11468,145 +11474,327 @@ agx3_g17p_output_staging_half(unsigned output)
    return (uint16_t)(2 * (output % AGX3_G17P_STAGING_OUTPUTS));
 }
 
+static bool agx3_outputs_leave_staging_alone(agx_context *ctx);
+static bool agx3_vertex_outputs_share_source(agx_context *ctx);
+
+/* Track per-path unique vertex output writes across structured CF. Every slot
+ * written inside an if must be written in both arms (never one-armed) and at
+ * most once on any execution path, never inside a loop. */
+struct agx3_vary_cf_level {
+   BITSET_DECLARE(then_written, AGX3_MAX_VERTEX_OUTPUTS);
+   BITSET_DECLARE(else_written, AGX3_MAX_VERTEX_OUTPUTS);
+   bool has_else;
+   bool is_loop;
+};
+
+struct agx3_vary_cf_tracker {
+   BITSET_DECLARE(root_written, AGX3_MAX_VERTEX_OUTPUTS);
+   struct agx3_vary_cf_level *levels;
+   unsigned depth;
+   unsigned cap;
+   unsigned loop_depth;
+   unsigned minimum_output;
+   unsigned maximum_output;
+   bool saw_any;
+   bool has_conditional;
+};
+
+static void
+agx3_vary_cf_init(struct agx3_vary_cf_tracker *t)
+{
+   memset(t, 0, sizeof(*t));
+   t->minimum_output = UINT_MAX;
+}
+
+static void
+agx3_vary_cf_fini(struct agx3_vary_cf_tracker *t)
+{
+   free(t->levels);
+   t->levels = NULL;
+}
+
+static bool
+agx3_vary_cf_push(struct agx3_vary_cf_tracker *t, bool is_loop)
+{
+   if (t->depth == t->cap) {
+      const unsigned new_cap = t->cap ? t->cap * 2u : 8u;
+      struct agx3_vary_cf_level *next =
+         realloc(t->levels, new_cap * sizeof(*next));
+      if (!next)
+         return false;
+      t->levels = next;
+      t->cap = new_cap;
+   }
+   struct agx3_vary_cf_level *L = &t->levels[t->depth++];
+   memset(L, 0, sizeof(*L));
+   L->is_loop = is_loop;
+   if (is_loop)
+      t->loop_depth++;
+   return true;
+}
+
+static bool
+agx3_vary_cf_else(struct agx3_vary_cf_tracker *t)
+{
+   if (t->depth == 0)
+      return false;
+   struct agx3_vary_cf_level *L = &t->levels[t->depth - 1u];
+   if (L->has_else || L->is_loop)
+      return false;
+   L->has_else = true;
+   return true;
+}
+
+static bool
+agx3_vary_cf_pop(struct agx3_vary_cf_tracker *t, unsigned nest)
+{
+   if (nest > t->depth)
+      return false;
+   for (unsigned p = 0; p < nest; ++p) {
+      const struct agx3_vary_cf_level *L = &t->levels[--t->depth];
+      if (L->is_loop)
+         t->loop_depth--;
+      /* Both arms of a conditional must write the exact same set of output
+       * slots; a one-armed if or loop level (has_else == false) has an empty
+       * else_written bitset, so it rejects any write inside its body. */
+      if (memcmp(L->then_written, L->else_written, sizeof(L->then_written)) != 0)
+         return false;
+      BITSET_WORD *parent =
+         t->depth == 0
+            ? t->root_written
+            : (t->levels[t->depth - 1u].has_else
+                  ? t->levels[t->depth - 1u].else_written
+                  : t->levels[t->depth - 1u].then_written);
+      for (unsigned w = 0; w < BITSET_WORDS(AGX3_MAX_VERTEX_OUTPUTS); ++w)
+         parent[w] |= L->then_written[w];
+   }
+   return true;
+}
+
+static bool
+agx3_vary_cf_record(struct agx3_vary_cf_tracker *t, unsigned slot)
+{
+   if (slot >= AGX3_MAX_VERTEX_OUTPUTS || t->loop_depth > 0)
+      return false;
+   if (BITSET_TEST(t->root_written, slot))
+      return false;
+   for (unsigned d = 0; d < t->depth; ++d) {
+      const BITSET_WORD *arm = t->levels[d].has_else
+                                  ? t->levels[d].else_written
+                                  : t->levels[d].then_written;
+      if (BITSET_TEST(arm, slot))
+         return false;
+   }
+   BITSET_WORD *dst =
+      t->depth == 0
+         ? t->root_written
+         : (t->levels[t->depth - 1u].has_else
+               ? t->levels[t->depth - 1u].else_written
+               : t->levels[t->depth - 1u].then_written);
+   BITSET_SET(dst, slot);
+   t->saw_any = true;
+   if (t->depth > 0)
+      t->has_conditional = true;
+   t->minimum_output = MIN2(t->minimum_output, slot);
+   t->maximum_output = MAX2(t->maximum_output, slot);
+   return true;
+}
+
+static unsigned
+agx3_vary_cf_unique_count(const struct agx3_vary_cf_tracker *t)
+{
+   return __bitset_count(t->root_written,
+                         BITSET_WORDS(AGX3_MAX_VERTEX_OUTPUTS));
+}
+
+static void
+agx3_mark_loop_blocks(agx_context *ctx, const unsigned *ord_of_idx,
+                      bool *in_loop)
+{
+   unsigned ord = 0;
+   agx_foreach_block(ctx, block) {
+      if (block->loop_header)
+         in_loop[ord] = true;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_WHILE_ICMP ||
+             I->op == AGX_OPCODE_WHILE_FCMP ||
+             I->op == AGX_OPCODE_BREAK ||
+             I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+             I->op == AGX_OPCODE_BREAK_IF_FCMP ||
+             I->op == AGX_OPCODE_JMP_EXEC_ANY) {
+            in_loop[ord] = true;
+         }
+         if ((I->op == AGX_OPCODE_JMP_EXEC_ANY ||
+              I->op == AGX_OPCODE_JMP_EXEC_NONE ||
+              I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER) &&
+             I->target) {
+            const unsigned dst = ord_of_idx[I->target->index];
+            const bool backedge =
+               I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER ? (dst < ord)
+                                                       : (dst <= ord);
+            if (backedge) {
+               for (unsigned k = dst; k <= ord; ++k)
+                  in_loop[k] = true;
+            }
+         }
+      }
+      ord++;
+   }
+}
+
 static unsigned
 agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
 {
    if (enc != AGX_ISA_ENCODING_AGX3B || ctx->stage != MESA_SHADER_VERTEX ||
-       ctx->is_preamble)
+       ctx->is_preamble || list_is_empty(&ctx->blocks))
       return 0;
 
    agx_block *output_block = NULL;
-   agx_foreach_block(ctx, block)
+   unsigned num_blocks = 0, max_bidx = 0;
+   agx_foreach_block(ctx, block) {
       output_block = block;
-   bool outputs[AGX3_MAX_VERTEX_OUTPUTS] = {false};
-   unsigned output_count = 0, maximum_output = 0, minimum_output = UINT_MAX;
-   bool stopped = false;
-   unsigned cf_depth = 0;
-   unsigned block_ord = 0;
-   unsigned max_bidx = 0;
-   if (ctx->early_vertex_outputs) {
-      agx_foreach_block(ctx, block)
-         max_bidx = MAX2(max_bidx, block->index);
+      num_blocks++;
+      max_bidx = MAX2(max_bidx, block->index);
    }
-   unsigned *ord_of_idx =
-      ctx->early_vertex_outputs
-         ? calloc(max_bidx + 1u, sizeof(*ord_of_idx))
-         : NULL;
-   if (ctx->early_vertex_outputs && !ord_of_idx)
-      return 0;
-   if (ord_of_idx) {
+
+   unsigned *ord_of_idx = NULL;
+   bool *in_loop = NULL;
+   if (ctx->early_vertex_outputs) {
+      ord_of_idx = calloc(max_bidx + 1u, sizeof(*ord_of_idx));
+      in_loop = calloc(num_blocks, sizeof(*in_loop));
+      if (!ord_of_idx || !in_loop) {
+         free(ord_of_idx);
+         free(in_loop);
+         return 0;
+      }
       unsigned ord = 0;
       agx_foreach_block(ctx, block)
          ord_of_idx[block->index] = ord++;
+      agx3_mark_loop_blocks(ctx, ord_of_idx, in_loop);
    }
 
+   struct agx3_vary_cf_tracker tracker;
+   agx3_vary_cf_init(&tracker);
+   bool stopped = false;
+   unsigned block_ord = 0;
+   bool ok = true;
+
    agx_foreach_block(ctx, block) {
-      if (ctx->early_vertex_outputs && output_count && block->loop_header) {
-         free(ord_of_idx);
-         return 0;
+      if (ctx->early_vertex_outputs && tracker.saw_any && block->loop_header) {
+         ok = false;
+         goto out;
       }
       agx_foreach_instr_in_block(block, I) {
          if (!ctx->early_vertex_outputs && block != output_block) {
             /* Earlier control flow and producers retain ordinary encoding
              * validation. The terminal output protocol owns only this final
              * block, with no conditional or earlier vertex writeout. */
-            if (agx_is_vertex_store(I) || I->op == AGX_OPCODE_STOP)
-               return 0;
+            if (agx_is_vertex_store(I) || I->op == AGX_OPCODE_STOP) {
+               ok = false;
+               goto out;
+            }
             continue;
          }
          if (stopped) {
-            free(ord_of_idx);
-            return 0;
+            ok = false;
+            goto out;
          }
          switch (I->op) {
          case AGX_OPCODE_STOP:
-            if (block != output_block || cf_depth != 0) {
-               free(ord_of_idx);
-               return 0;
+            if (block != output_block || tracker.depth != 0) {
+               ok = false;
+               goto out;
             }
             stopped = true;
             break;
          case AGX_OPCODE_ST_VARY:
          case AGX_OPCODE_ST_VARY_MUL_AGX3:
          case AGX_OPCODE_ST_VARY_FMA_AGX3:
-            if ((ctx->early_vertex_outputs && cf_depth != 0) ||
+            if ((in_loop && in_loop[block_ord]) ||
+                (!ctx->early_vertex_outputs && tracker.depth != 0) ||
                 I->nr_dests != 0 || I->nr_srcs < 2 ||
                 I->src[0].type != AGX_INDEX_IMMEDIATE ||
-                I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
-                outputs[I->src[0].value] ||
                 (I->op == AGX_OPCODE_ST_VARY &&
                  (I->agx3_inline_stage
                      ? !agx_is_null(I->src[1])
                      : (!agx3_vary_reg32(I->src[1]) &&
                         !agx3_vary_uniform32(enc, I->src[1]) &&
                         !agx3_vary_imm32(enc, I->src[1])))) ||
-                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1)) {
-               free(ord_of_idx);
-               return 0;
+                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1) ||
+                !agx3_vary_cf_record(&tracker, I->src[0].value)) {
+               ok = false;
+               goto out;
             }
-            outputs[I->src[0].value] = true;
-            output_count++;
-            maximum_output = MAX2(maximum_output, I->src[0].value);
-            minimum_output = MIN2(minimum_output, I->src[0].value);
             break;
          case AGX_OPCODE_IF_ICMP:
          case AGX_OPCODE_IF_FCMP:
             if (ctx->early_vertex_outputs) {
-               if (output_count && agx3_is_loop_entry_push(I)) {
-                  free(ord_of_idx);
-                  return 0;
+               const bool is_loop =
+                  agx3_is_loop_entry_push(I) || agx3_is_loop_guard_push(I);
+               if (tracker.saw_any && is_loop) {
+                  ok = false;
+                  goto out;
                }
-               cf_depth++;
-            } else if (output_count) {
-               return 0;
+               if (!agx3_vary_cf_push(&tracker, is_loop)) {
+                  ok = false;
+                  goto out;
+               }
+            } else if (tracker.saw_any) {
+               ok = false;
+               goto out;
             }
             break;
          case AGX_OPCODE_ELSE_ICMP:
          case AGX_OPCODE_ELSE_FCMP:
             if (ctx->early_vertex_outputs) {
-               if (cf_depth == 0) {
-                  free(ord_of_idx);
-                  return 0;
+               if (!agx3_vary_cf_else(&tracker)) {
+                  ok = false;
+                  goto out;
                }
-            } else if (output_count) {
-               return 0;
+            } else if (tracker.saw_any) {
+               ok = false;
+               goto out;
             }
             break;
          case AGX_OPCODE_POP_EXEC:
             if (ctx->early_vertex_outputs) {
-               if (I->nest > cf_depth) {
-                  free(ord_of_idx);
-                  return 0;
+               if (!agx3_vary_cf_pop(&tracker, I->nest)) {
+                  ok = false;
+                  goto out;
                }
-               cf_depth -= I->nest;
-            } else if (output_count) {
-               return 0;
+            } else if (tracker.saw_any) {
+               ok = false;
+               goto out;
             }
             break;
          case AGX_OPCODE_BEGIN_CF:
-            if (!ctx->early_vertex_outputs && output_count)
-               return 0;
+            if (!ctx->early_vertex_outputs && tracker.saw_any) {
+               ok = false;
+               goto out;
+            }
             break;
          case AGX_OPCODE_JMP_EXEC_NONE:
             if (ctx->early_vertex_outputs) {
-               if (output_count && I->target &&
+               if (tracker.saw_any && I->target &&
                    ord_of_idx[I->target->index] <= block_ord) {
-                  free(ord_of_idx);
-                  return 0;
+                  ok = false;
+                  goto out;
                }
-            } else if (output_count) {
-               return 0;
+            } else if (tracker.saw_any) {
+               ok = false;
+               goto out;
             }
             break;
          case AGX_OPCODE_JMP_EXEC_NONE_AFTER:
             if (ctx->early_vertex_outputs) {
-               if (output_count && I->target &&
+               if (tracker.saw_any && I->target &&
                    ord_of_idx[I->target->index] < block_ord) {
-                  free(ord_of_idx);
-                  return 0;
+                  ok = false;
+                  goto out;
                }
-            } else if (output_count) {
-               return 0;
+            } else if (tracker.saw_any) {
+               ok = false;
+               goto out;
             }
             break;
          case AGX_OPCODE_GET_SR:
@@ -11614,10 +11802,10 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
              * encoder. Inside the bundle only the two IDs native vertex
              * programs read there are admitted; before it any SR is, such
              * as the subgroup invocation a ballot reads. */
-            if (output_count && I->sr != AGX_SR_VERTEX_ID &&
+            if (tracker.saw_any && I->sr != AGX_SR_VERTEX_ID &&
                 I->sr != AGX_SR_INSTANCE_ID) {
-               free(ord_of_idx);
-               return 0;
+               ok = false;
+               goto out;
             }
             break;
          case AGX_OPCODE_SCOPED_BARRIER_AGX3:
@@ -11630,16 +11818,39 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
             /* Once writeout begins only pure producers (and forward diamonds
              * under early_vertex_outputs) are admitted. Before writeout
              * begins, earlier ops stay in place and pack normally. */
-            if (output_count && !agx_opcodes_info[I->op].can_eliminate) {
-               free(ord_of_idx);
-               return 0;
+            if (tracker.saw_any && !agx_opcodes_info[I->op].can_eliminate) {
+               ok = false;
+               goto out;
             }
             break;
          }
       }
       block_ord++;
    }
+
+out:;
+   const unsigned output_count = ok && stopped && tracker.depth == 0
+                                    ? agx3_vary_cf_unique_count(&tracker)
+                                    : 0u;
+   const unsigned minimum_output = tracker.minimum_output;
+   const unsigned maximum_output = tracker.maximum_output;
+   const bool has_conditional = tracker.has_conditional;
+   agx3_vary_cf_fini(&tracker);
    free(ord_of_idx);
+   free(in_loop);
+   if (!output_count)
+      return 0;
+
+   /* Conditional early stores must always route through the batched
+    * early_vertex_outputs emitter, never the non-early fixed-order batcher. */
+   if (has_conditional) {
+      if (!ctx->early_vertex_outputs ||
+          !agx3_outputs_leave_staging_alone(ctx) ||
+          (output_count == 6 && agx3_vertex_outputs_share_source(ctx)) ||
+          (output_count < 5 && !ctx->key->g17p_sparse_vertex_outputs))
+         return 0;
+   }
+
    const bool grounded_base =
       minimum_output == 0 || minimum_output == AGX3_UVS_POSITION_ENTRIES;
    const bool dense_wide = output_count >= 5 && grounded_base &&
@@ -11647,18 +11858,19 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
    /* Sparse terminal bundles prove their own component/slot mapping below.
     * Nonterminal sparse exports still require the driver's existing key. */
    const bool sparse_high = output_count > 0 && maximum_output >= 4;
-   return stopped && cf_depth == 0 && (dense_wide || sparse_high) ? output_count : 0;
+   return (dense_wide || sparse_high) ? output_count : 0;
 }
 
 /* Validate early interleaved vertex output writeout on AGX3C (G17G/M5 and
- * G18G/M6): every vertex store must target a unique immediate output slot at
- * cf_depth == 0 outside any loop, STOP must sit only in the final block at
- * cf_depth == 0, CF nesting must be balanced, and no image write, ZS emit, or
- * sample-mask write may follow the first store. Texture reads and subsequent
- * loops remain valid: on G18G vertex outputs occupy a disjoint staging region
- * above all texture reads, on G17G staging_banks tracks every live UVSW slot
- * against overlapping staging users, and retire_before_cf retires in-flight
- * UVSWs before any CF/loop entry. */
+ * G18G/M6): every vertex store must target an immediate output slot outside
+ * any loop, written at most once per execution path (either unconditionally at
+ * cf_depth == 0 or symmetrically across both arms of structured if/else CF),
+ * STOP must sit only in the final block at cf_depth == 0, CF nesting must be
+ * balanced, and no image write, ZS emit, or sample-mask write may follow the
+ * first store. Texture reads and subsequent loops remain valid: on G18G vertex
+ * outputs occupy a disjoint staging region above all texture reads, on G17G
+ * staging_banks tracks every live UVSW slot against overlapping staging users,
+ * and retire_before_cf retires in-flight UVSWs before any CF/loop entry. */
 static bool
 agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
 {
@@ -11688,40 +11900,11 @@ agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
       agx_foreach_block(ctx, block)
          ord_of_idx[block->index] = ord++;
    }
+   agx3_mark_loop_blocks(ctx, ord_of_idx, in_loop);
 
-   {
-      unsigned ord = 0;
-      agx_foreach_block(ctx, block) {
-         if (block->loop_header)
-            in_loop[ord] = true;
-         agx_foreach_instr_in_block(block, I) {
-            if (I->op == AGX_OPCODE_WHILE_ICMP ||
-                I->op == AGX_OPCODE_WHILE_FCMP ||
-                I->op == AGX_OPCODE_BREAK ||
-                I->op == AGX_OPCODE_BREAK_IF_ICMP ||
-                I->op == AGX_OPCODE_BREAK_IF_FCMP ||
-                I->op == AGX_OPCODE_JMP_EXEC_ANY) {
-               in_loop[ord] = true;
-            }
-            if ((I->op == AGX_OPCODE_JMP_EXEC_ANY ||
-                 I->op == AGX_OPCODE_JMP_EXEC_NONE ||
-                 I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER) &&
-                I->target) {
-               const unsigned dst = ord_of_idx[I->target->index];
-               if (dst <= ord) {
-                  for (unsigned k = dst; k <= ord; ++k)
-                     in_loop[k] = true;
-               }
-            }
-         }
-         ord++;
-      }
-   }
-
-   bool outputs[AGX3_MAX_VERTEX_OUTPUTS] = {false};
-   unsigned output_count = 0;
+   struct agx3_vary_cf_tracker tracker;
+   agx3_vary_cf_init(&tracker);
    bool stopped = false;
-   unsigned cf_depth = 0;
    unsigned block_ord = 0;
    bool ok = true;
 
@@ -11733,7 +11916,7 @@ agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
          }
          switch (I->op) {
          case AGX_OPCODE_STOP:
-            if (block != output_block || cf_depth != 0) {
+            if (block != output_block || tracker.depth != 0) {
                ok = false;
                goto out;
             }
@@ -11742,47 +11925,48 @@ agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
          case AGX_OPCODE_ST_VARY:
          case AGX_OPCODE_ST_VARY_MUL_AGX3:
          case AGX_OPCODE_ST_VARY_FMA_AGX3:
-            if (cf_depth != 0 || in_loop[block_ord] || I->nr_dests != 0 ||
+            if (in_loop[block_ord] || I->nr_dests != 0 ||
                 I->nr_srcs < 2 || I->src[0].type != AGX_INDEX_IMMEDIATE ||
-                I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
-                outputs[I->src[0].value] ||
                 (I->op == AGX_OPCODE_ST_VARY &&
                  (I->agx3_inline_stage
                      ? !agx_is_null(I->src[1])
                      : (!agx3_vary_reg32(I->src[1]) &&
                         !agx3_vary_uniform32(enc, I->src[1]) &&
                         !agx3_vary_imm32(enc, I->src[1])))) ||
-                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1)) {
+                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1) ||
+                !agx3_vary_cf_record(&tracker, I->src[0].value)) {
                ok = false;
                goto out;
             }
-            outputs[I->src[0].value] = true;
-            output_count++;
             break;
          case AGX_OPCODE_IF_ICMP:
          case AGX_OPCODE_IF_FCMP:
-            cf_depth++;
+            if (!agx3_vary_cf_push(&tracker,
+                                   agx3_is_loop_entry_push(I) ||
+                                      agx3_is_loop_guard_push(I))) {
+               ok = false;
+               goto out;
+            }
             break;
          case AGX_OPCODE_ELSE_ICMP:
          case AGX_OPCODE_ELSE_FCMP:
-            if (cf_depth == 0) {
+            if (!agx3_vary_cf_else(&tracker)) {
                ok = false;
                goto out;
             }
             break;
          case AGX_OPCODE_POP_EXEC:
-            if (I->nest > cf_depth) {
+            if (!agx3_vary_cf_pop(&tracker, I->nest)) {
                ok = false;
                goto out;
             }
-            cf_depth -= I->nest;
             break;
          case AGX_OPCODE_IMAGE_WRITE:
          case AGX_OPCODE_ZS_EMIT:
          case AGX_OPCODE_ZS_EMIT_AGX3:
          case AGX_OPCODE_SAMPLE_MASK:
          case AGX_OPCODE_SAMPLE_MASK_AGX3:
-            if (output_count) {
+            if (tracker.saw_any) {
                ok = false;
                goto out;
             }
@@ -11794,10 +11978,13 @@ agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
       block_ord++;
    }
 
-out:
+out:;
+   const bool valid =
+      ok && stopped && tracker.depth == 0 && agx3_vary_cf_unique_count(&tracker) > 0;
+   agx3_vary_cf_fini(&tracker);
    free(ord_of_idx);
    free(in_loop);
-   return ok && stopped && cf_depth == 0 && output_count > 0;
+   return valid;
 }
 
 /* The sources of a dense terminal store bundle cannot be overwritten before
@@ -19465,10 +19652,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             continue;
          const bool loop_entry =
             agx3_is_loop_entry_push(ordered[i]) && sl[i].cf_arm;
+         const bool after_loop =
+            i > 0 && ordered[i - 1]->op == AGX_OPCODE_JMP_EXEC_ANY &&
+            ordered[i - 1]->link.next == &ordered[i]->link;
          const bool wait_needs_drain =
             res[i].wait_mask &&
-            !agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
-                                      cf_g18g);
+            !(early_vertex_outputs
+                 ? agx3_cf_op_can_wait(enc, ordered[i], res[i].wait_mask,
+                                       after_loop, cf_g18g, true)
+                 : agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
+                                            cf_g18g));
          if (wait_needs_drain ||
              (loop_entry && (ctx->agx3_loop_entry_drain_all ||
                              !agx3_loop_entry_keeps_state(
@@ -20366,7 +20559,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                } else if (!cf_has_pixel_prelude &&
                           agx3_cf_op_can_wait(enc, I, retire,
                                               after_loop_backedge,
-                                              agx_is_agx3d(&ctx->key->dev))) {
+                                              agx_is_agx3d(&ctx->key->dev),
+                                              early_vertex_outputs)) {
                   const bool folded_cf =
                      !agx3_cf_compare_can_wait(enc, I, retire,
                                                agx_is_agx3d(&ctx->key->dev));
