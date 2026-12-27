@@ -4669,7 +4669,7 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
 
    /* A deferred clear was recorded before the dependency: it belongs to
     * the first scope like any other earlier work. Disjoint kept-VDM clears in
-    * strict attachment-only layouts on non-aliased images cannot be touched by
+    * storage-hidden layouts on non-aliased images cannot be touched by
     * per-image metadata init/decompression of unrelated images and stay
     * deferred (with carried_across_draw armed once the transition stream opens). */
    if (ax03 || cmd->g17p_storage.barrier_buf_alias_flush)
@@ -4774,8 +4774,13 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool saved_retain = cmd->state.deferred_clear_compute_retain;
-   if (!cmd->g17p_storage.barrier_buf_alias_flush)
+   const bool saved_bloom_valid = cmd->state.deferred_clear_compute_bloom_valid;
+   const uint64_t saved_bloom = cmd->state.deferred_clear_compute_bloom;
+   if (!cmd->g17p_storage.barrier_buf_alias_flush) {
       cmd->state.deferred_clear_compute_retain = true;
+      cmd->state.deferred_clear_compute_bloom_valid = true;
+      cmd->state.deferred_clear_compute_bloom = 0;
+   }
 
    /* The clears get streams of their own, which wait on the transition's
     * requirement alone. */
@@ -4876,6 +4881,8 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    cmd->render_pack.tail_open = false;
    cmd->render_pack.tail_why = "layout transition work";
    cmd->state.deferred_clear_compute_retain = saved_retain;
+   cmd->state.deferred_clear_compute_bloom_valid = saved_bloom_valid;
+   cmd->state.deferred_clear_compute_bloom = saved_bloom;
 }
 
 /* An empty-source UNDEFINED -> TRANSFER_DST_OPTIMAL image layout transition
@@ -18357,12 +18364,12 @@ hk_deferred_clear_image_is_non_aliased(const struct hk_image *image)
 }
 
 bool
-hk_deferred_clear_can_retain_across_compute(const struct hk_cmd_buffer *cmd,
-                                            const struct hk_deferred_clear *e)
+hk_deferred_clear_can_retain_across_compute_bloom(
+   const struct hk_cmd_buffer *cmd, const struct hk_deferred_clear *e,
+   uint64_t cs_access_bloom)
 {
-   if (!cmd || !e || !e->vdm_cs || !e->image || !e->att_layout_only ||
-       e->non_att_visible || e->image->vk.mip_levels != 1 ||
-       e->image->vk.array_layers != 1)
+   if (!cmd || !e || !e->vdm_cs || !e->image ||
+       e->image->vk.mip_levels != 1 || e->image->vk.array_layers != 1)
       return false;
 
    if (e->image->g17p_storage_decomp && !e->layout_hidden)
@@ -18372,7 +18379,35 @@ hk_deferred_clear_can_retain_across_compute(const struct hk_cmd_buffer *cmd,
        e->vdm_cs->timestamp.vtx_end.handle)
       return false;
 
-   return hk_deferred_clear_image_is_non_aliased(e->image);
+   if (!hk_deferred_clear_image_is_non_aliased(e->image))
+      return false;
+
+   /* Strict attachment-only layout not exposed to non-attachment stages:
+    * no compute descriptor can legally access this image. */
+   if (e->att_layout_only && !e->non_att_visible)
+      return true;
+
+   /* Kept clear-only graphics VDM in a storage-hidden layout (such as
+    * SHADER_READ_ONLY_OPTIMAL after a VkRenderPass finalLayout transition)
+    * on a non-aliasable optimal image may stay deferred across a primary
+    * compute dispatch whose exact descriptor image bloom is provably disjoint
+    * from this image. */
+   if (!e->from_gfx || !e->layout_hidden ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (e->image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+       __atomic_load_n(&e->image->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+       cs_access_bloom == UINT64_MAX)
+      return false;
+
+   const uint64_t bloom = hk_image_att_bloom(&e->image->vk);
+   return bloom != 0 && bloom != UINT64_MAX && (cs_access_bloom & bloom) == 0;
+}
+
+bool
+hk_deferred_clear_can_retain_across_compute(const struct hk_cmd_buffer *cmd,
+                                            const struct hk_deferred_clear *e)
+{
+   return hk_deferred_clear_can_retain_across_compute_bloom(cmd, e, UINT64_MAX);
 }
 
 /* Mark pending deferred clears whose writes a pipeline barrier made visible
@@ -19991,10 +20026,11 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
       return;
 
    const unsigned count = cmd->state.deferred_clear_count;
+   const uint64_t cs_bloom = hk_deferred_clear_active_compute_bloom(cmd);
    bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
    for (unsigned i = 0; i < count; ++i) {
-      if (!hk_deferred_clear_can_retain_across_compute(
-             cmd, &cmd->state.deferred_clear[i]))
+      if (!hk_deferred_clear_can_retain_across_compute_bloom(
+             cmd, &cmd->state.deferred_clear[i], cs_bloom))
          flush[i] = true;
    }
 
@@ -20067,8 +20103,8 @@ hk_flush_deferred_clears_for_barrier_init(struct hk_cmd_buffer *cmd,
    const unsigned count = cmd->state.deferred_clear_count;
    bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
    for (unsigned k = 0; k < count; ++k) {
-      if (!hk_deferred_clear_can_retain_across_compute(
-             cmd, &cmd->state.deferred_clear[k]))
+      if (!hk_deferred_clear_can_retain_across_compute_bloom(
+             cmd, &cmd->state.deferred_clear[k], 0))
          flush[k] = true;
    }
 
