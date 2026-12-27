@@ -3607,7 +3607,7 @@ hk_sparse_image_bind_memory(struct hk_device *device,
 }
 
 static VkResult
-hk_queue_wait_sparse_bind_inputs(struct hk_device *device,
+hk_queue_wait_sparse_bind_inputs_sync(struct hk_device *device,
                                  struct vk_queue_submit *submission,
                                  uint32_t sparse_wait_handle,
                                  uint64_t sparse_wait_point)
@@ -3710,7 +3710,7 @@ hk_queue_wait_sparse_bind_inputs_for_submit(struct hk_device *device,
       simple_mtx_assert_locked(&queue->vk.lock);
       simple_mtx_unlock(&queue->vk.lock);
    }
-   VkResult result = hk_queue_wait_sparse_bind_inputs(
+   VkResult result = hk_queue_wait_sparse_bind_inputs_sync(
       device, submission, sparse_wait_handle, sparse_wait_point);
    if (release_backing_lock)
       simple_mtx_lock(&queue->vk.lock);
@@ -3735,7 +3735,7 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
          queue ? queue->drm.sparse_wait_syncobj : 0;
       const uint64_t sparse_wait_point =
          sparse_wait_handle ? queue->drm.sparse_wait_point : 0;
-      VkResult result = hk_queue_wait_sparse_bind_inputs(
+      VkResult result = hk_queue_wait_sparse_bind_inputs_sync(
          device, submission, sparse_wait_handle, sparse_wait_point);
       if (result != VK_SUCCESS)
          return result;
@@ -20913,6 +20913,60 @@ hk_queue_resolve_drm_priority(enum agx_chip chip,
    return drm_priority;
 }
 
+VkResult
+hk_queue_wait_sparse_bind_inputs(struct vk_queue *vk_queue,
+                                 uint64_t abs_timeout_ns)
+{
+   struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+   struct hk_queue *backing = hk_queue_backing(queue);
+   struct hk_device *dev = hk_queue_device(backing);
+   const bool lock_backing =
+      backing->vk.real_queue != NULL || backing->vk.internally_synchronized;
+
+   if (lock_backing)
+      simple_mtx_lock(&backing->vk.lock);
+   uint32_t handle = backing->drm.sparse_wait_syncobj;
+   uint64_t point = backing->drm.sparse_wait_point;
+   if (lock_backing)
+      simple_mtx_unlock(&backing->vk.lock);
+
+   if (!handle || !point)
+      return VK_SUCCESS;
+
+   for (;;) {
+      if (abs_timeout_ns != 0) {
+         VkResult status = vk_device_check_status(&dev->vk);
+         if (status != VK_SUCCESS)
+            return status;
+      }
+
+      int64_t timeout;
+      if (abs_timeout_ns == 0) {
+         timeout = 0;
+      } else {
+         const uint64_t slice = os_time_get_absolute_timeout(100000000);
+         timeout = (int64_t)MIN3(abs_timeout_ns, slice, (uint64_t)INT64_MAX);
+      }
+
+      int ret = drmSyncobjTimelineWait(
+         dev->dev.fd, &handle, &point, 1, timeout,
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+      if (ret == 0)
+         return VK_SUCCESS;
+      if (ret == -EINTR || (ret == -1 && errno == EINTR))
+         continue;
+      if (ret == -ETIME || (ret == -1 && errno == ETIME)) {
+         if (abs_timeout_ns == 0 || os_time_get_nano() >= abs_timeout_ns)
+            return VK_TIMEOUT;
+         continue;
+      }
+      const int error = ret == -1 ? errno : -ret;
+      return vk_queue_set_lost(vk_queue,
+                               "Sparse wait syncobj timeline wait failed: %s",
+                               strerror(error));
+   }
+}
+
 static VkResult
 hk_queue_create(struct hk_device *dev,
                 const VkDeviceQueueCreateInfo *pCreateInfo,
@@ -20957,6 +21011,7 @@ hk_queue_create(struct hk_device *dev,
    }
 
    queue->vk.driver_submit = hk_queue_submit;
+   queue->vk.wait_sparse_bind_inputs = hk_queue_wait_sparse_bind_inputs;
    hk_g17p_storage_queue_init(dev, queue, kick);
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
