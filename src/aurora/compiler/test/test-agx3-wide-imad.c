@@ -683,7 +683,7 @@ test_native_half_operands(void)
 {
    check_native_half_operands(AGX_CHIP_G17P, true, true, true, true);
    check_native_half_operands(AGX_CHIP_G17S, true, true, true, false);
-   check_native_half_operands(AGX_CHIP_G18G, true, false, true, false);
+   check_native_half_operands(AGX_CHIP_G18G, true, true, true, false);
 }
 
 static nir_builder
@@ -1074,18 +1074,13 @@ test_agx3c_widening_and_half_imad(void)
             ++signexts;
          }
       }
-      if (chip == AGX_CHIP_G17S) {
-         CHECK(imads == 1u);
-         CHECK(signexts == 0u);
-      } else {
-         CHECK(imads == 0u);
-         CHECK(signexts > 0u);
-      }
+      CHECK(imads == 1u);
+      CHECK(signexts == 0u);
       ralloc_free(mem);
    }
 
-   /* 2. Half multiplicand * imm8 + r32 stays native on G17S, widens on G18G,
-    * and negated half multiplicands still widen on G17S. */
+   /* 2. Half multiplicand * imm8 + r32 stays native on both G17S and G18G,
+    * while negated half multiplicands still widen. */
    for (unsigned case_i = 0; case_i < 3; ++case_i) {
       const enum agx_chip chip = case_i == 1 ? AGX_CHIP_G18G : AGX_CHIP_G17S;
       const bool negate = case_i == 2;
@@ -1109,7 +1104,7 @@ test_agx3c_widening_and_half_imad(void)
                                     agx_temp(ctx, AGX_SIZE_32), 0);
 
       const bool lowered = agx_lower_agx3_widening_int(ctx);
-      if (case_i == 0) {
+      if (!negate) {
          CHECK(!lowered);
          CHECK(imad->src[0].size == AGX_SIZE_16);
       } else {

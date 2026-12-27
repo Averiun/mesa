@@ -8711,12 +8711,12 @@ agx_lower_agx3_widening_int(agx_context *ctx)
            (agx3b && agx3b_native_half_iadd_imm(I))))
          continue;
 
-      /* On AGX3B and AGX3C (non-AGX3D), shifted IADD of a 16-bit half with zero
-       * (`0 + (h << k)`) or with itself (`h + (h << k)`, same extension) has no
-       * native mixed-width IADD form, but is bit-exact with a single native
-       * 16-bit widening `imad d32, h, #(1<<k | 1+(1<<k)), #0` instead of a 4-op
-       * SIGNEXT expansion. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
+      /* On AGX3B and AGX3C (including G18G/AGX3D), shifted IADD of a 16-bit
+       * half with zero (`0 + (h << k)`) or with itself (`h + (h << k)`, same
+       * extension) has no native mixed-width IADD form, but is bit-exact with
+       * a single native 16-bit widening `imad d32, h, #(1<<k | 1+(1<<k)), #0`
+       * instead of a 4-op SIGNEXT expansion. */
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IADD &&
           !I->saturate && I->shift >= 1 && I->shift <= 4 &&
           I->dest[0].size == AGX_SIZE_32 &&
@@ -8741,10 +8741,11 @@ agx_lower_agx3_widening_int(agx_context *ctx)
          }
       }
 
-      /* AGX3B and AGX3C (non-AGX3D) natively encode 32-bit IMAD/IMSUB with
-       * 16-bit half multiplicands (plain=sext, abs=zext) when the addend is
-       * absent (#0) or a 32-bit register (matching agx3_imad_encode). */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
+      /* AGX3B and AGX3C (including G18G/AGX3D) natively encode 32-bit
+       * IMAD/IMSUB with 16-bit half multiplicands (plain=sext, abs=zext) when
+       * the addend is absent (#0) or a 32-bit register (matching
+       * agx3_imad_encode). */
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IMAD && !I->saturate && I->shift == 0 &&
           I->dest[0].size == AGX_SIZE_32) {
          agx_index a = I->src[0], m = I->src[1], c = I->src[2];
@@ -16613,10 +16614,10 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
    if (!agx3b && !m5)
       NIR_PASS(late_progress, nir, agx_nir_lower_f2f16_rtz);
    /* Narrow long-lived 32-bit values provably in [-32768, 32767] to 16-bit
-    * signed halves on AGX3B and AGX3C (non-AGX3D) after lower_algebraic_late
+    * signed halves on AGX3 (AGX3B/AGX3C/AGX3D) after lower_algebraic_late
     * so imul(ext, 1<<k) rewrites stay native 16-bit widening imads instead of
     * reverting to ishl. */
-   if ((agx3b || m5) && !g18_scans)
+   if (agx3b || m5)
       NIR_PASS(late_progress, nir, agx_nir_opt_narrow_signed_half);
    NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
    if (g18_scans)
@@ -24517,7 +24518,7 @@ agx_opt_fuse_imad_add(agx_context *ctx)
 
                /* On AGX3, ensure half multiplicands still match native rules. */
                if (agx3 && (a.size == AGX_SIZE_16 || b.size == AGX_SIZE_16)) {
-                  if (emit_agx3d || a.neg || b.neg ||
+                  if (a.neg || b.neg ||
                       other.type != AGX_INDEX_NORMAL ||
                       other.size != AGX_SIZE_32)
                      continue;
