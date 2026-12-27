@@ -21277,11 +21277,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * program. Apply that same compile/launch contract to every compute
     * pipeline, including ordinary compute and meta compute, while excluding
     * graphics variants dispatched on CDM. */
-   const bool m5_compute_cprog = agx_chip_g17_m5(dev->dev.chip) &&
+   const bool pure_compute =
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool m5_compute_cprog = agx_chip_g17_m5(dev->dev.chip) && pure_compute;
    const bool g17p_compute_cprog = agx_chip_native_agx3(dev->dev.chip) &&
-      agx_dev_native_compute_preamble(&dev->dev) &&
-      sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
+      agx_dev_native_compute_preamble(&dev->dev) && pure_compute;
    const bool compute_cprog = m5_compute_cprog || g17p_compute_cprog;
 
    /* A fragment shader that reads descriptor-backed memory forms its native
@@ -21387,17 +21387,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * with the spill-carrying launch (agx_dev_native_compute_preamble()).
        * G18G never forms a preamble. */
       .agx3_native_cprog = compute_cprog,
-      .no_preamble = agx_chip_is_agx3d(dev->dev.chip) ||
-         (agx_chip_g17_m5(dev->dev.chip) && !m5_compute_cprog &&
-          !m5_fs_cprog) ||
-         /* Native AGX3B forms a preamble when the device supports native
-          * graphics preambles (or compute preambles for compute shaders);
-          * fragment shaders that read no descriptors skip it here (uniform
-          * export shaders can still form one during monolithic linking). */
-         (agx_chip_native_agx3(dev->dev.chip) &&
-          ((!agx_dev_native_graphics_preamble(&dev->dev) &&
-            !g17p_compute_cprog) ||
-           (!fs_reads_descriptors && !g17p_compute_cprog))),
+      .no_preamble = pure_compute
+                        ? !hk_compute_preamble_enabled(&dev->dev)
+                        : (agx_chip_is_agx3d(dev->dev.chip) ||
+                           (agx_chip_g17_m5(dev->dev.chip) && !m5_fs_cprog) ||
+                           /* Native AGX3B forms a preamble when the device
+                            * supports native graphics preambles; fragment
+                            * shaders that read no descriptors skip it here
+                            * (uniform export shaders can still form one during
+                            * monolithic linking). */
+                           (agx_chip_native_agx3(dev->dev.chip) &&
+                            (!agx_dev_native_graphics_preamble(&dev->dev) ||
+                             !fs_reads_descriptors))),
    };
 
    /* The native constant-program lowering applies exactly when G17P or an
