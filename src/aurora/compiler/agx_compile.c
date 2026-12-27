@@ -5020,7 +5020,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_load_vertex_id_zero_base:
       assert(stage == MESA_SHADER_COMPUTE && "only for SW VS");
-      return agx_mov_to(b, dst, agx_abs(agx_vertex_id_zero_base(b)));
+      return agx_mov_to(b, dst, agx_vertex_id_zero_base(b));
 
    case nir_intrinsic_load_vertex_id:
       /* AGX3 hardware vertex shaders read the invocation index explicitly.
@@ -5033,7 +5033,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
          return agx_get_sr_to(b, dst, AGX_SR_VERTEX_ID);
 
-      return agx_mov_to(b, dst, agx_abs(agx_vertex_id(b)));
+      return agx_mov_to(b, dst, agx_vertex_id(b));
 
    case nir_intrinsic_load_primitive_id:
       /* AGX3's tessellator hands the patch index to the post-tessellation
@@ -5044,7 +5044,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       }
 
       assert(stage == MESA_SHADER_TESS_EVAL);
-      return agx_mov_to(b, dst, agx_abs(agx_vertex_id(b)));
+      return agx_mov_to(b, dst, agx_vertex_id(b));
 
    case nir_intrinsic_load_instance_id:
       /* The matching Apple hardware-vertex witness is `0cd81006`, reading
@@ -5053,7 +5053,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
          return agx_get_sr_to(b, dst, AGX_SR_INSTANCE_ID);
 
-      return agx_mov_to(b, dst, agx_abs(agx_instance_id(b)));
+      return agx_mov_to(b, dst, agx_instance_id(b));
 
    case nir_intrinsic_load_tess_coord_xy: {
       /* On AGX3 the tessellator's position in the patch arrives as two

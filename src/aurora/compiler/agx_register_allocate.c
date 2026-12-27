@@ -3827,6 +3827,7 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
             goto done;
          moves += proxy.src[0].type != AGX_INDEX_NORMAL ||
                   proxy.src[0].size != proxy.dest[0].size ||
+                  proxy.src[0].abs || proxy.src[0].neg ||
                   model.ssa_to_reg[proxy.dest[0].value] != source_regs[0];
       }
       agx_foreach_ssa_src(proxy_ptr, q) {
@@ -7144,7 +7145,8 @@ agx_ra(agx_context *ctx)
          if (I->src[0].type == AGX_INDEX_REGISTER &&
              I->dest[0].size == I->src[0].size &&
              I->src[0].value == I->dest[0].value &&
-             I->src[0].memory == I->dest[0].memory) {
+             I->src[0].memory == I->dest[0].memory &&
+             !I->src[0].abs && !I->src[0].neg) {
 
             assert(I->dest[0].type == AGX_INDEX_REGISTER);
             agx_remove_instruction(I);
