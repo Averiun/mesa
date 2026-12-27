@@ -11,6 +11,7 @@
 #include "compiler/nir/nir_control_flow.h"
 #include "agx_compiler.h"
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_native_descriptor.h"
@@ -3383,6 +3384,10 @@ loop_buf_instr_can_hoist_to_preheader(const nir_instr *instr)
    }
    case nir_instr_type_intrinsic: {
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)))
+         return false;
       switch (intr->intrinsic) {
       case nir_intrinsic_bindless_image_agx:
       case nir_intrinsic_load_texture_handle_agx:
@@ -3565,6 +3570,98 @@ loop_buf_cf_list_has_loop(struct exec_list *cf_list)
    return false;
 }
 
+/* Splitting a loop across format/residency branches changes which lanes
+ * execute together whenever the buffer descriptor is lane-divergent (or even
+ * subgroup-uniform but workgroup-divergent for barriers). Refuse any loop
+ * containing cross-lane, barrier, derivative, interlock, ray, cooperative
+ * matrix, atomic, coherent, or volatile operations (matching
+ * splittable_outer() in agx_nir_unroll_runtime_loops.c). */
+static bool
+loop_buf_instr_unsafe_to_split(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_jump: {
+      const nir_jump_type jt = nir_instr_as_jump(instr)->type;
+      return jt != nir_jump_break && jt != nir_jump_continue;
+   }
+   case nir_instr_type_call:
+   case nir_instr_type_cmat_call:
+      return true;
+   case nir_instr_type_tex:
+      return nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (agx_nir_lane_dependent(intr))
+         return true;
+
+      switch (intr->intrinsic) {
+      case nir_intrinsic_ddx:
+      case nir_intrinsic_ddx_fine:
+      case nir_intrinsic_ddx_coarse:
+      case nir_intrinsic_ddy:
+      case nir_intrinsic_ddy_fine:
+      case nir_intrinsic_ddy_coarse:
+      case nir_intrinsic_begin_invocation_interlock:
+      case nir_intrinsic_end_invocation_interlock:
+      case nir_intrinsic_rt_scs_barrier_agx:
+      case nir_intrinsic_fence_pbe_to_tex_agx:
+      case nir_intrinsic_fence_mem_to_tex_agx:
+      case nir_intrinsic_fence_pbe_to_tex_pixel_agx:
+      case nir_intrinsic_fence_helper_exit_agx:
+      case nir_intrinsic_terminate_ray:
+      case nir_intrinsic_ignore_ray_intersection:
+      case nir_intrinsic_accept_ray_intersection:
+      case nir_intrinsic_report_ray_intersection:
+      case nir_intrinsic_trace_ray:
+      case nir_intrinsic_rt_trace_ray:
+      case nir_intrinsic_hit_object_trace_ray:
+      case nir_intrinsic_execute_callable:
+      case nir_intrinsic_rt_execute_callable:
+      case nir_intrinsic_emit_vertex:
+      case nir_intrinsic_end_primitive:
+      case nir_intrinsic_emit_vertex_with_counter:
+      case nir_intrinsic_end_primitive_with_counter:
+      case nir_intrinsic_emit_primitive_poly:
+      case nir_intrinsic_select_vertex_poly:
+      case nir_intrinsic_launch_mesh_workgroups:
+      case nir_intrinsic_launch_mesh_workgroups_with_payload_deref:
+      case nir_intrinsic_set_vertex_and_primitive_count:
+      case nir_intrinsic_allocate_mesh_uvb_agx:
+      case nir_intrinsic_store_object_childcount_agx:
+      case nir_intrinsic_sample_mask_agx:
+      case nir_intrinsic_zs_transaction_agx:
+      case nir_intrinsic_store_zs_agx:
+      case nir_intrinsic_doorbell_agx:
+      case nir_intrinsic_shader_clock:
+      case nir_intrinsic_as_uniform:
+      case nir_intrinsic_debug_break:
+         return true;
+      default:
+         break;
+      }
+
+      if (nir_intrinsic_is_ray_query(intr->intrinsic))
+         return true;
+
+      const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+      if (!strncmp(name, "cmat_", 5))
+         return true;
+
+      /* A lane may wait on or synchronize with another lane through memory:
+       * the unswitched copies execute one after the other. */
+      if (strstr(name, "atomic") ||
+          (nir_intrinsic_has_access(intr) &&
+           (nir_intrinsic_access(intr) &
+            (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))))
+         return true;
+
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
 static bool
 unswitch_loop_buffer_format(nir_function_impl *impl, nir_loop *loop,
                             const struct agx_texture_lower_options *options,
@@ -3598,19 +3695,8 @@ unswitch_loop_buffer_format(nir_function_impl *impl, nir_loop *loop,
          return false;
 
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_call)
+         if (loop_buf_instr_unsafe_to_split(instr))
             return false;
-         if (instr->type == nir_instr_type_intrinsic) {
-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-            case nir_intrinsic_terminate:
-            case nir_intrinsic_terminate_if:
-            case nir_intrinsic_demote:
-            case nir_intrinsic_demote_if:
-               return false;
-            default:
-               break;
-            }
-         }
          if (instr->type != nir_instr_type_load_const &&
              instr->type != nir_instr_type_undef &&
              instr->type != nir_instr_type_phi) {
@@ -3669,7 +3755,8 @@ unswitch_loop_buffer_format(nir_function_impl *impl, nir_loop *loop,
          nir_def *def = nir_instr_def(instr);
          if (!def || !loop_buf_has_outside_use(def, loop))
             continue;
-         if (!nir_block_dominates(block, orig_after)) {
+         if (instr->type == nir_instr_type_deref ||
+             !nir_block_dominates(block, orig_after)) {
             util_dynarray_fini(&live_outs);
             return false;
          }
