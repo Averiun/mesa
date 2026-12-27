@@ -3491,7 +3491,7 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             flags |= HK_CMD_SUBMIT_HAS_COVER_CONSUMERS;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
-            (has_g18_render_res ? sizeof(struct drm_asahi_cmd_render_g18)
+            (has_g18_render_res ? sizeof(struct agx_drm_cmd_render_g18_staged)
                                 : sizeof(struct drm_asahi_cmd_render_staged));
          if (fragment_attachments) {
             const uint32_t att_cnt =
