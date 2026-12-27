@@ -1162,18 +1162,65 @@ agx3c_uni_diff_uses_fini(struct agx3c_uni_diff_uses *u)
 }
 
 static bool
+agx3c_uni_diff_consumer_ok(const agx_instr *J, unsigned s)
+{
+   if (J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
+       J->op != AGX_OPCODE_FFMA)
+      return false;
+   if (J->nr_dests != 1 || agx_channels(J->dest[0]) != 1)
+      return false;
+   /* Flipping an already-negated source removes .neg; only injecting .neg can
+    * reach packer forms that do not encode a negate modifier. */
+   if (J->src[s].neg)
+      return true;
+   if (J->round_toward_zero)
+      return false;
+   /* Narrowing FMUL d16, r32, r32/r16 refuses .neg on unsaturated register
+    * forms, and narrowing FADD d16, r32, #-0.0 routes .neg through the
+    * AGX3B-only agx3_falu_narrow_imm_sub_f32(). */
+   if (J->dest[0].size != AGX_SIZE_32) {
+      if (J->op == AGX_OPCODE_FMUL) {
+         const agx_index other = J->src[1 - s];
+         if (!J->saturate &&
+             !(other.type == AGX_INDEX_IMMEDIATE && other.value <= UINT8_MAX &&
+               !other.abs && !other.neg && !other.memory))
+            return false;
+      } else if (J->op == AGX_OPCODE_FADD) {
+         const agx_index other = J->src[1 - s];
+         if (!J->saturate && other.type == AGX_INDEX_IMMEDIATE &&
+             other.value == 0x80)
+            return false;
+      }
+   }
+   return true;
+}
+
+static bool
 agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I,
                                 const struct agx3c_uni_diff_uses *uses)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
        I->op != AGX_OPCODE_FADD || I->nr_dests != 1 || I->nr_srcs != 2 ||
-       I->saturate ||
-       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32)
+       I->saturate || I->round_toward_zero ||
+       I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1)
       return false;
    unsigned u = I->src[0].type == AGX_INDEX_UNIFORM ? 0 : 1;
    const agx_index uni = I->src[u], reg = I->src[!u];
-   if (uni.type != AGX_INDEX_UNIFORM || uni.neg || uni.abs ||
-       reg.type != AGX_INDEX_NORMAL || !reg.neg || reg.abs)
+   if (uni.type != AGX_INDEX_UNIFORM || uni.size != AGX_SIZE_32 ||
+       uni.memory || (uni.value & 1) || uni.value >= 512 ||
+       agx_channels(uni) != 1 || uni.neg || uni.abs ||
+       reg.type != AGX_INDEX_NORMAL || reg.memory ||
+       agx_channels(reg) != 1 || !reg.neg || reg.abs)
+      return false;
+
+   agx_index r = reg, n = uni;
+   r.neg = false;
+   n.neg = true;
+   agx_instr candidate = *I;
+   agx_index sources[2] = {r, n};
+   candidate.src = sources;
+   if (!agx3c_native_float_uniform(ctx, &candidate))
       return false;
 
    const unsigned value = I->dest[0].value;
@@ -1197,8 +1244,7 @@ agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I,
                continue;
             }
             all_abs = false;
-            if (J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
-                J->op != AGX_OPCODE_FFMA)
+            if (!agx3c_uni_diff_consumer_ok(J, s))
                return false;
          }
       }
@@ -1215,8 +1261,7 @@ agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I,
                continue;
             }
             all_abs = false;
-            if (J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
-                J->op != AGX_OPCODE_FFMA)
+            if (!agx3c_uni_diff_consumer_ok(J, s))
                return false;
          }
       }
@@ -1224,9 +1269,6 @@ agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I,
    if (!all_abs && (any_abs || !I->no_signed_zero))
       return false;
 
-   agx_index r = reg, n = uni;
-   r.neg = false;
-   n.neg = true;
    I->src[0] = r;
    I->src[1] = n;
    if (cached) {
