@@ -21059,7 +21059,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       }
    }
    key.g17p_emrt = inline_samples && ekey->native_spills;
-   if (shader->b.info.rodata.size_16 && shader->b.binary) {
+   if (!uniform_blend && shader->b.info.rodata.size_16 && shader->b.binary) {
       key.g17p_rodata_hint =
          (const uint16_t *)((const uint8_t *)shader->b.binary +
                             shader->b.info.rodata.offset);
