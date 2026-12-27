@@ -35,7 +35,7 @@ struct agx3_uniform_integer_src {
 };
 struct agx3_uniform_integer_desc {
    enum agx3_uniform_integer_op op;
-   bool half, dest_cache;
+   bool half, dest_cache, saturate;
    uint16_t dest;
    /* Ordinary expression order. MAD has three sources; binary ops have two.
     * ANDC means src[0] & ~src[1] and only U/R is currently witnessed. */

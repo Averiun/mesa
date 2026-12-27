@@ -9252,6 +9252,17 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             if (I->src[s].type != AGX_INDEX_IMMEDIATE)
                continue;
 
+            const agx_index other = I->src[s ^ 1];
+            const unsigned max_imm = other.abs ? 255u : 127u;
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                ctx->key->dev.emit_agx3d && I->dest[0].size == AGX_SIZE_32 &&
+                I->shift == 0 && !I->src[s].memory &&
+                I->src[s].value <= max_imm && (!I->src[s].neg || s == 1) &&
+                other.type == AGX_INDEX_UNIFORM && !other.memory &&
+                other.size == AGX_SIZE_32 && agx_channels(other) == 1 &&
+                !other.neg && other.value < 512 && !(other.value & 1))
+               continue;
+
             const bool negate = I->src[s].neg;
             const bool absolute = I->src[s].abs || I->src[s ^ 1].abs;
             agx_index value = agx_mov_imm(&b, bits, I->src[s].value);
