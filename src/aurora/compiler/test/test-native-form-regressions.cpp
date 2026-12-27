@@ -16061,3 +16061,178 @@ TEST(NativeForms, G18GStageCacheReuses3DRegLodAndCrossesInline)
       ralloc_free(mem);
    }
 }
+
+/* G18G (AGX3D) direct scoreboard wait carriage across:
+ *  - PACK_SMPIR multi-slot waits on explicit-LOD 2D/2D_ARRAY texture samples;
+ *  - IMAD * 0 + 0 zero-materialization carrying WAW wait via ldimm;
+ *  - popcount (cbs) carrying all 8 wait slots directly (not just slots 1/8);
+ *  - SIMD and quad reductions/prefixes carrying waits directly across ops. */
+TEST(NativeForms, G18GDirectWaitsPackSmpirImadZeroReducePopcount)
+{
+   /* 1. PACK_SMPIR multi-wait on explicit-LOD 2D and 2D_ARRAY samples. */
+   for (unsigned is_array = 0; is_array < 2; ++is_array) {
+      SCOPED_TRACE(is_array ? "pack_smpir_array" : "pack_smpir_2d");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 48;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index x = agx_register(0, AGX_SIZE_32);
+      agx_index y = agx_register(2, AGX_SIZE_32);
+      agx_index layer = agx_register(4, AGX_SIZE_32);
+      agx_index lod = agx_register(6, AGX_SIZE_16);
+      /* Two async loads on slots 1 and 2 feeding coords + LOD (multi-wait). */
+      agx_device_load_to(b, x, base, agx_zero(), AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_device_load_to(b, lod, base, agx_immediate(1), AGX_FORMAT_I16, 0x1, 2,
+                         0);
+      agx_index dst = agx_register(16, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *S = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      S->dest[0] = dst;
+      S->src[0] = x;
+      S->src[1] = lod;
+      S->src[2] = agx_zero();
+      S->src[3] = agx_uniform(8, AGX_SIZE_64);
+      S->src[4] = agx_uniform(12, AGX_SIZE_64);
+      S->src[5] = agx_null();
+      S->src[6] = y;
+      S->src[7] = is_array ? layer : agx_null();
+      S->dim = is_array ? AGX_DIM_2D_ARRAY : AGX_DIM_2D;
+      S->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      S->mask = 0xf;
+      S->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, S);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+      ralloc_free(mem);
+   }
+
+   /* 2. IMAD * 0 + 0 overwriting an async dest carries wait via ldimm. */
+   for (unsigned wide = 0; wide < 2; ++wide) {
+      SCOPED_TRACE(wide ? "imad_zero_64" : "imad_zero_32");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 16;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index r0 = agx_register(0, wide ? AGX_SIZE_64 : AGX_SIZE_32);
+      agx_index r4 = agx_register(4, AGX_SIZE_32);
+      agx_device_load_to(b, r0, base, agx_zero(), AGX_FORMAT_I32,
+                         wide ? 0x3 : 0x1, 2, 0);
+      agx_imad_to(b, r0, r4, agx_zero(), agx_zero(), 0);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+      ralloc_free(mem);
+   }
+
+   /* 3. Popcount waiting on slot 2 (previously refused by ~129u mask). */
+   {
+      SCOPED_TRACE("popcount_slot2");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 16;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index r0 = agx_register(0, AGX_SIZE_32);
+      agx_index r2 = agx_register(2, AGX_SIZE_32);
+      agx_index r4 = agx_register(4, AGX_SIZE_32);
+      agx_device_load_to(b, r0, base, agx_zero(), AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_device_load_to(b, r2, base, agx_immediate(1), AGX_FORMAT_I32, 0x1, 2,
+                         0);
+      agx_popcount_to(b, r4, r2);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+      ralloc_free(mem);
+   }
+
+   /* 4. SIMD and quad reductions/prefixes carrying waits directly. */
+   const enum agx_simd_op ops[] = {
+      AGX_SIMD_OP_IADD, AGX_SIMD_OP_SMIN, AGX_SIMD_OP_SMAX,
+      AGX_SIMD_OP_UMIN, AGX_SIMD_OP_UMAX, AGX_SIMD_OP_AND,
+      AGX_SIMD_OP_OR,   AGX_SIMD_OP_XOR,  AGX_SIMD_OP_FADD,
+      AGX_SIMD_OP_FMUL, AGX_SIMD_OP_FMIN, AGX_SIMD_OP_FMAX,
+   };
+   for (unsigned oi = 0; oi < ARRAY_SIZE(ops); ++oi) {
+      for (unsigned quad = 0; quad < 2; ++quad) {
+         for (unsigned half = 0; half < 2; ++half) {
+            if (half &&
+                (ops[oi] == AGX_SIMD_OP_FMIN || ops[oi] == AGX_SIMD_OP_FMAX))
+               continue;
+            SCOPED_TRACE(oi * 4 + quad * 2 + half);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+            b->shader->key = &key;
+            b->shader->stage = MESA_SHADER_COMPUTE;
+            b->shader->max_reg = 16;
+
+            agx_index base = agx_uniform(0, AGX_SIZE_64);
+            agx_index src = agx_register(0, half ? AGX_SIZE_16 : AGX_SIZE_32);
+            agx_index dst = agx_register(4, half ? AGX_SIZE_16 : AGX_SIZE_32);
+            agx_device_load_to(b, src, base, agx_zero(),
+                               half ? AGX_FORMAT_I16 : AGX_FORMAT_I32, 0x1, 2,
+                               0);
+            if (quad)
+               agx_quad_reduce_to(b, dst, src, ops[oi]);
+            else
+               agx_simd_reduce_to(b, dst, src, ops[oi]);
+            agx_stop(b);
+
+            agx3_native_stats = {};
+            util_dynarray binary;
+            util_dynarray_init(&binary, mem);
+            ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+               << agx3_last_pack_refusal();
+            EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+               << (why ? why : "transcode failed") << " at " << fail_off;
+            ralloc_free(mem);
+         }
+      }
+   }
+}
