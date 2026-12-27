@@ -102,6 +102,9 @@ bool agx_nir_share_linear_sums(struct nir_shader *shader);
 bool agx_nir_opt_shared_reductions(struct nir_shader *shader);
 bool agx_nir_opt_factor_sums(struct nir_shader *shader);
 bool agx_nir_opt_factor_blends(struct nir_shader *shader);
+bool agx_nir_opt_affine_fp(struct nir_shader *shader);
+bool agx_nir_opt_trig_identities(struct nir_shader *shader,
+                                 bool has_native_sinc);
 bool agx_nir_opt_finite_checks(struct nir_shader *shader);
 bool agx_nir_reduce_finite_checks(struct nir_shader *shader,
                                   bool has_fcmpsel_abs);

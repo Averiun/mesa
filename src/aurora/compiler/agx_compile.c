@@ -17861,6 +17861,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
        !graphics_kernel && !nir->info.internal) {
       bool factored_blends = false;
       NIR_PASS(factored_blends, nir, agx_nir_opt_factor_blends);
+      NIR_PASS(factored_blends, nir, agx_nir_opt_affine_fp);
       if (factored_blends) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -27187,6 +27188,16 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                NIR_PASS(_, nir, nir_opt_dead_cf);
             }
          }
+      }
+      if (!nir->info.internal) {
+         bool trig_opt = false;
+         NIR_PASS(trig_opt, nir, agx_nir_opt_trig_identities, native != 0);
+         if (trig_opt) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            NIR_PASS(_, nir, nir_opt_dead_cf);
+         }
+      }
+      if (native) {
          NIR_PASS(_, nir, agx_lower_sincos, native, g17p || m5);
       } else {
          NIR_PASS(_, nir, agx_nir_lower_sincos);
