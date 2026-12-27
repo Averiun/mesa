@@ -38,12 +38,34 @@ agx_drm_error(int ret)
    return -ret;
 }
 
+static_assert(PIPE_NO_RESET == 0, "zero-initialized reset_status");
+
+void
+agx_context_mark_reset(struct agx_context *ctx, enum pipe_reset_status status)
+{
+   assert(status != PIPE_NO_RESET);
+
+   if (status == PIPE_GUILTY_CONTEXT_RESET) {
+      p_atomic_set(&ctx->reset_status, PIPE_GUILTY_CONTEXT_RESET);
+      const bool first_fault = !p_atomic_xchg(&ctx->any_faults, true);
+      if (first_fault && ctx->reset.reset)
+         ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+      return;
+   }
+
+   if (p_atomic_read(&ctx->any_faults))
+      return;
+
+   const uint32_t prev =
+      p_atomic_cmpxchg(&ctx->reset_status, PIPE_NO_RESET, (uint32_t)status);
+   if (prev == PIPE_NO_RESET && ctx->reset.reset)
+      ctx->reset.reset(ctx->reset.data, status);
+}
+
 static void
 agx_batch_mark_context_fault(struct agx_context *ctx)
 {
-   const bool first_fault = !p_atomic_xchg(&ctx->any_faults, true);
-   if (first_fault && ctx->reset.reset)
-      ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+   agx_context_mark_reset(ctx, PIPE_GUILTY_CONTEXT_RESET);
 }
 
 int
@@ -2268,15 +2290,94 @@ agx_submit_refused_untouched(const struct agx_device *dev, int error)
           (dev->params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
 }
 
-/* Submit; on an untouched refusal, give the BO cache back to the kernel and
- * send the same submission once more before the caller sees the failure. */
-static int
-agx_submit_ioctl(struct agx_device *dev, struct drm_asahi_submit *submit,
-                 struct agx_submit_virt *virt)
+/* Bounded wait for this context's own in-flight batches when the kernel
+ * refuses a submission untouched with ENOMEM or ENOSPC. Waiting on
+ * already-submitted batches releases their firmware scratch and kernel
+ * capacity, and retiring them moves their encoders, pools, and unreferenced
+ * resources into the BO cache so agx_bo_cache_evict_all() can hand that memory
+ * back before the retry. Never touches active or queued batches (including the
+ * unsent submission being retried) and never recurses into submit. */
+#define AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS (2ull * 1000 * 1000 * 1000)
+
+static void
+agx_drain_submitted_for_retry(struct agx_context *ctx,
+                              uint32_t accepted_syncobj)
 {
+   struct agx_device *dev = agx_device(ctx->base.screen);
+
+   /* First reap any batches that have already completed without blocking. */
+   agx_reap_completed_batches(ctx);
+
+   unsigned idx;
+   unsigned batch_count = 0;
+   struct agx_batch *batches[AGX_MAX_BATCHES];
+   uint32_t syncobjs[AGX_MAX_BATCHES + 1];
+
+   foreach_submitted(ctx, idx) {
+      struct agx_batch *slot = &ctx->batches.slots[idx];
+      if (slot->submit_quarantined)
+         continue;
+
+      if (slot->submit_seq) {
+         bool seen = false;
+         for (unsigned j = 0; j < batch_count; ++j) {
+            if (batches[j]->submit_seq == slot->submit_seq) {
+               seen = true;
+               break;
+            }
+         }
+         if (seen)
+            continue;
+      }
+
+      batches[batch_count] = slot;
+      syncobjs[batch_count++] = slot->syncobj;
+   }
+
+   unsigned wait_count = batch_count;
+   if (accepted_syncobj)
+      syncobjs[wait_count++] = accepted_syncobj;
+
+   if (wait_count) {
+      const int64_t abs_timeout =
+         os_time_get_absolute_timeout(AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS);
+      const int wait_ret = agx_syncobj_wait_retry(
+         dev->fd, syncobjs, wait_count, abs_timeout,
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+
+      if (wait_ret == 0) {
+         for (unsigned j = 0; j < batch_count; ++j) {
+            if (agx_batch_is_submitted(batches[j]))
+               agx_retire_batch_group(ctx, batches[j], true);
+         }
+      } else {
+         /* Even if the bounded wait timed out on one slow batch, reap
+          * whichever batches did complete so their BOs can be evicted. */
+         agx_reap_completed_batches(ctx);
+      }
+   }
+
+   /* Release any cached geometry heap no longer pinned by a live batch. */
+   agx_context_trim_heap_if_idle(ctx, 0, 0);
+}
+
+/* Submit; on an untouched refusal, drain this context's own in-flight work,
+ * give the BO cache back to the kernel, and send the same submission once more
+ * before the caller sees the failure. */
+static int
+agx_submit_ioctl(struct agx_context *ctx, struct drm_asahi_submit *submit,
+                 struct agx_submit_virt *virt, uint32_t accepted_syncobj)
+{
+   struct agx_device *dev = agx_device(ctx->base.screen);
    errno = 0;
    int ret = dev->ops.submit(dev, submit, virt);
-   if (ret && agx_submit_refused_untouched(dev, agx_drm_error(ret))) {
+   if (unlikely(ret) &&
+       agx_submit_refused_untouched(dev, agx_drm_error(ret))) {
+      agx_drain_submitted_for_retry(ctx, accepted_syncobj);
+      if (unlikely(p_atomic_read(&ctx->any_faults))) {
+         errno = EIO;
+         return -EIO;
+      }
       agx_bo_cache_evict_all(dev);
       errno = 0;
       ret = dev->ops.submit(dev, submit, virt);
@@ -2438,8 +2539,10 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
    const bool g17_refused = g17 && error == EINVAL;
 
    /* Refused twice without the kernel touching anything (agx_submit_ioctl()):
-    * the batch ran nothing and the context stays usable, as for the refusals
-    * above. A compositor aborts on a context reset. */
+    * the batch ran nothing and the VM is still healthy, so leave
+    * ctx->any_faults clear for non-robust callers while reporting
+    * PIPE_UNKNOWN_CONTEXT_RESET so robust contexts know deferred work was
+    * lost. */
    const bool untouched = agx_submit_refused_untouched(dev, error);
 
    /* An ioctl error does not cancel accepted commands. Wait for both the
@@ -2483,22 +2586,26 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
       agx_msg("submit completion unknown; quarantining context resources\n");
    }
 
-   /* A refused batch is lost on its own; the context stays usable. */
-   if (untouched && complete)
+   /* An untouched memory/capacity refusal drops this batch without poisoning
+    * the VM, but deferred work was lost: report PIPE_UNKNOWN_CONTEXT_RESET
+    * without setting ctx->any_faults. */
+   if (untouched && complete) {
       mesa_loge("aurora: the kernel refused batch %u twice (%s); its work is "
-                "dropped, the context stays usable",
+                "dropped, reporting unknown context reset",
                 agx_batch_idx(batch), strerror(error));
-   if (!((refused || g17_refused || untouched) && complete))
+      agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
+   } else if (!((refused || g17_refused) && complete)) {
       agx_batch_mark_context_fault(ctx);
+   }
 
    errno = error;
 }
 
 /* Drop a batch whose allocation failed (agx_batch_alloc_failed) instead of
- * submitting it. Its draws are lost, like a batch the kernel refuses, but the
- * context stays usable: the next batch allocates afresh. A context reset would
- * be the louder signal, yet a compositor aborts on any reset, so it is kept
- * for the case where BO creation failed because the kernel failed our VM.
+ * submitting it. Its draws are lost, so report PIPE_UNKNOWN_CONTEXT_RESET
+ * while keeping ctx->any_faults false so non-robust contexts stay usable and
+ * the next batch allocates afresh. If BO creation failed because the kernel
+ * failed our VM, retire it as a permanent fault instead.
  */
 void
 agx_batch_drop_alloc_failed(struct agx_context *ctx, struct agx_batch *batch)
@@ -2520,6 +2627,7 @@ agx_batch_drop_alloc_failed(struct agx_context *ctx, struct agx_batch *batch)
       ctx->batch = NULL;
    agx_batch_mark_submitted(batch);
    agx_batch_cleanup(ctx, batch, false);
+   agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
 }
 
 /* Drop a batch on a context that has faulted, without encoding it. This is
@@ -3362,7 +3470,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
          if (unlikely(dev->debug & AGX_DBG_PERF))
             ctx->submit_perf.submits++;
-         ret = agx_submit_ioctl(dev, &compute_submit, &virt);
+         ret = agx_submit_ioctl(ctx, &compute_submit, &virt, 0);
          if (unlikely((dev->debug & AGX_DBG_PERF) && ret))
             ctx->submit_perf.failures++;
       }
@@ -3524,7 +3632,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
             if (unlikely(dev->debug & AGX_DBG_PERF))
                ctx->submit_perf.submits++;
-            ret = agx_submit_ioctl(dev, &chunk_submit, &virt);
+            ret = agx_submit_ioctl(ctx, &chunk_submit, &virt,
+                                   first ? compute_syncobj : 0);
             if (unlikely((dev->debug & AGX_DBG_PERF) && ret))
                ctx->submit_perf.failures++;
          }
@@ -3662,7 +3771,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                .out_sync_count = 1,
                .syncs = (uint64_t)(uintptr_t)prepass_syncs,
             };
-            const int submit_ret = agx_submit_ioctl(dev, &wait, &virt);
+            const int submit_ret = agx_submit_ioctl(ctx, &wait, &virt, 0);
             int wait_ret = 0;
             if (!submit_ret) {
                wait_ret = agx_syncobj_wait_retry(
@@ -3779,7 +3888,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
                .cmdbuf_size = cmdbuf.size,
             };
-            const int submit_ret = agx_submit_ioctl(dev, &prepass, &virt);
+            const int submit_ret = agx_submit_ioctl(
+               ctx, &prepass, &virt, prepass_in_flight ? compute_syncobj : 0);
             int wait_ret = 0;
             if (!submit_ret) {
                if (prepass_in_flight) {
@@ -3944,7 +4054,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                  cmdbuf.data, cmdbuf.size);
       batch->faulttrace_seqid = seqid;
    }
-   int ret = agx_submit_ioctl(dev, &submit, &virt);
+   int ret = agx_submit_ioctl(ctx, &submit, &virt, compute_syncobj);
    if (unlikely((dev->debug & AGX_DBG_PERF) && ret))
       ctx->submit_perf.failures++;
    const int submit_errno =
@@ -4229,12 +4339,14 @@ agx_retire_failed_pending(struct agx_context *ctx,
       agx_msg("submit completion unknown; quarantining context resources\n");
    }
 
-   if (untouched && complete)
+   if (untouched && complete) {
       mesa_loge("aurora: the kernel refused %u batches twice (%s); their work "
-                "is dropped, the context stays usable",
+                "is dropped, reporting unknown context reset",
                 count, strerror(error));
-   if (!refused && !((g17_refused || untouched) && complete))
+      agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
+   } else if (!refused && !(g17_refused && complete)) {
       agx_batch_mark_context_fault(ctx);
+   }
 
    errno = error;
 }
@@ -4520,7 +4632,7 @@ agx_submit_pending(struct agx_context *ctx)
       .cmdbuf_size = cmdbuf.size,
    };
 
-   int ret = agx_submit_ioctl(dev, &submit, &virt);
+   int ret = agx_submit_ioctl(ctx, &submit, &virt, 0);
    if (unlikely((dev->debug & AGX_DBG_PERF) && ret))
       ctx->submit_perf.failures++;
    const int submit_errno =
