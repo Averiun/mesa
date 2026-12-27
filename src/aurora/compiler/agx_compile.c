@@ -6873,6 +6873,34 @@ agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx)
 #undef G18G_IS_REG
 }
 
+/* Native AGX3C (non-AGX3D) single-minifloat F32 FFMA shapes encoded directly
+ * with per-operand f16/f32 width bits and abs/neg/saturate modifiers via
+ * agx3_falu_fma_addend_imm_width_mod() (imm2) and
+ * agx3_falu_fma_mul_imm_mod() (imm0/imm1). */
+static bool
+agx3c_native_single_imm_ffma(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3 || I->round_toward_zero ||
+       I->nr_dests != 1 || I->dest[0].memory ||
+       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1)
+      return false;
+
+   bool imm[3], reg[3];
+   for (unsigned s = 0; s < 3; ++s) {
+      imm[s] = I->src[s].type == AGX_INDEX_IMMEDIATE &&
+               I->src[s].value <= 255 && !I->src[s].memory &&
+               !I->src[s].kill && !I->src[s].cache && !I->src[s].discard;
+      reg[s] = (I->src[s].type == AGX_INDEX_NORMAL ||
+                I->src[s].type == AGX_INDEX_REGISTER) &&
+               !I->src[s].memory && agx_channels(I->src[s]) == 1 &&
+               (I->src[s].size == AGX_SIZE_16 ||
+                I->src[s].size == AGX_SIZE_32);
+   }
+
+   return (imm[2] && reg[0] && reg[1]) || (imm[0] && reg[1] && reg[2]) ||
+          (imm[1] && reg[0] && reg[2]);
+}
+
 void
 agx_lower_agx3_fma_sources(agx_context *ctx)
 {
@@ -6917,6 +6945,8 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
            (I->op == AGX_OPCODE_FFMA && I->saturate)) &&
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == 1) {
+         const bool m5 =
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g;
          bool all_scalar_regs = true;
          bool agx3_uniform_falu =
             agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble;
@@ -6945,7 +6975,10 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
                agx3_uniform_falu = false;
          }
          agx3_uniform_falu &= has_any_gpr && has_eligible_u32;
-         if (half_regs && !all_scalar_regs && !agx3_uniform_falu) {
+         const bool m5_native_imm_ffma_sat =
+            m5 && half_regs && agx3c_native_single_imm_ffma(I);
+         if (half_regs && !all_scalar_regs && !agx3_uniform_falu &&
+             !m5_native_imm_ffma_sat) {
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
             agx_foreach_src(I, s) {
                if ((I->src[s].type == AGX_INDEX_NORMAL ||
@@ -7044,7 +7077,8 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          const bool is_scalar_gpr =
             (I->src[s].type == AGX_INDEX_NORMAL ||
              I->src[s].type == AGX_INDEX_REGISTER) &&
-            !I->src[s].memory && agx_channels(I->src[s]) == 1;
+            !I->src[s].memory && agx_channels(I->src[s]) == 1 &&
+            (I->src[s].size == AGX_SIZE_16 || I->src[s].size == AGX_SIZE_32);
          const bool is_eligible_u32 =
             I->src[s].type == AGX_INDEX_UNIFORM &&
             I->src[s].size == AGX_SIZE_32 && !I->src[s].memory &&
@@ -7088,17 +7122,23 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
                reg.size == AGX_SIZE_16;
          }
       }
+      const bool m5_ffma =
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g &&
+         !I->round_toward_zero;
+      const bool m5_native_imm_ffma =
+         m5_ffma && agx3c_native_single_imm_ffma(I);
       const bool native_scalar_half_gpr =
-         (all_scalar_regs && !src_modifier) || agx3_uniform_half_gpr ||
-         agx3b_two_imm_half_gpr;
+         (all_scalar_regs && (m5_ffma || !src_modifier)) ||
+         agx3_uniform_half_gpr || agx3b_two_imm_half_gpr ||
+         m5_native_imm_ffma;
       /* An AGX3C FFMA reads a half register in its own typed operand slot and
-       * widens it exactly, for either destination size. Keep unmodified
-       * all-scalar-register F32 FFMA half GPR sources native across all shader
-       * stages (matching AGX3B), and keep a half value that several FFMAs read
-       * in its half register so its widened copy does not occupy a full
-       * register for all of them. A modifier on a 32-bit register or uniform
-       * operand still takes the all-F32 form: kept halves would make it a
-       * mixed FFMA, whose modifiers cost a move and a bitop each below.
+       * widens it exactly, for either destination size. Keep all-scalar-GPR
+       * and single-minifloat F32 FFMA half GPR sources native on AGX3C
+       * (non-AGX3D), including abs/neg/sat modifiers, via
+       * agx3_falu_fma_mod_runtime(), agx3_falu_fma_addend_imm_width_mod(),
+       * and agx3_falu_fma_mul_imm_mod(). For 16-bit destinations, keep a half
+       * value that several FFMAs read in its half register when no full
+       * register/uniform carries a modifier.
        */
       const bool agx3c_native_half_gpr = ffma_reads && !full_modifier;
       agx_foreach_src(I, s) {
@@ -7111,10 +7151,9 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
              agx_channels(I->dest[0]) == 1 && has_full_gpr &&
              half_uniforms == 1 && I->src[s].type == AGX_INDEX_UNIFORM)
             continue;
-         /* AGX3B and AGX3C (non-emit_agx3d) encode unmodified
-          * all-scalar-register F32 FFMA with per-operand width bits directly
-          * (agx3_falu_fma_mod_runtime), avoiding redundant f16->f32 widening
-          * moves. */
+         /* AGX3B (unmodified) and AGX3C (non-emit_agx3d, including modifiers
+          * and single-minifloat forms) encode F32 FFMA with per-operand width
+          * bits directly, avoiding redundant f16->f32 widening moves. */
          if (native_scalar_half_gpr && (I->src[s].type == AGX_INDEX_NORMAL ||
                                         I->src[s].type == AGX_INDEX_REGISTER))
             continue;
@@ -7130,9 +7169,9 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
       /* G18G's (G17G-family) native half widening is exact, including
        * source modifiers. Widen before the full-register FMA to preserve its
        * single rounding; do not split the fused operation into multiply and
-       * add. The modifier workarounds below describe other instruction forms.
-       */
-      if (g18g || agx3_uniform_half_gpr)
+       * add. AGX3C all-scalar-GPR F32 FFMA carries per-operand widths and
+       * modifiers natively in agx3_falu_fma_mod_runtime(). */
+      if (g18g || agx3_uniform_half_gpr || (m5_ffma && all_scalar_regs))
          continue;
 
       bool mixed = false, has_modifier = false, unsupported_modifier = false;
@@ -7158,8 +7197,9 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
        * packer keep their modifiers fused instead of spending a MOV-immediate
        * and a BITOP per modified source:
        *
-       *  - two F32 register multiplicands with abs/neg and a plain minifloat
-       *    addend (agx3_falu_fma_addend_imm_mod / _narrow_m5);
+       *  - two register multiplicands (f32, or f16/f32 on AGX3C) with abs/neg
+       *    and a plain minifloat addend (agx3_falu_fma_addend_imm_mod /
+       *    agx3_falu_fma_addend_imm_width_mod / _narrow_m5);
        *  - one plain minifloat multiplier with a modified register
        *    multiplicand and addend of either width
        *    (agx3_falu_fma_mul_imm_mod / _narrow_m5).
@@ -7174,9 +7214,17 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          const bool imm2 = I->src[2].type == AGX_INDEX_IMMEDIATE;
          bool native_shape = false;
          if (imm2 && !imm0 && !imm1) {
+            const bool m5_half0 = m5 && !I->round_toward_zero &&
+                                  (I->src[0].type == AGX_INDEX_NORMAL ||
+                                   I->src[0].type == AGX_INDEX_REGISTER) &&
+                                  I->src[0].size == AGX_SIZE_16;
+            const bool m5_half1 = m5 && !I->round_toward_zero &&
+                                  (I->src[1].type == AGX_INDEX_NORMAL ||
+                                   I->src[1].type == AGX_INDEX_REGISTER) &&
+                                  I->src[1].size == AGX_SIZE_16;
             native_shape = I->src[2].value <= 0xff &&
-                           I->src[0].size == AGX_SIZE_32 &&
-                           I->src[1].size == AGX_SIZE_32 &&
+                           (I->src[0].size == AGX_SIZE_32 || m5_half0) &&
+                           (I->src[1].size == AGX_SIZE_32 || m5_half1) &&
                            agx_channels(I->src[0]) == 1 &&
                            agx_channels(I->src[1]) == 1 &&
                            !I->src[0].memory && !I->src[1].memory;
@@ -9966,8 +10014,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
 
       /* Plain mixed-width F32 FADD (f32 GPR + f16 GPR) has a native grounded
        * encoder (agx3_alu_fadd_mixed_half on AGX3B/AGX3C,
-       * agx3_falu_add_mod_runtime on G18G/AGX3D). Keep explicit widening when
-       * either operand is not a plain scalar GPR (e.g. a uniform). */
+       * agx3_falu_add_mod_runtime on G18G/AGX3D). On AGX3C (non-AGX3D) main
+       * programs, agx3_uniform_float_encode() also encodes F32 FADD(u32, h16)
+       * natively; keep explicit widening for other uniform/preamble forms. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 && !I->saturate &&
           I->dest[0].size == AGX_SIZE_32) {
@@ -9988,9 +10037,16 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                 (I->src[s].type == AGX_INDEX_NORMAL ||
                  I->src[s].type == AGX_INDEX_REGISTER) &&
                 !I->src[s].memory && agx_channels(I->src[s]) == 1 &&
-                (I->src[other].type == AGX_INDEX_NORMAL ||
-                 I->src[other].type == AGX_INDEX_REGISTER) &&
-                !I->src[other].memory && agx_channels(I->src[other]) == 1)
+                (((I->src[other].type == AGX_INDEX_NORMAL ||
+                   I->src[other].type == AGX_INDEX_REGISTER) &&
+                  !I->src[other].memory && agx_channels(I->src[other]) == 1) ||
+                 (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                  !agx_is_agx3d(&ctx->key->dev) && !ctx->is_preamble &&
+                  !I->round_toward_zero &&
+                  I->src[other].type == AGX_INDEX_UNIFORM &&
+                  !I->src[other].memory && !(I->src[other].value & 1) &&
+                  I->src[other].value < 512 &&
+                  agx_channels(I->src[other]) == 1)))
                continue;
 
             agx_index widened = agx_temp(ctx, AGX_SIZE_32);

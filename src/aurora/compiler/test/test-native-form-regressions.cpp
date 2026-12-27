@@ -10026,11 +10026,12 @@ TEST(NativeForms, Agx3bMatmad8x8EnforcesRegisterBounds)
 }
 
 /*
- * Unmodified all-scalar-register F32 FFMA on AGX3B and AGX3C (non-emit_agx3d)
- * compute preserves f16 GPR sources (both SSA normal and precoloured register
- * indices) across all operand slots and packs them via
- * agx3_falu_fma_mod_runtime(). Modified, uniform-mixed, AGX3C non-compute, and
- * emit_agx3d forms keep explicit f16->f32 widening.
+ * All-scalar-register F32 FFMA preserves f16 GPR sources (both SSA normal and
+ * precoloured register indices) across all operand slots and packs them via
+ * agx3_falu_fma_mod_runtime(): unmodified on AGX3B and emit_agx3d, and both
+ * unmodified and abs/neg-modified across all shader stages on AGX3C
+ * (non-emit_agx3d). Modified AGX3B and emit_agx3d forms keep explicit
+ * f16->f32 widening.
  */
 TEST(NativeForms, Agx3bFfmaKeepsUnmodifiedHalfGprNative)
 {
@@ -10065,14 +10066,18 @@ TEST(NativeForms, Agx3bFfmaKeepsUnmodifiedHalfGprNative)
        MESA_SHADER_COMPUTE, false, 1u, false, false, true, true},
       {"agx3c_compute_src0_native", AGX_ISA_ENCODING_AGX3C, false,
        MESA_SHADER_COMPUTE, false, 1u, false, false, false, true},
+      {"agx3c_compute_neg_native", AGX_ISA_ENCODING_AGX3C, false,
+       MESA_SHADER_COMPUTE, false, 1u, true, false, false, true},
       {"agx3c_vertex_src0_native", AGX_ISA_ENCODING_AGX3C, false,
        MESA_SHADER_VERTEX, false, 1u, false, false, false, true},
       {"agx3c_fragment_src0_native", AGX_ISA_ENCODING_AGX3C, false,
        MESA_SHADER_FRAGMENT, false, 1u, false, false, false, true},
       {"agx3c_fragment_addend_native", AGX_ISA_ENCODING_AGX3C, false,
        MESA_SHADER_FRAGMENT, false, 4u, false, false, false, true},
-      {"agx3c_fragment_neg_widened", AGX_ISA_ENCODING_AGX3C, false,
-       MESA_SHADER_FRAGMENT, false, 1u, true, false, false, false},
+      {"agx3c_fragment_neg_native", AGX_ISA_ENCODING_AGX3C, false,
+       MESA_SHADER_FRAGMENT, false, 1u, true, false, false, true},
+      {"agx3c_fragment_abs_native", AGX_ISA_ENCODING_AGX3C, false,
+       MESA_SHADER_FRAGMENT, false, 1u, false, true, false, true},
       {"g18g_src0_native", AGX_ISA_ENCODING_AGX3C, true, MESA_SHADER_COMPUTE,
        false, 1u, false, false, false, true},
       {"g18g_neg_widened", AGX_ISA_ENCODING_AGX3C, true, MESA_SHADER_COMPUTE,
@@ -10523,8 +10528,9 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
    }
 
    /* 2. agx_materialize_agx3_alu_constants preserves plain scalar GPR
-    * F32 FADD(f32, f16) on AGX3B, AGX3C, and G18G while still widening
-    * uniform operands. */
+    * F32 FADD(f32, f16) on AGX3B, AGX3C, and G18G, and preserves uniform-mixed
+    * F32 FADD(u32, f16) in AGX3C (non-AGX3D) main programs while still
+    * widening uniform operands on AGX3B and G18G. */
    struct FaddCase {
       const char *name;
       enum agx_chip chip;
@@ -10537,7 +10543,8 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
       {"agx3b_f16_f32", AGX_CHIP_G17P, true, false, true},
       {"agx3c_f32_f16", AGX_CHIP_G17G, false, false, true},
       {"agx3c_f16_f32", AGX_CHIP_G17G, true, false, true},
-      {"agx3c_uniform_f32_widens", AGX_CHIP_G17G, false, true, false},
+      {"agx3c_uniform_f32_native", AGX_CHIP_G17G, false, true, true},
+      {"agx3c_uniform_f32_half_first_native", AGX_CHIP_G17G, true, true, true},
       {"g18g_f32_f16", AGX_CHIP_G18G, false, false, true},
       {"g18g_uniform_f32_widens", AGX_CHIP_G18G, false, true, false},
       {"agx3b_uniform_f32_widens", AGX_CHIP_G17P, false, true, false},
@@ -15485,5 +15492,238 @@ TEST(NativeForms, MeshLineStippleRequiresUnweldedVertices)
       EXPECT_GT(v.spill_B, 0u);
       EXPECT_EQ(s->info.mesh.max_vertices_out, 128u);
       ralloc_free(s);
+   }
+}
+
+/*
+ * AGX3C (non-AGX3D) keeps mixed-f16 F32 FFMA native for all-scalar-GPR
+ * modified forms, addend-immediate forms, and multiplier-immediate forms (both
+ * unsaturated and saturated), and keeps uniform-mixed F32 FADD(u32, h16) native
+ * in main programs, while still widening round_toward_zero, two-immediate
+ * half-GPR FFMA, preamble uniform FADD, AGX3B, and G18G/emit_agx3d forms.
+ */
+TEST(NativeForms, Agx3cMixedHalfFaluLoweringAndPacking)
+{
+   enum Shape {
+      SHAPE_ALL_REG_MOD,
+      SHAPE_ADDEND_IMM,
+      SHAPE_ADDEND_IMM_MOD,
+      SHAPE_ADDEND_IMM_SAT,
+      SHAPE_MUL_IMM,
+      SHAPE_MUL_IMM_MOD,
+      SHAPE_MUL_IMM_SAT,
+      SHAPE_TWO_IMM,
+   };
+   struct LowerCase {
+      const char *name;
+      enum agx_chip chip;
+      Shape shape;
+      bool rtz;
+      bool expect_native;
+   };
+   const LowerCase lower_cases[] = {
+      {"g17s_all_reg_mod", AGX_CHIP_G17S, SHAPE_ALL_REG_MOD, false, true},
+      {"g17s_all_reg_mod_rtz", AGX_CHIP_G17S, SHAPE_ALL_REG_MOD, true, false},
+      {"g17s_addend_imm", AGX_CHIP_G17S, SHAPE_ADDEND_IMM, false, true},
+      {"g17s_addend_imm_mod", AGX_CHIP_G17S, SHAPE_ADDEND_IMM_MOD, false, true},
+      {"g17s_addend_imm_sat", AGX_CHIP_G17S, SHAPE_ADDEND_IMM_SAT, false, true},
+      {"g17s_addend_imm_rtz", AGX_CHIP_G17S, SHAPE_ADDEND_IMM, true, false},
+      {"g17s_mul_imm", AGX_CHIP_G17S, SHAPE_MUL_IMM, false, true},
+      {"g17s_mul_imm_mod", AGX_CHIP_G17S, SHAPE_MUL_IMM_MOD, false, true},
+      {"g17s_mul_imm_sat", AGX_CHIP_G17S, SHAPE_MUL_IMM_SAT, false, true},
+      {"g17s_mul_imm_rtz", AGX_CHIP_G17S, SHAPE_MUL_IMM, true, false},
+      {"g17s_two_imm_widens", AGX_CHIP_G17S, SHAPE_TWO_IMM, false, false},
+      {"g18g_all_reg_mod_widens", AGX_CHIP_G18G, SHAPE_ALL_REG_MOD, false, false},
+      {"g18g_addend_imm_widens", AGX_CHIP_G18G, SHAPE_ADDEND_IMM, false, false},
+      {"g18g_mul_imm_widens", AGX_CHIP_G18G, SHAPE_MUL_IMM, false, false},
+      {"g17p_all_reg_mod_widens", AGX_CHIP_G17P, SHAPE_ALL_REG_MOD, false, false},
+      {"g17p_addend_imm_widens", AGX_CHIP_G17P, SHAPE_ADDEND_IMM, false, false},
+      {"g17p_mul_imm_widens", AGX_CHIP_G17P, SHAPE_MUL_IMM, false, false},
+   };
+
+   for (const LowerCase &c : lower_cases) {
+      SCOPED_TRACE(c.name);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, c.chip);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index h0 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_index f1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index f2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *fma = NULL;
+      unsigned half_slot = 0;
+
+      switch (c.shape) {
+      case SHAPE_ALL_REG_MOD:
+         fma = agx_ffma_to(b, out, h0, agx_neg(f1), agx_abs(f2));
+         half_slot = 0;
+         break;
+      case SHAPE_ADDEND_IMM:
+         fma = agx_ffma_to(b, out, h0, f1, agx_immediate(0x3c));
+         half_slot = 0;
+         break;
+      case SHAPE_ADDEND_IMM_MOD:
+         fma = agx_ffma_to(b, out, h0, agx_neg(f1), agx_immediate(0x3c));
+         half_slot = 0;
+         break;
+      case SHAPE_ADDEND_IMM_SAT:
+         fma = agx_ffma_to(b, out, h0, agx_abs(f1), agx_immediate(0x3c));
+         fma->saturate = true;
+         half_slot = 0;
+         break;
+      case SHAPE_MUL_IMM:
+         fma = agx_ffma_to(b, out, agx_immediate(0x38), h0, f2);
+         half_slot = 1;
+         break;
+      case SHAPE_MUL_IMM_MOD:
+         fma = agx_ffma_to(b, out, h0, agx_immediate(0x38), agx_neg(f2));
+         half_slot = 0;
+         break;
+      case SHAPE_MUL_IMM_SAT:
+         fma = agx_ffma_to(b, out, agx_immediate(0x38), h0, agx_abs(f2));
+         fma->saturate = true;
+         half_slot = 1;
+         break;
+      case SHAPE_TWO_IMM:
+         fma = agx_ffma_to(b, out, h0, agx_immediate(0x38), agx_immediate(0x3c));
+         half_slot = 0;
+         break;
+      }
+      fma->round_toward_zero = c.rtz;
+      agx_unit_test(b, out);
+
+      agx_lower_agx3_fma_sources(b->shader);
+      EXPECT_EQ(fma->src[half_slot].size,
+                c.expect_native ? AGX_SIZE_16 : AGX_SIZE_32);
+      if (c.expect_native) {
+         unsigned bitops = 0;
+         agx_foreach_instr_global(b->shader, I)
+            bitops += I->op == AGX_OPCODE_BITOP;
+         EXPECT_EQ(bitops, 0u);
+      }
+      ralloc_free(mem);
+   }
+
+   /* Preamble and round_toward_zero must still widen FADD(u32, h16) on G17S. */
+   for (unsigned guard = 0; guard < 2; ++guard) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->is_preamble = (guard == 0);
+
+      agx_index u32 = agx_uniform(2, AGX_SIZE_32);
+      agx_index h16 = agx_register(5, AGX_SIZE_16);
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *add = agx_fadd_to(b, dst, u32, h16);
+      add->round_toward_zero = (guard == 1);
+      agx_unit_test(b, dst);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(add->src[1].size, AGX_SIZE_32) << "guard=" << guard;
+      ralloc_free(mem);
+   }
+
+   /* End-to-end AGX3C binary packing & field decode on G17S for each native
+    * mixed-f16 FALU form (FFMA all-reg mod, addend-imm, mul-imm, and FADD
+    * uniform-mixed). */
+   struct PackFmaCase {
+      const char *name;
+      agx_index s0;
+      agx_index s1;
+      agx_index s2;
+      bool saturate;
+      uint64_t expect_f42;
+      uint64_t expect_f59;
+      uint64_t expect_f43;
+      uint64_t expect_f26;
+      uint64_t expect_f60;
+      uint64_t expect_f14;
+   };
+   const agx_index h5 = agx_register(5, AGX_SIZE_16);
+   const agx_index h7 = agx_register(7, AGX_SIZE_16);
+   const agx_index r4 = agx_register(4, AGX_SIZE_32);
+   const PackFmaCase fma_pack_cases[] = {
+      {"all_reg_mod", h5, agx_neg(r4), agx_abs(h7), false, 2, 2, 1, 2, 1, 0},
+      {"all_reg_mod_sat", agx_neg(h5), r4, h7, true, 2, 2, 1, 2, 1, 1},
+      {"addend_imm_mod", h5, agx_neg(r4), agx_immediate(0x3c), false, 2, 1, 1,
+       2, 2, 0},
+      {"addend_imm_sat", h5, agx_abs(r4), agx_immediate(0x3c), true, 2, 1, 1, 2,
+       2, 1},
+      {"mul_imm_mod", agx_immediate(0x38), h5, agx_neg(r4), false, 1, 2, 2, 1,
+       2, 0},
+      {"mul_imm_sat", h5, agx_immediate(0x38), agx_abs(h7), true, 1, 2, 2, 1, 1,
+       1},
+   };
+   for (const PackFmaCase &pc : fma_pack_cases) {
+      SCOPED_TRACE(pc.name);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 16;
+
+      agx_instr *fma =
+         agx_ffma_to(b, agx_register(0, AGX_SIZE_32), pc.s0, pc.s1, pc.s2);
+      fma->saturate = pc.saturate;
+      agx_stop(b);
+
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << agx3_last_pack_refusal();
+      const uint8_t *code = (const uint8_t *)binary.data;
+      const int len = agx3c_instr_length(code, binary.size, NULL);
+      ASSERT_GT(len, 0);
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      ASSERT_GE(agx3_decode(&agx3c_table, code, len, AGX3_MN_f32fma, f), 0);
+      EXPECT_EQ(f[10], 2u); /* f32 dest */
+      EXPECT_EQ(f[42], pc.expect_f42);
+      EXPECT_EQ(f[59], pc.expect_f59);
+      EXPECT_EQ(f[43], pc.expect_f43);
+      EXPECT_EQ(f[26], pc.expect_f26);
+      EXPECT_EQ(f[60], pc.expect_f60);
+      EXPECT_EQ(f[14], pc.expect_f14);
+      ralloc_free(mem);
+   }
+
+   for (unsigned swap = 0; swap < 2; ++swap) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 16;
+
+      agx_index u2 = agx_uniform(2, AGX_SIZE_32);
+      agx_fadd_to(b, agx_register(0, AGX_SIZE_32), swap ? h5 : u2,
+                  swap ? u2 : h5);
+      agx_stop(b);
+
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << "swap=" << swap << ": " << agx3_last_pack_refusal();
+      const uint8_t *code = (const uint8_t *)binary.data;
+      const int len = agx3c_instr_length(code, binary.size, NULL);
+      ASSERT_GT(len, 0);
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      ASSERT_GE(agx3_decode(&agx3c_table, code, len, AGX3_MN_f32add, f), 0);
+      EXPECT_EQ(f[10], 2u); /* f32 dest */
+      const bool slot0_uni = f[25] == 3u && f[26] == 2u &&
+                             f[42] == 2u && f[43] == 1u;
+      const bool slot1_uni = f[42] == 3u && f[43] == 2u &&
+                             f[25] == 2u && f[26] == 1u;
+      EXPECT_TRUE(slot0_uni || slot1_uni) << "swap=" << swap;
+      ralloc_free(mem);
    }
 }
