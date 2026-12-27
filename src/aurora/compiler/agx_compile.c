@@ -8293,11 +8293,29 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
          I->src[0] = agx_mov_imm(&b, 32, I->src[0].value);
          progress = true;
       }
-      /* Native FCMP branches compare full floats. Widen actual half
-       * operands after copy propagation, which could otherwise fold this
-       * conversion back into the branch. Binary16 values are exact in F32.
-       * Immediate zero keeps the separately supported register/zero form. */
-      if (floating) {
+      const bool m5_fcmp =
+         floating &&
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+          I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LTN ||
+          I->fcond == AGX_FCOND_GTN || I->fcond == AGX_FCOND_GE ||
+          I->fcond == AGX_FCOND_LE);
+      const bool m5_reg_fcmp =
+         m5_fcmp &&
+         !I->src[0].neg && !I->src[1].neg &&
+         I->src[0].type == AGX_INDEX_NORMAL &&
+         I->src[1].type == AGX_INDEX_NORMAL &&
+         !I->src[0].memory && !I->src[1].memory &&
+         agx_channels(I->src[0]) == 1 && agx_channels(I->src[1]) == 1 &&
+         (I->src[0].size == AGX_SIZE_16 || I->src[0].size == AGX_SIZE_32) &&
+         (I->src[1].size == AGX_SIZE_16 || I->src[1].size == AGX_SIZE_32);
+      /* Native AGX3B FCMP branches compare full floats. AGX3C (M5) encodes
+       * register/register f16 and mixed f16/f32 comparisons natively via
+       * agx3_cf_fcmp_width_m5() when neither operand is negated. Widen any
+       * remaining half operands after copy propagation, which could otherwise
+       * fold this conversion back into the branch. Binary16 values are exact in
+       * F32. Immediate zero keeps the separately supported register/zero form. */
+      if (floating && !m5_reg_fcmp) {
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].size != AGX_SIZE_16)
@@ -8323,13 +8341,16 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
           I->fcond == AGX_FCOND_LT ||
           I->fcond == AGX_FCOND_GT);
       /* AGX3B encodes .abs natively on ordered register/register FCMP
-       * (EQ/LT/GT without .neg) via agx3_cf_fcmp_reg_abs(), while the
-       * immediate-comparand form (agx3_cf_fcmp_zero_imm) rejects .abs.
-       * Materialize a nonzero minifloat partner first so if (abs(x) < 1.0)
-       * lowers to mov_imm + if_fcmp.abs instead of clearing the sign bit
-       * first. Zero immediates stay intact for the register/zero path. */
-      if (floating && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          can_abs_fcond) {
+       * (EQ/LT/GT without .neg) via agx3_cf_fcmp_reg_abs(), and AGX3C (M5)
+       * encodes .abs natively on register/register FCMP (all mapped fconds
+       * without .neg) via agx3_cf_fcmp_width_m5(), while the immediate-
+       * comparand form (agx3_cf_fcmp_zero_imm) rejects .abs. Materialize a
+       * nonzero minifloat partner first so if (abs(x) < 1.0) lowers to
+       * mov_imm + if_fcmp.abs instead of clearing the sign bit first. Zero
+       * immediates stay intact for the register/zero path. */
+      if (floating &&
+          ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && can_abs_fcond) ||
+           m5_fcmp)) {
          for (unsigned s = 0; s < 2; ++s) {
             agx_index src = I->src[s], other = I->src[1 - s];
             if (src.type != AGX_INDEX_IMMEDIATE || src.value == 0 ||
@@ -8350,10 +8371,12 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
          }
       }
       /* Native AGX3B ordered register/register FCMP (EQ/LT/GT) encodes .abs
-       * directly via agx3_cf_fcmp_reg_abs() when neither operand has .neg;
-       * strict LT/GT without .abs has a native single-negated encoding.
-       * Materialize any remaining .abs/.neg modifiers before RA with exact
-       * sign-bit ops, preserving zeros, infinities and NaN payloads. */
+       * directly via agx3_cf_fcmp_reg_abs(), and AGX3C (M5) encodes .abs and
+       * f16/f32 widths directly via agx3_cf_fcmp_width_m5(), when neither
+       * operand has .neg; strict LT/GT without .abs has a native single-
+       * negated encoding. Materialize any remaining .abs/.neg modifiers before
+       * RA with exact sign-bit ops, preserving zeros, infinities and NaN
+       * payloads. */
       if (floating) {
          for (unsigned s = 0; s < 2; ++s) {
             agx_index src = I->src[s];
@@ -8363,17 +8386,25 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
                I->src[0].type != AGX_INDEX_IMMEDIATE &&
                I->src[1].type != AGX_INDEX_IMMEDIATE &&
                (I->src[0].neg != I->src[1].neg);
-            const bool native_abs =
+            const bool native_abs_agx3b =
                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                can_abs_fcond &&
+               I->src[0].size == AGX_SIZE_32 &&
+               I->src[1].size == AGX_SIZE_32;
+            const bool native_abs_agx3c =
+               m5_fcmp &&
+               (I->src[0].size == AGX_SIZE_16 ||
+                I->src[0].size == AGX_SIZE_32) &&
+               (I->src[1].size == AGX_SIZE_16 ||
+                I->src[1].size == AGX_SIZE_32);
+            const bool native_abs =
+               (native_abs_agx3b || native_abs_agx3c) &&
                !I->src[0].neg && !I->src[1].neg &&
                (I->src[0].abs || I->src[1].abs) &&
                I->src[0].type != AGX_INDEX_IMMEDIATE &&
                I->src[1].type != AGX_INDEX_IMMEDIATE &&
                I->src[0].type != AGX_INDEX_NULL &&
                I->src[1].type != AGX_INDEX_NULL &&
-               I->src[0].size == AGX_SIZE_32 &&
-               I->src[1].size == AGX_SIZE_32 &&
                agx_channels(I->src[0]) == 1 &&
                agx_channels(I->src[1]) == 1 &&
                !I->src[0].memory && !I->src[1].memory;
@@ -8593,9 +8624,9 @@ agx_lower_agx3_widening_int(agx_context *ctx)
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
       const bool wide_imad =
-         (agx3b || g18g) && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
-         I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_64 &&
-         agx_channels(I->dest[0]) == 1;
+         agx_isa_is_agx3(ctx->key->dev.encoding) && I->op == AGX_OPCODE_IMAD &&
+         I->nr_srcs == 3 && I->nr_dests == 1 &&
+         I->dest[0].size == AGX_SIZE_64 && agx_channels(I->dest[0]) == 1;
       if (!wide_imad &&
           (!((I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3) ||
              (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && !I->saturate)) ||
@@ -8632,12 +8663,13 @@ agx_lower_agx3_widening_int(agx_context *ctx)
            (agx3b && agx3b_native_half_iadd_imm(I))))
          continue;
 
-      /* On AGX3B, shifted IADD of a 16-bit half with zero (`0 + (h << k)`)
-       * or with itself (`h + (h << k)`, same extension) has no native
-       * mixed-width IADD form, but is bit-exact with a single native 16-bit
-       * widening `imad d32, h, #(1<<k | 1+(1<<k)), #0` instead of a 4-op
+      /* On AGX3B and AGX3C (non-AGX3D), shifted IADD of a 16-bit half with zero
+       * (`0 + (h << k)`) or with itself (`h + (h << k)`, same extension) has no
+       * native mixed-width IADD form, but is bit-exact with a single native
+       * 16-bit widening `imad d32, h, #(1<<k | 1+(1<<k)), #0` instead of a 4-op
        * SIGNEXT expansion. */
-      if (agx3b && !ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_IADD &&
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
+          I->op == AGX_OPCODE_IADD &&
           !I->saturate && I->shift >= 1 && I->shift <= 4 &&
           I->dest[0].size == AGX_SIZE_32 &&
           I->src[1].type == AGX_INDEX_NORMAL && !I->src[1].memory &&
@@ -8661,10 +8693,10 @@ agx_lower_agx3_widening_int(agx_context *ctx)
          }
       }
 
-      /* AGX3B natively encodes 32-bit IMAD/IMSUB with 16-bit half
-       * multiplicands (plain=sext, abs=zext) when the addend is absent (#0)
-       * or a 32-bit register (matching agx3_imad_encode). */
-      if (agx3b && !ctx->key->dev.emit_agx3d &&
+      /* AGX3B and AGX3C (non-AGX3D) natively encode 32-bit IMAD/IMSUB with
+       * 16-bit half multiplicands (plain=sext, abs=zext) when the addend is
+       * absent (#0) or a 32-bit register (matching agx3_imad_encode). */
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
           I->op == AGX_OPCODE_IMAD && !I->saturate && I->shift == 0 &&
           I->dest[0].size == AGX_SIZE_32) {
          agx_index a = I->src[0], m = I->src[1], c = I->src[2];
@@ -16515,9 +16547,10 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
    if (!agx3b && !m5)
       NIR_PASS(late_progress, nir, agx_nir_lower_f2f16_rtz);
    /* Narrow long-lived 32-bit values provably in [-32768, 32767] to 16-bit
-    * signed halves on AGX3B after lower_algebraic_late so imul(ext, 1<<k)
-    * rewrites stay native 16-bit widening imads instead of reverting to ishl. */
-   if (agx3b && !g18_scans)
+    * signed halves on AGX3B and AGX3C (non-AGX3D) after lower_algebraic_late
+    * so imul(ext, 1<<k) rewrites stay native 16-bit widening imads instead of
+    * reverting to ishl. */
+   if ((agx3b || m5) && !g18_scans)
       NIR_PASS(late_progress, nir, agx_nir_opt_narrow_signed_half);
    NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
    if (g18_scans)
@@ -24418,7 +24451,7 @@ agx_opt_fuse_imad_add(agx_context *ctx)
 
                /* On AGX3, ensure half multiplicands still match native rules. */
                if (agx3 && (a.size == AGX_SIZE_16 || b.size == AGX_SIZE_16)) {
-                  if (!agx3b || emit_agx3d || a.neg || b.neg ||
+                  if (emit_agx3d || a.neg || b.neg ||
                       other.type != AGX_INDEX_NORMAL ||
                       other.size != AGX_SIZE_32)
                      continue;
