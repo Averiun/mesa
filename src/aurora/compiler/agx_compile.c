@@ -35479,6 +35479,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    enum {
       NIR_PRESSURE_PHI_LOADS = 0,
       NIR_PRESSURE_PACK_DISJOINT_PHIS,
+      NIR_PRESSURE_SINK_LCA_CONST_SPLIT,
       NIR_PRESSURE_SINK_LCA,
       NIR_PRESSURE_HOIST_FANIN,
       NIR_PRESSURE_SINK_LOOPS,
@@ -35486,6 +35487,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    };
    nir_shader *phi_loads_nir = NULL;
    nir_shader *pack_phis_nir = NULL;
+   nir_shader *lca_const_split_nir = NULL;
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
@@ -35497,7 +35499,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    bool nir_pressure_improved = false;
    if (agx3_main && impl->function->is_entrypoint) {
       nir_shader **owned[NIR_PRESSURE_COUNT] = {
-         &phi_loads_nir, &pack_phis_nir, &lca_nir, &hoist_nir, &sink_loop_nir,
+         &phi_loads_nir,      &pack_phis_nir, &lca_const_split_nir,
+         &lca_nir,            &hoist_nir,     &sink_loop_nir,
       };
 
       for (unsigned pi = 0; pi < NIR_PRESSURE_COUNT; ++pi) {
@@ -35542,8 +35545,13 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             if (impl->num_blocks < 5 ||
                 !agx_nir_has_pack_disjoint_phi_candidate(nir))
                continue;
+         } else if (pi == NIR_PRESSURE_SINK_LCA_CONST_SPLIT) {
+            if (!is_spilling || impl->num_blocks < 3 ||
+                nir->info.stage != MESA_SHADER_VERTEX ||
+                !agx_nir_has_loop(nir))
+               continue;
          } else if (pi == NIR_PRESSURE_SINK_LCA) {
-            if (impl->num_blocks < 3 ||
+            if (lca_split_applied || impl->num_blocks < 3 ||
                 (is_spilling && m5_fragment && !agx3b_main &&
                  agx_nir_has_loop(nir)))
                continue;
@@ -35574,6 +35582,14 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             changed = agx_nir_opt_pack_disjoint_phis(cand_nir);
             if (changed)
                nir_opt_dce(cand_nir);
+         } else if (pi == NIR_PRESSURE_SINK_LCA_CONST_SPLIT) {
+            /* On spilling looping vertex shaders, try splitting loop-crossing
+             * constant loads first without general load sinking/cloning so
+             * shaders that clear all spills cleanly avoid duplicating in-loop
+             * and sequential divergent buffer loads. */
+            split_loop_consts = true;
+            changed = agx_nir_opt_sink_to_lca_split(cand_nir, key->dev.encoding,
+                                                    false, true);
          } else if (pi == NIR_PRESSURE_SINK_LCA) {
             split_loop_consts = is_spilling &&
                                 nir->info.stage == MESA_SHADER_VERTEX &&
@@ -35616,6 +35632,64 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             &shifted, 0, false, selected_sched_mode, hoist_window,
             selected_hoist_ra_cap, 0, 0, 0, NULL, NULL,
             split_loop_consts ? &vtx_cand_snap : NULL, NULL);
+
+         /* If splitting loop-crossing constant loads reduced spills on a
+          * looping vertex shader without fully clearing them yet, pair it with
+          * fan-in ALU hoisting so near-clean shaders can clear the remaining
+          * spills without falling through to general divergent load cloning. */
+         if (pi == NIR_PRESSURE_SINK_LCA_CONST_SPLIT && ok &&
+             (agx_spill_ops(&info.stats) > 0 ||
+              agx_effective_scratch_B(&info) > 0) &&
+             (agx_spill_ops(&info.stats) < agx_spill_ops(&out->stats) ||
+              agx_effective_scratch_B(&info) < agx_effective_scratch_B(out))) {
+            nir_shader *const_hoist_nir = nir_shader_clone(NULL, cand_nir);
+            if (const_hoist_nir) {
+               const_hoist_nir->options = cand_nir->options;
+               if (agx_nir_opt_hoist_fanin_alu(const_hoist_nir)) {
+                  nir_function_impl *const_hoist_impl =
+                     nir_shader_get_entrypoint(const_hoist_nir);
+                  struct util_dynarray const_hoist_trial = {0};
+                  bool const_hoist_ok =
+                     agx_copy_prefix(&const_hoist_trial, binary, prefix);
+                  struct agx_shader_info const_hoist_info = initial_out;
+                  struct agx_shader_key const_hoist_key = initial_key;
+                  unsigned const_hoist_offset = 0;
+                  bool const_hoist_shifted = false;
+                  struct agx_pre_ilp_snapshot const_hoist_snap = {0};
+                  const_hoist_ok =
+                     const_hoist_ok &&
+                     agx_compile_function_nir_ex(
+                        const_hoist_nir, const_hoist_impl, &const_hoist_key,
+                        &const_hoist_trial, &const_hoist_info,
+                        &const_hoist_offset, 0, selected_sampled_cap,
+                        selected_budget, opt_select_shifted_half,
+                        &const_hoist_shifted, 0, false, selected_sched_mode,
+                        hoist_window, selected_hoist_ra_cap, 0, 0, 0, NULL,
+                        NULL, &const_hoist_snap, NULL);
+                  if (const_hoist_ok &&
+                      !agx_spill_ops(&const_hoist_info.stats) &&
+                      !agx_effective_scratch_B(&const_hoist_info)) {
+                     util_dynarray_fini(&trial);
+                     trial = const_hoist_trial;
+                     info = const_hoist_info;
+                     trial_key = const_hoist_key;
+                     offset = const_hoist_offset;
+                     shifted = const_hoist_shifted;
+                     ralloc_free(vtx_cand_snap.ctx);
+                     vtx_cand_snap = const_hoist_snap;
+                     const_hoist_snap = (struct agx_pre_ilp_snapshot){0};
+                     ralloc_free(cand_nir);
+                     cand_nir = const_hoist_nir;
+                     cand_impl = const_hoist_impl;
+                     const_hoist_nir = NULL;
+                  } else {
+                     util_dynarray_fini(&const_hoist_trial);
+                     ralloc_free(const_hoist_snap.ctx);
+                  }
+               }
+               ralloc_free(const_hoist_nir);
+            }
+         }
 
          /* When hoisting fan-in ALU to block-end still leaves a spilling
           * shader spilling, try placing each hoisted instruction right after
@@ -35953,14 +36027,17 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   cand_spills + 16u <= base_spills &&
                   agx_weighted_waits(&info) <=
                      agx_weighted_waits(out) + (base_spills - cand_spills) / 8u;
+               const bool cand_clean =
+                  !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
                take =
-                  (spill_better &&
-                   (weighted_waits_ok ||
-                    agx_trial_carriers(&info) <=
-                       agx_trial_carriers(out) + carrier_slack) &&
-                   (pi != NIR_PRESSURE_SINK_LOOPS ||
-                    agx_frag_sink_retry_better(out, &info))) ||
-                  agx_same_spills_but_shorter(out, &info);
+                  (pi != NIR_PRESSURE_SINK_LCA_CONST_SPLIT || cand_clean) &&
+                  ((spill_better &&
+                    (weighted_waits_ok ||
+                     agx_trial_carriers(&info) <=
+                        agx_trial_carriers(out) + carrier_slack) &&
+                    (pi != NIR_PRESSURE_SINK_LOOPS ||
+                     agx_frag_sink_retry_better(out, &info))) ||
+                   agx_same_spills_but_shorter(out, &info));
             } else {
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
@@ -36173,7 +36250,9 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             *owned[pi] = cand_nir;
             nir = cand_nir;
             impl = cand_impl;
-            if (pi == NIR_PRESSURE_SINK_LCA && split_loop_consts)
+            if ((pi == NIR_PRESSURE_SINK_LCA_CONST_SPLIT ||
+                 pi == NIR_PRESSURE_SINK_LCA) &&
+                split_loop_consts)
                lca_split_applied = true;
             ralloc_free(snap.ctx);
             if (split_loop_consts && vtx_cand_snap.ctx) {
@@ -38209,6 +38288,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
+   ralloc_free(lca_const_split_nir);
    ralloc_free(pack_phis_nir);
    ralloc_free(phi_loads_nir);
    if (agx_compile_should_abort())
