@@ -930,6 +930,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    rb_tree_init(&mem->image_va_binds);
    rb_tree_init(&mem->buffer_va_binds);
+   list_inithead(&mem->sparse_direct_binds);
    hk_device_memory_init_linear_alias(mem);
    if (dedicated_info)
       mem->dedicated_buffer = dedicated_info->buffer;
@@ -1079,6 +1080,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
       simple_mtx_unlock(&dev->host_alias.lock);
    }
    if (mem->sparse_direct_bind_counted ||
+       p_atomic_read(&mem->sparse_direct_bind_live) ||
        p_atomic_read(&dev->sparse_alias.bo_entries_live))
       hk_sparse_alias_memory_free(dev, mem);
    hk_g17p_storage_dev_forget_memory(dev, mem);

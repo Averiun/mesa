@@ -15398,6 +15398,113 @@ test_ro_shadow_merge_and_selective_sites(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* Transfer writes targeting read-only sampled sparse images
+ * (hk_image_is_sparse_ro_only()) must emit a memory-scoped visibility flush
+ * even when dev->alias_live == 0 so aliased tiles read the freshly written
+ * bytes, while leaving ordinary non-sparse transfers and #4772 deferrals
+ * unaffected. */
+static void
+test_sparse_ro_xfer_write_memory_flush(void)
+{
+   struct fixture f;
+
+   /* 1. M5/G17S with alias_live == 0 and ro_shadow_live == 1:
+    *    hk_cmd_finish_sparse_ro_xfer_write() upgrades the open CDM transfer
+    *    stream to FLUSH_MEMORY (0x6000157c) and restores sparse_ro_xfer_write. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   p_atomic_set(&f.dev.ro_shadow_live, 1);
+   assert(p_atomic_read(&f.dev.alias_live) == 0);
+   assert(!hk_cdm_alias_scope(&f.dev));
+
+   f.cmd.state.sparse_ro_xfer_write = true;
+   emit_native_launch(&f);
+   const uint32_t mem_word = memory_flush_record(&f);
+   assert(f.cs.memory_flush_end != f.cs.current);
+
+   hk_cmd_finish_sparse_ro_xfer_write(&f.cmd, false);
+   assert(!f.cmd.state.sparse_ro_xfer_write);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(agx3_cmdstream_load_le32((uint8_t *)f.cs.current -
+                                   AGX3_CDM_BARRIER_SIZE) == mem_word);
+
+   /* Nested restore preserves prev_state == true. */
+   f.cmd.state.sparse_ro_xfer_write = true;
+   emit_native_launch(&f);
+   hk_cmd_finish_sparse_ro_xfer_write(&f.cmd, true);
+   assert(f.cmd.state.sparse_ro_xfer_write);
+   assert(f.cs.memory_flush_end == f.cs.current);
+
+   /* Mid-transfer CDM stream close (hk_cdm_end_stream_flush) while
+    * sparse_ro_xfer_write is active must also emit FLUSH_MEMORY even when
+    * alias_live == 0 so earlier rotated streams are not left device-scoped. */
+   emit_native_launch(&f);
+   assert(f.cs.memory_flush_end != f.cs.current);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(agx3_cmdstream_load_le32((uint8_t *)f.cs.current -
+                                   AGX3_CDM_BARRIER_SIZE) == mem_word);
+   f.cmd.state.sparse_ro_xfer_write = false;
+   alias_copy_fixture_fini(&f);
+
+   /* 1b. G18G open stream whose transfer dispatch already emitted FLUSH_MEMORY
+    *     inline with overlap_precomp_end / app_dispatch_end armed: finishing
+    *     the sparse RO transfer write must clear both elision markers so a
+    *     following overlapping launch cannot rewind and strip FLUSH_MEMORY. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G18G, 18, 4, 0);
+   p_atomic_set(&f.dev.ro_shadow_live, 1);
+   assert(p_atomic_read(&f.dev.alias_live) == 0);
+   f.cmd.state.sparse_ro_xfer_write = true;
+   emit_native_launch(&f);
+   hk_cdm_visibility_flush(&f.dev, &f.cs, true);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   f.cs.overlap_precomp_end = f.cs.current;
+   f.cs.app_dispatch_end = f.cs.current;
+   hk_cmd_finish_sparse_ro_xfer_write(&f.cmd, false);
+   assert(!f.cmd.state.sparse_ro_xfer_write);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(f.cs.overlap_precomp_end == NULL);
+   assert(f.cs.app_dispatch_end == NULL);
+   alias_copy_fixture_fini(&f);
+
+   /* 2. G16G (agx_chip_cdm_flush_reaches_render_stores == true):
+    *    (a) CDM transfer upgrades the open stream to wide-visibility
+    *        0x600215fe even with alias_live == 0.
+    *    (b) VDM meta transfer (last stream == HK_CS_VDM) triggers
+    *        hk_flush_render_stores(). */
+   alias_copy_fixture_init(&f, AGX_CHIP_G16G, 16, 4, 0);
+   assert(agx_chip_cdm_flush_reaches_render_stores(f.dev.dev.chip));
+   emit_native_launch(&f);
+   f.cmd.state.sparse_ro_xfer_write = true;
+   hk_cmd_finish_sparse_ro_xfer_write(&f.cmd, false);
+   assert(!f.cmd.state.sparse_ro_xfer_write);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(agx3_cmdstream_load_le32((uint8_t *)f.cs.current -
+                                   AGX3_CDM_BARRIER_SIZE) ==
+          memory_flush_record(&f));
+
+   /* Append a trailing VDM stream with pending render_stores; keep f.cs open
+    * as the CDM target so hk_flush_render_stores() flushes in place without
+    * needing kernel BO allocation. */
+   struct hk_cs vdm = {
+      .cmd = &f.cmd,
+      .type = HK_CS_VDM,
+      .stats = {.cmds = 1},
+   };
+   list_addtail(&vdm.node, &f.cmd.control_streams);
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING;
+   f.cmd.pass_merge.valid = true;
+   f.cmd.state.sparse_ro_xfer_write = true;
+   hk_cmd_finish_sparse_ro_xfer_write(&f.cmd, false);
+   assert(!f.cmd.state.sparse_ro_xfer_write);
+   assert(f.cmd.state.render_stores == 0);
+   assert(!f.cmd.pass_merge.valid);
+   assert(f.cmd.render_pack.tail_why &&
+          strcmp(f.cmd.render_pack.tail_why, "render store flush") == 0);
+   list_del(&vdm.node);
+   alias_copy_fixture_fini(&f);
+}
+
 /* Interleaved optimal-image compute + pure-buffer coherent global-store
  * transfers stay deferred on single-die AGX3 (G15S/G16G/G17P/G17S) while
  * failing closed on every image/texel/alias/meta/dual-die/stream-close hazard;
@@ -16928,6 +17035,7 @@ main(void)
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
    test_ro_shadow_merge_and_selective_sites();
+   test_sparse_ro_xfer_write_memory_flush();
    test_agx3_optimal_image_interleaved_buffer_xfer_and_flush_space();
    test_agx3_linear_image_buffer_subrange_alias();
    test_agx3_clean_vis_layout_undef_and_cond_render();

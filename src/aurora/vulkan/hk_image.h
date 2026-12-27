@@ -120,6 +120,9 @@ struct hk_image_plane {
     * pinning HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
    bool sparse_alias_tracked;
    struct hk_sparse_va_table sparse_va_table;
+   /* Exact page-range direct binding record in dev->sparse_alias when bound
+    * directly to a VkDeviceMemory (!plane->va). */
+   struct hk_sparse_direct_bind sparse_direct_bind;
 };
 
 /* VK_EXT_descriptor_buffer capture/replay data of an image: the VAs of a
@@ -153,6 +156,14 @@ struct hk_image {
     * DEPTH_STENCIL_ATTACHMENT usage (before TRANSFER_DST adds COLOR_ATTACHMENT
     * internally for meta operations). */
    bool app_attachment;
+
+   /* True when the application's image and stencil usages are a non-empty
+    * subset of TRANSFER_SRC | TRANSFER_DST | SAMPLED (captured before
+    * hk_image_init() augments vk.usage with internal meta bits). Such a sparse
+    * image can never be written by shaders, render-pass attachments, or host
+    * image copies—only by TRANSFER_DST commands, which explicitly flush to
+    * memory (hk_cmd_finish_sparse_ro_xfer_write()). */
+   bool sparse_ro_only;
 
    /* True if this image is a linear shader image (VK_IMAGE_TILING_LINEAR or
     * linear DRM modifier with SAMPLED or STORAGE usage). */
@@ -265,6 +276,13 @@ hk_image_single_va_sparse(const struct hk_device *dev,
                           const struct hk_image *image)
 {
    return hk_image_flags_single_va_sparse(dev, image->vk.create_flags);
+}
+
+static inline bool
+hk_image_is_sparse_ro_only(const struct hk_image *image)
+{
+   return image && image->sparse_ro_only &&
+          (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
 }
 
 void hk_image_promote_alias_fd(struct hk_device *dev,

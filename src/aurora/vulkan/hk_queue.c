@@ -3233,6 +3233,7 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
             b->dev, b->alias_table, b->va->size_B, b->alias_ops.data,
             util_dynarray_num_elements(&b->alias_ops,
                                        struct hk_sparse_alias_bind_op),
+            b->image != NULL && b->image->sparse_ro_only,
             &deferred_alias_drop);
       }
 

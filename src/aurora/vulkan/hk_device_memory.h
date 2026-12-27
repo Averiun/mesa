@@ -168,12 +168,22 @@ struct hk_device_memory {
    uint32_t alias_fd_global;
 
    /* Protected by dev->sparse_alias.lock: true once this memory's non-sparse
-    * binding has been counted in its BO's direct_bind_count. */
+    * binding has been counted in its BO's whole_bo_direct_binds (conservative
+    * whole-BO fallback when per-page direct range tracking is unavailable). */
    bool sparse_direct_bind_counted;
    /* Protected by dev->sparse_alias.lock: epoch of the hk_sparse_bo_entry
     * where this memory object is currently counted in mem_owner_count
     * (0 when not registered on any live entry). */
    uint64_t sparse_bo_owner_epoch;
+   /* Protected by dev->sparse_alias.lock: live exact page-range direct binds
+    * (hk_sparse_direct_bind::link) on this allocation. sparse_direct_bind_live
+    * is an atomic count gating fast bypass in hk_FreeMemory();
+    * sparse_direct_ever_tracked is set atomically before has_buffer_binding /
+    * has_direct_image_binding so sparse binds fall back fail-closed only when
+    * an allocation received an untracked direct bind. */
+   struct list_head sparse_direct_binds;
+   uint32_t sparse_direct_bind_live;
+   bool sparse_direct_ever_tracked;
 
    /* Dedicated buffer handle from VkMemoryDedicatedAllocateInfo, if any.
     * Per VUID-vkBindBufferMemory-memory-01508, no other buffer or image may
