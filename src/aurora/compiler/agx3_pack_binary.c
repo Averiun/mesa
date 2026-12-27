@@ -19144,15 +19144,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       }
    }
 
-   const struct agx3_slot_entry input_entry = {
-      .token = AGX3_SLOT_CPROG_INPUT_TOKEN, .slot = 6,
-   };
-   if (active_coord_resource != UINT32_MAX ||
-       (resource_count &&
-        !agx3_resource_lower(resources, resource_count, resource_uses,
-                              resource_use_count, sl, count,
-                              AGX3_SLOT_RESOURCE_HALVES, resource_bases, sl)))
-      AGX3_PACK_FAIL();
    /* Structured levels: an if or loop push opens one, pop_exec n closes n
     * and an else switches arms. The arms of a forward if join (agx3_slot_core.h)
     * when the pop closing it closes nothing else: the if keeps results in
@@ -19281,6 +19272,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       }
    }
 
+   /* Lower resource lifetimes after populating structured CF fields so
+    * completion ranking sees joined arms, breaks, and CF drains. */
+   if (active_coord_resource != UINT32_MAX ||
+       (resource_count &&
+        !agx3_resource_lower(resources, resource_count, resource_uses,
+                              resource_use_count, sl, count,
+                              AGX3_SLOT_RESOURCE_HALVES, resource_bases, sl)))
+      AGX3_PACK_FAIL();
+
+   const struct agx3_slot_entry input_entry = {
+      .token = AGX3_SLOT_CPROG_INPUT_TOKEN, .slot = 6,
+   };
    if (!agx3_slot_assign_with_entry(sl, count, nslots, &input_entry,
                                     cprog_imports ? 1 : 0, res)) {
       /* Fall back to draining at every control-flow boundary. */

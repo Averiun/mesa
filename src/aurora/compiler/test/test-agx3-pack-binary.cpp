@@ -31458,6 +31458,132 @@ TEST_F(AGX3PackBinary, StageCacheDoesNotOverlapLivePublication)
    }
 }
 
+TEST_F(AGX3PackBinary, ResourceLoweringRespectsIfElseFallbackWrites)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+      for (bool consume_between : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "enc=" << enc
+                      << " consume_between=" << consume_between);
+         key.dev.chip = m5 ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_block *entry = agx_start_block(b->shader);
+         agx_block *then1 = agx_test_block(b->shader);
+         agx_block *else1 = agx_test_block(b->shader);
+         agx_block *pop1 = agx_test_block(b->shader);
+         agx_block *then2 = agx_test_block(b->shader);
+         agx_block *else2 = agx_test_block(b->shader);
+         agx_block *pop2 = agx_test_block(b->shader);
+
+         agx_index pub_coord = agx_register(0, AGX_SIZE_32);
+         pub_coord.channels_m1 = m5 ? 2 : 1;
+         agx_index dst1 = agx_register(8, AGX_SIZE_32);
+         dst1.channels_m1 = 3;
+         agx_index dst2 = agx_register(16, AGX_SIZE_32);
+         dst2.channels_m1 = 3;
+
+         auto emit_pub_sample = [&](agx_builder *tb, agx_index dst,
+                                    unsigned res_id) {
+            if (m5) {
+               agx_publish_texture_scalar_agx3(
+                  tb, agx_register(0, AGX_SIZE_32),
+                  agx_register(2, AGX_SIZE_32), agx_register(4, AGX_SIZE_32),
+                  res_id);
+            } else {
+               agx_publish_texture_agx3(tb, pub_coord, agx_null(), res_id);
+            }
+            agx_instr *sample = agx_texture_sample_to(
+               tb, dst, pub_coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(),
+               m5 ? AGX_DIM_3D : AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false,
+               false, false, AGX_GATHER_NONE, false);
+            sample->mask = 15;
+            sample->src[0] =
+               agx_get_vec_index(res_id, AGX_SIZE_32, m5 ? 3 : 2);
+            sample->src[0].type = AGX_INDEX_RESOURCE;
+         };
+
+         agx_begin_cf(b);
+         agx_if_icmp(b, agx_register(30, AGX_SIZE_32),
+                     agx_register(32, AGX_SIZE_32), 1, AGX_ICOND_ULT, false,
+                     else1);
+         agx_jmp_exec_none(b, else1);
+         agx_block_add_successor(entry, then1);
+         agx_block_add_successor(entry, else1);
+
+         agx_builder tb1 = agx_init_builder(b->shader, agx_after_block(then1));
+         emit_pub_sample(&tb1, dst1, 1);
+         agx_block_add_successor(then1, else1);
+
+         agx_builder eb1 = agx_init_builder(b->shader, agx_after_block(else1));
+         agx_else_fcmp(&eb1, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                       pop1);
+         agx_jmp_exec_none(&eb1, pop1);
+         for (unsigned c = 0; c < 4; ++c)
+            agx_mov_imm_to(&eb1, agx_register(8 + 2 * c, AGX_SIZE_32), 0);
+         agx_block_add_successor(else1, pop1);
+
+         agx_builder pb1 = agx_init_builder(b->shader, agx_after_block(pop1));
+         agx_pop_exec(&pb1, 1);
+         if (consume_between) {
+            agx_device_store(&pb1, dst1, agx_uniform(0, AGX_SIZE_64),
+                             agx_immediate(0), AGX_FORMAT_I32, 15, 0, false);
+         }
+         agx_if_icmp(&pb1, agx_register(34, AGX_SIZE_32),
+                     agx_register(36, AGX_SIZE_32), 1, AGX_ICOND_ULT, false,
+                     else2);
+         agx_jmp_exec_none(&pb1, else2);
+         agx_block_add_successor(pop1, then2);
+         agx_block_add_successor(pop1, else2);
+
+         agx_builder tb2 = agx_init_builder(b->shader, agx_after_block(then2));
+         emit_pub_sample(&tb2, dst2, 2);
+         agx_block_add_successor(then2, else2);
+
+         agx_builder eb2 = agx_init_builder(b->shader, agx_after_block(else2));
+         agx_else_fcmp(&eb2, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                       pop2);
+         agx_jmp_exec_none(&eb2, pop2);
+         for (unsigned c = 0; c < 4; ++c)
+            agx_mov_imm_to(&eb2, agx_register(16 + 2 * c, AGX_SIZE_32), 0);
+         agx_block_add_successor(else2, pop2);
+
+         agx_builder pb2 = agx_init_builder(b->shader, agx_after_block(pop2));
+         agx_pop_exec(&pb2, 1);
+         if (!consume_between) {
+            agx_device_store(&pb2, dst1, agx_uniform(0, AGX_SIZE_64),
+                             agx_immediate(0), AGX_FORMAT_I32, 15, 0, false);
+         }
+         agx_device_store(&pb2, dst2, agx_uniform(0, AGX_SIZE_64),
+                          agx_immediate(16), AGX_FORMAT_I32, 15, 0, false);
+         agx_stop(&pb2);
+
+         const std::vector<uint8_t> code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+         const auto ops = decode_tex_ops(enc, code.data(), code.size());
+         ASSERT_EQ(ops.size(), 2u);
+         EXPECT_EQ(ops[0].coord, 0u);
+         if (consume_between) {
+            EXPECT_EQ(ops[1].coord, 0u);
+            EXPECT_EQ(b->shader->agx3_staging_halfs, m5 ? 8u : 4u);
+         } else {
+            EXPECT_EQ(ops[1].coord, m5 ? 8u : 4u);
+            EXPECT_NE(ops[0].slot, ops[1].slot);
+            EXPECT_EQ(ops[0].wait, 1u << (ops[0].slot - 1));
+            EXPECT_EQ(ops[1].wait, 1u << (ops[1].slot - 1));
+            EXPECT_EQ(b->shader->agx3_staging_halfs, m5 ? 16u : 8u);
+         }
+      }
+   }
+}
+
 TEST(AGX3VertexExportAlu, Agx3bFullStagedVertexOutputFusionAndPack)
 {
    void *mem = ralloc_context(NULL);
