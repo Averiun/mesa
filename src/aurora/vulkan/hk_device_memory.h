@@ -255,17 +255,23 @@ struct hk_device_memory {
     * (immutable after hk_AllocateMemory). */
    bool host_visible;
 
-   /* Atomic counters and live binding lists for linear-shader-image / buffer
-    * memory-alias tracking, guarded by hk_device::linear_alias_lock.
+   /* Atomic counters, live binding lists, and 128B-quantized byte-range interval
+    * trees for linear-shader-image / buffer memory-alias tracking, guarded by
+    * hk_device::linear_alias_lock.
     * linear_image_buffer_aliased is true while this memory contributes +1 to
-    * hk_device::live_linear_image_buffer_aliases (bound_buffers > 0 &&
-    * bound_linear_shader_images > 0). */
+    * hk_device::live_linear_image_buffer_aliases (at least one bound buffer
+    * overlaps at least one bound linear shader image, or either side is
+    * unbounded/sparse). */
    uint32_t bound_buffers;
    uint32_t bound_linear_shader_images;
+   uint32_t linear_alias_unbounded_buffers;
+   uint32_t linear_alias_unbounded_images;
    bool linear_image_buffer_aliased;
    bool sparse_buffer_bound;
    struct list_head linear_alias_buffers;
    struct list_head linear_alias_images;
+   struct rb_tree linear_alias_buf_tree;
+   struct rb_tree linear_alias_img_tree;
 
    struct hk_memory_shader_reach shader_reach;
 
@@ -420,6 +426,10 @@ void hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
                                              struct hk_device_memory *mem);
 
 void hk_device_memory_init_linear_alias(struct hk_device_memory *mem);
+void hk_device_memory_note_buffer_bind_range(struct hk_device *dev,
+                                             struct hk_device_memory *mem,
+                                             struct hk_buffer *buffer,
+                                             uint64_t offset, uint64_t size);
 void hk_device_memory_note_buffer_bind(struct hk_device *dev,
                                        struct hk_device_memory *mem,
                                        struct hk_buffer *buffer);

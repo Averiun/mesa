@@ -1089,7 +1089,9 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
-         hk_device_memory_note_buffer_bind(dev, mem, buffer);
+         hk_device_memory_note_buffer_bind_range(
+            dev, mem, buffer, pBindInfos[i].memoryOffset,
+            buffer->va ? 0 : buffer->vk.size);
 
          const uint64_t offset = pBindInfos[i].memoryOffset;
          const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);

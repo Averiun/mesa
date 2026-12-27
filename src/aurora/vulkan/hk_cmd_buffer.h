@@ -3120,10 +3120,14 @@ struct hk_compute_state {
    bool cdm_stream_has_images;
    /* True alongside cdm_stream_has_images when every image-writing dispatch in
     * the open AGX3 CDM stream since the last strong flush is known to write
-    * only non-texel-buffer images (reads_texel_buffers == false, non-meta).
+    * only non-texel-buffer images (writes_texel_buffers == false, non-meta).
     * Zero-initialized to false so manual test setups and unknown/meta/texel
     * image writers fail closed. */
    bool cdm_stream_optimal_images_only;
+   /* AGX3 CDM: bloom filter of optimal images written in the open compute
+    * stream since the last strong visibility flush (hk_sync_image_bloom() of
+    * every plane of each written image, or UINT64_MAX if unknown/unsafe/texel). */
+   uint64_t cdm_dirty_img_bloom;
    /* True if any acceleration-structure build/update dispatch ran in the open
     * CDM stream since the last strong visibility flush, so a subsequent
     * ray-traversal dispatch must materialize the deferred visibility flush for
@@ -3555,6 +3559,11 @@ struct hk_cs {
     * (which optimal read-only textures skip because they cannot alias SSBOs),
     * ANY image-reading or image-writing launch materializes this flush. */
    bool pending_image_write_flush;
+   /* AGX3 CDM: bloom of dirty optimal images covered by pending_image_write_flush
+    * (0 when pending_image_write_flush is false; treated as UINT64_MAX if
+    * pending_image_write_flush is set manually with 0 bloom). Subsequent
+    * compute launches accessing only disjoint images keep the flush deferred. */
+   uint64_t pending_img_flush_bloom;
    /* AGX3 CDM: sticky deferred visibility obligation from a compute ->
     * strictly graphics-only barrier (dst_kinds has no compute, transfer, or
     * indirect/predicated compute stages). Kept out of the open stream while
@@ -3596,6 +3605,14 @@ struct hk_cs {
     * allowing optimal-texture-reading SSBO compute shaders to defer flushes
     * under weak ordering. */
    bool has_unflushed_xfer_image_write;
+   /* AGX3 CDM: true while every unflushed transfer write in this CDM stream
+    * came from a tracked global-store pure-buffer transfer
+    * (xfer_global_store_recording && img_bloom_known && img_bloom == 0 &&
+    * !has_unflushed_xfer_image_write && !has_unflushed_tiled_upload). Cleared
+    * on any strong flush, image transfer, tiled upload, or non-global/unknown
+    * transfer so pure-buffer copies can coexist with optimal-image compute
+    * dispatches under weak ordering when live_linear_image_buffer_aliases == 0. */
+   bool has_unflushed_xfer_buffer_only;
 
    /* AGX3 CDM: sticky deferred visibility obligation from a TRANSFER_WRITE ->
     * non-TRANSFER barrier recorded while this stream holds transfer writes.
@@ -5372,6 +5389,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
       a->pending_image_write_flush = false;
+      a->pending_img_flush_bloom = 0;
       a->pending_gfx_visibility_flush = false;
       a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
@@ -5390,6 +5408,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
+      a->has_unflushed_xfer_buffer_only = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
       a->pending_xfer_chain = false;
@@ -5421,6 +5440,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
       a->pending_image_write_flush = false;
+      a->pending_img_flush_bloom = 0;
       a->pending_gfx_visibility_flush = false;
       a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
@@ -5439,6 +5459,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
+      a->has_unflushed_xfer_buffer_only = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
       a->pending_xfer_chain = false;
@@ -7428,8 +7449,9 @@ bool hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * stream that already contains texel-buffer/meta image writes back to
  * optimal-only. */
 static inline void
-hk_cdm_note_image_write(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
-                        bool writes_texel_buffers)
+hk_cdm_note_image_write_bloom(struct hk_cmd_buffer *cmd,
+                              const struct hk_cs *cs,
+                              bool writes_texel_buffers, uint64_t write_bloom)
 {
    if (cs != cmd->current_cs.cs)
       return;
@@ -7439,6 +7461,127 @@ hk_cdm_note_image_write(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    } else if (writes_texel_buffers) {
       cmd->state.cs.cdm_stream_optimal_images_only = false;
    }
+   cmd->state.cs.cdm_dirty_img_bloom |=
+      writes_texel_buffers ? UINT64_MAX
+                           : (write_bloom ? write_bloom : UINT64_MAX);
+}
+
+static inline void
+hk_cdm_note_image_write(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                        bool writes_texel_buffers)
+{
+   hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_buffers, UINT64_MAX);
+}
+
+static inline bool
+hk_cdm_meta_blocks_image_defer(const struct hk_cmd_buffer *cmd)
+{
+   return cmd->in_meta &&
+          !(cmd->state.xfer_global_store_recording && cmd->sync.xfer_depth > 0 &&
+            cmd->sync.xfer_dst.img_bloom_known &&
+            cmd->sync.xfer_dst.img_bloom == 0);
+}
+
+/* Update per-stream unflushed transfer flags while preserving fail-closed
+ * semantics when an earlier transfer in the same stream was not a tracked
+ * pure-buffer global-store transfer. */
+static inline void
+hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   const bool had_unflushed_xfer = cs->has_unflushed_xfer_write;
+   const bool xfer_img_write = !cmd->sync.xfer_dst.img_bloom_known ||
+                               cmd->sync.xfer_dst.img_bloom != 0;
+   cs->has_unflushed_xfer_write = true;
+   if (xfer_img_write) {
+      cs->has_unflushed_xfer_image_write = true;
+      cs->has_unflushed_xfer_buffer_only = false;
+   } else if (!cmd->state.xfer_global_store_recording ||
+              cs->has_unflushed_xfer_image_write ||
+              cs->has_unflushed_tiled_upload ||
+              (had_unflushed_xfer && !cs->has_unflushed_xfer_buffer_only)) {
+      cs->has_unflushed_xfer_buffer_only = false;
+   } else {
+      cs->has_unflushed_xfer_buffer_only = true;
+   }
+}
+
+/* Compute exact bloom filters of images accessed (read or written) and
+ * storage images written by the currently bound compute descriptors. Fails
+ * closed to UINT64_MAX on meta dispatches, descriptor buffers, texel buffers,
+ * UAB compute image layouts, unsafe/aliasing images, or empty bloom when the
+ * shader reports image accesses/writes. */
+static inline void
+hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
+                           const struct hk_shader *s,
+                           const struct hk_linked_shader *linked,
+                           bool writes_images, bool accesses_images,
+                           uint64_t *access_bloom_out,
+                           uint64_t *write_bloom_out)
+{
+   (void)linked;
+   if (!accesses_images && !writes_images) {
+      *access_bloom_out = 0;
+      *write_bloom_out = 0;
+      return;
+   }
+
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
+       desc->buffer_active != 0) {
+      *access_bloom_out = UINT64_MAX;
+      *write_bloom_out = writes_images ? UINT64_MAX : 0;
+      return;
+   }
+
+   uint64_t access_bloom = 0;
+   uint64_t write_bloom = 0;
+   uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
+   u_foreach_bit(idx, active_sets) {
+      if (desc->push_active & BITFIELD_BIT(idx)) {
+         const struct hk_push_descriptor_set *push = desc->push[idx];
+         if (!push || push->cs_img_unsafe) {
+            access_bloom = UINT64_MAX;
+            if (writes_images)
+               write_bloom = UINT64_MAX;
+            break;
+         }
+         access_bloom |= push->cs_img_bloom;
+         if (writes_images) {
+            if (push->cs_storage_img_unsafe)
+               write_bloom = UINT64_MAX;
+            else
+               write_bloom |= push->cs_storage_img_bloom;
+         }
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[idx];
+         if (!set || !set->layout || set->layout->has_uab_cs_images ||
+             __atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED)) {
+            access_bloom = UINT64_MAX;
+            if (writes_images)
+               write_bloom = UINT64_MAX;
+            break;
+         }
+         access_bloom |= __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
+         if (writes_images) {
+            if (__atomic_load_n(&set->cs_storage_img_unsafe, __ATOMIC_RELAXED))
+               write_bloom = UINT64_MAX;
+            else
+               write_bloom |=
+                  __atomic_load_n(&set->cs_storage_img_bloom, __ATOMIC_RELAXED);
+         }
+      }
+   }
+
+   if (writes_images && write_bloom == 0)
+      write_bloom = UINT64_MAX;
+   if (accesses_images && access_bloom == 0)
+      access_bloom = UINT64_MAX;
+   /* Include write_bloom in access_bloom so WAW on a dirty image flushes too. */
+   access_bloom |= write_bloom;
+
+   *access_bloom_out = access_bloom;
+   *write_bloom_out = write_bloom;
 }
 
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
@@ -7469,6 +7612,12 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
 /* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
  * hk_cmd_xfer_one_address() describes. Such a launch ends with
  * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd,
+                                      struct hk_cs *cs, bool needs_flush,
+                                      bool writes_images,
+                                      bool writes_texel_buffers,
+                                      bool one_address, uint64_t access_bloom,
+                                      uint64_t write_bloom);
 void hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                    bool needs_flush, bool writes_images,
                                    bool writes_texel_buffers,
@@ -9504,10 +9653,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       (*ptr)->sync.xfer_img_bloom |=
          cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
                                             : UINT64_MAX;
-      (*ptr)->has_unflushed_xfer_write = true;
-      if (!cmd->sync.xfer_dst.img_bloom_known ||
-          cmd->sync.xfer_dst.img_bloom != 0)
-         (*ptr)->has_unflushed_xfer_image_write = true;
+      hk_cs_note_xfer_write_flags(cmd, *ptr);
       if (agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
          hk_sync_note_xfer_write(cmd, *ptr);
    }
@@ -12102,12 +12248,8 @@ hk_g18_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cs->pending_xfer_chain = false;
       cs->pending_xfer_reaches = 0;
    }
-   if (unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass) {
-      cs->has_unflushed_xfer_write = true;
-      if (!cmd->sync.xfer_dst.img_bloom_known ||
-          cmd->sync.xfer_dst.img_bloom != 0)
-         cs->has_unflushed_xfer_image_write = true;
-   }
+   if (unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass)
+      hk_cs_note_xfer_write_flags(cmd, cs);
 }
 
 void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
@@ -12322,6 +12464,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_dirty_img_bloom = 0;
       cmd->state.cs.cdm_stream_has_as_build = false;
    }
 }
