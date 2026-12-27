@@ -21447,7 +21447,8 @@ agx_batch_note_draw_prims(struct agx_batch *batch,
    if (batch->prims_unknown)
       return;
 
-   if (info->primitive_restart || info->instance_count > 4) {
+   if (info->primitive_restart ||
+       info->instance_count > AGX_NO_OVERFLOW_PRIMITIVES) {
       batch->prims_unknown = true;
       return;
    }
@@ -21455,8 +21456,9 @@ agx_batch_note_draw_prims(struct agx_batch *batch,
    uint64_t p = (uint64_t)u_decomposed_prims_for_vertices(info->mode,
                                                           draw->count) *
                 info->instance_count;
-   if (p > 4 || batch->known_prims + p > 4)
-      batch->known_prims = 5;
+   if (p > AGX_NO_OVERFLOW_PRIMITIVES ||
+       batch->known_prims + p > AGX_NO_OVERFLOW_PRIMITIVES)
+      batch->known_prims = AGX_NO_OVERFLOW_PRIMITIVES + 1;
    else
       batch->known_prims += p;
 }
@@ -24631,6 +24633,10 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    agx_update_descriptors(batch, ctx->fs);
    if (batch->native_rejected)
       return;
+
+   if ((ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory) ||
+       (ctx->fs && ctx->fs->so && ctx->fs->so->info.writes_memory))
+      batch->m5_shader_writes = true;
 
    if (ctx->gs || ctx->in_tess || ctx->streamout.num_targets ||
        (ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory))

@@ -2915,7 +2915,6 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
       struct agx_context *ctx = agx_context(pctx);
       agx_flush_writer(ctx, rsrc, "flush_resource");
       agx_submit_pending(ctx);
-      ctx->batches.barrier_seqnum = ctx->batches.seqnum;
       agx_reap_completed_batches(ctx);
       return;
    }
@@ -2932,7 +2931,6 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
          struct agx_context *ctx = agx_context(pctx);
          agx_flush_writer(ctx, rsrc, "flush_resource");
          agx_submit_pending(ctx);
-         ctx->batches.barrier_seqnum = ctx->batches.seqnum;
          agx_reap_completed_batches(ctx);
          return;
       }
@@ -2951,9 +2949,11 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    }
    rsrc->base.is_shared = true;
 
+   /* Per-BO conflict tracking and shared-BO dma-buf fences already order any
+    * subsequent batch touching rsrc; avoid bumping barrier_seqnum so disjoint
+    * passes of the next frame can overlap this frame's present render. */
    struct agx_context *ctx = agx_context(pctx);
    agx_submit_pending(ctx);
-   ctx->batches.barrier_seqnum = ctx->batches.seqnum;
    agx_reap_completed_batches(ctx);
 }
 
@@ -3610,6 +3610,17 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
       batch->has_cdm_end_ts = true;
    }
+
+   /* Declare query-free compute commands so drm/aurora can set
+    * DRM_AURORA_COMPUTE_NO_QUERY_ACCESS / DRM_AURORA_KICK_NO_QUERY_ACCESS and
+    * avoid stalling behind unrelated occlusion or query writes. Fail closed
+    * whenever any query, timestamp, global buffer, or untracked access may
+    * touch query memory. */
+   if ((dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) &&
+       !batch->query_access && !batch->barrier_untracked &&
+       !batch->timestamps.size && !batch->has_cdm_end_ts &&
+       !ctx->global_buffers.size)
+      cmdbuf->flags |= DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS;
 }
 
 static void

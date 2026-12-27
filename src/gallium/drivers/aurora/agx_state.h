@@ -753,6 +753,11 @@ struct agx_barrier_state {
    uint64_t global_shader_epoch, global_memory_epoch;
 };
 
+/* Conservative upper bound on primitives in a render pass that cannot
+ * overflow the tiler heap into an OOM partial render (matches Borealis
+ * HK_G17P_NO_OVERFLOW_PRIMITIVES). */
+#define AGX_NO_OVERFLOW_PRIMITIVES 256u
+
 struct agx_batch {
    struct agx_context *ctx;
    /* Screen-wide unique sequence assigned on batch init (never 0). */
@@ -895,7 +900,8 @@ struct agx_batch {
     * class, DRM_ASAHI_RENDER_SHADER_WRITES). */
    bool m5_shader_writes;
 
-   /* Primitive-count tracking for DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
+   /* Primitive-count tracking for DRM_ASAHI_RENDER_FEW_PRIMITIVES (<= 4) and
+    * OOM partial-render overflow bounds (<= AGX_NO_OVERFLOW_PRIMITIVES). */
    bool prims_unknown;
    uint32_t known_prims;
 
