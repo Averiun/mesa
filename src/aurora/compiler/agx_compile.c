@@ -31370,16 +31370,45 @@ agx_try_sampled_frag_cliff_ladder(
           cur_threads * 4u)
          continue;
 
-      const unsigned nr_modes =
-         (!baseline_has_overlap && !(agx_compiler_debug & AGX_DBG_NOSCHED)) ? 3u
-                                                                            : 2u;
+      const bool hoist_cap_subpeak_only =
+         hoist_ra_cap != AGX_HOIST_RA_CAP_TIER &&
+         hoist_ra_cap != AGX_HOIST_RA_CAP_TIER_SAFE &&
+         (hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
+      const bool restore_hoist =
+         (hoist_window < AGX_HOIST_WINDOW || hoist_cap_subpeak_only ||
+          sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT) &&
+         !(agx_compiler_debug & AGX_DBG_NOSCHED);
+      const unsigned target_hcap = budget > 32u ? budget - 16u : 0u;
+      struct agx_frag_cliff_mode {
+         enum agx_m5_sample_sched_mode sched;
+         bool split_remat;
+         unsigned hoist;
+         unsigned hoist_cap;
+         unsigned dense_cap;
+      } modes[5];
+      unsigned nr_modes = 0;
+      if (restore_hoist) {
+         modes[nr_modes++] = (struct agx_frag_cliff_mode){
+            AGX_M5_SAMPLE_SCHED_DEFAULT, true, AGX_HOIST_WINDOW, target_hcap,
+            0u};
+         modes[nr_modes++] = (struct agx_frag_cliff_mode){
+            AGX_M5_SAMPLE_SCHED_DEFAULT, false, AGX_HOIST_WINDOW, target_hcap,
+            0u};
+      }
+      modes[nr_modes++] = (struct agx_frag_cliff_mode){
+         sched_mode, true, hoist_window, hoist_ra_cap, dense_sample_cap};
+      modes[nr_modes++] = (struct agx_frag_cliff_mode){
+         sched_mode, false, hoist_window, hoist_ra_cap, dense_sample_cap};
+      if (!baseline_has_overlap && !(agx_compiler_debug & AGX_DBG_NOSCHED)) {
+         modes[nr_modes++] = (struct agx_frag_cliff_mode){
+            AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, false, 0u, 0u, 0u};
+      }
       for (unsigned mode = 0; mode < nr_modes; ++mode) {
-         const enum agx_m5_sample_sched_mode sched =
-            mode == 2 ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST : sched_mode;
-         const bool split_remat = mode == 0;
-         const unsigned trial_hoist = mode == 2 ? 0u : hoist_window;
-         const unsigned trial_hoist_cap = mode == 2 ? 0u : hoist_ra_cap;
-         const unsigned trial_dense_cap = mode == 2 ? 0u : dense_sample_cap;
+         const enum agx_m5_sample_sched_mode sched = modes[mode].sched;
+         const bool split_remat = modes[mode].split_remat;
+         const unsigned trial_hoist = modes[mode].hoist;
+         const unsigned trial_hoist_cap = modes[mode].hoist_cap;
+         const unsigned trial_dense_cap = modes[mode].dense_cap;
 
          struct util_dynarray trial = {0};
          char refusal[AGX_REFUSAL_SIZE];
@@ -32336,7 +32365,7 @@ agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
    return true;
 }
 
-static bool
+bool
 agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand)
 {
@@ -32371,7 +32400,10 @@ agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
 
    const unsigned loop_mem_gain =
       cand->loop_mem_overlaps - base->loop_mem_overlaps;
-   if (cand->loop_carriers > base->loop_carriers + loop_mem_gain / 16u)
+   const unsigned loop_ovl_gain =
+      (cand->loop_sample_overlaps - base->loop_sample_overlaps) +
+      loop_mem_gain;
+   if (cand->loop_carriers > base->loop_carriers + loop_ovl_gain / 16u)
       return false;
 
    const unsigned sample_ovl_gain =
@@ -35576,11 +35608,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    if (agx3_gfx_recovery_eligible) {
       const unsigned tier_limit =
          agx3_frag_dense_tier_limit(key->dev.encoding, out->nr_gprs);
+      const bool hoist_cap_tier =
+         selected_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER ||
+         selected_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE;
+      const bool hoist_cap_subpeak_only =
+         !hoist_cap_tier &&
+         (selected_hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
+      const unsigned raw_hoist_cap =
+         hoist_cap_tier
+            ? 0u
+            : (selected_hoist_ra_cap & ~AGX_HOIST_RA_CAP_SUBPEAK_ONLY);
       const bool needs_hoist_recovery =
          out->has_multi_mem_block && tier_limit > 24u &&
-         (hoist_window < AGX_HOIST_WINDOW ||
-          (selected_hoist_ra_cap > 0 &&
-           selected_hoist_ra_cap + 4u < tier_limit) ||
+         (hoist_window < AGX_HOIST_WINDOW || hoist_cap_tier ||
+          hoist_cap_subpeak_only ||
+          (raw_hoist_cap > 0 && raw_hoist_cap + 4u < tier_limit) ||
           selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT);
       if (needs_hoist_recovery) {
          const unsigned safe_cap = tier_limit > 32u ? tier_limit - 8u : 24u;
@@ -35807,27 +35849,43 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    /* When a spilling AGX3 fragment or vertex shader cut spills by dropping
     * load hoisting (or switching to pressure-first scheduling) shader-wide,
-    * try restoring default sub-peak scheduling and sub-peak-only load hoisting
-    * strictly below the spilling threshold so low-pressure blocks keep
-    * overlapped memory and texture fetches while spilling blocks remain
-    * untouched with zero extra spills, fills, or scratch. */
+    * try restoring default sub-peak scheduling and demand-capped load hoisting
+    * — first with per-block zero-growth caps (so high-pressure and loop blocks
+    * hoist strictly without growing block register demand), then falling back
+    * to sub-peak-only caps — strictly with zero extra spills, fills, or
+    * scratch. */
+   const bool spill_hoist_subpeak_only =
+      selected_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER &&
+      selected_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER_SAFE &&
+      (selected_hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
    const bool agx3_gfx_spill_recovery_eligible =
       agx3_main && (m5_fragment || m5_vertex) && retry_remat && m5_hoist &&
       !out->uses_ray_traversal && out->nr_gprs > 0 &&
       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
       agx_spill_ops(&out->stats) > 0 && out->has_multi_mem_block &&
-      (hoist_window == 0 ||
+      (hoist_window < AGX_HOIST_WINDOW || spill_hoist_subpeak_only ||
        selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT);
    if (agx3_gfx_spill_recovery_eligible) {
       const unsigned max_file = agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
       const unsigned cap_base = MIN2(out->nr_gprs, max_file);
       if (cap_base > 32u) {
-         unsigned raw_caps[4];
+         unsigned trial_caps[7];
          unsigned nraw = 0;
-         static const unsigned cap_margins[4] = {16u, 32u, 48u, 64u};
-         for (unsigned ci = 0; ci < ARRAY_SIZE(cap_margins); ++ci) {
-            if (cap_base > cap_margins[ci] + 16u)
-               raw_caps[nraw++] = cap_base - cap_margins[ci];
+         /* First try block-local zero-growth caps (without SUBPEAK_ONLY):
+          * blocks above cap keep block_eff_cap = orig_demand so loop bodies
+          * and high-pressure blocks recover overlap without raising block
+          * register demand. Fall back to SUBPEAK_ONLY caps if RA interference
+          * in peak blocks still adds a spill. */
+         static const unsigned zg_margins[3] = {16u, 32u, 64u};
+         for (unsigned ci = 0; ci < ARRAY_SIZE(zg_margins); ++ci) {
+            if (cap_base > zg_margins[ci] + 16u)
+               trial_caps[nraw++] = cap_base - zg_margins[ci];
+         }
+         static const unsigned sp_margins[4] = {16u, 32u, 48u, 64u};
+         for (unsigned ci = 0; ci < ARRAY_SIZE(sp_margins); ++ci) {
+            if (cap_base > sp_margins[ci] + 16u)
+               trial_caps[nraw++] =
+                  (cap_base - sp_margins[ci]) | AGX_HOIST_RA_CAP_SUBPEAK_ONLY;
          }
          const enum agx_m5_sample_sched_mode init_mode = selected_sched_mode;
          bool default_accepted = false;
@@ -35848,9 +35906,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                const unsigned trial_hw =
                   unhoisted_default ? 0u : AGX_HOIST_WINDOW;
                const unsigned trial_hcap =
-                  unhoisted_default
-                     ? 0u
-                     : (raw_caps[si] | AGX_HOIST_RA_CAP_SUBPEAK_ONLY);
+                  unhoisted_default ? 0u : trial_caps[si];
                if (try_mode == selected_sched_mode &&
                    hoist_window == trial_hw &&
                    selected_hoist_ra_cap == trial_hcap)
