@@ -35406,6 +35406,119 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_hoist_ra_cap, 0, 0, 0, NULL, NULL,
             split_loop_consts ? &vtx_cand_snap : NULL, NULL);
 
+         /* When hoisting fan-in ALU to block-end still leaves a spilling
+          * shader spilling, try placing each hoisted instruction right after
+          * its operands' last non-cone use in its destination block so
+          * multi-tap reductions inside the destination block die before later
+          * taps reach peak pressure. */
+         if (pi == NIR_PRESSURE_HOIST_FANIN && is_spilling &&
+             (!ok || agx_spill_ops(&info.stats) > 0 ||
+              agx_effective_scratch_B(&info) > 0)) {
+            nir_shader *early_nir = nir_shader_clone(NULL, nir);
+            if (early_nir) {
+               early_nir->options = nir->options;
+               bool placed_early = false;
+               bool early_changed = agx_nir_opt_hoist_fanin_alu_ex(
+                  early_nir, true, &placed_early);
+               if (early_changed && placed_early) {
+                  nir_function_impl *early_impl =
+                     nir_shader_get_entrypoint(early_nir);
+                  struct util_dynarray early_trial = {0};
+                  bool early_ok = agx_copy_prefix(&early_trial, binary, prefix);
+                  struct agx_shader_info early_info = initial_out;
+                  struct agx_shader_key early_key = initial_key;
+                  unsigned early_offset = 0;
+                  bool early_shifted = false;
+                  early_ok = early_ok && agx_compile_function_nir(
+                     early_nir, early_impl, &early_key, &early_trial,
+                     &early_info, &early_offset, 0, selected_sampled_cap,
+                     selected_budget, opt_select_shifted_half, &early_shifted,
+                     0, false, selected_sched_mode, hoist_window,
+                     selected_hoist_ra_cap, 0, 0, 0, NULL, NULL);
+                  bool use_early = false;
+                  if (early_ok &&
+                      (!m5_fragment ||
+                       early_info.stats.texture_operations ==
+                          out->stats.texture_operations) &&
+                      early_info.stats.texture_operations <=
+                         out->stats.texture_operations) {
+                     if (!ok) {
+                        use_early = true;
+                     } else {
+                        const unsigned st_sp = agx_spill_ops(&info.stats);
+                        const unsigned ea_sp = agx_spill_ops(&early_info.stats);
+                        const unsigned st_sc = agx_effective_scratch_B(&info);
+                        const unsigned ea_sc =
+                           agx_effective_scratch_B(&early_info);
+                        const unsigned st_th =
+                           info.nr_gprs
+                              ? agx_occupancy_for_register_count(info.nr_gprs)
+                                   .max_threads
+                              : 0;
+                        const unsigned ea_th =
+                           early_info.nr_gprs
+                              ? agx_occupancy_for_register_count(
+                                   early_info.nr_gprs)
+                                   .max_threads
+                              : 0;
+                        const bool ea_clean = ea_sp == 0 && ea_sc == 0;
+                        const bool overlap_ok =
+                           ea_clean ||
+                           (early_info.nonloop_sample_overlaps >=
+                               MAX2(info.nonloop_sample_overlaps,
+                                    out->nonloop_sample_overlaps) &&
+                            early_info.nonloop_mem_overlaps >=
+                               MAX2(info.nonloop_mem_overlaps,
+                                    out->nonloop_mem_overlaps) &&
+                            early_info.loop_mem_overlaps >=
+                               MAX2(info.loop_mem_overlaps,
+                                    out->loop_mem_overlaps) &&
+                            early_info.loop_sample_overlaps >=
+                               MAX2(info.loop_sample_overlaps,
+                                    out->loop_sample_overlaps));
+                        unsigned ea_carrier_slack = agx3b_main ? 2u : 0u;
+                        if (!agx_nir_has_loop(early_nir) ||
+                            agx_trial_loop_carriers(&early_info) <=
+                               agx_trial_loop_carriers(out)) {
+                           ea_carrier_slack = MAX2(
+                              ea_carrier_slack,
+                              agx_spill_saving_wait_slack(out, &early_info));
+                        }
+                        if (ea_sp <= st_sp && ea_sc <= st_sc &&
+                            (ea_sp < st_sp || ea_sc < st_sc) &&
+                            ea_th >= st_th &&
+                            early_info.stats.cf_drains <=
+                               info.stats.cf_drains &&
+                            early_info.stats.loop_cf_drains <=
+                               info.stats.loop_cf_drains &&
+                            overlap_ok &&
+                            agx_trial_carriers(&early_info) <=
+                               agx_trial_carriers(out) + ea_carrier_slack &&
+                            agx_m5_sampled_sched_better(&info, &early_info)) {
+                           use_early = true;
+                        }
+                     }
+                  }
+                  if (use_early) {
+                     util_dynarray_fini(&trial);
+                     trial = early_trial;
+                     info = early_info;
+                     trial_key = early_key;
+                     offset = early_offset;
+                     shifted = early_shifted;
+                     ok = true;
+                     ralloc_free(cand_nir);
+                     cand_nir = early_nir;
+                     cand_impl = early_impl;
+                     early_nir = NULL;
+                  } else {
+                     util_dynarray_fini(&early_trial);
+                  }
+               }
+               ralloc_free(early_nir);
+            }
+         }
+
          /* Structural NIR pressure passes (phi-load sinking and disjoint-phi
           * packing) can drop live pressure by 30-100 halves, making earlier
           * spill-mitigation schedule/hoist overrides counterproductive. Retry

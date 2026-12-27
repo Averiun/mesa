@@ -162,6 +162,9 @@ bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_pair_cond_tex(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
+bool agx_nir_opt_hoist_fanin_alu_ex(struct nir_shader *shader,
+                                    bool earliest_in_block,
+                                    bool *placed_early_out);
 bool agx_nir_has_pack_disjoint_phi_candidate(struct nir_shader *shader);
 bool agx_nir_opt_pack_disjoint_phis(struct nir_shader *shader);
 bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
