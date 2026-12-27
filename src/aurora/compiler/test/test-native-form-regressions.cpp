@@ -11280,6 +11280,7 @@ TEST(NativeForms, Agx3SignedHalfAddBecomesThreeSourceFma)
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G},
    };
 
    for (const auto &target : targets) {
@@ -11289,8 +11290,7 @@ TEST(NativeForms, Agx3SignedHalfAddBecomesThreeSourceFma)
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
-         key.dev.encoding = target.encoding;
-         key.dev.chip = target.chip;
+         agx_device_key_set_target(&key.dev, target.chip);
          b->shader->key = &key;
 
          /* negated: 0 = a - b, 1 = -a + b, 2 = -a - b */
@@ -11303,6 +11303,15 @@ TEST(NativeForms, Agx3SignedHalfAddBecomesThreeSourceFma)
          agx_unit_test(b, add->dest[0]);
 
          agx_materialize_agx3_alu_constants(b->shader);
+
+         if (target.encoding == AGX_ISA_ENCODING_AGX3C) {
+            /* AGX3C (M5 and G18G) encodes signed half adds natively without
+             * synthesizing mov_imm(1.0h) + HFMA. */
+            ASSERT_EQ(add->op, AGX_OPCODE_HADD);
+            ASSERT_EQ(add->nr_srcs, 2u);
+            ralloc_free(mem);
+            continue;
+         }
 
          ASSERT_EQ(add->op, AGX_OPCODE_HFMA);
          ASSERT_EQ(add->nr_srcs, 3u);
@@ -15841,5 +15850,88 @@ TEST(NativeForms, G18GIntegerSimdBallotCarriesDirectWait)
       }
       EXPECT_TRUE(found_ballot);
       ralloc_free(mem);
+   }
+}
+
+/* Verify that AGX3C (M5) and AGX3D (G18G) pack and transcode every native
+ * FP16 ALU modifier (.abs, .neg, -abs, .saturate) and minifloat immediate
+ * shape on HADD, HMUL, and HFMA cleanly through agx3_pack_binary +
+ * agx3_transcode_agx3d + table decode. */
+TEST(NativeForms, AGX3CFP16AluModifiersAndMinifloats)
+{
+   for (agx_chip chip : {AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      const bool is_agx3d = chip == AGX_CHIP_G18G;
+      SCOPED_TRACE(is_agx3d ? "G18G" : "M5");
+
+      const agx_index dst = agx_register(0, AGX_SIZE_16);
+      const agx_index h1 = agx_register(1, AGX_SIZE_16);
+      const agx_index h2 = agx_register(2, AGX_SIZE_16);
+      const agx_index h3 = agx_register(3, AGX_SIZE_16);
+      const agx_index half_imm = agx_immediate_f(0.5f);
+      const agx_index qtr_imm = agx_immediate_f(0.25f);
+
+      struct fp16_case {
+         const char *name;
+         enum agx_opcode op;
+         enum agx3_mnemonic mn;
+         agx_index s0, s1, s2;
+         bool saturate;
+      };
+      const fp16_case cases[] = {
+         {"hadd_sub", AGX_OPCODE_HADD, AGX3_MN_f16add, h1, agx_neg(h2), agx_null(), false},
+         {"hadd_abs_neg_sat", AGX_OPCODE_HADD, AGX3_MN_f16add, agx_abs(h1), agx_neg(agx_abs(h2)), agx_null(), true},
+         {"hadd_imm_abs_neg_sat", AGX_OPCODE_HADD, AGX3_MN_f16add, agx_neg(agx_abs(h1)), half_imm, agx_null(), true},
+         {"hmul_neg", AGX_OPCODE_HMUL, AGX3_MN_f16mul, agx_neg(h1), h2, agx_null(), false},
+         {"hmul_abs_neg_sat", AGX_OPCODE_HMUL, AGX3_MN_f16mul, agx_neg(agx_abs(h1)), agx_abs(h2), agx_null(), true},
+         {"hmul_imm_abs_neg_sat", AGX_OPCODE_HMUL, AGX3_MN_f16mul, agx_neg(agx_abs(h1)), half_imm, agx_null(), true},
+         {"hfma_rrr_abs_neg_sat", AGX_OPCODE_HFMA, AGX3_MN_f16fma, agx_neg(agx_abs(h1)), agx_abs(h2), agx_neg(agx_abs(h3)), true},
+         {"hfma_rri_abs_neg_sat", AGX_OPCODE_HFMA, AGX3_MN_f16fma, agx_neg(agx_abs(h1)), agx_abs(h2), half_imm, true},
+         {"hfma_rir_abs_neg_sat", AGX_OPCODE_HFMA, AGX3_MN_f16fma, agx_neg(agx_abs(h1)), half_imm, agx_neg(agx_abs(h3)), true},
+         {"hfma_rii_abs_neg_sat", AGX_OPCODE_HFMA, AGX3_MN_f16fma, agx_neg(agx_abs(h1)), half_imm, qtr_imm, true},
+      };
+
+      for (const auto &c : cases) {
+         SCOPED_TRACE(c.name);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 16;
+
+         agx_instr *I = NULL;
+         if (c.op == AGX_OPCODE_HADD)
+            I = agx_hadd_to(b, dst, c.s0, c.s1);
+         else if (c.op == AGX_OPCODE_HMUL)
+            I = agx_hmul_to(b, dst, c.s0, c.s1);
+         else
+            I = agx_hfma_to(b, dst, c.s0, c.s1, c.s2);
+         I->saturate = c.saturate;
+         agx_stop(b);
+
+         util_dynarray binary;
+         util_dynarray_init(&binary, mem);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+            << c.name << ": " << agx3_last_pack_refusal();
+         if (is_agx3d) {
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+               << c.name << ": " << (why ? why : "transcode failed")
+               << " at " << fail_off;
+         }
+         const uint8_t *code = (const uint8_t *)binary.data;
+         const int len = is_agx3d ? agx3d_instr_length(code, binary.size, NULL)
+                                  : agx3c_instr_length(code, binary.size, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(is_agx3d ? &agx3d_table : &agx3c_table, code,
+                               len, c.mn, f),
+                   0)
+            << c.name;
+         EXPECT_EQ(f[14], c.saturate ? 1u : 0u) << c.name;
+         ralloc_free(mem);
+      }
    }
 }

@@ -5276,6 +5276,10 @@ TEST_F(AGX3PackBinary, HalfSaturateRefusesUnwitnessedOperands)
 {
    for (unsigned variant = 0; variant < 14; ++variant) {
       unsigned mode = (variant % 7) + 1;
+      /* AGX3C (M5 and G18G) natively encodes .abs and .neg on sat(h + -0.0h)
+       * via agx3_alu_half_add_negzero_m5(). */
+      if (variant >= 7 && (mode == 4 || mode == 5))
+         continue;
       agx_builder *b = builder(variant < 7 ? AGX_ISA_ENCODING_AGX3B
                                           : AGX_ISA_ENCODING_AGX3C);
       agx_index dst = agx_register(0, AGX_SIZE_16);
@@ -5374,8 +5378,9 @@ TEST_F(AGX3PackBinary, HalfInverseRefusesUnwitnessedOperands)
 {
    for (unsigned variant = 0; variant < 16; ++variant) {
       unsigned mode = (variant % 8) + 1;
-      /* G17G now supports general minifloats and non-negated sources. */
-      if (variant >= 8 && mode <= 2)
+      /* AGX3C (M5 and G18G) natively encodes general minifloats, saturate,
+       * .abs, and .neg on HADD via agx3_alu_hadd_minifloat_mod_m5(). */
+      if (variant >= 8 && mode <= 4)
          continue;
       agx_builder *b = builder(variant < 8 ? AGX_ISA_ENCODING_AGX3B
                                           : AGX_ISA_ENCODING_AGX3C);

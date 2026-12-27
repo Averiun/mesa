@@ -5293,9 +5293,7 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
                agx3b
                   ? ((op == AGX_OPCODE_HADD && mod == 0) ||
                      (op == AGX_OPCODE_HMUL && mod != 2))
-                  : ((op == AGX_OPCODE_HADD && mod != 1) ||
-                     (op == AGX_OPCODE_HMUL && mod == 0) ||
-                     (op == AGX_OPCODE_HFMA && mod != 1));
+                  : true;
             EXPECT_EQ(I->saturate, expect_fuse);
 
             unsigned fmov_sat_count = 0;
@@ -5311,7 +5309,8 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
       }
 
       /* 2. Forward inline-immediate must NOT inline minifloats into saturating
-       * HADD/HMUL (AGX3B) or HADD/HMUL/HFMA (G18G). */
+       * HADD/HMUL on AGX3B, while G18G (AGX3C/AGX3D) encodes saturating
+       * minifloat HADD/HMUL/HFMA natively. */
       for (enum agx_opcode op :
            {AGX_OPCODE_HADD, AGX_OPCODE_HMUL, AGX_OPCODE_HFMA}) {
          if (agx3b && op == AGX_OPCODE_HFMA)
@@ -5335,8 +5334,13 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
          agx_unit_test(b, out);
 
          agx_optimize_and_dce(b->shader);
-         agx_foreach_src(I, s) {
-            EXPECT_NE(I->src[s].type, AGX_INDEX_IMMEDIATE);
+         const unsigned imm_src = op == AGX_OPCODE_HFMA ? 2 : 1;
+         if (agx3b) {
+            agx_foreach_src(I, s) {
+               EXPECT_NE(I->src[s].type, AGX_INDEX_IMMEDIATE);
+            }
+         } else {
+            EXPECT_EQ(I->src[imm_src].type, AGX_INDEX_IMMEDIATE);
          }
       }
 
@@ -5372,9 +5376,7 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
             agx_optimize_and_dce(b->shader);
 
             const bool expect_fold =
-               (agx3b && op == AGX_OPCODE_HMUL && use_abs) ||
-               (g18g && !use_abs &&
-                (op == AGX_OPCODE_HADD || op == AGX_OPCODE_HFMA));
+               (agx3b && op == AGX_OPCODE_HMUL && use_abs) || g18g;
             EXPECT_EQ(use_abs ? I->src[0].abs : I->src[0].neg, expect_fold);
          }
       }

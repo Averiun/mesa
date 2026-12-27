@@ -215,7 +215,6 @@ agx3_lacks_float_modifier(const struct agx_device_key *dev, const agx_instr *I,
 {
    const enum agx_isa_encoding encoding = dev->encoding;
    const bool agx3b = encoding == AGX_ISA_ENCODING_AGX3B;
-   const bool agx3d = agx_is_agx3d(dev);
    const bool half = src.size == AGX_SIZE_16;
 
    if (!def.abs && !def.neg)
@@ -242,16 +241,15 @@ agx3_lacks_float_modifier(const struct agx_device_key *dev, const agx_instr *I,
        */
       return agx3b && I->dest[0].size == AGX_SIZE_16;
    case AGX_OPCODE_HADD:
-      /* Saturating AGX3B HADD takes plain registers only; saturating AGX3D HADD
-       * encodes .neg natively but not .abs. */
-      return I->saturate && (agx3b || (agx3d && def.abs));
+      /* Saturating AGX3B HADD takes plain registers only; AGX3C (M5 and G18G)
+       * encodes all .abs/.neg/.saturate combinations natively. */
+      return I->saturate && agx3b;
    case AGX_OPCODE_HMUL:
-      /* Saturating AGX3B HMUL encodes .abs (f16mul.ep3) but not .neg;
-       * saturating AGX3D HMUL encodes neither modifier natively. */
-      return I->saturate && ((agx3b && def.neg) || agx3d);
+      /* Saturating AGX3B HMUL encodes .abs (f16mul.ep3) but not .neg; AGX3C
+       * (M5 and G18G) encodes both modifiers natively. */
+      return I->saturate && agx3b && def.neg;
    case AGX_OPCODE_HFMA:
-      /* Saturating AGX3D HFMA encodes .neg natively but not .abs. */
-      return I->saturate && agx3d && def.abs;
+      return false;
    default:
       return false;
    }
@@ -1511,25 +1509,20 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * vertex shaders: ffma r32, #k16, #k16, r32). Keep the second constant
        * multiplicand in its register. */
       if (ctx->key && agx_encoding_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_FFMA && s < 2 &&
+          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA) && s < 2 &&
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
       /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
        * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
-       * and saturating HADD/HMUL in registers. AGX3D's saturated HADD/HMUL/HFMA
-       * forms take register/uniform operands only, so never inline immediates
-       * into them. */
+       * and saturating HADD/HMUL in registers. AGX3C (M5 and G18G) encodes
+       * saturating minifloat HADD/HMUL/HFMA natively. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->saturate &&
           ((I->dest[0].size != AGX_SIZE_32 &&
             ((I->op == AGX_OPCODE_FFMA && s == 2) ||
              I->op == AGX_OPCODE_FMUL)) ||
            I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL))
-         continue;
-      if (ctx->key && agx_is_agx3d(&ctx->key->dev) && I->saturate &&
-          (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
-           I->op == AGX_OPCODE_HFMA))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -1834,13 +1827,6 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
                     (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
                      I->op == AGX_OPCODE_HFMA)) {
             allow_sat = true;
-            agx_foreach_src(I, s) {
-               if (I->src[s].type == AGX_INDEX_IMMEDIATE || I->src[s].abs ||
-                   (I->op == AGX_OPCODE_HMUL && I->src[s].neg)) {
-                  allow_sat = false;
-                  break;
-               }
-            }
          }
       }
       if (!allow_sat)

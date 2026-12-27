@@ -1423,12 +1423,61 @@ bool agx3_alu_hfma_immediates_m5(uint16_t dest, uint16_t src,
    bool dest_cache, uint8_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
    uint8_t *len);
 
-/* M5 scalar-half native modifier forms. */
+/* M5/G18G scalar-half native modifier forms (all .abs/.neg/.saturate). */
 bool agx3_alu_hadd_mod_m5(uint16_t dest, const uint16_t src[2],
                           const enum agx3_alu_hint hints[2],
                           const bool src_abs[2], const bool src_neg[2],
                           bool dest_cache, bool saturate, uint16_t wait_mask,
                           uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_alu_hmul_mod_m5(uint16_t dest, const uint16_t src[2],
+                          const enum agx3_alu_hint hints[2],
+                          const bool src_abs[2], const bool src_neg[2],
+                          bool dest_cache, bool saturate, uint16_t wait_mask,
+                          uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_alu_hfma_mod_m5(uint16_t dest, const uint16_t src[3],
+                          const enum agx3_alu_hint hints[3],
+                          const bool src_abs[3], const bool src_neg[3],
+                          bool dest_cache, bool saturate, uint16_t wait_mask,
+                          uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_alu_hadd_minifloat_mod_m5(uint16_t dest, uint16_t src,
+                                    uint8_t immediate, bool src_abs,
+                                    bool src_neg, bool saturate,
+                                    enum agx3_alu_hint hint, bool dest_cache,
+                                    uint16_t wait_mask,
+                                    uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                    uint8_t *len);
+bool agx3_alu_hmul_minifloat_mod_m5(uint16_t dest, uint16_t src,
+                                    uint8_t immediate, bool src_abs,
+                                    bool src_neg, bool saturate,
+                                    enum agx3_alu_hint hint, bool dest_cache,
+                                    uint16_t wait_mask,
+                                    uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                    uint8_t *len);
+bool agx3_alu_hfma_addend_minifloat_mod_m5(uint16_t dest, const uint16_t src[2],
+                                           uint8_t immediate,
+                                           const enum agx3_alu_hint hints[2],
+                                           const bool src_abs[2],
+                                           const bool src_neg[2],
+                                           bool saturate, bool dest_cache,
+                                           uint16_t wait_mask,
+                                           uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                           uint8_t *len);
+bool agx3_alu_hfma_mul_minifloat_mod_m5(uint16_t dest, uint16_t src0,
+                                        uint8_t multiplier, uint16_t src2,
+                                        bool src0_abs, bool src2_abs,
+                                        bool src2_neg, bool saturate,
+                                        enum agx3_alu_hint src0_hint,
+                                        enum agx3_alu_hint src2_hint,
+                                        bool dest_cache, uint16_t wait_mask,
+                                        uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                        uint8_t *len);
+bool agx3_alu_hfma_immediates_mod_m5(uint16_t dest, uint16_t src,
+                                     uint8_t multiplier, uint8_t addend,
+                                     bool src_abs, bool saturate,
+                                     enum agx3_alu_hint hint, bool dest_cache,
+                                     uint16_t wait_mask,
+                                     uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                     uint8_t *len);
 bool agx3_alu_half_add_imm_to_f32_m5(uint16_t dest, uint16_t src,
                                      uint8_t immediate, bool src_abs,
                                      bool src_neg, enum agx3_alu_hint hint,
