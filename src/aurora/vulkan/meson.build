@@ -5083,6 +5083,15 @@ if with_tests
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_frame_anatomy_slots', executable('hk_frame_anatomy_slots_test',
+    files('tests/test-hk-frame-anatomy-slots.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps],
+    link_with : [libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_attachment_footprint', executable('hk_attachment_footprint_test',
     files('tests/test-hk-attachment-footprint.c'),
     hk_entrypoints[0],
