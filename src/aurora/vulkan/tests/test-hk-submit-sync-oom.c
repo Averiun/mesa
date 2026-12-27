@@ -27,11 +27,13 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_gpu_waits.h"
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_pack.h"
 #include "hk_physical_device.h"
+#include "hk_query_pool.h"
 #include "hk_queue.h"
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
@@ -335,6 +337,10 @@ struct recorded_submit {
    uint32_t in_sync_count;
    uint32_t out_sync_count;
    uint32_t cmdbuf_size;
+   uint32_t vdm_count;
+   uint32_t cdm_count;
+   uint32_t vdm_ts_end_count;
+   uint32_t cdm_ts_end_count;
    uint8_t cmdbuf[1024];
    struct drm_asahi_sync syncs[64];
 };
@@ -393,9 +399,42 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    r->in_sync_count = submit->in_sync_count;
    r->out_sync_count = submit->out_sync_count;
    r->cmdbuf_size = submit->cmdbuf_size;
+   const uint8_t *raw = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    if (submit->cmdbuf_size <= sizeof(r->cmdbuf)) {
-      memcpy(r->cmdbuf, (const void *)(uintptr_t)submit->cmdbuf,
-             submit->cmdbuf_size);
+      memcpy(r->cmdbuf, raw, submit->cmdbuf_size);
+   }
+   for (uint32_t off = 0; off < submit->cmdbuf_size;) {
+      CHECK(off + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size);
+      const struct drm_asahi_cmd_header *hdr =
+         (const struct drm_asahi_cmd_header *)(raw + off);
+      const uint32_t payload_off = off + sizeof(*hdr);
+      CHECK(payload_off + hdr->size <= submit->cmdbuf_size);
+      if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER) {
+         CHECK(hdr->vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
+               hdr->vdm_barrier <= r->vdm_count);
+         CHECK(hdr->cdm_barrier == DRM_ASAHI_BARRIER_NONE ||
+               hdr->cdm_barrier <= r->cdm_count);
+         if (hdr->size >= sizeof(struct drm_asahi_cmd_render)) {
+            struct drm_asahi_cmd_render rc;
+            memcpy(&rc, raw + payload_off, sizeof(rc));
+            if (rc.ts_frag.end.handle != 0)
+               r->vdm_ts_end_count++;
+         }
+         r->vdm_count++;
+      } else if (hdr->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         CHECK(hdr->vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
+               hdr->vdm_barrier <= r->vdm_count);
+         CHECK(hdr->cdm_barrier == DRM_ASAHI_BARRIER_NONE ||
+               hdr->cdm_barrier <= r->cdm_count);
+         if (hdr->size >= sizeof(struct drm_asahi_cmd_compute)) {
+            struct drm_asahi_cmd_compute cc;
+            memcpy(&cc, raw + payload_off, sizeof(cc));
+            if (cc.ts.end.handle != 0)
+               r->cdm_ts_end_count++;
+         }
+         r->cdm_count++;
+      }
+      off = payload_off + hdr->size;
    }
    const unsigned total = submit->in_sync_count + submit->out_sync_count;
    CHECK(total <= ARRAY_SIZE(r->syncs));
@@ -2103,6 +2142,827 @@ test_h2_sparse_multibatch_fence_ordering(void)
    printf("H2 sparse multi-batch fence ordering: PASS\n");
 }
 
+static void
+init_bare_cdm_carrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                      struct hk_cs *dep_vdm, uint32_t ts_handle,
+                      uint32_t ts_offset, bool is_event)
+{
+   memset(cs, 0, sizeof(*cs));
+   cs->cmd = cmd;
+   cs->type = HK_CS_CDM;
+   cs->addr = UINT64_C(0x30000000);
+   cs->sync.kind = HK_SYNC_STAMP;
+   cs->sync.dep[HK_SYNC_VDM].cut = dep_vdm;
+   cs->timestamp.end.handle = ts_handle;
+   cs->timestamp.end.offset_B = ts_offset;
+   cs->timestamp.end.addr = UINT64_C(0x50000000) + ts_offset;
+   cs->timestamp.end.event = is_event;
+}
+
+static void
+init_multi_stream_cmd(struct hk_device *dev, struct vk_command_pool *pool,
+                      struct hk_cmd_buffer *cmd)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd->vk.pool = pool;
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   list_inithead(&cmd->control_streams);
+   list_inithead(&cmd->vdm_allocations);
+   list_inithead(&cmd->alias_link);
+   list_inithead(&cmd->uploader.main.bos);
+}
+
+/* Mirror of private struct hk_event_cmd from hk_event.c for unit tests. */
+struct test_event_cmd {
+   struct hk_event *event;
+   uint32_t value;
+   bool render, earlier;
+   bool compute;
+   uint32_t seq;
+   bool retired;
+};
+
+static void
+append_vdm_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                  struct hk_cs *dep_vdm, struct hk_cs *dep_cdm)
+{
+   memset(cs, 0, sizeof(*cs));
+   cs->cmd = cmd;
+   cs->type = HK_CS_VDM;
+   cs->addr = AGX_G17P_VDM_USER_BASE + UINT64_C(0x10000);
+   cs->stats.cmds = 1;
+   cs->sync.kind = HK_SYNC_GFX;
+   cs->sync.dep[HK_SYNC_VDM].cut = dep_vdm;
+   cs->sync.dep[HK_SYNC_CDM].cut = dep_cdm;
+   cs->sync.seq = ++cmd->sync.next_seq;
+   list_addtail(&cs->node, &cmd->control_streams);
+}
+
+static void
+append_real_cdm_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       struct hk_cs *dep_vdm, struct hk_cs *dep_cdm,
+                       uint32_t ts_handle, uint32_t ts_offset)
+{
+   memset(cs, 0, sizeof(*cs));
+   cs->cmd = cmd;
+   cs->type = HK_CS_CDM;
+   cs->addr = UINT64_C(0x30000000);
+   cs->stats.cmds = 1;
+   cs->sync.kind = HK_SYNC_COMPUTE | (ts_handle ? HK_SYNC_STAMP : 0);
+   cs->sync.dep[HK_SYNC_VDM].cut = dep_vdm;
+   cs->sync.dep[HK_SYNC_CDM].cut = dep_cdm;
+   cs->timestamp.end.handle = ts_handle;
+   cs->timestamp.end.offset_B = ts_offset;
+   cs->timestamp.end.addr = ts_handle ? UINT64_C(0x50000000) + ts_offset : 0;
+   cs->sync.seq = ++cmd->sync.next_seq;
+   list_addtail(&cs->node, &cmd->control_streams);
+}
+
+static void
+fixture_retire_prior(struct test_fixture *f)
+{
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+      f->queue->sync.retired_ord[sq] = f->queue->sync.submitted[sq];
+}
+
+static void
+test_gt64_bare_cdm_timestamp_absorption(void)
+{
+   const uint64_t g17s_features =
+      DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+      DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+      DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+      DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+      DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES |
+      DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES;
+
+   /* Case 1: 80 commands (40 VDM + 40 bare CDM timestamp carriers) on >64-cmd
+    * submit shrinks to 40 emitted commands in 1 ioctl (2 chunks -> 1 chunk),
+    * adjusts queue->drm.timeline_value & forwarded API signals, and records
+    * OQ + event retirement against the final post-absorption timeline point. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      fixture_retire_prior(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdms[40], cdms[40];
+      for (unsigned i = 0; i < 40; i++) {
+         append_vdm_stream(&cmd, &vdms[i], i ? &vdms[i - 1] : NULL, NULL);
+         init_bare_cdm_carrier(&cmd, &cdms[i], &vdms[i], 700, (i + 1) * 8,
+                               false);
+         cdms[i].sync.seq = ++cmd.sync.next_seq;
+         list_addtail(&cdms[i].node, &cmd.control_streams);
+      }
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK(cmd.submit_summary.has_bare_cdm_carrier);
+
+      /* Attach an occlusion query end and a VkEvent op to verify they are
+       * noted against the final post-absorption timeline value (11, not 12). */
+      struct hk_oq_submit oq_sub = {0};
+      struct hk_query_pool qpool = {.oq_submit = &oq_sub};
+      util_dynarray_init(&cmd.oq_ends, NULL);
+      struct hk_oq_end oq_end = {.pool = &qpool, .query = 0};
+      util_dynarray_append(&cmd.oq_ends, oq_end);
+
+      uint64_t ev_status[2] = {0, 0};
+      struct hk_event ev = {.status = ev_status};
+      simple_mtx_init(&ev.lock, mtx_plain);
+      util_dynarray_init(&ev.ops, NULL);
+      util_dynarray_init(&cmd.event_cmds, NULL);
+      struct test_event_cmd ec = {.event = &ev, .value = 2, .render = true};
+      util_dynarray_append(&cmd.event_cmds, ec);
+      cmd.state.uses_events = true;
+
+      struct vk_drm_syncobj sig_so = {
+         .base = {.type = &fake_syncobj_type},
+         .syncobj = 900,
+      };
+      struct vk_sync_signal sig = {
+         .sync = &sig_so.base,
+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+         .signal_count = 1,
+         .signals = &sig,
+      };
+
+      recorded_transfer_count = 0;
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(recorded_count == 1);
+      CHECK(recorded[0].vdm_count == 40);
+      CHECK(recorded[0].cdm_count == 0);
+      CHECK(recorded[0].vdm_ts_end_count == 40);
+      CHECK(recorded[0].out_sync_count == 1);
+      CHECK(recorded[0].syncs[0].handle == f.queue->drm.syncobj);
+      CHECK(recorded[0].syncs[0].timeline_value == 11);
+      CHECK(f.queue->drm.timeline_value == 11);
+      CHECK(recorded_transfer_count == 1);
+      CHECK(recorded_transfers[0].dst_handle == 900 &&
+            recorded_transfers[0].src_handle == f.queue->drm.syncobj &&
+            recorded_transfers[0].src_point == 11);
+      CHECK(oq_sub.queue == f.queue && oq_sub.point == 11);
+      /* Event op recorded at final timeline point 11. */
+      CHECK(ev.ops.size > 0);
+      struct {
+         struct hk_queue *queue;
+         uint64_t point;
+      } *ev_op = ev.ops.data;
+      CHECK(ev_op->queue == f.queue && ev_op->point == 11);
+
+      util_dynarray_fini(&cmd.oq_ends);
+      util_dynarray_fini(&cmd.event_cmds);
+      util_dynarray_fini(&ev.ops);
+      simple_mtx_destroy(&ev.lock);
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 2: 150 commands (90 VDM + 60 bare CDM carriers) shrinks from 3
+    * chunks to 2 chunks (64 + 26 = 90 emitted), advancing timeline by +2. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      fixture_retire_prior(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdms[90], cdms[60];
+      for (unsigned i = 0; i < 90; i++) {
+         append_vdm_stream(&cmd, &vdms[i], i ? &vdms[i - 1] : NULL, NULL);
+         if (i < 60) {
+            init_bare_cdm_carrier(&cmd, &cdms[i], &vdms[i], 701, (i + 1) * 8,
+                                  false);
+            cdms[i].sync.seq = ++cmd.sync.next_seq;
+            list_addtail(&cdms[i].node, &cmd.control_streams);
+         }
+      }
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+
+      struct hk_oq_submit oq_sub = {0};
+      struct hk_query_pool qpool = {.oq_submit = &oq_sub};
+      util_dynarray_init(&cmd.oq_ends, NULL);
+      struct hk_oq_end oq_end = {.pool = &qpool, .query = 0};
+      util_dynarray_append(&cmd.oq_ends, oq_end);
+
+      struct vk_drm_syncobj sig_so = {
+         .base = {.type = &fake_syncobj_type},
+         .syncobj = 901,
+      };
+      struct vk_sync_signal sig = {
+         .sync = &sig_so.base,
+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+         .signal_count = 1,
+         .signals = &sig,
+      };
+
+      recorded_transfer_count = 0;
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(recorded_count == 2);
+      CHECK(recorded[0].vdm_count == 64 && recorded[0].cdm_count == 0);
+      CHECK(recorded[1].vdm_count == 26 && recorded[1].cdm_count == 0);
+      CHECK(recorded[0].vdm_ts_end_count + recorded[1].vdm_ts_end_count == 60);
+      CHECK(recorded[0].syncs[0].timeline_value == 11);
+      CHECK(recorded[1].syncs[0].timeline_value == 12);
+      CHECK(f.queue->drm.timeline_value == 12);
+      CHECK(recorded_transfer_count == 1 &&
+            recorded_transfers[0].src_point == 12);
+      CHECK(oq_sub.queue == f.queue && oq_sub.point == 12);
+
+      util_dynarray_fini(&cmd.oq_ends);
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 3 (Contrasting fast-skip): 80 commands (40 VDM + 40 real CDM
+    * dispatches) with ZERO bare CDM carriers skips absorption completely
+    * (absorb_mask and absorb_ts are never allocated/resized). */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdms[40], cdms[40];
+      for (unsigned i = 0; i < 40; i++) {
+         append_vdm_stream(&cmd, &vdms[i], i ? &vdms[i - 1] : NULL, NULL);
+         append_real_cdm_stream(&cmd, &cdms[i], &vdms[i],
+                                i ? &cdms[i - 1] : NULL, 702, (i + 1) * 8);
+      }
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK(!cmd.submit_summary.has_bare_cdm_carrier);
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(f.queue->absorb_mask.size == 0);
+      CHECK(f.queue->absorb_ts.size == 0);
+      CHECK(recorded_count == 2);
+      CHECK(recorded[0].vdm_count + recorded[0].cdm_count == 64);
+      CHECK(recorded[1].vdm_count + recorded[1].cdm_count == 16);
+      CHECK(recorded[0].cdm_count + recorded[1].cdm_count == 40);
+      CHECK(f.queue->drm.timeline_value == 12);
+
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 4 (Contrasting non-absorbable / barrier-dependent / mixed-queue):
+    * 4a: Event-signalling bare CDM carriers on >64 submit must NOT absorb.
+    * 4b: Barrier-dependent bare CDM carrier depending on an earlier
+    *     unserialized VDM (R1/R2 monotonicity hazard) must NOT absorb, while
+    *     adjacent absorbable carriers in the same >64 submit DO absorb and
+    *     cross-chunk barriers stay valid.
+    * 4c: Serialized queue & virtio device must NOT absorb on >64 submits. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdms[40], cdms[40];
+      for (unsigned i = 0; i < 40; i++) {
+         append_vdm_stream(&cmd, &vdms[i], i ? &vdms[i - 1] : NULL, NULL);
+         init_bare_cdm_carrier(&cmd, &cdms[i], &vdms[i], 703, (i + 1) * 8,
+                               true /* is_event: non-absorbable */);
+         cdms[i].sync.seq = ++cmd.sync.next_seq;
+         list_addtail(&cdms[i].node, &cmd.control_streams);
+      }
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK(!cmd.submit_summary.has_bare_cdm_carrier);
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(recorded_count == 2);
+      CHECK(recorded[0].vdm_count + recorded[1].vdm_count == 40);
+      CHECK(recorded[0].cdm_count + recorded[1].cdm_count == 40);
+      CHECK(f.queue->drm.timeline_value == 12);
+
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 4b: Mixed >64 submit with both absorbable carriers AND an uncovered
+    * R1/R2 barrier-dependent bare CDM carrier + real CDM dispatches across
+    * the chunk boundary. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      fixture_retire_prior(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      /* Two independent VDMs (vdm0, vdm1 where vdm1 does not wait on vdm0)
+       * followed by a bare carrier depending on vdm0: because prev is vdm1
+       * and vdm1 does not cover vdm0, bad_car must not be absorbed onto vdm1.
+       * Followed by 70 serialized VDM + CDM pairs (50 bare carriers and 20
+       * real CDM dispatches): 143 total commands, 50 absorbed, 93 emitted
+       * across 2 chunks (64 + 29). */
+      struct hk_cs vdm_indep[2], bad_car;
+      append_vdm_stream(&cmd, &vdm_indep[0], NULL, NULL);
+      append_vdm_stream(&cmd, &vdm_indep[1], NULL, NULL);
+      init_bare_cdm_carrier(&cmd, &bad_car, &vdm_indep[0], 704, 8, false);
+      bad_car.sync.seq = ++cmd.sync.next_seq;
+      list_addtail(&bad_car.node, &cmd.control_streams);
+
+      struct hk_cs vdms[70], cdms[70];
+      for (unsigned i = 0; i < 70; i++) {
+         append_vdm_stream(&cmd, &vdms[i],
+                           i ? &vdms[i - 1] : &vdm_indep[1],
+                           i == 0 ? &bad_car : NULL);
+         if (i < 50) {
+            init_bare_cdm_carrier(&cmd, &cdms[i], &vdms[i], 704, (i + 2) * 8,
+                                  false);
+            cdms[i].sync.seq = ++cmd.sync.next_seq;
+            list_addtail(&cdms[i].node, &cmd.control_streams);
+         } else {
+            append_real_cdm_stream(&cmd, &cdms[i], &vdms[i], NULL, 704,
+                                   (i + 2) * 8);
+         }
+      }
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK(cmd.submit_summary.has_bare_cdm_carrier);
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      /* 72 VDMs + 1 unabsorbed bad_car + 20 real CDMs = 93 commands -> 2 chunks */
+      CHECK(recorded_count == 2);
+      CHECK(recorded[0].vdm_count + recorded[1].vdm_count == 72);
+      CHECK(recorded[0].cdm_count + recorded[1].cdm_count == 21);
+      CHECK(recorded[0].vdm_ts_end_count + recorded[1].vdm_ts_end_count == 50);
+      CHECK(f.queue->drm.timeline_value == 12);
+
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 4c: Serialized queue and virtio device must NOT absorb >64 submits. */
+   for (int mode = 0; mode < 2; mode++) {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      if (mode == 0)
+         f.queue->sync.serialize = true;
+      else
+         f.dev.dev.is_virtio = true;
+
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdms[40], cdms[40];
+      for (unsigned i = 0; i < 40; i++) {
+         append_vdm_stream(&cmd, &vdms[i], i ? &vdms[i - 1] : NULL, NULL);
+         init_bare_cdm_carrier(&cmd, &cdms[i], &vdms[i], 705, (i + 1) * 8,
+                               false);
+         cdms[i].sync.seq = ++cmd.sync.next_seq;
+         list_addtail(&cdms[i].node, &cmd.control_streams);
+      }
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(recorded_count == 2);
+      CHECK(recorded[0].vdm_count + recorded[1].vdm_count == 40);
+      CHECK(recorded[0].cdm_count + recorded[1].cdm_count == 40);
+      CHECK(recorded[0].vdm_ts_end_count + recorded[1].vdm_ts_end_count == 0);
+
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 5: 3->1 chunk shrink (130 -> 50 commands) WITH tile footprints and
+    * preserve=true, followed by an ordinary submit with a footprint. Verifies
+    * sync history (recent[], recent_last_point, recent_max, last_preserve,
+    * retired[]) is rewritten to the shrunk timeline point (11, not 13) so the
+    * follow-up submit (12) does not flip recent_non_monotonic. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      fixture_retire_prior(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdms[50], cdms[80];
+      unsigned c = 0;
+      for (unsigned i = 0; i < 50; i++) {
+         append_vdm_stream(&cmd, &vdms[i], i ? &vdms[i - 1] : NULL, NULL);
+         /* Attach 2 bare CDM carriers to the first 30 VDMs and 1 to the
+          * remaining 20 VDMs -> 50 + 80 = 130 commands (3 chunks -> 1 chunk). */
+         const unsigned carriers = i < 30 ? 2 : 1;
+         for (unsigned k = 0; k < carriers; k++) {
+            init_bare_cdm_carrier(&cmd, &cdms[c], &vdms[i], 706, (c + 1) * 8,
+                                  false);
+            cdms[c].sync.seq = ++cmd.sync.next_seq;
+            list_addtail(&cdms[c].node, &cmd.control_streams);
+            c++;
+         }
+      }
+      CHECK(c == 80);
+
+      util_dynarray_init(&cmd.sync_pass_records, NULL);
+      struct hk_sync_pass_record rec = {
+         .fp =
+            {
+               .preserve = true,
+               .image = (const void *)(uintptr_t)0x1000,
+               .layer0 = 0,
+               .layer1 = 1,
+               .cx0 = 0,
+               .cx1 = 1,
+               .cy0 = 0,
+               .cy1 = 1,
+            },
+         .first = &vdms[0],
+         .last = &vdms[49],
+      };
+      util_dynarray_append(&cmd.sync_pass_records, rec);
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(recorded_count == 1);
+      CHECK(recorded[0].vdm_count == 50 && recorded[0].cdm_count == 0);
+      CHECK(f.queue->drm.timeline_value == 11);
+      CHECK(!f.queue->sync.recent_non_monotonic);
+      CHECK(f.queue->sync.recent_count == 1);
+      CHECK(f.queue->sync.recent[0].point == 11);
+      CHECK(f.queue->sync.recent_last_point == 11);
+      CHECK(f.queue->sync.recent_max == 11);
+      CHECK(f.queue->sync.last_preserve == 11);
+      CHECK(f.queue->sync.retired_count >= 1);
+      const unsigned last_ret =
+         (f.queue->sync.retired_next + HK_SYNC_RETIRED_RING - 1) %
+         HK_SYNC_RETIRED_RING;
+      CHECK(f.queue->sync.retired[last_ret].point == 11);
+
+      /* Follow-up ordinary submit with a tile footprint advances cleanly to 12
+       * without setting recent_non_monotonic. */
+      struct hk_cmd_buffer cmd2;
+      struct hk_cs vdm2;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd2);
+      append_vdm_stream(&cmd2, &vdm2, NULL, NULL);
+      util_dynarray_init(&cmd2.sync_pass_records, NULL);
+      struct hk_sync_pass_record rec2 = {
+         .fp =
+            {
+               .image = (const void *)(uintptr_t)0x1000,
+               .layer0 = 0,
+               .layer1 = 1,
+               .cx0 = 0,
+               .cx1 = 1,
+               .cy0 = 0,
+               .cy1 = 1,
+            },
+         .first = &vdm2,
+         .last = &vdm2,
+      };
+      util_dynarray_append(&cmd2.sync_pass_records, rec2);
+      hk_cmd_buffer_finalize_submit_flags(&cmd2);
+
+      struct vk_command_buffer *cb2 = &cmd2.vk;
+      struct vk_queue_submit submit2 = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb2,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit2) == VK_SUCCESS);
+      CHECK(f.queue->drm.timeline_value == 12);
+      CHECK(!f.queue->sync.recent_non_monotonic);
+      CHECK(f.queue->sync.recent_last_point == 12);
+      CHECK(f.queue->sync.recent_max == 12);
+
+      util_dynarray_fini(&cmd2.sync_pass_records);
+      util_dynarray_fini(&cmd.sync_pass_records);
+      vk_object_base_finish(&cmd2.vk.base);
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 6: Event ahead tracking with lowered same-queue semaphore waits.
+    * Render A (pt 11) signals semaphore S; unrelated Render B (pt 12) runs;
+    * compute-only vkCmdSetEvent2 (pt 13) waits on S. Event ahead must track
+    * Render A (11), not unrelated Render B (12). */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S, g17s_features);
+      fixture_enable_gpu_waits(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+
+      struct vk_drm_syncobj sem_a;
+      init_wrapped_syncobj(&f, &sem_a, 910, false);
+
+      /* Submit 1: Render A signals sem_a at timeline point 11. */
+      struct hk_cmd_buffer cb_a;
+      struct hk_cs cs_a;
+      init_multi_stream_cmd(&f.dev, &pool, &cb_a);
+      append_vdm_stream(&cb_a, &cs_a, NULL, NULL);
+      hk_cmd_buffer_finalize_submit_flags(&cb_a);
+      struct vk_command_buffer *cmd_a = &cb_a.vk;
+      struct vk_sync_signal sig_a = {
+         .sync = &sem_a.base,
+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      };
+      struct vk_queue_submit sub_a = {
+         .command_buffer_count = 1,
+         .command_buffers = &cmd_a,
+         .signal_count = 1,
+         .signals = &sig_a,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_a) == VK_SUCCESS);
+      CHECK(f.queue->drm.timeline_value == 11);
+
+      /* Submit 2: Unrelated Render B advances last_sq_point[VDM] to 12. */
+      struct hk_cmd_buffer cb_b;
+      struct hk_cs cs_b;
+      init_multi_stream_cmd(&f.dev, &pool, &cb_b);
+      append_vdm_stream(&cb_b, &cs_b, NULL, NULL);
+      hk_cmd_buffer_finalize_submit_flags(&cb_b);
+      struct vk_command_buffer *cmd_b = &cb_b.vk;
+      struct vk_queue_submit sub_b = {
+         .command_buffer_count = 1,
+         .command_buffers = &cmd_b,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_b) == VK_SUCCESS);
+      CHECK(f.queue->drm.timeline_value == 12);
+
+      /* Submit 3: Compute-only vkCmdSetEvent2 waits on sem_a. Because
+       * queue->sync.tail[compute][VDM] was 0 before this submit's lowered
+       * wait, event_pre_chained must be false and ahead must be 11 (Render A),
+       * not 12 (Render B). */
+      struct hk_cmd_buffer cb_c;
+      struct hk_cs cs_c;
+      init_multi_stream_cmd(&f.dev, &pool, &cb_c);
+      append_real_cdm_stream(&cb_c, &cs_c, NULL, NULL, 0, 0);
+      uint64_t ev_status[2] = {0, 0};
+      struct hk_event ev = {.status = ev_status};
+      simple_mtx_init(&ev.lock, mtx_plain);
+      util_dynarray_init(&ev.ops, NULL);
+      util_dynarray_init(&cb_c.event_cmds, NULL);
+      struct test_event_cmd ec = {.event = &ev, .value = 2, .render = false};
+      util_dynarray_append(&cb_c.event_cmds, ec);
+      cb_c.state.uses_events = true;
+      hk_cmd_buffer_finalize_submit_flags(&cb_c);
+
+      struct vk_command_buffer *cmd_c = &cb_c.vk;
+      struct vk_sync_wait wait_a = {
+         .sync = &sem_a.base,
+         .stage_mask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      };
+      struct vk_queue_submit sub_c = {
+         .command_buffer_count = 1,
+         .command_buffers = &cmd_c,
+         .wait_count = 1,
+         .waits = &wait_a,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_c) == VK_SUCCESS);
+      CHECK(f.queue->drm.timeline_value == 13);
+      CHECK(ev.ops.size > 0);
+      struct {
+         struct hk_queue *queue;
+         uint64_t point;
+         uint64_t ahead;
+      } *ev_op = ev.ops.data;
+      CHECK(ev_op->queue == f.queue && ev_op->point == 13);
+      CHECK(ev_op->ahead == 11);
+
+      util_dynarray_fini(&cb_c.event_cmds);
+      util_dynarray_fini(&ev.ops);
+      simple_mtx_destroy(&ev.lock);
+      vk_object_base_finish(&cb_c.vk.base);
+      vk_object_base_finish(&cb_b.vk.base);
+      vk_object_base_finish(&cb_a.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 7 (Contrasting carrier-heavy submit without timestamp copies):
+    * 1 VDM + 200 consecutive bare CDM carriers with no query copies and both
+    * RENDER_TIMESTAMP_COPIES and COMPUTE_TIMESTAMP_COPIES disabled. Sub-run 0
+    * tests the has_stamp_redirects gate; sub-run 1 sets has_stamp_redirects so
+    * sync_redirect_stamp() runs and exercises the 64-stream forward scan cap. */
+   for (int with_redirects = 0; with_redirects < 2; with_redirects++) {
+      struct test_fixture f;
+      const uint64_t no_copy_features =
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+         DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+         DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+         DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+      fixture_init(&f, AGX_CHIP_G17S, no_copy_features);
+      fixture_retire_prior(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdm, cdms[200];
+      append_vdm_stream(&cmd, &vdm, NULL, NULL);
+      for (unsigned i = 0; i < 200; i++) {
+         init_bare_cdm_carrier(&cmd, &cdms[i], &vdm, 707, (i + 1) * 8, false);
+         cdms[i].sync.seq = ++cmd.sync.next_seq;
+         list_addtail(&cdms[i].node, &cmd.control_streams);
+      }
+      cmd.has_stamp_redirects = with_redirects != 0;
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK(cmd.submit_summary.has_bare_cdm_carrier);
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      /* 1 VDM + 199 unabsorbed CDMs = 200 commands -> 4 chunks (64+64+64+8). */
+      CHECK(recorded_count == 4);
+      unsigned total_vdm = 0, total_cdm = 0, total_vdm_ts = 0;
+      for (unsigned c = 0; c < recorded_count; c++) {
+         total_vdm += recorded[c].vdm_count;
+         total_cdm += recorded[c].cdm_count;
+         total_vdm_ts += recorded[c].vdm_ts_end_count;
+      }
+      CHECK(total_vdm == 1 && total_cdm == 199 && total_vdm_ts == 1);
+      CHECK(f.queue->drm.timeline_value == 14);
+
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 8: <=64-command submit with a detached leading timestamp wrapper,
+    * full direct end-timestamp slot (no RENDER_TIMESTAMP_COPIES), and an
+    * in-buffer query copy with stamp_redirects. Verifies stamp redirection
+    * remains active on lead-ts-detached submits. */
+   {
+      struct test_fixture f;
+      const uint64_t detach_features =
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+         DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+         DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+         DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      fixture_init(&f, AGX_CHIP_G17P, detach_features);
+      fixture_retire_prior(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdm, car, copy_cs;
+      /* Reserve seq 1 for optional pre-gfx so cs_preceded_only_by_own_pre_gfx()
+       * treats vdm (seq 2) as eligible for lead-ts detachment. */
+      cmd.sync.next_seq = 1;
+      append_vdm_stream(&cmd, &vdm, NULL, NULL);
+      vdm.stats.cmds = 32;
+      vdm.sync.lead_ts_defer = true;
+      vdm.timestamp.vtx_end.handle = 708;
+      vdm.timestamp.vtx_end.offset_B = 0;
+      vdm.timestamp.vtx_end.addr = UINT64_C(0x50000000);
+      vdm.timestamp.end.handle = 708;
+      vdm.timestamp.end.offset_B = 8;
+      vdm.timestamp.end.addr = UINT64_C(0x50000008);
+
+      init_bare_cdm_carrier(&cmd, &car, &vdm, 708, 16, false);
+      car.sync.seq = ++cmd.sync.next_seq;
+      list_addtail(&car.node, &cmd.control_streams);
+
+      append_real_cdm_stream(&cmd, &copy_cs, NULL, &car, 0, 0);
+      uint64_t redirect_table[2] = {0, 0};
+      util_dynarray_init(&copy_cs.query_access_ranges, NULL);
+      hk_query_ranges_note(&copy_cs.query_access_ranges,
+                           &copy_cs.query_access_untracked, 708, 8, 16);
+      util_dynarray_init(&copy_cs.stamp_redirects, NULL);
+      struct hk_stamp_redirect sr = {
+         .table = redirect_table,
+         .handle = 708,
+         .count = 2,
+         .offset_B = 8,
+         .stride_B = 8,
+         .wait = true,
+      };
+      util_dynarray_append(&copy_cs.stamp_redirects, sr);
+      cmd.has_stamp_redirects = true;
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK((cmd.submit_flags & HK_CMD_SUBMIT_HAS_LEAD_TS) != 0);
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      /* Detached lead carrier + vdm + copy_cs = 3 commands (car absorbed via
+       * stamp redirect, patching redirect_table[1] to vdm.timestamp.end.addr). */
+      CHECK(f.queue->ts_carrier_bo != NULL);
+      CHECK(recorded_count == 1);
+      CHECK(recorded[0].vdm_count == 1);
+      CHECK(recorded[0].cdm_count == 2);
+      CHECK(redirect_table[1] == vdm.timestamp.end.addr);
+
+      util_dynarray_fini(&copy_cs.stamp_redirects);
+      util_dynarray_fini(&copy_cs.query_access_ranges);
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   /* Case 9: Refused submit after a 3->1 chunk shrink with tile footprints
+    * restores queue->sync and queue->drm.timeline_value byte-for-byte. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17S,
+                   g17s_features | DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
+      fixture_retire_prior(&f);
+      struct vk_command_pool pool = {.queue_family_index = 0};
+      struct hk_cmd_buffer cmd;
+      init_multi_stream_cmd(&f.dev, &pool, &cmd);
+
+      struct hk_cs vdms[50], cdms[80];
+      unsigned c = 0;
+      for (unsigned i = 0; i < 50; i++) {
+         append_vdm_stream(&cmd, &vdms[i], i ? &vdms[i - 1] : NULL, NULL);
+         const unsigned carriers = i < 30 ? 2 : 1;
+         for (unsigned k = 0; k < carriers; k++) {
+            init_bare_cdm_carrier(&cmd, &cdms[c], &vdms[i], 709, (c + 1) * 8,
+                                  false);
+            cdms[c].sync.seq = ++cmd.sync.next_seq;
+            list_addtail(&cdms[c].node, &cmd.control_streams);
+            c++;
+         }
+      }
+      util_dynarray_init(&cmd.sync_pass_records, NULL);
+      struct hk_sync_pass_record rec = {
+         .fp =
+            {
+               .preserve = true,
+               .image = (const void *)(uintptr_t)0x2000,
+               .layer0 = 0,
+               .layer1 = 1,
+               .cx0 = 0,
+               .cx1 = 1,
+               .cy0 = 0,
+               .cy1 = 1,
+            },
+         .first = &vdms[0],
+         .last = &vdms[49],
+      };
+      util_dynarray_append(&cmd.sync_pass_records, rec);
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+
+      struct hk_sync_queue before;
+      memcpy(&before, &f.queue->sync, sizeof(before));
+
+      struct vk_command_buffer *cb = &cmd.vk;
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = &cb,
+      };
+      mock_submit_err = ENOMEM;
+      mock_timeline_wait_ret = -ETIME;
+      VkResult res = f.queue->vk.driver_submit(&f.queue->vk, &submit);
+      mock_submit_err = 0;
+      mock_timeline_wait_ret = 0;
+
+      CHECK(res == VK_ERROR_OUT_OF_HOST_MEMORY);
+      CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+      CHECK(f.queue->drm.timeline_value == 10);
+      CHECK(memcmp(&f.queue->sync, &before, sizeof(before)) == 0);
+
+      util_dynarray_fini(&cmd.sync_pass_records);
+      vk_object_base_finish(&cmd.vk.base);
+      fixture_finish(&f);
+   }
+
+   printf("gt64 bare-CDM timestamp absorption & contrasting tests: PASS\n");
+}
+
 int
 main(void)
 {
@@ -2116,6 +2976,7 @@ main(void)
    run_h1_cross_submission_case(true);
    test_h1_sibling_queue_interaction();
    test_h2_sparse_multibatch_fence_ordering();
+   test_gt64_bare_cdm_timestamp_absorption();
 
    /* 1. Legacy split: chunk 0 (in only -> save/restore out[0]),
     *    chunk 1 (neither in nor out -> pending only),
