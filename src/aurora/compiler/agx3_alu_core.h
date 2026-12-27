@@ -415,6 +415,7 @@ struct agx3_fsel_desc {
    uint16_t sel0, sel1;
    enum agx3_alu_hint sel0_hint, sel1_hint;
    bool sel_16;
+   bool minifloat_select;       /* f0=1 shifted placement: imm sel is minifloat */
 
    unsigned condition;
    uint16_t wait_mask;

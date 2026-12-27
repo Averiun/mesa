@@ -717,8 +717,7 @@ agx3_try_uniform_float(struct util_dynarray *emission,
       const agx_index v = I->src[s];
       const bool allow_half_reg =
          !half && agx3_src_is_register(v) && v.size == AGX_SIZE_16 &&
-         (m5 || (enc == AGX_ISA_ENCODING_AGX3B && fma && !I->saturate &&
-                 !v.abs && !v.neg));
+         (m5 || enc == AGX_ISA_ENCODING_AGX3B);
       if (v.memory || v.kill || agx_channels(v) != 1 ||
           (v.type != AGX_INDEX_IMMEDIATE && v.size != size &&
            !(!half && v.type == AGX_INDEX_UNIFORM && v.size == AGX_SIZE_16) &&
@@ -24601,7 +24600,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (uniform.cache || uniform.discard)
                AGX3_REFUSE(I);
             uint16_t fsel_wait = wait;
-            if (fsel_wait & (fsel_wait - 1)) {
+            if (fsel_wait & ~UINT16_C(0x3f)) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -24708,11 +24707,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
 
             if ((second_imm || second_reg) && clean) {
-               /* This form carries one scoreboard slot; retire anything wider
-                * first, exactly as the other fsel paths do. The G17G-family
-                * (agx3c) form G18G takes has all eight independent wait bits. */
+               /* AGX3B carries all six scoreboard slots (compact 6B for single
+                * slot or slots 0+1, 14B ep30/35 for arbitrary multi-slot). The
+                * G17G-family (agx3c) form G18G takes has all eight wait bits. */
                uint16_t fsel_wait = wait;
-               if (enc == AGX_ISA_ENCODING_AGX3B && (fsel_wait & (fsel_wait - 1))) {
+               if (enc == AGX_ISA_ENCODING_AGX3B &&
+                   (fsel_wait & ~UINT16_C(0x3f))) {
                   if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                      AGX3_REFUSE(I);
                   fsel_wait = 0;
@@ -24772,7 +24772,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
             uint16_t fsel_wait = wait;
             if (enc == AGX_ISA_ENCODING_AGX3B &&
-                (fsel_wait & (fsel_wait - 1))) {
+                (fsel_wait & ~UINT16_C(0x3f))) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -24793,6 +24793,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * zero or two half-width byte constants: both are native FSEL
           * forms. */
          if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              agx3_fcond_witnessed_select(I->fcond) &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
@@ -24916,7 +24917,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
 
             uint16_t fsel_wait = wait;
-            if (fsel_wait != 0) {
+            if (fsel_wait & ~UINT16_C(0x3f)) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -24998,6 +24999,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * reverses the comparison, an inverted condition exchanges the
           * results. */
          if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              agx3_fcond_witnessed_select(I->fcond) &&
              agx3_vary_reg32(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
@@ -25290,8 +25292,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx3_post_ra_hint(I->src[false_src])};
 
             uint16_t fsel_wait = wait;
-            if ((compare.abs && fsel_wait != 0 && fsel_wait != 32) ||
-                (fsel_wait & (fsel_wait - 1))) {
+            if (fsel_wait & ~UINT16_C(0x3f)) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -25347,7 +25348,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             const unsigned condition =
                half_first ? agx3_fcond_reverse(I->fcond) : I->fcond;
             uint16_t fsel_wait = wait;
-            if (fsel_wait != 0 && fsel_wait != 32) {
+            if (fsel_wait & ~UINT16_C(0x3f)) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -25477,7 +25478,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                           (i >= 2 && (I->src[i].abs || I->src[i].neg));
 
             uint16_t fsel_wait = wait;
-            if (fsel_wait != 0 && fsel_wait != 32) {
+            if (fsel_wait & ~UINT16_C(0x3f)) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -25497,6 +25498,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * immediate to Apple's second compare slot without changing the
           * selected values. */
          if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->invert_cond &&
              (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
               I->fcond == AGX_FCOND_GT) && !I->saturate &&
@@ -25525,7 +25527,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                           I->src[i].memory ||
                           (I->src[i].cache && I->src[i].discard);
             uint16_t fsel_wait = wait;
-            if (fsel_wait != 0 && fsel_wait != 32) {
+            if (fsel_wait & ~UINT16_C(0x3f)) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -25545,6 +25547,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
 
          if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests==1 && I->nr_srcs==4 &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory && agx_channels(I->dest[0])==1 &&
              (I->dest[0].size==AGX_SIZE_16 || I->dest[0].size==AGX_SIZE_32) &&
@@ -25580,7 +25583,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                I->src[i].kill || (I->src[i].cache && I->src[i].discard);
             if(invalid)AGX3_REFUSE(I);
             uint16_t fsel_wait=wait;
-            if(fsel_wait!=0 && fsel_wait!=32) {
+            if(fsel_wait & ~UINT16_C(0x3f)) {
                if(!agx3_retire_select_waits(emission,enc,I,fsel_wait))AGX3_REFUSE(I);
                fsel_wait=0;
             }
@@ -25669,12 +25672,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                if(i>=2)immediate[i-2]=imm;
             }
             if(invalid)AGX3_REFUSE(I);
-            /* G17G's select carries its wait on slot 8, G17P's on slot 6;
-             * anything else retires before the select issues. */
-            const uint16_t fsel_native_wait =
-               enc == AGX_ISA_ENCODING_AGX3C ? 128u : 32u;
-            uint16_t fsel_wait=wait;
-            if(fsel_wait!=0 && fsel_wait!=fsel_native_wait) {
+            /* G17G's select carries its wait on slot 8; AGX3B encodes all six
+             * scoreboard slots natively (compact ep0..27 or 14B ep28..35). */
+            uint16_t fsel_wait = wait;
+            const bool need_retire =
+               enc == AGX_ISA_ENCODING_AGX3C
+                  ? (fsel_wait != 0 && fsel_wait != 128u)
+                  : ((fsel_wait & ~UINT16_C(0x3f)) != 0);
+            if (need_retire) {
                if(!agx3_retire_select_waits(emission,enc,I,fsel_wait))AGX3_REFUSE(I);
                fsel_wait=0;
             }
@@ -25689,6 +25694,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          /* Float comparison selecting integer byte constants, preserving the
           * native 16/32-bit destination width assigned by register allocation. */
          if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 &&
              I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory &&
              agx_channels(I->dest[0]) == 1 &&
@@ -25736,7 +25742,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                if (condition == AGX_FCOND_LTN || condition == AGX_FCOND_GTN)
                   AGX3_REFUSE(I);
                uint16_t fsel_wait = wait;
-               if (fsel_wait != 0 && fsel_wait != 32) {
+               if (fsel_wait & ~UINT16_C(0x3f)) {
                   if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                      AGX3_REFUSE(I);
                   fsel_wait = 0;
@@ -25880,8 +25886,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   .sel1_hint = (fv_imm || fv_uni) ? AGX3_ALU_HINT_NONE
                                                   : agx3_post_ra_hint(fv),
                   .sel_16 = I->dest[0].size == AGX_SIZE_16,
+                  .minifloat_select = I->fcmpsel_minifloat_select,
                   .condition = condition,
-                  .wait_mask = 0,
+                  .wait_mask = (wait & ~UINT16_C(0x3f)) ? 0 : wait,
                };
 
                const bool operands_ok =
@@ -25904,10 +25911,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                uint8_t bytes[AGX3_ALU_MAX_LENGTH];
                uint8_t len = 0;
                if (operands_ok) {
-                  /* No witness of this endpoint carries a scoreboard wait, so
-                   * retire outstanding slots first rather than dropping the
-                   * dependency. */
-                  if (wait != 0 &&
+                  if ((wait & ~UINT16_C(0x3f)) &&
                       !agx3_retire_select_waits(emission, enc, I, wait))
                      AGX3_REFUSE(I);
                   if (agx3_alu_fcmp_select(enc, &d, bytes, &len) &&

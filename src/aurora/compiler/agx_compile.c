@@ -6916,9 +6916,8 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == 1) {
          bool all_scalar_regs = true;
-         bool agx3c_uniform_falu =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !ctx->is_preamble;
+         bool agx3_uniform_falu =
+            agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble;
          bool has_any_gpr = false;
          bool has_eligible_u32 = false;
          unsigned half_regs = 0;
@@ -6941,10 +6940,10 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
             }
             has_eligible_u32 |= is_u32;
             if (!is_reg && !is_u32)
-               agx3c_uniform_falu = false;
+               agx3_uniform_falu = false;
          }
-         agx3c_uniform_falu &= has_any_gpr && has_eligible_u32;
-         if (half_regs && !all_scalar_regs && !agx3c_uniform_falu) {
+         agx3_uniform_falu &= has_any_gpr && has_eligible_u32;
+         if (half_regs && !all_scalar_regs && !agx3_uniform_falu) {
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
             agx_foreach_src(I, s) {
                if ((I->src[s].type == AGX_INDEX_NORMAL ||
@@ -6963,7 +6962,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
             }
          } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                     I->op == AGX_OPCODE_FMUL && !I->saturate &&
-                    half_regs > 0) {
+                    !agx3_uniform_falu && half_regs > 0) {
             /* AGX3B native unsaturated mixed f32mul (agx3_alu_fmul_mixed /
              * agx3_alu_fmul_abs_mixed) encodes one plain f16 GPR alongside an
              * f32 GPR that may carry abs only (never f32.neg, f16.abs,
@@ -7034,14 +7033,10 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
          f32_scalar_dest;
-      bool agx3b_uniform_half_gpr =
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         !ctx->is_preamble && f32_scalar_dest;
-      bool agx3c_uniform_half_gpr =
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         !ctx->is_preamble && f32_scalar_dest;
+      bool agx3_uniform_half_gpr =
+         agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
+         f32_scalar_dest;
       bool has_any_gpr = false;
-      unsigned half_gprs = 0;
       bool has_eligible_uniform = false;
       agx_foreach_src(I, s) {
          const bool is_scalar_gpr =
@@ -7054,7 +7049,6 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
             !(I->src[s].value & 1) && I->src[s].value < 512 &&
             agx_channels(I->src[s]) == 1;
          has_any_gpr |= is_scalar_gpr;
-         half_gprs += is_scalar_gpr && I->src[s].size == AGX_SIZE_16;
          has_eligible_uniform |= is_eligible_u32;
          has_full_gpr |= is_scalar_gpr && I->src[s].size == AGX_SIZE_32;
          const bool has_mod = I->src[s].type != AGX_INDEX_IMMEDIATE &&
@@ -7067,15 +7061,10 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
                           I->src[s].size == AGX_SIZE_16;
          if (!is_scalar_gpr)
             all_scalar_regs = false;
-         if (!is_scalar_gpr && !is_eligible_u32) {
-            agx3b_uniform_half_gpr = false;
-            agx3c_uniform_half_gpr = false;
-         }
+         if (!is_scalar_gpr && !is_eligible_u32)
+            agx3_uniform_half_gpr = false;
       }
-      agx3b_uniform_half_gpr &=
-         has_any_gpr && has_eligible_uniform && !src_modifier &&
-         half_uniforms == 0 && half_gprs <= 1;
-      agx3c_uniform_half_gpr &=
+      agx3_uniform_half_gpr &=
          has_any_gpr && has_eligible_uniform && half_uniforms == 0;
       bool agx3b_two_imm_half_gpr = false;
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -7098,8 +7087,8 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          }
       }
       const bool native_scalar_half_gpr =
-         (all_scalar_regs && !src_modifier) || agx3b_uniform_half_gpr ||
-         agx3c_uniform_half_gpr || agx3b_two_imm_half_gpr;
+         (all_scalar_regs && !src_modifier) || agx3_uniform_half_gpr ||
+         agx3b_two_imm_half_gpr;
       /* An AGX3C FFMA reads a half register in its own typed operand slot and
        * widens it exactly, for either destination size. Keep unmodified
        * all-scalar-register F32 FFMA half GPR sources native across all shader
@@ -7141,7 +7130,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
        * single rounding; do not split the fused operation into multiply and
        * add. The modifier workarounds below describe other instruction forms.
        */
-      if (g18g || agx3c_uniform_half_gpr)
+      if (g18g || agx3_uniform_half_gpr)
          continue;
 
       bool mixed = false, has_modifier = false, unsupported_modifier = false;
@@ -10281,6 +10270,37 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                agx_mov_imm(&b, 16, _mesa_float_to_half(value));
             I->src[constant_pair] = materialized;
             I->src[constant_pair + 2] = materialized;
+            I->fcmpsel_minifloat_select = false;
+         }
+      }
+
+      /* AGX3B minifloat-select safety guard (mirroring AGX3C): if a non-tied
+       * FCMPSEL with fcmpsel_minifloat_select ends up in an unsupported shape
+       * (e.g. non-32-bit dest/partner, saturate, or two immediates),
+       * materialize the minifloat select arm(s) back to 32-bit GPRs and clear
+       * the flag so the packer never sees an invalid f0-block encoding. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
+          I->fcmpsel_minifloat_select && !agx_fcmpsel_is_tied_minmax(I)) {
+         const bool two_imm = I->src[2].type == AGX_INDEX_IMMEDIATE &&
+                              I->src[3].type == AGX_INDEX_IMMEDIATE;
+         const bool uni_cmp = I->src[0].type == AGX_INDEX_UNIFORM ||
+                              I->src[1].type == AGX_INDEX_UNIFORM;
+         bool bad_sel = I->dest[0].size != AGX_SIZE_32 || I->saturate ||
+                        two_imm || uni_cmp;
+         for (unsigned s = 2; s < 4; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE &&
+                I->src[s].size != AGX_SIZE_32)
+               bad_sel = true;
+         }
+         if (bad_sel) {
+            for (unsigned s = 2; s < 4; ++s) {
+               if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
+                  I->src[s] =
+                     agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_32);
+               }
+            }
+            I->fcmpsel_minifloat_select = false;
          }
       }
 

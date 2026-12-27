@@ -321,8 +321,7 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
              size == AGX_SIZE_64 && !(value & 1) && value < 512;
    case AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3:
    case AGX_OPCODE_SCS_STORE_UNIFORM_INDEXED_AGX3:
-      return (encoding == AGX_ISA_ENCODING_AGX3C ||
-              (encoding == AGX_ISA_ENCODING_AGX3B && !high)) &&
+      return agx_isa_is_agx3(encoding) &&
              src_index == (op == AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3 ? 0 : 1) &&
              size == AGX_SIZE_64 && !(value & 1) && value < 512;
    case AGX_OPCODE_DEVICE_LOAD:
@@ -694,7 +693,7 @@ static void
 agx3c_fold_constant_lods(agx_context *ctx)
 {
    const bool g18g = ctx->key->dev.emit_agx3d;
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || !ctx->alloc ||
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || !ctx->alloc ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
         ctx->stage != MESA_SHADER_COMPUTE))
       return;
@@ -965,8 +964,7 @@ agx3b_native_float_uniform(const agx_context *ctx, const agx_instr *I)
       const agx_index v = I->src[s];
       const bool uniform = v.type == AGX_INDEX_UNIFORM;
       const bool allow_half_reg =
-         !half && fma && !I->saturate && v.type == AGX_INDEX_NORMAL &&
-         v.size == AGX_SIZE_16 && !v.abs && !v.neg;
+         !half && v.type == AGX_INDEX_NORMAL && v.size == AGX_SIZE_16;
       if (v.memory || v.kill || agx_channels(v) != 1 ||
           (v.type == AGX_INDEX_IMMEDIATE ? v.value > 255
                                          : (v.type != AGX_INDEX_NORMAL && !uniform)) ||
@@ -2441,20 +2439,14 @@ agx_lower_uniform_sources(agx_context *ctx)
          copy_float_uniforms = I->nr_dests != 1 || I->dest[0].size != size;
          bool has_gpr = false;
          unsigned half_gprs = 0;
-         bool any_mod = false;
          unsigned half_uniforms = 0;
-         agx_foreach_src(I, s) {
-            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
-               any_mod |= I->src[s].abs || I->src[s].neg;
-         }
          agx_foreach_src(I, s) {
             const bool native_half_uniform =
                full_float && I->src[s].type == AGX_INDEX_UNIFORM &&
                I->src[s].size == AGX_SIZE_16 && !I->src[s].abs &&
                !I->src[s].neg;
             const bool native_half_gpr =
-               full_float && I->op == AGX_OPCODE_FFMA && !I->saturate &&
-               !any_mod &&
+               full_float &&
                (I->src[s].type == AGX_INDEX_NORMAL ||
                 I->src[s].type == AGX_INDEX_REGISTER) &&
                !I->src[s].memory && agx_channels(I->src[s]) == 1 &&
@@ -2476,7 +2468,7 @@ agx_lower_uniform_sources(agx_context *ctx)
          else if (half_uniforms)
             copy_float_uniforms = true;
          copy_float_uniforms |=
-            half_uniforms > 1 || half_gprs > 1 ||
+            half_uniforms > 1 ||
             (half_uniforms && (I->saturate || half_gprs));
       }
 

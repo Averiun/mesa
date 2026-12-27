@@ -14840,23 +14840,56 @@ TEST_F(AGX3PackBinary, FloatSelectWaitPreservesUnrelatedPendingLoads)
          const auto code = pack(b);
          ASSERT_FALSE(code.empty());
 
-         /* Join only the comparison's producer slots. Never carry this wait
-          * on r0, whose independent load is still outstanding. A half-width
-          * comparison must not silently read/write its neighbouring half. */
+         /* AGX3B fsel encodes all 6 scoreboard wait slots natively: the select
+          * joins only its own producer slots (2 or 6) without emitting a BAND
+          * wait carrier on r8 or on unrelated r0, whose load stays pending
+          * until the subsequent iadd. */
          const uint16_t mask = two_producers ? 6 : 2;
+         uint8_t expected_fsel[AGX3_ALU_MAX_LENGTH], fsel_len = 0;
+         if (narrow) {
+            struct agx3_fsel_desc d = {
+               .dest = 4,
+               .dest_16 = true,
+               .cmp0 = 8,
+               .cmp0_hint = AGX3_ALU_HINT_DISCARD,
+               .cmp0_16 = true,
+               .cmp1_is_immediate = true,
+               .cmp1 = 0x30,
+               .sel0_kind = AGX3_FSEL_SEL_REGISTER,
+               .sel1_kind = AGX3_FSEL_SEL_IMMEDIATE,
+               .sel0 = 12,
+               .sel1 = 0,
+               .sel_16 = true,
+               .condition = AGX_FCOND_LT,
+               .wait_mask = mask,
+            };
+            ASSERT_TRUE(agx3_alu_fcmp_select(enc, &d, expected_fsel,
+                                             &fsel_len));
+         } else {
+            const uint16_t fsrc[] = {8, 12};
+            const bool fsrc16[] = {false, false};
+            const enum agx3_alu_hint fhints[] = {
+               AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_NONE};
+            ASSERT_TRUE(agx3_alu_fcmp_select_imm_width(
+               enc, 4, fsrc, fsrc16, fhints, AGX_FCOND_LT, 1, 0, true, false,
+               mask, expected_fsel, &fsel_len));
+         }
+         EXPECT_NE(std::search(code.begin(), code.end(), expected_fsel,
+                               expected_fsel + fsel_len), code.end());
+
          const uint16_t operands[] = {8, 8};
          const enum agx3_alu_hint hints[] = {
             AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
-         uint8_t correct[AGX3_ALU_MAX_LENGTH], old[AGX3_ALU_MAX_LENGTH];
+         uint8_t carrier[AGX3_ALU_MAX_LENGTH], old[AGX3_ALU_MAX_LENGTH];
          uint8_t length = 0, old_length = 0;
          ASSERT_TRUE(narrow
             ? agx3_alu_bit_reg16(enc, AGX3_ALU_BAND, 8, operands, hints,
-                                  mask, correct, &length)
+                                  mask, carrier, &length)
             : agx3_alu_bit_reg(enc, AGX3_ALU_BAND, 8, operands, hints,
-                                mask, correct, &length));
+                                mask, carrier, &length));
          ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 2, old, &old_length));
-         EXPECT_NE(std::search(code.begin(), code.end(), correct,
-                               correct + length), code.end());
+         EXPECT_EQ(std::search(code.begin(), code.end(), carrier,
+                               carrier + length), code.end());
          EXPECT_EQ(std::search(code.begin(), code.end(), old,
                                old + old_length), code.end());
       }
@@ -14915,13 +14948,35 @@ TEST_F(AGX3PackBinary, UniformFloatSelectRetiresPendingDestination)
    const auto code = pack(b);
    ASSERT_FALSE(code.empty());
 
+   /* AGX3B fsel carries the destination-overwrite wait on slot 0 natively,
+    * avoiding a separate BAND wait carrier on r52. */
+   struct agx3_fsel_desc d = {
+      .dest = 52,
+      .cmp0 = 84,
+      .cmp0_uniform = true,
+      .cmp0_16 = true,
+      .cmp1_is_immediate = true,
+      .cmp1 = 0,
+      .sel0_kind = AGX3_FSEL_SEL_UNIFORM,
+      .sel1_kind = AGX3_FSEL_SEL_UNIFORM,
+      .sel0 = 108,
+      .sel1 = 48,
+      .condition = AGX_FCOND_LT,
+      .wait_mask = 1,
+   };
+   uint8_t expected[AGX3_ALU_MAX_LENGTH], expected_len = 0;
+   ASSERT_TRUE(agx3_alu_fcmp_select(enc, &d, expected, &expected_len));
+   EXPECT_NE(std::search(code.begin(), code.end(), expected,
+                         expected + expected_len),
+             code.end());
+
    const uint16_t operands[] = {52, 52};
    const enum agx3_alu_hint hints[] = {
       AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
-   uint8_t bytes[AGX3_ALU_MAX_LENGTH], length = 0;
+   uint8_t carrier[AGX3_ALU_MAX_LENGTH], length = 0;
    ASSERT_TRUE(agx3_alu_bit_reg(enc, AGX3_ALU_BAND, 52, operands, hints, 1,
-                                bytes, &length));
-   EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + length),
+                                carrier, &length));
+   EXPECT_EQ(std::search(code.begin(), code.end(), carrier, carrier + length),
              code.end());
 }
 
@@ -17389,13 +17444,28 @@ TEST_F(AGX3PackBinary, AbsFselWaitsOnItsLoadedComparator)
    agx_stop(b);
 
    const auto code = pack(b);
+   /* AGX3B .abs fsel carries slot-0 wait natively in ep35 (14B) without a
+    * separate BAND wait carrier on r4. */
+   const uint16_t fsrc[] = {4, 6};
+   const bool fsrc16[] = {false, false};
+   const enum agx3_alu_hint fhints[] = {
+      AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_CACHE};
+   const bool fabs_flags[] = {true, false};
+   uint8_t expected[AGX3_ALU_MAX_LENGTH], expected_len = 0;
+   ASSERT_TRUE(agx3_alu_fcmp_select_imm_width_abs(
+      AGX_ISA_ENCODING_AGX3B, 8, fsrc, fsrc16, fhints, AGX_FCOND_LT, 1, 0,
+      true, false, 1, fabs_flags, expected, &expected_len));
+   EXPECT_NE(std::search(code.begin(), code.end(), expected,
+                         expected + expected_len),
+             code.end());
+
    uint8_t carrier[AGX3_ALU_MAX_LENGTH], length = 0;
    const uint16_t operands[] = {4, 4};
    const enum agx3_alu_hint hints[] = {
       AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
    ASSERT_TRUE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
                                 4, operands, hints, 1, carrier, &length));
-   EXPECT_NE(std::search(code.begin(), code.end(), carrier, carrier + length),
+   EXPECT_EQ(std::search(code.begin(), code.end(), carrier, carrier + length),
              code.end());
 }
 
@@ -17850,11 +17920,13 @@ TEST_F(AGX3PackBinary, HalfCompareSelectMatchesNative)
       agx_fcmpsel_to(b, dest, a, c, if_true, if_false, AGX_FCOND_LT);
       agx_stop(b);
       const auto code = pack(b);
+      /* Apple's native half FSEL vectors with their slot-6 wait (g451=0xc000
+       * in word3[13:15]) cleared because this program has no pending loads. */
       const uint8_t retained[] = {
-         0x02,0x82,0x25,0x82,0x02,0x84,0x13,0xc0,0x80,0x05,
+         0x02,0x82,0x25,0x82,0x02,0x84,0x13,0x00,0x80,0x05,
       };
       const uint8_t dead[] = {
-         0x02,0x00,0x1d,0x00,0x82,0x02,0x13,0xc0,0x80,0x03,
+         0x02,0x00,0x1d,0x00,0x82,0x02,0x13,0x00,0x80,0x03,
       };
       const uint8_t *native = live ? retained : dead;
       ASSERT_EQ(code.size(), 14u);
@@ -34956,6 +35028,67 @@ TEST_F(AGX3PackBinary, ExtendedFselMinifloatComparandFoldsAndEncodes)
       EXPECT_EQ(saw_fseli16, 2u);
       EXPECT_EQ(saw_fseli32, 4u);
       EXPECT_EQ(saw_fself32, 0u);
+      util_dynarray_fini(&bin);
+   }
+
+   /* 3. AGX3B parity: extended minifloat comparands (FCMP 16/32-bit, FCMPSEL
+    *    with reg/imm8/uniform16/uniform32/LTN/GTN) and f0=1 minifloat_select
+    *    distinction from f0=0 integer 0x30 select. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->max_reg = 32;
+
+      agx_index x = agx_register(0, AGX_SIZE_32);
+      agx_index y = agx_register(2, AGX_SIZE_32);
+      agx_index h = agx_register(4, AGX_SIZE_16);
+
+      /* Lowered FCMP -> FCMPSEL with minifloat comparands (16 & 32-bit,
+       * ordered and LTN). */
+      agx_fcmpsel_to(b, agx_register(6, AGX_SIZE_16), x, agx_immediate_f(1.0f),
+                     agx_immediate(1), agx_immediate(0), AGX_FCOND_LT);
+      agx_fcmpsel_to(b, agx_register(8, AGX_SIZE_32), x, agx_immediate_f(0.5f),
+                     agx_immediate(1), agx_immediate(0), AGX_FCOND_LTN);
+      /* 16-bit dest with minifloat comparand + 16-bit uniform select arm. */
+      agx_fcmpsel_to(b, agx_register(10, AGX_SIZE_16), x,
+                     agx_immediate_f(0.25f), h, agx_uniform(7, AGX_SIZE_16),
+                     AGX_FCOND_GTN);
+      /* 32-bit dest with integer immediate 0x30 (48) -> MUST encode f0=0. */
+      agx_fcmpsel_to(b, agx_register(12, AGX_SIZE_32), x, agx_immediate_f(1.0f),
+                     y, agx_immediate(0x30), AGX_FCOND_LT);
+      /* 32-bit dest with minifloat_select=true 0x30 (1.0f) -> MUST encode f0=1. */
+      agx_instr *mf_reg = agx_fcmpsel_to(b, agx_register(14, AGX_SIZE_32), x,
+                                         agx_immediate_f(2.0f), y,
+                                         agx_immediate_f(1.0f), AGX_FCOND_LT);
+      mf_reg->fcmpsel_minifloat_select = true;
+      agx_instr *mf_uni = agx_fcmpsel_to(b, agx_register(16, AGX_SIZE_32), x, y,
+                                         agx_immediate_f(1.0f),
+                                         agx_uniform(4, AGX_SIZE_32),
+                                         AGX_FCOND_GE);
+      mf_uni->fcmpsel_minifloat_select = true;
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      const size_t code_size = bin.size;
+      unsigned saw_f0_zero = 0, saw_f0_one = 0;
+      for (size_t at = 0; at < code_size;) {
+         const signed len = agx3b_instr_length(code + at, code_size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(&agx3b_table, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0 && agx3b_table.forms[form].mnemonic == AGX3_MN_fsel) {
+            if (f[0] == 1)
+               saw_f0_one++;
+            else
+               saw_f0_zero++;
+         }
+         at += len;
+      }
+      /* 4 non-minifloat selects (f0=0) and 2 minifloat selects (f0=1). */
+      EXPECT_EQ(saw_f0_zero, 4u);
+      EXPECT_EQ(saw_f0_one, 2u);
       util_dynarray_fini(&bin);
    }
 }
