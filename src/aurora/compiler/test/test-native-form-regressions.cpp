@@ -16242,3 +16242,143 @@ TEST(NativeForms, G18GDirectWaitsPackSmpirImadZeroReducePopcount)
       }
    }
 }
+
+/* G18G (AGX3D) folds scoreboard waits directly onto scoped barriers,
+ * non-compare control-flow transitions (cndst/cndef/cndend/b/bn),
+ * plain 32-bit FADD/FMUL/FFMA runtime fallbacks, and multi-slot FADD+minifloat
+ * without emitting standalone wait-carrier instructions. */
+TEST(NativeForms, G18GFoldsCfBarrierAndFaluWaits)
+{
+   /* 1. Scoped barrier direct wait (EXECUTION / THREADGROUP / DEVICE). */
+   for (unsigned scope : {AGX3_BARRIER_SCOPE_EXECUTION,
+                          AGX3_BARRIER_SCOPE_THREADGROUP,
+                          AGX3_BARRIER_SCOPE_DEVICE}) {
+      SCOPED_TRACE(scope);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 16;
+
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                         AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_scoped_barrier_agx3(b, scope);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+      ralloc_free(mem);
+   }
+
+   /* 2. Non-compare CF transitions (cndst / cndef / cndend) fold outstanding
+    *    scoreboard drains directly instead of emitting wait carriers. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 16;
+      b->shader->agx3_arm_join_off = true;
+
+      agx_block *b_entry = b->cursor.block;
+      agx_block *b_then = agx_test_block(b->shader);
+      agx_block *b_else = agx_test_block(b->shader);
+      agx_block *b_join = agx_test_block(b->shader);
+
+      agx_block_add_successor(b_entry, b_then);
+      agx_block_add_successor(b_entry, b_else);
+      agx_block_add_successor(b_then, b_else);
+      agx_block_add_successor(b_else, b_join);
+
+      agx_if_icmp(b, agx_register(4, AGX_SIZE_32), agx_zero(), 1,
+                  AGX_ICOND_UEQ, true, b_else);
+
+      b->cursor = agx_after_block(b_then);
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                         AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_else_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, b_join);
+
+      b->cursor = agx_after_block(b_else);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                         AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_pop_exec(b, 1);
+
+      b->cursor = agx_after_block(b_join);
+      agx_iadd_to(b, agx_register(6, AGX_SIZE_32),
+                  agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32), 0);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_GE(b->shader->agx3_folded_cf_drains, 1u);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+      ralloc_free(mem);
+   }
+
+   /* 3. Plain 32-bit FADD/FMUL/FFMA multi-slot + slot-8 waits and multi-slot
+    *    FADD(r32, #minifloat) wait carry directly without wait carriers. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 32;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_device_load_to(b, agx_register(i * 2, AGX_SIZE_32), base,
+                            agx_immediate(i), AGX_FORMAT_I32, 0x1, 2, 0);
+      }
+      agx_index r0 = agx_register(0, AGX_SIZE_32);
+      agx_index r2 = agx_register(2, AGX_SIZE_32);
+      agx_index r12 = agx_register(12, AGX_SIZE_32);
+      agx_index r14 = agx_register(14, AGX_SIZE_32);
+      agx_index dst = agx_register(16, AGX_SIZE_32);
+      if (mode == 0)
+         agx_fadd_to(b, dst, r12, r14);
+      else if (mode == 1)
+         agx_fmul_to(b, dst, r12, r14);
+      else if (mode == 2)
+         agx_ffma_to(b, dst, r12, r14, r0);
+      else
+         agx_fadd_to(b, r0, r2, agx_immediate_f(0.5f));
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+      ralloc_free(mem);
+   }
+}
