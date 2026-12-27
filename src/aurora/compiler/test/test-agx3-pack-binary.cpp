@@ -6629,29 +6629,45 @@ TEST_F(AGX3PackBinary, G17GSaturatingAddsUseNativeSignednessAndSaturate)
    }
 }
 
-TEST_F(AGX3PackBinary, G17GRegisterMoveUsesImmediateAdd)
+TEST_F(AGX3PackBinary, G17GRegisterMoveUsesNativeCopy)
 {
-   const auto enc = AGX_ISA_ENCODING_AGX3C;
-   agx_builder *b = builder(enc);
-   agx_index src = agx_register(0, AGX_SIZE_32);
-   src.discard = true;
-   agx_bitop_to(b, agx_register(4, AGX_SIZE_32), src, agx_immediate(0),
-                AGX3_SEL_TT_MOV);
-   agx_stop(b);
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d ? "AGX3D" : "AGX3C");
+      const auto enc = AGX_ISA_ENCODING_AGX3C;
+      for (unsigned dest : {4u, 126u, 128u, 254u}) {
+         agx_builder *b = builder(enc);
+         key.dev.emit_agx3d = emit_agx3d;
+         agx_index src = agx_register(0, AGX_SIZE_32);
+         src.discard = true;
+         agx_bitop_to(b, agx_register(dest, AGX_SIZE_32), src, agx_immediate(0),
+                      AGX3_SEL_TT_MOV);
+         agx_stop(b);
 
-   struct agx3_iadd_desc d = {};
-   d.dest = 4;
-   d.immediate = 0;
-   d.src = 0;
-   d.src_kill = true;
-   uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
-   std::vector<uint8_t> want;
-   ASSERT_TRUE(agx3_iadd_encode(enc, &d, bytes, &len));
-   append(want, bytes, len);
-   struct agx3_encoded_end end;
-   ASSERT_TRUE(agx3_pack_end(enc, &end));
-   append(want, end.bytes, end.length);
-   EXPECT_EQ(pack(b), want);
+         uint8_t bytes[AGX3_COPY_MAX_LENGTH], len = 0;
+         std::vector<uint8_t> want;
+         ASSERT_TRUE(agx3_copy_encode_reg32(enc, dest, 0, false, false, true, 0,
+                                            bytes, &len));
+         EXPECT_EQ(len, dest < 128 ? 4u : 8u);
+         append(want, bytes, len);
+         struct agx3_encoded_end end;
+         ASSERT_TRUE(agx3_pack_end(enc, &end));
+         append(want, end.bytes, end.length);
+         const auto packed = pack(b);
+         EXPECT_EQ(packed, want);
+         if (emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << "dest=" << dest << " why=" << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+   }
+   key.dev.emit_agx3d = false;
 }
 
 TEST_F(AGX3PackBinary, G17GFindTopOneUsesNativeFt1)
@@ -9197,11 +9213,12 @@ TEST_F(AGX3PackBinary, M5FetchRetiresTheBankReadItTakesBeforeStaging)
       }
       if (order == LOAD_AFTER_A)
          EXPECT_LT(a_bit, 1u << (ops[1].slot - 1));
-      EXPECT_EQ(carriers, order == LOAD_FIRST ? 1u : 0u);
-      EXPECT_EQ(agx3_native_stats.wait_carriers,
-                order == LOAD_FIRST ? 1u : 0u);
-      EXPECT_EQ(agx3_native_stats.staging_copies,
-                order == LOAD_AFTER_A ? 5u : 4u);
+      /* On AGX3C (M5), staging COPY encodes the full 8-bit wait mask directly,
+       * so B's first x COPY waits for both A and the independent load in a
+       * single instruction with zero wait carriers and no repeated x COPY. */
+      EXPECT_EQ(carriers, 0u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_EQ(agx3_native_stats.staging_copies, 4u);
    }
 }
 
@@ -9849,11 +9866,21 @@ TEST_F(AGX3PackBinary, M5ImageWriteRetiresOnlySamplesHoldingItsBank)
    EXPECT_GE(samples[1].coord, 16u);
    EXPECT_NE(samples[0].slot, 1u);
    EXPECT_NE(samples[1].slot, samples[0].slot);
-   uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
-   ASSERT_TRUE(agx3_alu_band_identity_wait(
-      enc, 0, 1u << (samples[0].slot - 1), wait, &len));
-   ASSERT_LE(samples[1].end + len, code.size());
-   EXPECT_EQ(memcmp(code.data() + samples[1].end, wait, len), 0);
+   /* On AGX3C (M5), the bank retirement folds directly onto the image write's
+    * first staging COPY with zero wait carriers, waiting only on sample 0's
+    * slot (which holds bank 0) and not on sample 1's slot. */
+   const uint8_t *p = code.data() + samples[1].end;
+   const size_t rem = code.size() - samples[1].end;
+   const int clen = agx3c_instr_length(p, rem, NULL);
+   ASSERT_GT(clen, 0);
+   uint64_t f[AGX3_MAX_FIELDS] = {};
+   ASSERT_GE(agx3_decode(&agx3c_table, p, (unsigned)clen, AGX3_MN_copy, f), 0);
+   uint32_t wmask = 0;
+   for (unsigned bit = 0; bit < 8; ++bit)
+      if (f[30 + bit])
+         wmask |= 1u << bit;
+   EXPECT_EQ(wmask, 1u << (samples[0].slot - 1));
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
 }
 
 TEST_F(AGX3PackBinary, M5SampleXYNeverSharesThroughDivergentControlFlow)
@@ -15411,6 +15438,134 @@ TEST_F(AGX3PackBinary, M5PixelCoordinateZeroExtendUsesCopyAndClear)
    EXPECT_EQ(pack(b), want);
 }
 
+TEST_F(AGX3PackBinary, ZeroExtendHalfInPlaceUsesClrAndHighOrWaitUsesIadd)
+{
+   struct target {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+      const char *name;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false, "AGX3B"},
+      {AGX_ISA_ENCODING_AGX3C, false, "AGX3C"},
+      {AGX_ISA_ENCODING_AGX3C, true, "AGX3D"},
+   };
+
+   for (const target &t : targets) {
+      SCOPED_TRACE(t.name);
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(t.enc, &end));
+
+      /* 1. In-place low-half zero-extension (dest == src, wait == 0): emits a
+       *    single CLR of the upper half on AGX3B (<128) and AGX3C/AGX3D (<256). */
+      for (unsigned dest : {0u, 34u, 128u}) {
+         agx_builder *b = builder(t.enc);
+         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_index dst = agx_register(dest, AGX_SIZE_32);
+         agx_index src = agx_register(dest, AGX_SIZE_16);
+         agx_bitop_to(b, dst, src, agx_zero(), AGX3_SEL_TT_MOV);
+         agx_stop(b);
+
+         std::vector<uint8_t> want;
+         uint8_t hi[AGX3_STAGE_MAX_LENGTH], hi_len = 0;
+         if (agx3_clr(t.enc, dest + 1, true, false, hi, &hi_len)) {
+            append(want, hi, hi_len);
+         } else {
+            struct agx3_iadd_desc d = {};
+            d.dest = (uint16_t)dest;
+            d.dest_cache = true;
+            d.src = (uint16_t)dest;
+            d.src_16 = true;
+            uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
+            ASSERT_TRUE((t.emit_agx3d ? agx3_iadd_encode_g18g
+                                      : agx3_iadd_encode)(t.enc, &d, bytes,
+                                                          &len));
+            append(want, bytes, len);
+         }
+         append(want, end.bytes, end.length);
+         const auto packed = pack(b);
+         EXPECT_EQ(packed, want) << "dest=" << dest;
+         if (t.emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << "dest=" << dest << " why=" << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+
+      /* 2. High source (src >= 128) into low dest (< 128) on AGX3C/AGX3D uses a
+       *    single native iadd32 instead of 2-op copy.ep1 + clr. */
+      if (t.enc == AGX_ISA_ENCODING_AGX3C) {
+         agx_builder *b = builder(t.enc);
+         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_index src = agx_register(130, AGX_SIZE_16);
+         src.discard = true;
+         agx_bitop_to(b, agx_register(4, AGX_SIZE_32), src, agx_zero(),
+                      AGX3_SEL_TT_MOV);
+         agx_stop(b);
+
+         struct agx3_iadd_desc d = {};
+         d.dest = 4;
+         d.dest_cache = true;
+         d.src = 130;
+         d.src_kill = true;
+         d.src_16 = true;
+         uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
+         ASSERT_TRUE((t.emit_agx3d ? agx3_iadd_encode_g18g
+                                   : agx3_iadd_encode)(t.enc, &d, bytes, &len));
+         std::vector<uint8_t> want(bytes, bytes + len);
+         append(want, end.bytes, end.length);
+         const auto packed = pack(b);
+         EXPECT_EQ(packed, want);
+         if (t.emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+
+      /* 3. Waiting zero-extend (even in-place dest == src) must carry the
+       *    scoreboard wait via single iadd32 with zero wait carriers. */
+      {
+         agx_builder *b = builder(t.enc);
+         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_load_to(b, agx_register(6, AGX_SIZE_16),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I16, 1, 0, 0);
+         agx_bitop_to(b, agx_register(6, AGX_SIZE_32),
+                      agx_register(6, AGX_SIZE_16), agx_zero(),
+                      AGX3_SEL_TT_MOV);
+         agx_stop(b);
+
+         const auto packed = pack(b);
+         EXPECT_GT(packed.size(), 0u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         if (t.emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+   }
+   key.dev.emit_agx3d = false;
+}
+
 
 /* SIGNEXT lowers this exact Firefox vertex-shader shape to IADD after RA.
  * A bare half is signed in AGX IR, while ABS denotes zero extension. */
@@ -17953,6 +18108,47 @@ TEST_F(AGX3PackBinary, ReciprocalEncodesAboveTheOldRegisterGate)
    agx_rcp_to(b, dest, src);
    agx_stop(b);
    EXPECT_FALSE(pack(b).empty());
+}
+
+TEST_F(AGX3PackBinary, UniformUnaryFloatEncodesAndTranscodesOnAgx3cAndAgx3d)
+{
+   const enum agx_opcode ops[] = {
+      AGX_OPCODE_ROUNDEVEN, AGX_OPCODE_TRUNC,  AGX_OPCODE_CEIL,
+      AGX_OPCODE_FLOOR,     AGX_OPCODE_RCP,    AGX_OPCODE_RSQRT,
+      AGX_OPCODE_SRSQRT,    AGX_OPCODE_LOG2,   AGX_OPCODE_EXP2,
+      AGX_OPCODE_SINC_AGX3,
+   };
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_device_key_set_target(&key.dev, chip);
+      for (enum agx_opcode op : ops) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_index dest = agx_register(254, AGX_SIZE_32);
+         agx_index src = agx_uniform(510, AGX_SIZE_32);
+         src.abs = true;
+         src.neg = (op != AGX_OPCODE_RSQRT && op != AGX_OPCODE_SRSQRT);
+         agx_instr *I = agx_alloc_instr(b, op, 1, 1);
+         I->dest[0] = dest;
+         I->src[0] = src;
+         agx_builder_insert(&b->cursor, I);
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty())
+            << "chip=" << chip << " op=" << op << " " << agx3_last_pack_refusal();
+         if (chip == AGX_CHIP_G18G) {
+            struct util_dynarray agx3d = UTIL_DYNARRAY_INIT;
+            memcpy(util_dynarray_grow_bytes(&agx3d, 1, code.size()),
+                   code.data(), code.size());
+            const char *why = NULL;
+            unsigned fail_offset = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&agx3d, 0, &why, &fail_offset))
+               << "op=" << op << " why=" << (why ? why : "?")
+               << " off=" << fail_offset;
+            util_dynarray_fini(&agx3d);
+         }
+      }
+   }
 }
 
 TEST_F(AGX3PackBinary, HalfReciprocalSqrtMatchesNativeAndRefusesModifier)
@@ -23475,94 +23671,34 @@ agx3c_uvsw_staging_halves(const std::vector<uint8_t> &code)
 }
 
 /* G18G vertex outputs are staged from AGX3_G18G_READ_STAGING_LIMIT (80), in
- * the staging file the texture reads use. A G18G sample's staging block sits
- * at 8 * (slot - 1) and reaches its coordinate register plus 4, so a
- * textureLod issued behind several loads in flight reaches past 80, and
- * agx3_pack_binary() refuses the shader. agx3_pack_program() then packs it
- * once more with every output's UVSW staging at or above ALIGN(footprint, 8),
- * provided the outputs still end within AGX3_STAGED_WRITE_LIMIT. When the
- * natural round-robin slot would push the read footprint past 112 (leaving no
- * room for the 16-half output region), slot assignment caps max_slot so the
- * sample reuses a lower slot and fits cleanly; spans over 112 even on slot 1
- * stay refused. */
+ * the staging file the texture reads use. A rotated G18G 2D explicit-level
+ * sample (agx3_g17g_staged_block) stages X/Y into [8 * (slot - 1), 8 * (slot
+ * - 1) + 4) regardless of its source coordinate register, so even high source
+ * coordinates (including >= 128 via wide COPY) behind 6–7 in-flight loads keep
+ * read staging <= 60 (< 80) and pack on the first attempt with outputs from
+ * half 80. An explicit agx3_g18g_output_staging_floor still moves outputs
+ * above that floor within AGX3_STAGED_WRITE_LIMIT. */
 TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3C;
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
-   /* Reads below 80: one attempt, the outputs from 80. */
-   {
-      agx_builder *b = g18g_vs_sample_then_outputs(builder(enc), 2, 44);
-      struct util_dynarray bin;
-      util_dynarray_init(&bin, mem_ctx);
-      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
-         << agx3_last_pack_refusal();
-      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, 0u);
-      const std::vector<uint8_t> code((uint8_t *)bin.data,
-                                      (uint8_t *)bin.data + bin.size);
-      const auto halves = agx3c_uvsw_staging_halves(code);
-      EXPECT_EQ(halves.size(), 6u);
-      for (unsigned h : halves)
-         EXPECT_GE(h, AGX3_G18G_READ_STAGING_LIMIT);
-   }
-
-   /* Footprints in (80, 112]: natural round-robin slot stays unchanged, first
-    * attempt refuses, and agx3_pack_program() retries with outputs above. */
-   static const struct {
-      unsigned loads, coord;
-   } retry_cases[] = {{6, 32}, {6, 44}, {6, 60}, {7, 52}};
-   for (const auto &c : retry_cases) {
-      SCOPED_TRACE(testing::Message()
-                   << c.loads << " loads, coordinate " << c.coord);
-      const unsigned footprint = 8 * c.loads + c.coord + 4;
-      const unsigned floor = ALIGN_POT(footprint, 8);
-
-      /* One attempt alone refuses, and says how far the reads reach. */
-      agx_builder *once =
-         g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord);
-      struct util_dynarray bin;
-      util_dynarray_init(&bin, mem_ctx);
-      EXPECT_FALSE(agx3_pack_binary(once->shader, &bin));
-      EXPECT_EQ(once->shader->agx3_g18g_read_staging_end, footprint);
-      EXPECT_NE(strstr(agx3_last_pack_refusal(), "past the output staging"),
-                nullptr)
-         << agx3_last_pack_refusal();
-
-      agx_builder *b =
-         g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord);
-      util_dynarray_init(&bin, mem_ctx);
-      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
-         << agx3_last_pack_refusal();
-      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, floor);
-      const std::vector<uint8_t> code((uint8_t *)bin.data,
-                                      (uint8_t *)bin.data + bin.size);
-      const auto halves = agx3c_uvsw_staging_halves(code);
-      EXPECT_EQ(halves.size(), 4u + c.loads);
-      for (unsigned h : halves) {
-         EXPECT_GE(h, floor);
-         EXPECT_LE(h, 126u);
-         EXPECT_LE(h + 2, b->shader->agx3_staging_halfs);
-      }
-      EXPECT_LE(b->shader->agx3_staging_halfs, AGX3_STAGED_WRITE_LIMIT);
-   }
-
-   /* Footprints whose natural slot 8 would exceed 112 (116 and 120): capping
-    * max_slot keeps the sample on a low slot (slot 1 here), so reads stay
-    * within [0, 80) and outputs pack from 80 on the first attempt, including
-    * with a second register-level sample following it. */
    static const struct {
       unsigned loads, coord;
       bool relay;
-   } capped_cases[] = {{7, 56, false}, {7, 60, false}, {7, 60, true}};
-   for (const auto &c : capped_cases) {
+   } cases[] = {
+      {2, 44, false}, {6, 32, false}, {6, 60, false},
+      {7, 52, false}, {7, 60, true},  {7, 140, false},
+   };
+   for (const auto &c : cases) {
       SCOPED_TRACE(testing::Message()
-                   << "capped " << c.loads << " loads, coordinate " << c.coord
+                   << c.loads << " loads, coordinate " << c.coord
                    << (c.relay ? ", relay" : ""));
       agx_builder *b =
          g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord, c.relay);
       struct util_dynarray bin;
       util_dynarray_init(&bin, mem_ctx);
-      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
          << agx3_last_pack_refusal();
       EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, 0u);
       const std::vector<uint8_t> code((uint8_t *)bin.data,
@@ -23575,54 +23711,58 @@ TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
          EXPECT_LE(h + 2, b->shader->agx3_staging_halfs);
       }
       EXPECT_LE(b->shader->agx3_staging_halfs, AGX3_STAGED_WRITE_LIMIT);
+
+      const char *why = nullptr;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+   }
+
+   /* Explicit output staging floor moves UVSW halves above the requested floor. */
+   {
+      agx_builder *b = g18g_vs_sample_then_outputs(builder(enc), 6, 44, false);
+      b->shader->agx3_g18g_output_staging_floor = 96;
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      const std::vector<uint8_t> code((uint8_t *)bin.data,
+                                      (uint8_t *)bin.data + bin.size);
+      const auto halves = agx3c_uvsw_staging_halves(code);
+      EXPECT_EQ(halves.size(), 10u);
+      for (unsigned h : halves) {
+         EXPECT_GE(h, 96u);
+         EXPECT_LE(h, 126u);
+      }
+      EXPECT_LE(b->shader->agx3_staging_halfs, AGX3_STAGED_WRITE_LIMIT);
    }
 }
 
-/* The refused first attempt of agx3_pack_program() leaves nothing behind. A
- * sample with a register level on a slot past 1 goes through the G17G LOD
- * relay, which raises max_reg for its scratch word in every attempt. The
- * retry must pack what one attempt at its floor packs, register bound
- * included, not put a second relay word above the first (max_reg 79 instead
- * of 77 here before agx3_pack_program() restored it). */
+/* Packing a G18G vertex shader with a register-level relay sample at an
+ * explicit output floor matches agx3_pack_program()'s register bound without
+ * leaking a second relay scratch word. */
 TEST_F(AGX3PackBinary, G18GVertexOutputRetryKeepsTheRegisterBound)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3C;
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    for (unsigned coord : {32u, 44u}) {
       SCOPED_TRACE(testing::Message() << "coordinate " << coord);
-      agx_builder *once =
+      agx_builder *b =
          g18g_vs_sample_then_outputs(builder(enc), 6, coord, true);
       struct util_dynarray bin;
       util_dynarray_init(&bin, mem_ctx);
-      ASSERT_FALSE(agx3_pack_binary(once->shader, &bin));
-      const unsigned floor =
-         ALIGN_POT(once->shader->agx3_g18g_read_staging_end, 8);
-      ASSERT_NE(floor, 0u) << agx3_last_pack_refusal();
-      /* The relay ran in the refused attempt */
-      ASSERT_GT(once->shader->max_reg, 0u);
-
-      agx_builder *b =
-         g18g_vs_sample_then_outputs(builder(enc), 6, coord, true);
-      util_dynarray_init(&bin, mem_ctx);
       ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
          << agx3_last_pack_refusal();
-      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, floor);
+      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, 0u);
 
       agx_builder *direct =
          g18g_vs_sample_then_outputs(builder(enc), 6, coord, true);
-      direct->shader->agx3_g18g_output_staging_floor = floor;
+      direct->shader->agx3_g18g_output_staging_floor = 96;
       struct util_dynarray direct_bin;
       util_dynarray_init(&direct_bin, mem_ctx);
       ASSERT_TRUE(agx3_pack_binary(direct->shader, &direct_bin))
          << agx3_last_pack_refusal();
       EXPECT_EQ(b->shader->max_reg, direct->shader->max_reg);
-      EXPECT_EQ(b->shader->agx3_staging_halfs,
-                direct->shader->agx3_staging_halfs);
-      EXPECT_EQ(
-         std::vector<uint8_t>((uint8_t *)bin.data,
-                              (uint8_t *)bin.data + bin.size),
-         std::vector<uint8_t>((uint8_t *)direct_bin.data,
-                              (uint8_t *)direct_bin.data + direct_bin.size));
    }
 }
 
@@ -26070,11 +26210,11 @@ TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
    }
 }
 
-/* On an AGX3C GPU of more than one die, the plain device stores of a fragment
- * shader are coherent. The multi-die property (needs_g13x_coherency) decides,
- * not chip identity; other stages, single-die targets, and emit_agx3d keep
- * the plain form. */
-TEST_F(AGX3PackBinary, MultiDieFragmentDeviceStoreIsCoherent)
+/* On an AGX3C GPU of more than one die, plain device stores of fragment and
+ * compute/kernel shaders are coherent. The multi-die property
+ * (needs_g13x_coherency) decides, not chip identity; vertex stages, single-die
+ * targets, and emit_agx3d keep the plain form. */
+TEST_F(AGX3PackBinary, MultiDieFragmentAndComputeDeviceStoreIsCoherent)
 {
    const struct {
       enum agx_chip chip;
@@ -26088,8 +26228,13 @@ TEST_F(AGX3PackBinary, MultiDieFragmentDeviceStoreIsCoherent)
       {AGX_CHIP_G17D, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
       {AGX_CHIP_G17C, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
       {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_VERTEX, false, false},
-      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, true},
+      {AGX_CHIP_G17C, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, true},
+      {AGX_CHIP_G17D, U_TRISTATE_NO, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17C, U_TRISTATE_NO, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_KERNEL, false, true},
       {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, true, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, true, false},
    };
    const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3C;
 
@@ -27219,41 +27364,77 @@ TEST_F(AGX3PackBinary, Agx3cSplitSampleStagingKeepsRunInFlight)
 
 TEST_F(AGX3PackBinary, ControlFlowCompareCarriesWaitWithoutDrainOrCarrier)
 {
-   for (enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
-      agx_builder *b = builder(enc);
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      agx_block *b0 = agx_start_block(b->shader);
-      agx_block *b1 = agx_test_block(b->shader);
-      agx_block *b2 = agx_test_block(b->shader);
-      agx_block_add_successor(b0, b1);
-      agx_block_add_successor(b0, b2);
-      agx_block_add_successor(b1, b2);
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_device_key_set_target(&key.dev, chip);
+      const enum agx_isa_encoding enc =
+         chip == AGX_CHIP_G17P ? AGX_ISA_ENCODING_AGX3B
+                               : AGX_ISA_ENCODING_AGX3C;
+      for (unsigned kind = 0; kind < 3; ++kind) {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_block *b0 = agx_start_block(b->shader);
+         agx_block *b1 = agx_test_block(b->shader);
+         agx_block *b2 = agx_test_block(b->shader);
+         agx_block_add_successor(b0, b1);
+         agx_block_add_successor(b0, b2);
+         agx_block_add_successor(b1, b2);
 
-      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
-                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
-                         AGX_FORMAT_I32, 1, 0, false);
-      agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
-                         agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
-                         AGX_FORMAT_I32, 1, 0, false);
-      agx_begin_cf(b);
-      agx_if_icmp(b, agx_register(4, AGX_SIZE_32), agx_immediate(0), 1,
-                  AGX_ICOND_UEQ, true, b2);
-      agx_jmp_exec_none(b, b2);
+         if (kind == 2) {
+            agx_device_load_to(b, agx_register(4, AGX_SIZE_16),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                               AGX_FORMAT_I16, 1, 0, false);
+         } else {
+            agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                               AGX_FORMAT_I32, 1, 0, false);
+         }
+         agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_begin_cf(b);
+         if (kind == 0) {
+            agx_if_icmp(b, agx_register(4, AGX_SIZE_32), agx_immediate(0), 1,
+                        AGX_ICOND_UEQ, true, b2);
+         } else if (kind == 1) {
+            agx_if_fcmp(b, agx_register(4, AGX_SIZE_32), agx_immediate(0), 1,
+                        AGX_FCOND_GT, false, b2);
+         } else {
+            agx_if_icmp(b, agx_register(4, AGX_SIZE_16), agx_immediate(0), 1,
+                        AGX_ICOND_UEQ, true, b2);
+         }
+         agx_jmp_exec_none(b, b2);
 
-      agx_builder ab = agx_init_builder(b->shader, agx_after_block(b1));
-      agx_fadd_to(&ab, agx_register(8, AGX_SIZE_32),
-                  agx_register(6, AGX_SIZE_32), agx_register(6, AGX_SIZE_32));
+         agx_builder ab = agx_init_builder(b->shader, agx_after_block(b1));
+         agx_fadd_to(&ab, agx_register(8, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32));
 
-      agx_builder pb = agx_init_builder(b->shader, agx_after_block(b2));
-      agx_pop_exec(&pb, 1);
-      agx_stop(&pb);
+         agx_builder pb = agx_init_builder(b->shader, agx_after_block(b2));
+         agx_pop_exec(&pb, 1);
+         agx_stop(&pb);
 
-      agx3_native_stats = {};
-      const auto code = pack(b);
-      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
-      EXPECT_EQ(agx3_native_stats.cf_drains, 0u) << "enc=" << enc;
+         agx3_native_stats = {};
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
+            << "chip=" << chip << " kind=" << kind;
+         EXPECT_EQ(agx3_native_stats.cf_drains, 0u)
+            << "chip=" << chip << " kind=" << kind;
+
+         if (chip == AGX_CHIP_G18G) {
+            struct util_dynarray agx3d = UTIL_DYNARRAY_INIT;
+            memcpy(util_dynarray_grow_bytes(&agx3d, 1, code.size()),
+                   code.data(), code.size());
+            const char *why = NULL;
+            unsigned fail_offset = 0;
+            const bool ok =
+               agx3_transcode_agx3d(&agx3d, 0, &why, &fail_offset);
+            EXPECT_TRUE(ok) << "chip=" << chip << " kind=" << kind
+                            << " why=" << (why ? why : "?")
+                            << " off=" << fail_offset;
+            util_dynarray_fini(&agx3d);
+         }
+      }
    }
 }
 
@@ -27546,7 +27727,14 @@ TEST_F(AGX3PackBinary, StagedSampleFoldsSingleSlotWaitAcrossEncodings)
          agx3_native_stats = {};
          const auto code = pack(b);
          ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-         EXPECT_GE(agx3_native_stats.wait_carriers, 1u) << "mode=" << mode;
+         /* AGX3B COPY accepts a single wait bit so multi-slot waits still need
+          * a pre-staging carrier; AGX3C and AGX3D COPY fold the 2-slot wait
+          * directly (AGX3D still emits 1 post-SMP fixed-gradient barrier). */
+         if (enc == AGX_ISA_ENCODING_AGX3B)
+            EXPECT_GE(agx3_native_stats.wait_carriers, 1u) << "mode=" << mode;
+         else
+            EXPECT_EQ(agx3_native_stats.wait_carriers, agx3d ? 1u : 0u)
+               << "mode=" << mode;
       }
    }
 }
@@ -28816,11 +29004,11 @@ TEST_F(AGX3PackBinary, FragmentSampleInLoopKeepsQuadOpen)
 }
 
 /* On G18G compute/fragment shaders with both texture reads and image writes,
- * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). When texture-read
- * staging reaches past half 80 (e.g. a texelFetch on slot 1 with coord_base
- * or multiple in-flight reads reaching half 96), agx3_pack_program() must
- * retry with the image-write floor raised above the read staging extent as
- * long as the 16-half write bank fits within AGX3_STAGED_WRITE_LIMIT (128). */
+ * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). Rotated 2D
+ * explicit-level samples stage X/Y into [8 * (slot - 1), 8 * (slot - 1) + 4)
+ * independently of source register number, so 6 concurrent reads across slots
+ * 1..6 (including source coordinates >= 128) stay within halves 0..44 and
+ * pack on the first pass with the 16-half write bank at halves 80..96. */
 TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
@@ -28828,15 +29016,8 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_stop = true;
 
-   /* Issue 6 independent compute 2D explicit-level samples (slots 1..6) with
-    * distinct coordinate registers reaching half 48 (sample_span = 52)
-    * alongside a 2D storage image write so slot 6 reaches half 92
-    * (> AGX3_G18G_READ_STAGING_LIMIT = 80). The first pass must refuse and
-    * report the read staging extent; agx3_pack_program() must retry with the
-    * write floor raised above it and succeed within AGX3_STAGED_WRITE_LIMIT
-    * (128). */
    for (unsigned i = 0; i < 6; ++i) {
-      agx_index coord = agx_register(28 + 4 * i, AGX_SIZE_32);
+      agx_index coord = agx_register(128 + 4 * i, AGX_SIZE_32);
       coord.channels_m1 = 1;
       coord.cache = true;
       agx_index dst = agx_register(64 + 8 * i, AGX_SIZE_32);
@@ -28860,15 +29041,14 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
 
    struct util_dynarray bin;
    util_dynarray_init(&bin, mem_ctx);
-   EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
-   EXPECT_GT(b->shader->agx3_g18g_read_staging_end, 80u);
-   EXPECT_EQ(b->shader->agx3_g18g_output_staging_span, 16u);
-
-   util_dynarray_clear(&bin);
-   ASSERT_TRUE(agx3_pack_program(b->shader, &bin)) << agx3_last_pack_refusal();
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
    EXPECT_GT(bin.size, 0u);
-   EXPECT_GE(b->shader->agx3_staging_halfs, 92u + 16u);
-   EXPECT_LE(b->shader->agx3_staging_halfs, 128u);
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 96u);
+
+   const char *why = nullptr;
+   unsigned fail_off = 0;
+   ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+      << (why ? why : "transcode failed") << " at " << fail_off;
 }
 
 /* On G18G compute shaders with image_write, a high-coordinate 2D explicit-level
@@ -29999,7 +30179,7 @@ TEST(AGX3VertexExportAlu, Agx3bFullStagedVertexOutputFusionAndPack)
    EXPECT_GT(bin.size, 0u);
    util_dynarray_fini(&bin);
 
-   /* AGX3C must still reject saturate on ST_VARY_MUL_AGX3. */
+   /* AGX3C also packs saturated ST_VARY_MUL_AGX3 via the full_sat staging path. */
    agx_shader_key m5_key = {};
    m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    m5_key.dev.chip = AGX_CHIP_G17G;
@@ -30010,7 +30190,8 @@ TEST(AGX3VertexExportAlu, Agx3bFullStagedVertexOutputFusionAndPack)
    m5_i->saturate = true;
    agx_stop(b_m5);
    struct util_dynarray m5_bin = UTIL_DYNARRAY_INIT;
-   EXPECT_FALSE(agx3_pack_binary(b_m5->shader, &m5_bin));
+   EXPECT_TRUE(agx3_pack_binary(b_m5->shader, &m5_bin));
+   EXPECT_GT(m5_bin.size, 0u);
    util_dynarray_fini(&m5_bin);
 
    ralloc_free(mem);
@@ -30937,6 +31118,105 @@ TEST_F(AGX3PackBinary, G18GSplitCoordsPackAndTranscodeAboveLow64Bank)
    }
 }
 
+/* G18G (AGX3D) texture samples and fetches write full-file destinations
+ * (>= 128 halves, encoded in smp f2) and stage wide split X/Y/3D-Z coordinates
+ * (>= 128 halves) through wide scalar COPY (copy.ep1), keeping only 2D_ARRAY
+ * layer Z below half 128 for PACK_SMPIR. Verify pack, AGX3D transcode, and
+ * full agx3d_table instruction decode. */
+TEST_F(AGX3PackBinary, G18GHighDestAndWideSplitCoordsPackTranscodeAndDecode)
+{
+   auto verify_decode = [](const util_dynarray &bin, unsigned expected_dst) {
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      unsigned smp_hits = 0;
+      unsigned wide_stage_copies = 0;
+      for (size_t at = 0; at < bin.size;) {
+         int len = agx3d_instr_length(code + at, bin.size - at, nullptr);
+         ASSERT_GT(len, 0) << "invalid AGX3D length at +0x" << std::hex << at;
+         int32_t form = agx3_decode(&agx3d_table, code + at, len,
+                                    AGX3_MN_NONE, f);
+         ASSERT_GE(form, 0) << "AGX3D decode failed at +0x" << std::hex << at;
+         uint16_t mn = agx3d_table.forms[form].mnemonic;
+         if (mn == AGX3_MN_smp) {
+            EXPECT_EQ(f[2], expected_dst);
+            smp_hits++;
+         } else if (mn == AGX3_MN_copy && f[9] == 5 && f[16] >= 128) {
+            wide_stage_copies++;
+         }
+         at += (size_t)len;
+      }
+      EXPECT_EQ(smp_hits, 1u);
+      EXPECT_GE(wide_stage_copies, 2u);
+   };
+
+   for (bool is_load : {false, true}) {
+      for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+         SCOPED_TRACE(testing::Message()
+                      << (is_load ? "fetch" : "sample") << " dim=" << dim);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 215;
+
+         /* Wide X/Y/3D-Z above half 128; 2D_ARRAY layer stays below 128. */
+         agx_index x = agx_register(140, AGX_SIZE_32);
+         agx_index y = agx_register(164, AGX_SIZE_32);
+         agx_index z = dim == AGX_DIM_2D
+                          ? agx_null()
+                          : agx_register(dim == AGX_DIM_2D_ARRAY ? 112 : 188,
+                                         AGX_SIZE_32);
+         x.discard = true;
+         y.discard = true;
+         if (dim != AGX_DIM_2D)
+            z.discard = true;
+
+         agx_index tex = agx_register(0, AGX_SIZE_64);
+         tex.cache = true;
+         agx_index dst = agx_register(196, AGX_SIZE_32);
+         dst.channels_m1 = 0;
+
+         agx_instr *I = agx_alloc_instr(
+            b, is_load ? AGX_OPCODE_TEXTURE_LOAD : AGX_OPCODE_TEXTURE_SAMPLE,
+            1, 8);
+         I->dest[0] = dst;
+         I->src[0] = x;
+         if (is_load) {
+            I->src[1] = agx_immediate(0);
+            I->src[4] = agx_immediate(0);
+         } else {
+            agx_index lod = agx_register(14, AGX_SIZE_16);
+            lod.discard = true;
+            agx_index smp = agx_register(2, AGX_SIZE_64);
+            smp.cache = true;
+            I->src[1] = lod;
+            I->src[4] = smp;
+         }
+         I->src[2] = agx_immediate(0);
+         I->src[3] = tex;
+         I->src[5] = agx_null();
+         I->src[6] = y;
+         I->src[7] = z;
+         I->dim = dim;
+         I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+         I->mask = 0x1;
+         I->agx3_split_coords = true;
+         agx_builder_insert(&b->cursor, I);
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+            << (why ? why : "?");
+         ASSERT_NO_FATAL_FAILURE(verify_decode(bin, 196u));
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, EmptyLoopBodyBackedge)
 {
    /* An exitless loop whose body was removed by DCE places JMP_EXEC_ANY
@@ -31373,9 +31653,9 @@ TEST_F(AGX3PackBinary, LodGradForwardsKilledGprCopies)
       const auto fwd_bitop = build_and_pack(true, false, false);
       const auto fwd_mov = build_and_pack(true, true, false);
 
-      /* All 4 redundant 32-bit GPR copies must be elided (4 B each on AGX3B,
-       * 12 B each on AGX3C). */
-      const unsigned copy_bytes = enc == AGX_ISA_ENCODING_AGX3C ? 12u : 4u;
+      /* All 4 redundant 32-bit GPR copies must be elided (4 B each on both
+       * AGX3B and AGX3C). */
+      const unsigned copy_bytes = 4u;
       EXPECT_EQ(fwd_bitop.size() + 4u * copy_bytes, keep.size());
       EXPECT_EQ(fwd_mov.size() + 4u * copy_bytes, keep.size());
 
@@ -32859,4 +33139,1823 @@ TEST_F(AGX3PackBinary, G18GRtComputePackMeasuresLoopDrains)
    unsigned at = 0;
    ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
       << (why ? why : "?") << " at " << at;
+}
+
+TEST_F(AGX3PackBinary, WaitingUniformMovesAndSrsqrtCarryDirectWaitsOnAgx3)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      bool g18g;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+   for (const auto &t : targets) {
+      for (unsigned kind = 0; kind < 3; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "enc=" << t.enc << " g18g=" << t.g18g
+                      << " kind=" << kind);
+         agx_builder *b = builder(t.enc);
+         if (t.g18g)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         /* Async load into r2 (slot 1) creates a dependency for the next op. */
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         if (kind == 0) {
+            /* Waiting 32-bit uniform move (WAW on r2). */
+            agx_bitop_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(256, AGX_SIZE_32), agx_immediate(0),
+                         AGX3_SEL_TT_MOV);
+         } else if (kind == 1) {
+            /* Waiting 16-bit uniform move (WAW on h4). */
+            agx_bitop_to(b, agx_register(4, AGX_SIZE_16),
+                         agx_uniform(257, AGX_SIZE_16), agx_immediate(0),
+                         AGX3_SEL_TT_MOV);
+         } else {
+            /* Waiting 32-bit SRSQRT (RAW on r2). */
+            agx_srsqrt_to(b, agx_register(8, AGX_SIZE_32),
+                          agx_register(4, AGX_SIZE_32));
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         agx3_native_stats = {};
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         if (t.g18g) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw = false;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (kind < 2 &&
+                   agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               AGX3_MN_copy, f) >= 0 &&
+                   f[23] == 3 && f[30] == 1) {
+                  saw = true;
+               } else if (kind == 2 &&
+                          agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                                      AGX3_MN_f32sqrtstep, f) >= 0 &&
+                          f[35] == 1) {
+                  saw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, UniformFcmpsel16And32PackAndTranscodeOnAgx3cAndAgx3d)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      for (int g18g = 0; g18g <= 1; ++g18g) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (g18g)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         if (mode == 0) {
+            /* 32-bit: r0 < r2 ? u10 : u12 */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_32),
+                           agx_register(0, AGX_SIZE_32),
+                           agx_register(2, AGX_SIZE_32),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(12, AGX_SIZE_32), AGX_FCOND_LT);
+         } else if (mode == 1) {
+            /* 32-bit: r0 < u8 ? u10 : u12 (3 distinct uniforms) */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_32),
+                           agx_register(0, AGX_SIZE_32),
+                           agx_uniform(8, AGX_SIZE_32),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(12, AGX_SIZE_32), AGX_FCOND_LT);
+         } else if (mode == 2) {
+            /* 16-bit: h0 < u15h ? u17h : u19h (odd half uniforms!) */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_16),
+                           agx_register(0, AGX_SIZE_16),
+                           agx_uniform(15, AGX_SIZE_16),
+                           agx_uniform(17, AGX_SIZE_16),
+                           agx_uniform(19, AGX_SIZE_16), AGX_FCOND_LT);
+         } else {
+            /* 16-bit: r0 < u10 ? u17h : h2 */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_16),
+                           agx_register(0, AGX_SIZE_32),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(17, AGX_SIZE_16),
+                           agx_register(2, AGX_SIZE_16), AGX_FCOND_GE);
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+            << "mode=" << mode << " g18g=" << g18g << ": "
+            << agx3_last_pack_refusal();
+         ASSERT_GT(bin.size, 0u);
+         if (g18g) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << "mode=" << mode << ": " << (why ? why : "?") << " at " << at;
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, FcmpselInlineStagingEncodesAndTranscodesOnAgx3cAndAgx3d)
+{
+   for (bool g18g : {false, true}) {
+      for (bool is_write : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "g18g=" << g18g << " is_write=" << is_write);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (g18g)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         /* Producer 0: tied fmin (fself32) staged directly into slot. */
+         agx_instr *p0 = agx_fcmpsel_to(
+            b, agx_null(), agx_register(0, AGX_SIZE_32),
+            agx_register(2, AGX_SIZE_32), agx_register(0, AGX_SIZE_32),
+            agx_register(2, AGX_SIZE_32), AGX_FCOND_LTN);
+         p0->dest[0].size = AGX_SIZE_32;
+         p0->agx3_tex_coord_stage = true;
+         p0->agx3_inline_stage = true;
+         p0->agx3_tex_coord_start = true;
+         p0->agx3_tex_coord_component = 0;
+
+         if (is_write) {
+            agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0,
+                                           AGX3_SPLIT_WRITE_SRCS);
+            w->dim = AGX_DIM_2D;
+            w->format = AGX_FORMAT_I8;
+            w->agx3_split_write_data = true;
+            w->agx3_split_write_coords = true;
+            w->agx3_inline_stage = true;
+            w->src[0] = agx_null();
+            w->src[1] = agx_register(10, AGX_SIZE_32);
+            w->src[2] = agx_immediate(0);
+            w->src[3] = agx_uniform(20, AGX_SIZE_64);
+            w->src[4] = agx_uniform(24, AGX_SIZE_32);
+            w->src[5] = agx_register(4, AGX_SIZE_32);
+            w->src[6] = agx_register(6, AGX_SIZE_32);
+            w->src[7] = agx_register(8, AGX_SIZE_32);
+            w->src[8] = agx_immediate32(0);
+            w->src[9] = agx_null();
+            agx_builder_insert(&b->cursor, w);
+         } else {
+            /* Producer 1: general compare-select (fseli32) for Y coord. */
+            agx_instr *p1 = agx_fcmpsel_to(
+               b, agx_null(), agx_register(4, AGX_SIZE_32),
+               agx_register(6, AGX_SIZE_32), agx_register(8, AGX_SIZE_32),
+               agx_register(10, AGX_SIZE_32), AGX_FCOND_LT);
+            p1->dest[0].size = AGX_SIZE_32;
+            p1->agx3_tex_coord_stage = true;
+            p1->agx3_inline_stage = true;
+            p1->agx3_tex_coord_component = 1;
+
+            agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+            s->dest[0] = agx_register(20, AGX_SIZE_32);
+            s->dest[0].channels_m1 = 3;
+            s->src[0] = agx_null();
+            s->src[1] = agx_immediate(0);
+            s->src[2] = agx_immediate(0);
+            s->src[3] = agx_uniform(8, AGX_SIZE_64);
+            s->src[4] = agx_uniform(12, AGX_SIZE_64);
+            s->src[5] = agx_null();
+            s->src[6] = agx_null();
+            s->src[7] = agx_null();
+            s->dim = AGX_DIM_2D;
+            s->lod_mode = AGX_LOD_MODE_LOD_MIN;
+            s->mask = 0xf;
+            s->agx3_split_coords = true;
+            s->agx3_inline_stage = true;
+            agx_builder_insert(&b->cursor, s);
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         agx3_native_stats = {};
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (g18g) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            unsigned staged_fsel = 0;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if ((agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                                AGX3_MN_fself32, f) >= 0 ||
+                    agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                                AGX3_MN_fseli32, f) >= 0) &&
+                   f[9] == 5 && f[12] >= 1) {
+                  staged_fsel++;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_EQ(staged_fsel, is_write ? 1u : 2u);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, Isel16BitAndLeftUniformPackAndTranscodeOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned kind = 0; kind < 4; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " kind=" << kind);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         if (kind == 0) {
+            /* bcsel(bool16, u32, u32) -> icmpsel(h1, #0, u10, u12) */
+            agx_icmpsel_to(b, agx_register(0, AGX_SIZE_32),
+                           agx_register(1, AGX_SIZE_16), agx_immediate(0),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(12, AGX_SIZE_32), AGX_ICOND_UEQ);
+         } else if (kind == 1) {
+            /* Signed 16-bit uniform comparand + odd 16-bit uniform selects */
+            agx_icmpsel_to(b, agx_register(3, AGX_SIZE_16),
+                           agx_register(1, AGX_SIZE_16),
+                           agx_uniform(15, AGX_SIZE_16),
+                           agx_uniform(17, AGX_SIZE_16),
+                           agx_uniform(19, AGX_SIZE_16), AGX_ICOND_SLT);
+         } else if (kind == 2) {
+            /* Left 32-bit uniform comparand vs imm8 */
+            agx_icmpsel_to(b, agx_register(0, AGX_SIZE_32),
+                           agx_uniform(20, AGX_SIZE_32), agx_immediate(7),
+                           agx_register(4, AGX_SIZE_32),
+                           agx_register(6, AGX_SIZE_32), AGX_ICOND_ULT);
+         } else {
+            /* Left 16-bit signed uniform comparand vs imm8 */
+            agx_icmpsel_to(b, agx_register(3, AGX_SIZE_16),
+                           agx_uniform(21, AGX_SIZE_16), agx_immediate(7),
+                           agx_register(5, AGX_SIZE_16),
+                           agx_register(7, AGX_SIZE_16), AGX_ICOND_SGT);
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw = false;
+            const enum agx3_mnemonic mn =
+               (kind == 0 || kind == 2) ? AGX3_MN_iseli32 : AGX3_MN_iseli16;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len, mn, f) >= 0) {
+                  if (kind == 0 && f[24] == 1 && f[38] == 1 && f[53] == 3 &&
+                      f[47] == 10 && f[67] == 3 && f[61] == 12)
+                     saw = true;
+                  else if (kind == 1 && f[24] == 1 && f[28] == 1 &&
+                           f[38] == 3 && f[32] == 15 && f[39] == 1 &&
+                           f[43] == 1 && f[53] == 3 && f[47] == 17 &&
+                           f[67] == 3 && f[61] == 19)
+                     saw = true;
+                  else if (kind == 2 && f[23] == 3 && f[17] == 20 &&
+                           f[38] == 1 && f[30] == 7)
+                     saw = true;
+                  else if (kind == 3 && f[23] == 3 && f[17] == 21 &&
+                           f[24] == 1 && f[28] == 1 && f[38] == 1 && f[30] == 7)
+                     saw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, AluInlineStagingEncodesAndTranscodesOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned kind = 0; kind < 6; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " kind=" << kind);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         agx_instr *p0 = nullptr;
+         enum agx3_mnemonic expect_mn = AGX3_MN_NONE;
+         agx_index r0 = agx_register(0, AGX_SIZE_32);
+         r0.kill = r0.discard = true;
+         agx_index r1h = agx_register(1, AGX_SIZE_16);
+         r1h.kill = r1h.discard = true;
+         if (kind == 0) {
+            /* int2flt (u16 -> f32) with killed source */
+            p0 = agx_convert_to(b, agx_null(),
+                                agx_immediate(AGX_CONVERT_U16_TO_F),
+                                r1h, AGX_ROUND_RTE);
+            expect_mn = AGX3_MN_int2flt;
+         } else if (kind == 1) {
+            /* flt2int (f32 -> s32) with killed source */
+            p0 = agx_convert_to(b, agx_null(),
+                                agx_immediate(AGX_CONVERT_F_TO_S32),
+                                r0, AGX_ROUND_RTZ);
+            expect_mn = AGX3_MN_flt2int;
+         } else if (kind == 2) {
+            /* f32rcp with killed source */
+            p0 = agx_rcp_to(b, agx_null(), r0);
+            expect_mn = AGX3_MN_f32rcp;
+         } else if (kind == 3) {
+            /* f32rint (floor) with uniform f32 source */
+            p0 = agx_floor_to(b, agx_null(), agx_uniform(10, AGX_SIZE_32));
+            expect_mn = AGX3_MN_f32rint;
+         } else if (kind == 4) {
+            /* iadd32 (killed reg + imm8 << 2) */
+            p0 = agx_iadd_to(b, agx_null(), r0, agx_immediate(7), 2);
+            expect_mn = AGX3_MN_iadd32;
+         } else {
+            /* bit_or (killed reg | uniform) */
+            p0 = agx_bitop_to(b, agx_null(), r0,
+                              agx_uniform(12, AGX_SIZE_32), AGX3_SEL_TT_OR);
+            expect_mn = AGX3_MN_bit_or;
+         }
+         /* Also verify SSA probe admits killed normal sources. */
+         agx_instr probe = *p0;
+         agx_index probe_dest = agx_get_index(100, AGX_SIZE_32);
+         agx_index probe_srcs[4] = {};
+         probe.dest = &probe_dest;
+         probe.src = probe_srcs;
+         for (unsigned s = 0; s < p0->nr_srcs; ++s) {
+            probe_srcs[s] = p0->src[s];
+            if (probe_srcs[s].type == AGX_INDEX_REGISTER) {
+               const enum agx_size sz = probe_srcs[s].size;
+               const bool kill = probe_srcs[s].kill;
+               probe_srcs[s] = agx_get_index(101 + s, sz);
+               probe_srcs[s].kill = kill;
+            }
+         }
+         uint8_t probe_bytes[16], probe_len = 0;
+         ASSERT_TRUE(agx3c_encode_inline_stage_alu(b->shader, &probe, true,
+                                                   true, 0, 2, 0xff,
+                                                   probe_bytes, &probe_len));
+         p0->dest[0].size = AGX_SIZE_32;
+         p0->agx3_tex_coord_stage = true;
+         p0->agx3_inline_stage = true;
+         p0->agx3_tex_coord_start = true;
+         p0->agx3_tex_coord_component = 0;
+
+         agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0,
+                                        AGX3_SPLIT_WRITE_SRCS);
+         w->dim = AGX_DIM_2D;
+         w->format = AGX_FORMAT_I8;
+         w->agx3_split_write_data = true;
+         w->agx3_split_write_coords = true;
+         w->agx3_inline_stage = true;
+         w->src[0] = agx_null();
+         w->src[1] = agx_register(10, AGX_SIZE_32);
+         w->src[2] = agx_immediate(0);
+         w->src[3] = agx_uniform(20, AGX_SIZE_64);
+         w->src[4] = agx_uniform(24, AGX_SIZE_32);
+         w->src[5] = agx_register(4, AGX_SIZE_32);
+         w->src[6] = agx_register(6, AGX_SIZE_32);
+         w->src[7] = agx_register(8, AGX_SIZE_32);
+         w->src[8] = agx_immediate32(0);
+         w->src[9] = agx_null();
+         agx_builder_insert(&b->cursor, w);
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw = false;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               expect_mn, f) >= 0 &&
+                   f[9] == 5 && f[12] >= 1) {
+                  saw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, StVaryDirectAndFusedStagingPacksAndTranscodesOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned kind = 0; kind < 6; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " kind=" << kind);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_VERTEX;
+         b->shader->max_reg = 63;
+
+         enum agx3_mnemonic expect_mn = AGX3_MN_NONE;
+         agx_index r0 = agx_register(0, AGX_SIZE_32);
+         agx_index r2 = agx_register(2, AGX_SIZE_32);
+         r0.discard = true;
+         r2.discard = true;
+
+         if (kind == 0) {
+            /* Direct immediate 0 -> clr into staging */
+            agx_st_vary(b, agx_immediate(0), agx_immediate32(0));
+            expect_mn = AGX3_MN_clr;
+         } else if (kind == 1) {
+            /* Direct immediate 1.0f -> ldimm into staging */
+            agx_st_vary(b, agx_immediate(0), agx_immediate32(0x3f800000));
+            expect_mn = AGX3_MN_ldimm;
+         } else if (kind == 2) {
+            /* Direct aligned 32-bit uniform -> copy uniform into staging */
+            agx_st_vary(b, agx_immediate(0), agx_uniform(10, AGX_SIZE_32));
+            expect_mn = AGX3_MN_copy;
+         } else if (kind == 3) {
+            /* Fused saturated FADD (reg + uniform) into staging */
+            agx_instr *st = agx_st_vary_fma_agx3(
+               b, agx_immediate(0), agx_immediate_f(1.0f), r0,
+               agx_neg(agx_uniform(12, AGX_SIZE_32)));
+            st->saturate = true;
+            expect_mn = AGX3_MN_f32add;
+         } else if (kind == 4) {
+            /* Fused saturated FMUL (abs(reg) * uniform) into staging */
+            agx_instr *st = agx_st_vary_mul_agx3(
+               b, agx_immediate(0), agx_abs(r0),
+               agx_uniform(14, AGX_SIZE_32));
+            st->saturate = true;
+            expect_mn = AGX3_MN_f32mul;
+         } else {
+            /* Fused saturated FFMA (reg * uniform + reg) with uniform index */
+            agx_instr *st = agx_st_vary_fma_agx3(
+               b, agx_uniform(16, AGX_SIZE_16), r0,
+               agx_uniform(18, AGX_SIZE_32), agx_neg(r2));
+            st->saturate = true;
+            expect_mn = AGX3_MN_f32fma;
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw_stage = false, saw_uvsw = false;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               expect_mn, f) >= 0 &&
+                   f[9] == 5 && f[12] >= 1) {
+                  saw_stage = true;
+               }
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               AGX3_MN_uvsw, f) >= 0) {
+                  saw_uvsw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw_stage);
+            EXPECT_TRUE(saw_uvsw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, MixedWidthHalfRegUniformFaluPacksAndTranscodesOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned kind = 0; kind < 5; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " kind=" << kind);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_index d0 = agx_register(0, AGX_SIZE_32);
+         agx_index r2 = agx_register(2, AGX_SIZE_32);
+         agx_index h5 = agx_register(5, AGX_SIZE_16);
+         agx_index u10 = agx_uniform(10, AGX_SIZE_32);
+         agx_index u12 = agx_uniform(12, AGX_SIZE_32);
+         r2.discard = true;
+         h5.discard = true;
+
+         enum agx3_mnemonic expect_mn = AGX3_MN_NONE;
+         if (kind == 0) {
+            /* ffma f32, r32, h16, u32 */
+            agx_ffma_to(b, d0, r2, h5, u10);
+            expect_mn = AGX3_MN_f32fma;
+         } else if (kind == 1) {
+            /* ffma f32, h16, u32, u32 */
+            agx_ffma_to(b, d0, h5, u10, u12);
+            expect_mn = AGX3_MN_f32fma;
+         } else if (kind == 2) {
+            /* ffma.sat f32, r32, -h16, u32 */
+            agx_instr *I = agx_ffma_to(b, d0, r2, agx_neg(h5), u10);
+            I->saturate = true;
+            expect_mn = AGX3_MN_f32fma;
+         } else if (kind == 3) {
+            /* fadd f32, |h16|, u32 */
+            agx_fadd_to(b, d0, agx_abs(h5), u10);
+            expect_mn = AGX3_MN_f32add;
+         } else {
+            /* fmul.sat f32, h16, u32 */
+            agx_instr *I = agx_fmul_to(b, d0, h5, u10);
+            I->saturate = true;
+            expect_mn = AGX3_MN_f32mul;
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw = false;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               expect_mn, f) >= 0) {
+                  const bool has_h = f[26] == 1 || f[43] == 1 ||
+                                     (expect_mn == AGX3_MN_f32fma && f[60] == 1);
+                  const bool has_u = f[25] == 3 || f[42] == 3 ||
+                                     (expect_mn == AGX3_MN_f32fma && f[59] == 3);
+                  if (has_h && has_u)
+                     saw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, MultiSlotStagingWaitFoldsWithoutCarrierOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d ? "AGX3D" : "AGX3C");
+
+      /* 1. Two independent device_loads feeding X and Y of a 2D TEXTURE_SAMPLE:
+       * multi-slot wait (0x03) folds directly onto the first staging COPY. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         key.dev.emit_agx3d = emit_agx3d;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_instr *ld0 = agx_device_load_to(
+            b, agx_register(10, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+         ld0->coherent = true;
+         agx_instr *ld1 = agx_device_load_to(
+            b, agx_register(12, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(1), AGX_FORMAT_I32, 1, 0, false);
+         ld1->coherent = true;
+
+         agx_index sdest = agx_register(32, AGX_SIZE_32);
+         sdest.channels_m1 = 3;
+         agx_instr *sample =
+            agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         sample->dest[0] = sdest;
+         sample->src[0] = agx_register(10, AGX_SIZE_32);
+         sample->src[1] = agx_immediate(0);
+         sample->src[2] = agx_immediate(0);
+         sample->src[3] = agx_immediate(0);
+         sample->src[4] = agx_immediate(0);
+         sample->src[5] = agx_null();
+         sample->src[6] = agx_register(12, AGX_SIZE_32);
+         sample->src[7] = agx_null();
+         sample->dim = AGX_DIM_2D;
+         sample->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         sample->mask = 15;
+         sample->agx3_split_coords = true;
+         agx_builder_insert(&b->cursor, sample);
+         agx_stop(b);
+
+         agx3_native_stats.wait_carriers = 0;
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw_multi_wait_copy = false;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               AGX3_MN_copy, f) >= 0) {
+                  uint32_t wmask = 0;
+                  for (unsigned bit = 0; bit < 8; ++bit)
+                     if (f[30 + bit])
+                        wmask |= 1u << bit;
+                  if (util_bitcount(wmask) >= 2)
+                     saw_multi_wait_copy = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw_multi_wait_copy);
+         }
+         key.dev.emit_agx3d = false;
+      }
+
+      /* 2. Two independent device_loads feeding X and Y of a 2D TEXTURE_LOAD:
+       * folds both wait bits into the first staging COPY with 0 carriers. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         key.dev.emit_agx3d = emit_agx3d;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_instr *ld0 = agx_device_load_to(
+            b, agx_register(10, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+         ld0->coherent = true;
+         agx_instr *ld1 = agx_device_load_to(
+            b, agx_register(12, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(1), AGX_FORMAT_I32, 1, 0, false);
+         ld1->coherent = true;
+
+         agx_index fdest = agx_register(32, AGX_SIZE_32);
+         fdest.channels_m1 = 3;
+         agx_instr *fetch =
+            agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 8);
+         fetch->dest[0] = fdest;
+         fetch->src[0] = agx_register(10, AGX_SIZE_32);
+         fetch->src[1] = agx_immediate(0);
+         fetch->src[2] = agx_immediate(0);
+         fetch->src[3] = agx_immediate(0);
+         fetch->src[4] = agx_immediate(0);
+         fetch->src[5] = agx_null();
+         fetch->src[6] = agx_register(12, AGX_SIZE_32);
+         fetch->src[7] = agx_null();
+         fetch->dim = AGX_DIM_2D;
+         fetch->lod_mode = AGX_LOD_MODE_LOD_MIN;
+         fetch->mask = 15;
+         fetch->agx3_split_coords = true;
+         agx_builder_insert(&b->cursor, fetch);
+         agx_stop(b);
+
+         agx3_native_stats.wait_carriers = 0;
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+         }
+         key.dev.emit_agx3d = false;
+      }
+
+      /* 3. Partial inline-staged TEXTURE_SAMPLE with two pending loads
+       * (WAW on dest + RAW on unfused Y): folds both waits onto Y's COPY. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         key.dev.emit_agx3d = emit_agx3d;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_instr *ld0 = agx_device_load_to(
+            b, agx_register(32, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+         ld0->coherent = true;
+         agx_instr *ld1 = agx_device_load_to(
+            b, agx_register(10, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(1), AGX_FORMAT_I32, 1, 0, false);
+         ld1->coherent = true;
+
+         agx_instr *prod = agx_fadd_to(b, agx_register(16, AGX_SIZE_32),
+                                       agx_register(18, AGX_SIZE_32),
+                                       agx_register(20, AGX_SIZE_32));
+         prod->agx3_tex_coord_stage = true;
+         prod->agx3_tex_coord_start = true;
+         prod->agx3_tex_coord_component = 0;
+         prod->agx3_inline_stage = true;
+
+         agx_index sdest = agx_register(32, AGX_SIZE_32);
+         sdest.channels_m1 = 3;
+         agx_instr *sample =
+            agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         sample->dest[0] = sdest;
+         sample->src[0] = agx_null();
+         sample->src[1] = agx_immediate(0);
+         sample->src[2] = agx_immediate(0);
+         sample->src[3] = agx_immediate(0);
+         sample->src[4] = agx_immediate(0);
+         sample->src[5] = agx_null();
+         sample->src[6] = agx_register(10, AGX_SIZE_32);
+         sample->src[7] = agx_null();
+         sample->dim = AGX_DIM_2D;
+         sample->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         sample->mask = 15;
+         sample->agx3_split_coords = true;
+         sample->agx3_inline_stage = true;
+         agx_builder_insert(&b->cursor, sample);
+         agx_stop(b);
+
+         agx3_native_stats.wait_carriers = 0;
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+/* Early vertex outputs on AGX3B interleave non-monotonic stores (including
+ * fused MUL/FMA stores) with intervening device loads and ALU using the
+ * rolling 6-slot protocol without emitting band-r0 wait carriers, while
+ * recording valid UVS relocations for every output. */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsInterleaveWithoutCarriers)
+{
+   key.dev.chip = AGX_CHIP_G16G;
+   key.g17p_uvs_reloc_base = 0;
+   key.g17p_uvs_reloc_size = 16;
+
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_VERTEX;
+   b->shader->early_vertex_outputs = true;
+
+   /* Start two device loads: r20 is consumed by early stores, while r24 stays
+    * live across the first batch and is consumed only later. */
+   agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_device_load_to(b, agx_register(24, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                      AGX_FORMAT_I32, 1, 0, false);
+
+   /* First non-monotonic batch mixing plain, fused MUL, and fused FMA stores. */
+   agx_st_vary(b, agx_immediate(0), agx_register(20, AGX_SIZE_32));
+   agx_st_vary_mul_agx3(b, agx_immediate(6), agx_register(20, AGX_SIZE_32),
+                        agx_register(2, AGX_SIZE_32));
+   agx_st_vary_fma_agx3(b, agx_immediate(12), agx_register(20, AGX_SIZE_32),
+                        agx_register(2, AGX_SIZE_32),
+                        agx_register(4, AGX_SIZE_32));
+
+   /* Intervening load + ALU consuming r24 before the next stores. */
+   agx_device_load_to(b, agx_register(28, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(8),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_fadd_to(b, agx_register(30, AGX_SIZE_32), agx_register(24, AGX_SIZE_32),
+               agx_register(28, AGX_SIZE_32));
+
+   /* Six more stores (total 9 > 6 slots) forcing slot reuse and wrap waits. */
+   const unsigned rest[] = {4u, 5u, 7u, 1u, 2u, 3u};
+   for (unsigned c : rest) {
+      agx_st_vary(b, agx_immediate(c), agx_register(30, AGX_SIZE_32));
+   }
+   agx_stop(b);
+
+   std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 9u);
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 26u);
+
+   unsigned uvsw_count = 0;
+   unsigned bit_and_count = 0;
+   for (size_t at = 0; at < code.size();) {
+      const signed len =
+         agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+      ASSERT_GT(len, 0);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                       AGX3_MN_NONE, f);
+      if (form >= 0) {
+         const uint16_t mn = agx3b_table.forms[form].mnemonic;
+         if (mn == AGX3_MN_uvsw)
+            uvsw_count++;
+         else if (mn == AGX3_MN_bit_and)
+            bit_and_count++;
+      }
+      at += len;
+   }
+   EXPECT_EQ(uvsw_count, 9u);
+   EXPECT_EQ(bit_and_count, 0u);
+
+   /* Verify recorded UVS relocations validate and remap cleanly. */
+   const uint8_t *relocs = (const uint8_t *)b->shader->agx3_uvs_relocs.data;
+   EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                       code.size(), relocs,
+                                       b->shader->agx3_uvs_reloc_count, NULL));
+   uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+   for (unsigned i = 0; i < AGX3_UVS_RELOC_MAP_SIZE; ++i)
+      map[i] = (uint8_t)(i + 10u);
+   EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                       code.size(), relocs,
+                                       b->shader->agx3_uvs_reloc_count, map));
+}
+
+/* Spine-hoisted early vertex outputs on AGX3B may live in a cf_depth == 0
+ * block ahead of a forward if/else diamond and retire cleanly on if_icmp
+ * without wait carriers, while remaining rejected when early_vertex_outputs is
+ * off or when a staged texture op appears after the first ST_VARY. */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineAcrossDiamond)
+{
+   auto build_diamond = [&](bool early, bool texture_in_arm) -> agx_builder * {
+      key.dev.chip = AGX_CHIP_G16G;
+      key.g17p_uvs_reloc_base = 0;
+      key.g17p_uvs_reloc_size = 16;
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = early;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+
+      /* Spine outputs #0..#3 emitted before the if/else diamond. */
+      for (unsigned c = 0; c < 4; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(2 + 2 * c, AGX_SIZE_32));
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, else_blk);
+      agx_jmp_exec_none(b, else_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      if (texture_in_arm) {
+         agx_index dst = agx_register(32, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_index coord = agx_register(16, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *S = agx_texture_sample_to(
+            &tb, dst, coord, agx_immediate(0), agx_immediate(0),
+            agx_uniform(0, AGX_SIZE_64), agx_uniform(4, AGX_SIZE_64),
+            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false,
+            false, AGX_GATHER_NONE, false);
+         S->mask = 15;
+      } else {
+         agx_device_load_to(&tb, agx_register(20, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      }
+      agx_block_add_successor(then_blk, else_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+      agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    merge_blk);
+      agx_jmp_exec_none(&eb, merge_blk);
+      agx_fadd_to(&eb, agx_register(20, AGX_SIZE_32),
+                  agx_register(12, AGX_SIZE_32),
+                  agx_register(14, AGX_SIZE_32));
+      agx_block_add_successor(else_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      for (unsigned c = 4; c < 9; ++c)
+         agx_st_vary(&mb, agx_immediate(c), agx_register(20, AGX_SIZE_32));
+      agx_stop(&mb);
+      return b;
+   };
+
+   /* Positive: early_vertex_outputs packs cleanly across the diamond with
+    * zero band-r0 carriers and valid UVS relocations for all 9 outputs. */
+   {
+      agx_builder *b = build_diamond(true, false);
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 9u);
+
+      unsigned uvsw_count = 0;
+      unsigned bit_and_count = 0;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = agx3b_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_uvsw)
+               uvsw_count++;
+            else if (mn == AGX3_MN_bit_and)
+               bit_and_count++;
+         }
+         at += len;
+      }
+      EXPECT_EQ(uvsw_count, 9u);
+      EXPECT_EQ(bit_and_count, 0u);
+
+      const uint8_t *relocs = (const uint8_t *)b->shader->agx3_uvs_relocs.data;
+      EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                          code.size(), relocs,
+                                          b->shader->agx3_uvs_reloc_count,
+                                          NULL));
+   }
+
+   /* Negative: staging texture sample in arm after spine ST_VARY refuses. */
+   {
+      agx_builder *b = build_diamond(true, true);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+
+   /* Negative: without early_vertex_outputs, split-block outputs refuse. */
+   {
+      agx_builder *b = build_diamond(false, false);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
+/* Early vertex outputs on AGX3C (G17S) and AGX3D (G18G) interleave > 8
+ * non-monotonic stores (plain, fused MUL/FMA/FADD, immediate, and uniform)
+ * with intervening device loads and ALU across all 8 scoreboard slots, emit
+ * batched UVSW writeouts without band-r0 wait carriers, and transcode cleanly
+ * to AGX3D. */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsInterleaveAGX3CAndAGX3D)
+{
+   auto count_agx3c_uvsw = [](const std::vector<uint8_t> &code,
+                              unsigned *uvsw_out, unsigned *adj_uvsw_out) {
+      unsigned uvsw = 0, adj = 0;
+      bool prev_uvsw = false;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3c_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3c_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         const bool is_uvsw =
+            form >= 0 && agx3c_table.forms[form].mnemonic == AGX3_MN_uvsw;
+         if (is_uvsw) {
+            uvsw++;
+            if (prev_uvsw)
+               adj++;
+         }
+         prev_uvsw = is_uvsw;
+         at += len;
+      }
+      *uvsw_out = uvsw;
+      *adj_uvsw_out = adj;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(24, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                         AGX_FORMAT_I32, 1, 0, false);
+
+      /* First batch: plain, fused MUL, fused FMA, fused FADD (1.0f * a + b),
+       * 32-bit immediate, and uniform sources. */
+      agx_st_vary(b, agx_immediate(0), agx_register(20, AGX_SIZE_32));
+      agx_st_vary_mul_agx3(b, agx_immediate(8), agx_register(20, AGX_SIZE_32),
+                           agx_register(2, AGX_SIZE_32));
+      agx_st_vary_fma_agx3(b, agx_immediate(12), agx_register(20, AGX_SIZE_32),
+                           agx_register(2, AGX_SIZE_32),
+                           agx_register(4, AGX_SIZE_32));
+      agx_st_vary_fma_agx3(b, agx_immediate(13),
+                           agx_immediate(agx_minifloat_encode(1.0f)),
+                           agx_register(20, AGX_SIZE_32),
+                           agx_register(6, AGX_SIZE_32));
+      agx_index imm32 = agx_immediate(0);
+      imm32.size = AGX_SIZE_32;
+      agx_st_vary(b, agx_immediate(14), imm32);
+      agx_st_vary(b, agx_immediate(15), agx_uniform(8, AGX_SIZE_32));
+
+      /* Intervening load + ALU consuming r24 before the next batch. */
+      agx_device_load_to(b, agx_register(28, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(8),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_fadd_to(b, agx_register(30, AGX_SIZE_32),
+                  agx_register(24, AGX_SIZE_32), agx_register(28, AGX_SIZE_32));
+
+      /* Five more stores (total 11 > 8 AGX3C slots) forcing slot wrap. */
+      const unsigned rest[] = {4u, 5u, 6u, 7u, 1u};
+      for (unsigned c : rest)
+         agx_st_vary(b, agx_immediate(c), agx_register(30, AGX_SIZE_32));
+      agx_stop(b);
+
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      if (!key.dev.emit_agx3d) {
+         unsigned uvsw = 0, adj = 0;
+         count_agx3c_uvsw(code, &uvsw, &adj);
+         EXPECT_EQ(uvsw, 11u);
+         /* Batched early UVSW flushes emit back-to-back UVSW runs (versus 0
+          * adjacent UVSWs under per-store emission). */
+         EXPECT_GE(adj, 8u);
+      }
+   }
+}
+
+/* On AGX3C/AGX3D, spine-hoisted early vertex outputs may precede a diamond
+ * containing a texture sample and a subsequent loop, while conditional stores,
+ * in-loop stores, and image writes after the first store safely disable
+ * batched early writeout (falling back to immediate per-store UVSWs). */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineTextureLoopAndHazardsAGX3C)
+{
+   auto count_agx3c_uvsw = [](const std::vector<uint8_t> &code,
+                              unsigned *uvsw_out, unsigned *adj_uvsw_out) {
+      unsigned uvsw = 0, adj = 0;
+      bool prev_uvsw = false;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3c_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3c_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         const bool is_uvsw =
+            form >= 0 && agx3c_table.forms[form].mnemonic == AGX3_MN_uvsw;
+         if (is_uvsw) {
+            uvsw++;
+            if (prev_uvsw)
+               adj++;
+         }
+         prev_uvsw = is_uvsw;
+         at += len;
+      }
+      *uvsw_out = uvsw;
+      *adj_uvsw_out = adj;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+      agx_block *loop_hdr = agx_test_block(b->shader);
+      agx_block *exit_blk = agx_test_block(b->shader);
+      loop_hdr->loop_header = true;
+
+      for (unsigned c = 0; c < 4; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(2 + 2 * c, AGX_SIZE_32));
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, else_blk);
+      agx_jmp_exec_none(b, else_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coord = agx_register(16, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_instr *S = agx_texture_sample_to(
+         &tb, dst, coord, agx_immediate(0), agx_immediate(0),
+         agx_uniform(0, AGX_SIZE_64), agx_uniform(4, AGX_SIZE_64), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+         AGX_GATHER_NONE, false);
+      S->mask = 15;
+      agx_block_add_successor(then_blk, else_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+      agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    merge_blk);
+      agx_jmp_exec_none(&eb, merge_blk);
+      agx_fadd_to(&eb, agx_register(32, AGX_SIZE_32),
+                  agx_register(12, AGX_SIZE_32), agx_register(14, AGX_SIZE_32));
+      agx_block_add_successor(else_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      agx_if_fcmp(&mb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, NULL);
+      agx_block_add_successor(merge_blk, loop_hdr);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(loop_hdr));
+      agx_fadd_to(&lb, agx_register(32, AGX_SIZE_32),
+                  agx_register(32, AGX_SIZE_32), agx_register(12, AGX_SIZE_32));
+      agx_while_icmp(&lb, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                     AGX_ICOND_UEQ, false, exit_blk);
+      agx_jmp_exec_any(&lb, loop_hdr);
+      agx_pop_exec(&lb, 1);
+      agx_block_add_successor(loop_hdr, loop_hdr);
+      agx_block_add_successor(loop_hdr, exit_blk);
+
+      agx_builder xb = agx_init_builder(b->shader, agx_after_block(exit_blk));
+      for (unsigned c = 4; c < 9; ++c)
+         agx_st_vary(&xb, agx_immediate(c), agx_register(32, AGX_SIZE_32));
+      agx_stop(&xb);
+
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      if (key.dev.emit_agx3d) {
+         EXPECT_GE(b->shader->agx3_staging_halfs, 80u);
+      } else {
+         unsigned uvsw = 0, adj = 0;
+         count_agx3c_uvsw(code, &uvsw, &adj);
+         EXPECT_EQ(uvsw, 9u);
+         /* Batched early UVSW flush places 4 then 5 UVSWs back-to-back. */
+         EXPECT_EQ(adj, 7u);
+      }
+   }
+
+   /* Guard 1: conditional ST_VARY (cf_depth > 0) disables early batching. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, merge_blk);
+      agx_jmp_exec_none(b, merge_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, merge_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      agx_st_vary(&tb, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_block_add_successor(then_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(&mb, agx_immediate(c), agx_register(4, AGX_SIZE_32));
+      agx_stop(&mb);
+
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      unsigned uvsw = 0, adj = 0;
+      count_agx3c_uvsw(code, &uvsw, &adj);
+      EXPECT_EQ(uvsw, 5u);
+      EXPECT_EQ(adj, 0u);
+   }
+
+   /* Guard 2: ST_VARY inside a loop disables early batching. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *loop_hdr = agx_test_block(b->shader);
+      agx_block *exit_blk = agx_test_block(b->shader);
+      loop_hdr->loop_header = true;
+
+      agx_if_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, NULL);
+      agx_block_add_successor(entry, loop_hdr);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(loop_hdr));
+      agx_st_vary(&lb, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_while_icmp(&lb, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                     AGX_ICOND_UEQ, false, exit_blk);
+      agx_jmp_exec_any(&lb, loop_hdr);
+      agx_pop_exec(&lb, 1);
+      agx_block_add_successor(loop_hdr, loop_hdr);
+      agx_block_add_successor(loop_hdr, exit_blk);
+
+      agx_builder xb = agx_init_builder(b->shader, agx_after_block(exit_blk));
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(&xb, agx_immediate(c), agx_register(4, AGX_SIZE_32));
+      agx_stop(&xb);
+
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      unsigned uvsw = 0, adj = 0;
+      count_agx3c_uvsw(code, &uvsw, &adj);
+      EXPECT_EQ(uvsw, 5u);
+      EXPECT_EQ(adj, 0u);
+   }
+
+   /* Guard 3: IMAGE_WRITE after early ST_VARY disables early batching. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_st_vary(b, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_index data = agx_register(16, AGX_SIZE_32);
+      data.channels_m1 = 3;
+      agx_index coord = agx_register(8, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_image_write(b, data, coord, agx_immediate(0),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_DIM_2D, false);
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(4, AGX_SIZE_32));
+      agx_stop(b);
+
+      std::vector<uint8_t> code = pack(b, false);
+      if (!code.empty()) {
+         unsigned uvsw = 0, adj = 0;
+         count_agx3c_uvsw(code, &uvsw, &adj);
+         EXPECT_EQ(adj, 0u);
+      }
+   }
+}
+
+/* Roundtrip verification (pack + agx3_transcode_agx3d + agx3d_instr_length /
+ * agx3_decode walk) for G18G fragment/compute parity lifts:
+ *  1. Partial sample/fetch result masks (1..15) across 2D, 2D_ARRAY, 3D, CUBE.
+ *  2. 16-bit comparand 32-bit FCMPSEL (fseli32), incl. imm/imm select arms.
+ *  3. Unpaired 64-bit uniform texture/sampler descriptor with register partner.
+ *  4. High-bank (>= 128) unsplit and split 2D/3D sample coordinates.
+ *  5. Per-sample cube CEM scratch (src[6], including base 0) on CUBE &
+ *     CUBE_ARRAY. */
+TEST_F(AGX3PackBinary, G18GFsParityRoundtripLiftedConstraints)
+{
+   auto verify_agx3d_roundtrip = [&](agx_builder *b,
+                                     const char *label) -> std::vector<uint8_t> {
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      EXPECT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << label << ": " << agx3_last_pack_refusal();
+      if (!bin.size)
+         return {};
+      const char *why = nullptr;
+      unsigned fail_off = 0;
+      EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << label << ": transcode failed: " << (why ? why : "?") << " at "
+         << fail_off;
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      for (size_t at = 0; at < bin.size;) {
+         const signed len =
+            agx3d_instr_length(code + at, bin.size - at, nullptr);
+         EXPECT_GT(len, 0) << label << ": undecodable AGX3D at " << at;
+         if (len <= 0)
+            break;
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         EXPECT_GE(agx3_decode(&agx3d_table, code + at, len, AGX3_MN_NONE, f),
+                   0)
+            << label << ": agx3_decode failed at " << at;
+         at += len;
+      }
+      return std::vector<uint8_t>(code, code + bin.size);
+   };
+
+   /* 1. Partial masks (0x1, 0x3, 0x5, 0x7, 0xd) across 2D, 2D_ARRAY, 3D
+    *    samples and 2D fetches (both f32 and f16), with high-bank (>= 128)
+    *    unsplit 2D/3D coordinates. */
+   for (uint8_t mask : {0x1u, 0x3u, 0x5u, 0x7u, 0xdu}) {
+      for (enum agx_size sz : {AGX_SIZE_32, AGX_SIZE_16}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         key.no_stop = true;
+
+         const unsigned chans =
+            sz == AGX_SIZE_32 ? util_bitcount(mask) : 4u;
+         agx_index dst = agx_register(16, sz);
+         dst.channels_m1 = chans - 1;
+
+         agx_index uv = agx_register(140, AGX_SIZE_32);
+         uv.channels_m1 = 1;
+         agx_instr *s2d = agx_texture_sample_to(
+            b, dst, uv, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD,
+            mask, false, false, false, AGX_GATHER_NONE, false);
+         s2d->mask = mask;
+
+         agx_index uvl = agx_register(40, AGX_SIZE_32);
+         uvl.channels_m1 = 2;
+         agx_instr *sarr = agx_texture_sample_to(
+            b, dst, uvl, agx_immediate(0), agx_immediate(0), agx_immediate(1),
+            agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+            AGX_LOD_MODE_AUTO_LOD, mask, false, false, false, AGX_GATHER_NONE,
+            false);
+         sarr->mask = mask;
+
+         agx_index uvw = agx_register(160, AGX_SIZE_32);
+         uvw.channels_m1 = 2;
+         agx_instr *s3d = agx_texture_sample_to(
+            b, dst, uvw, agx_immediate(0), agx_immediate(0), agx_immediate(2),
+            agx_immediate(0), agx_null(), AGX_DIM_3D, AGX_LOD_MODE_AUTO_LOD,
+            mask, false, false, false, AGX_GATHER_NONE, false);
+         s3d->mask = mask;
+
+         agx_index icoord = agx_register(8, AGX_SIZE_32);
+         icoord.channels_m1 = 1;
+         agx_instr *f2d = agx_texture_load_to(
+            b, dst, icoord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(3), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, mask, false, false);
+         f2d->mask = mask;
+
+         agx_stop(b);
+         verify_agx3d_roundtrip(b, "partial-mask-samples-fetches");
+      }
+   }
+
+   /* 2. 16-bit comparand 32-bit FCMPSEL (fseli32) with reg/reg, reg/uniform,
+    *    and imm/imm select arms. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_stop = true;
+
+      agx_fcmpsel_to(b, agx_register(20, AGX_SIZE_32),
+                     agx_register(10, AGX_SIZE_16),
+                     agx_register(11, AGX_SIZE_16),
+                     agx_register(22, AGX_SIZE_32),
+                     agx_register(24, AGX_SIZE_32), AGX_FCOND_LT);
+      agx_fcmpsel_to(b, agx_register(26, AGX_SIZE_32),
+                     agx_register(15, AGX_SIZE_16),
+                     agx_immediate(0),
+                     agx_immediate(1),
+                     agx_immediate(0), AGX_FCOND_GT);
+      agx_fcmpsel_to(b, agx_register(28, AGX_SIZE_32),
+                     agx_register(15, AGX_SIZE_16),
+                     agx_uniform(20, AGX_SIZE_16),
+                     agx_register(22, AGX_SIZE_32),
+                     agx_register(24, AGX_SIZE_32), AGX_FCOND_EQ);
+      agx_stop(b);
+      verify_agx3d_roundtrip(b, "g18g-fseli32-cmp16");
+   }
+
+   /* 3. Unpaired 64-bit uniform texture/sampler descriptor with register
+    *    partner, plus split plain-2D AUTO_LOD with high-bank (>= 128) coords. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_stop = true;
+
+      agx_index dst = agx_register(40, AGX_SIZE_32);
+      dst.channels_m1 = 1;
+      agx_instr *sp = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      sp->dest[0] = dst;
+      sp->src[0] = agx_register(180, AGX_SIZE_32);
+      sp->src[1] = agx_immediate(0);
+      sp->src[2] = agx_immediate(0);
+      sp->src[3] = agx_uniform(16, AGX_SIZE_64);
+      sp->src[4] = agx_register(12, AGX_SIZE_64);
+      sp->src[5] = agx_null();
+      sp->src[6] = agx_register(202, AGX_SIZE_32);
+      sp->src[7] = agx_null();
+      sp->dim = AGX_DIM_2D;
+      sp->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+      sp->mask = 0x3;
+      sp->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, sp);
+      agx_stop(b);
+      verify_agx3d_roundtrip(b, "g18g-unpaired-uni-split-high-2d");
+   }
+
+   /* 4. Per-sample cube CEM scratch (nr_srcs == 7, including src[6] = r0) on
+    *    G18G CUBE (partial mask 0x7) and CUBE_ARRAY (reg LOD). */
+   for (unsigned scratch_base : {0u, 32u}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_stop = true;
+
+      agx_index dst = agx_register(64, AGX_SIZE_32);
+      dst.channels_m1 = 2;
+      agx_index c3 = agx_register(16, AGX_SIZE_32);
+      c3.channels_m1 = 2;
+      agx_index own = agx_register(scratch_base, AGX_SIZE_32);
+      own.channels_m1 = 3;
+
+      agx_instr *sc = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 7);
+      sc->dest[0] = dst;
+      sc->src[0] = c3;
+      sc->src[1] = agx_immediate(0);
+      sc->src[2] = agx_immediate(0);
+      sc->src[3] = agx_immediate(0);
+      sc->src[4] = agx_immediate(0);
+      sc->src[5] = agx_null();
+      sc->src[6] = own;
+      sc->dim = AGX_DIM_CUBE;
+      sc->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+      sc->mask = 0x7;
+      agx_builder_insert(&b->cursor, sc);
+
+      agx_index dst4 = agx_register(72, AGX_SIZE_32);
+      dst4.channels_m1 = 3;
+      agx_index c4 = agx_register(48, AGX_SIZE_32);
+      c4.channels_m1 = 3;
+      agx_instr *sca = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 7);
+      sca->dest[0] = dst4;
+      sca->src[0] = c4;
+      sca->src[1] = agx_register(24, AGX_SIZE_16);
+      sca->src[2] = agx_immediate(0);
+      sca->src[3] = agx_immediate(1);
+      sca->src[4] = agx_immediate(0);
+      sca->src[5] = agx_null();
+      sca->src[6] = own;
+      sca->dim = AGX_DIM_CUBE_ARRAY;
+      sca->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      sca->mask = 0xf;
+      agx_builder_insert(&b->cursor, sca);
+
+      agx_stop(b);
+      verify_agx3d_roundtrip(b, "g18g-cube-own-scratch");
+   }
+}
+
+TEST_F(AGX3PackBinary, ComplementBitopImmediateEncodesNatively)
+{
+   struct Case {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+      enum agx_size size;
+   };
+   const Case cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, false, AGX_SIZE_32},
+      {AGX_ISA_ENCODING_AGX3B, false, AGX_SIZE_16},
+      {AGX_ISA_ENCODING_AGX3C, false, AGX_SIZE_32},
+      {AGX_ISA_ENCODING_AGX3C, false, AGX_SIZE_16},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_SIZE_32},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_SIZE_16},
+   };
+
+   for (const Case &c : cases) {
+      agx_builder *b = builder(c.enc);
+      b->shader->key->dev.emit_agx3d = c.emit_agx3d;
+      b->shader->max_reg = 160;
+      const bool narrow = c.size == AGX_SIZE_16;
+      const uint16_t dst_andc = narrow ? 131 : 132;
+      const uint16_t dst_orc = narrow ? 133 : 134;
+      const uint16_t dst_xnor = narrow ? 135 : 136;
+      const uint16_t src = narrow ? 145 : 146;
+
+      agx_index s = agx_register(src, c.size);
+      agx_bitop_to(b, agx_register(dst_andc, c.size), s, agx_immediate(0x80),
+                   0x2 /* ANDC */);
+      agx_bitop_to(b, agx_register(dst_orc, c.size), s, agx_immediate(0x1f),
+                   0xb /* ORC */);
+      agx_bitop_to(b, agx_register(dst_xnor, c.size), s, agx_immediate(0xff),
+                   0x9 /* XNOR */);
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      if (c.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      const size_t code_size = bin.size;
+
+      const agx3_table *tab =
+         c.emit_agx3d                      ? &agx3d_table
+         : c.enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table
+                                           : &agx3c_table;
+      unsigned saw_andc = 0, saw_orc = 0, saw_xnor = 0;
+      for (size_t at = 0; at < code_size;) {
+         const signed len =
+            c.emit_agx3d
+               ? agx3d_instr_length(code + at, code_size - at, NULL)
+            : c.enc == AGX_ISA_ENCODING_AGX3B
+               ? agx3b_instr_length(code + at, code_size - at, NULL)
+               : agx3c_instr_length(code + at, code_size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(tab, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = tab->forms[form].mnemonic;
+            if (mn == AGX3_MN_bit_andc && f[37] == 1 && f[29] == 0x80 &&
+                f[2] == dst_andc && f[16] == src)
+               saw_andc++;
+            else if (mn == AGX3_MN_bit_orc && f[37] == 1 && f[29] == 0x1f &&
+                     f[2] == dst_orc && f[16] == src)
+               saw_orc++;
+            else if (mn == AGX3_MN_bit_xnor && f[37] == 1 && f[29] == 0xff &&
+                     f[2] == dst_xnor && f[16] == src)
+               saw_xnor++;
+         }
+         at += len;
+      }
+      util_dynarray_fini(&bin);
+      EXPECT_EQ(saw_andc, 1u);
+      EXPECT_EQ(saw_orc, 1u);
+      EXPECT_EQ(saw_xnor, 1u);
+   }
+}
+
+TEST_F(AGX3PackBinary, OptimizerFoldsComplementedImmediateBitops)
+{
+   for (enum agx_size sz : {AGX_SIZE_16, AGX_SIZE_32}) {
+      const uint64_t mask = sz == AGX_SIZE_16 ? 0xffffull : 0xffffffffull;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = true;
+      agx_index x = agx_preload(b, agx_register(0, sz));
+      agx_index c_and = agx_mov_imm(b, sz == AGX_SIZE_16 ? 16 : 32, mask ^ 0x1fu);
+      agx_index c_or = agx_mov_imm(b, sz == AGX_SIZE_16 ? 16 : 32, mask ^ 0x80u);
+      agx_index c_xor = agx_mov_imm(b, sz == AGX_SIZE_16 ? 16 : 32, mask ^ 0x55u);
+      agx_index a = agx_and(b, x, c_and);
+      agx_index o = agx_or(b, a, c_or);
+      agx_index n = agx_xor(b, o, c_xor);
+      agx_unit_test(b, n);
+      agx_stop(b);
+
+      agx_optimizer_forward(b->shader);
+      agx_dce(b->shader, false);
+
+      unsigned n_mov_imm = 0, saw_andc = 0, saw_orc = 0, saw_xnor = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM)
+            n_mov_imm++;
+         if (I->op == AGX_OPCODE_BITOP && I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            if (I->truth_table == 0x2u && I->src[1].value == 0x1fu)
+               saw_andc++;
+            else if (I->truth_table == 0xbu && I->src[1].value == 0x80u)
+               saw_orc++;
+            else if (I->truth_table == 0x9u && I->src[1].value == 0x55u)
+               saw_xnor++;
+         }
+      }
+      EXPECT_EQ(n_mov_imm, 0u);
+      EXPECT_EQ(saw_andc, 1u);
+      EXPECT_EQ(saw_orc, 1u);
+      EXPECT_EQ(saw_xnor, 1u);
+   }
+
+   /* Verify agx_optimizer_bitop() NOT-fusion immediate index guard on AGX3B:
+    * - AND(imm, ~x) has imm in src[0] (s == 1), so fusing NOT would produce
+    *   ANDC(imm, x) with immediate_first=true; must NOT fuse.
+    * - NOR(~x, imm) has imm in src[1] (s == 0), so fusing NOT produces valid
+    *   ANDC(x, imm); MUST fuse.
+    * - XOR(~x, imm) fuses into commutative XNOR(x, imm). */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index nx = agx_not(b, x);
+      agx_index keep_and = agx_bitop(b, agx_immediate(0x1f), nx, 0x8 /* AND */);
+      agx_index fold_andc = agx_bitop(b, nx, agx_immediate(0x3f), 0x1 /* NOR */);
+      agx_index fold_xnor = agx_bitop(b, nx, agx_immediate(0x55), 0x6 /* XOR */);
+      agx_unit_test(b, keep_and);
+      agx_unit_test(b, fold_andc);
+      agx_unit_test(b, fold_xnor);
+      agx_stop(b);
+
+      agx_optimizer_forward(b->shader);
+      agx_dce(b->shader, false);
+
+      unsigned saw_and_not_fused = 0, saw_andc_s0 = 0, saw_xnor_imm = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_BITOP)
+            continue;
+         if (I->truth_table == 0x8u && I->src[0].type == AGX_INDEX_IMMEDIATE &&
+             I->src[0].value == 0x1fu && I->src[1].value == nx.value)
+            saw_and_not_fused++;
+         else if (I->truth_table == 0x2u && I->src[0].value == x.value &&
+                  I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[1].value == 0x3fu)
+            saw_andc_s0++;
+         else if (I->truth_table == 0x9u && I->src[0].value == x.value &&
+                  I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[1].value == 0x55u)
+            saw_xnor_imm++;
+      }
+      EXPECT_EQ(saw_and_not_fused, 1u);
+      EXPECT_EQ(saw_andc_s0, 1u);
+      EXPECT_EQ(saw_xnor_imm, 1u);
+   }
+}
+
+
+TEST_F(AGX3PackBinary, ExtendedFselMinifloatComparandFoldsAndEncodes)
+{
+   /* 1. Optimizer folds single-use nonzero minifloat comparands into FCMP
+    * (16/32-bit), FCMPSEL with immediate/uniform/16-bit select arms, and
+    * preserves multi-use constants for extended forms to avoid byte bloat. */
+   for (bool emit_agx3d : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = emit_agx3d;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h = agx_preload(b, agx_register(4, AGX_SIZE_16));
+
+      agx_index k_fcmp16 = agx_mov_imm(b, 32, 0x3f800000u /* 1.0f */);
+      agx_index c16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmp_to(b, c16, x, k_fcmp16, AGX_FCOND_LT, false);
+
+      agx_index k_fcmp32 = agx_mov_imm(b, 32, 0x3f000000u /* 0.5f */);
+      agx_index c32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fcmp_to(b, c32, x, k_fcmp32, AGX_FCOND_GE, false);
+
+      agx_index k_sel_imm = agx_mov_imm(b, 32, 0x40000000u /* 2.0f */);
+      agx_index s_imm = agx_fcmpsel(b, x, k_sel_imm, y, agx_immediate(1),
+                                    AGX_FCOND_GT);
+
+      agx_index k_sel_uni = agx_mov_imm(b, 32, 0xbf800000u /* -1.0f */);
+      agx_index s_uni = agx_fcmpsel(b, x, k_sel_uni, y,
+                                    agx_uniform(4, AGX_SIZE_32), AGX_FCOND_LE);
+
+      agx_index k_sel16 = agx_mov_imm(b, 32, 0x3e800000u /* 0.25f */);
+      agx_index s16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmpsel_to(b, s16, x, k_sel16, h, agx_immediate(7), AGX_FCOND_LTN);
+
+      /* Constant also used by a non-foldable consumer (e.g., integer select
+       * value) must NOT fold so we do not duplicate/widen while keeping ldimm. */
+      agx_index k_kept = agx_mov_imm(b, 32, 0x40800000u /* 4.0f */);
+      agx_index m0 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmp_to(b, m0, x, k_kept, AGX_FCOND_LT, false);
+      agx_index m1 = agx_iadd(b, y, k_kept, 0);
+
+      agx_unit_test(b, c16);
+      agx_unit_test(b, c32);
+      agx_unit_test(b, s_imm);
+      agx_unit_test(b, s_uni);
+      agx_unit_test(b, s16);
+      agx_unit_test(b, m0);
+      agx_unit_test(b, m1);
+      agx_stop(b);
+
+      EXPECT_TRUE(agx_opt_agx3_fsel_immediates(b->shader));
+      agx_dce(b->shader, true);
+
+      unsigned folded_fcmp = 0, folded_fcmpsel = 0, kept_mov_imm = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM) {
+            kept_mov_imm++;
+            EXPECT_EQ(I->imm, 0x40800000u);
+         } else if (I->op == AGX_OPCODE_FCMP &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            folded_fcmp++;
+         } else if (I->op == AGX_OPCODE_FCMPSEL &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            folded_fcmpsel++;
+         }
+      }
+      EXPECT_EQ(folded_fcmp, 2u);
+      EXPECT_EQ(folded_fcmpsel, 3u);
+      EXPECT_EQ(kept_mov_imm, 1u);
+   }
+
+   /* 2. Pack + AGX3D transcode roundtrip for extended minifloat comparands,
+    * including integer-48 (0x30) vs minifloat-1.0 (0x30) non-tied guard. */
+   for (bool emit_agx3d : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = emit_agx3d;
+      b->shader->max_reg = 32;
+
+      agx_index x = agx_register(0, AGX_SIZE_32);
+      agx_index y = agx_register(2, AGX_SIZE_32);
+      agx_index h = agx_register(4, AGX_SIZE_16);
+
+      /* Lowered FCMP -> FCMPSEL(r0, 1.0f, #1, #0) at 16-bit and 32-bit. */
+      agx_fcmpsel_to(b, agx_register(6, AGX_SIZE_16), x, agx_immediate_f(1.0f),
+                     agx_immediate(1), agx_immediate(0), AGX_FCOND_LT);
+      agx_fcmpsel_to(b, agx_register(8, AGX_SIZE_32), x, agx_immediate_f(0.5f),
+                     agx_immediate(1), agx_immediate(0), AGX_FCOND_GE);
+      /* 32-bit register + nonzero integer imm8, and reg + uniform. */
+      agx_fcmpsel_to(b, agx_register(10, AGX_SIZE_32), x, agx_immediate_f(2.0f),
+                     y, agx_immediate(5), AGX_FCOND_GT);
+      agx_fcmpsel_to(b, agx_register(12, AGX_SIZE_32), x,
+                     agx_immediate_f(-1.0f), y, agx_uniform(4, AGX_SIZE_32),
+                     AGX_FCOND_LE);
+      /* 16-bit dest with reg16 + imm8 and LTN. */
+      agx_fcmpsel_to(b, agx_register(14, AGX_SIZE_16), x,
+                     agx_immediate_f(0.25f), h, agx_immediate(7),
+                     AGX_FCOND_LTN);
+      /* Critical guard: comparand minifloat 0x30 (1.0f) with raw integer 48
+       * (0x30) in sel[1] and fcmpsel_minifloat_select==false MUST encode as
+       * fseli32 (not fself32). */
+      agx_fcmpsel_to(b, agx_register(16, AGX_SIZE_32), x, agx_immediate_f(1.0f),
+                     x, agx_immediate(0x30), AGX_FCOND_LT);
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      if (emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      const size_t code_size = bin.size;
+      const agx3_table *tab = emit_agx3d ? &agx3d_table : &agx3c_table;
+      unsigned saw_fseli16 = 0, saw_fseli32 = 0, saw_fself32 = 0;
+      for (size_t at = 0; at < code_size;) {
+         const signed len =
+            emit_agx3d ? agx3d_instr_length(code + at, code_size - at, NULL)
+                       : agx3c_instr_length(code + at, code_size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(tab, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = tab->forms[form].mnemonic;
+            if (mn == AGX3_MN_fseli16 && f[40] == 1)
+               saw_fseli16++;
+            else if (mn == AGX3_MN_fseli32 && f[40] == 1)
+               saw_fseli32++;
+            else if (mn == AGX3_MN_fself32)
+               saw_fself32++;
+         }
+         at += len;
+      }
+      EXPECT_EQ(saw_fseli16, 2u);
+      EXPECT_EQ(saw_fseli32, 4u);
+      EXPECT_EQ(saw_fself32, 0u);
+      util_dynarray_fini(&bin);
+   }
 }

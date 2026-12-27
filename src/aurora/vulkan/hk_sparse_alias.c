@@ -399,10 +399,11 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
       tbl->num_chunks = (uint32_t)req_chunks;
    }
 
-   /* For lazy-RO-shadow residency buffers, validate and pre-allocate all
-    * chunks and BO entries before mutating any VA slot so an allocation
+   /* For unpromoted lazy-RO-shadow residency buffers, validate and pre-allocate
+    * all chunks and BO entries before mutating any VA slot so an allocation
     * failure leaves sparse_va_table intact for immediate RO-shadow promotion. */
-   if (buffer->ro_shadow_lock_init) {
+   if (buffer->ro_shadow_lock_init &&
+       !__atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_RELAXED)) {
       for (uint32_t i = 0; i < bind->bindCount && !sa->sparse_overflow; ++i) {
          const VkSparseMemoryBind *op = &bind->pBinds[i];
          if (op->size == 0)

@@ -1465,6 +1465,15 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args])
+  hk_sparse_transfer_dest_device_test = executable(
+    'hk_sparse_transfer_dest_device_test',
+    files('tests/test-hk-sparse-transfer-dest-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=vk_meta_copy_buffer_addresses',
+      '-Wl,--wrap=vk_meta_fill_buffer_addr'])
   hk_upload_chain_device_test = executable('hk_upload_chain_device_test',
     files('tests/test-hk-upload-chain-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2478,6 +2487,14 @@ if with_tests
   test('hk_lazy_long_texel', hk_lazy_long_texel_test, suite : ['asahi'])
   test('hk_long_texel_descriptors', hk_lazy_long_texel_test,
     args : ['descriptors'], suite : ['asahi'])
+  test('hk_lazy_store_window', executable('hk_lazy_store_window_test',
+    files('tests/test-hk-lazy-store-window.c'), hk_bvh_spv,
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_queue_family_transfer', executable('hk_queue_family_transfer_test',
     files('tests/test-hk-queue-family-transfer.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2732,7 +2749,8 @@ if with_tests and ld_args_gc_sections.length() > 0
     link_args : [hk_test_ld_args, hk_wrap_test_link_args, '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=_mesa_hash_table_insert',
       '-Wl,--wrap=agx_va_alloc', '-Wl,--wrap=agx_va_free',
-      '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_g17p_meta_fill_addr']),
+      '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_g17p_meta_fill_addr',
+      '-Wl,--wrap=hk_reset_cmd_buffer_quiesced']),
     timeout : 60, suite : ['asahi'])
   test('hk_host_as_lifetime', executable('hk_host_as_lifetime_test',
     files('tests/test-hk-host-as-lifetime.c'),
@@ -4057,6 +4075,7 @@ if with_tests
   executable(
     'hk-vulkan-rt-shared-intersection',
     files('tests/hk_vulkan_rt_shared_intersection.c'),
+    include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
@@ -4628,6 +4647,7 @@ if with_tests
       '-Wl,--wrap=drmSyncobjCreate',
       '-Wl,--wrap=drmSyncobjDestroy',
       '-Wl,--wrap=hk_fs2cs_flush_pending_slow',
+      '-Wl,--wrap=hk_fs2cs_before_state_change_slow',
       '-Wl,--wrap=hk_dispatch_precomp']),
     timeout : 30, suite : ['asahi'])
   test('hk_submit_sync_oom', executable('hk_submit_sync_oom_test',

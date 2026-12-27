@@ -599,16 +599,30 @@ TEST_F(HoistLoads, NotAboveDerivative)
    });
 }
 
-TEST_F(HoistLoads, NotAboveVertexOutput)
+TEST_F(HoistLoads, AboveVertexOutput)
 {
-   NEGCASE({
-      b->shader->key = &m5_key;
-      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
-      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
-      agx_st_vary(b, agx_immediate(4), x);
-      agx_index v = load(b, off, false);
-      agx_unit_test(b, v);
-   });
+   /* ST_VARY writes only to dedicated UVS vertex-output storage and cannot
+    * alias global/texture/local memory, so non-coherent loads and their pure
+    * address chains may hoist across it. */
+   CASE(
+      {
+         b->shader->key = &m5_key;
+         agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+         agx_st_vary(b, agx_immediate(4), x);
+         agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
+         agx_index v = load(b, off, false);
+         agx_unit_test(b, v);
+      },
+      {
+         b->shader->key = &m5_key;
+         agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
+         agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
+         agx_index v = load(b, off, false);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+         agx_st_vary(b, agx_immediate(4), x);
+         agx_unit_test(b, v);
+      });
 }
 
 TEST_F(HoistLoads, NotAboveStoreToOtherBase)
@@ -1393,15 +1407,16 @@ TEST_F(HoistLoads, Agx3VertexTrialReusesKilledSplitOnly)
    key.is_helper = true;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    key.is_helper = false;
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
 
-   /* AGX3B queues the same vertex split trial, so it needs the same credit. */
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
-   EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
-   EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+   /* AGX3B and AGX3D (G18G) queue the same vertex split trial, so they need
+    * the same coalescing credit. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      agx_device_key_set_target(&key.dev, chip);
+      EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
+      EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+   }
    ctx->compute_split_remat = false;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
 }
@@ -4195,4 +4210,99 @@ TEST_F(HoistLoads, Agx3cPureMemoryComputeLoopSkipsCliffPressureFirst)
 
    free(opt.binary);
    ralloc_free(b.shader);
+}
+
+/* On AGX3 vertex shaders, paged-VBO address chains lowered through
+ * read_first_invocation can span > 8 pure address-producing instructions
+ * (up to AGX_HOIST_MAX_CHAIN = 20). Vertex shaders hoist such chains above
+ * unrelated ALU so outer page-table loads overlap, while fragment shaders
+ * keep the tighter 8-instruction chain limit. */
+TEST_F(HoistLoads, Agx3VertexHoistsLongReadFirstInvocationChain)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      SCOPED_TRACE(stage);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &m5_key;
+      b->shader->stage = stage;
+
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index z = agx_fmul(b, y, x);
+
+      /* 12-op pure address-producer chain (> 8, <= 20) feeding a device_load. */
+      agx_index cur = agx_mov_imm(b, AGX_SIZE_32, 16);
+      for (unsigned i = 0; i < 11; ++i)
+         cur = agx_iadd(b, cur, agx_immediate(i + 1), 0);
+      agx_index v = load(b, cur, false);
+      agx_unit_test(b, v);
+      agx_unit_test(b, z);
+
+      bool moved = agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "agx3 long vertex addr chain");
+
+      unsigned pos = 0, pos_load = ~0u, pos_fadd = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            pos_load = pos;
+         else if (I->op == AGX_OPCODE_FADD)
+            pos_fadd = pos;
+         pos++;
+      }
+      if (stage == MESA_SHADER_VERTEX) {
+         EXPECT_TRUE(moved);
+         EXPECT_LT(pos_load, pos_fadd);
+      } else {
+         EXPECT_FALSE(moved);
+         EXPECT_GT(pos_load, pos_fadd);
+      }
+   }
+}
+
+/* When agx_hoist_loads runs on an AGX3 vertex shader, an independent outer
+ * depth-0 load may hoist above earlier unrelated ALU/loads, but a dependent
+ * depth-1 load whose address comes from an in-block load must not cross
+ * earlier independent depth-0 loads and serialize them behind a pointer-chase
+ * stall. */
+TEST_F(HoistLoads, Agx3VertexHoistDoesNotCrossDepth0WithDependentLoad)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &m5_key;
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index off0 = agx_mov_imm(b, AGX_SIZE_32, 0);
+   agx_index indep = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_indep = agx_device_load_to(
+      b, indep, agx_uniform(0, AGX_SIZE_64), off0, AGX_FORMAT_I32, 1, 0, false);
+
+   agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+   agx_index y = agx_fadd(b, x, x);
+
+   agx_index off1 = agx_mov_imm(b, AGX_SIZE_32, 4);
+   agx_index ptr = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *ld_ptr = agx_device_load_to(
+      b, ptr, agx_uniform(4, AGX_SIZE_64), off1, AGX_FORMAT_I32, 0x3, 0, false);
+
+   agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_dep = agx_device_load_to(
+      b, val, ptr, off0, AGX_FORMAT_I32, 1, 0, false);
+
+   agx_unit_test(b, agx_fadd(b, agx_fadd(b, indep, val), y));
+
+   agx_hoist_loads(b->shader);
+   agx_validate(b->shader, "agx3 vertex dependent load hoist order");
+
+   unsigned pos = 0, pos_indep = ~0u, pos_ptr = ~0u, pos_dep = ~0u;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I == ld_indep)
+         pos_indep = pos;
+      else if (I == ld_ptr)
+         pos_ptr = pos;
+      else if (I == ld_dep)
+         pos_dep = pos;
+      pos++;
+   }
+
+   /* Both depth-0 loads (ld_ptr and ld_indep) issue ahead of depth-1 ld_dep. */
+   EXPECT_LT(pos_ptr, pos_dep);
+   EXPECT_LT(pos_indep, pos_dep);
 }

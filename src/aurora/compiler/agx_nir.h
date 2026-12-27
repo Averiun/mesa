@@ -102,7 +102,12 @@ bool agx_nir_share_linear_sums(struct nir_shader *shader);
 bool agx_nir_opt_shared_reductions(struct nir_shader *shader);
 bool agx_nir_opt_factor_sums(struct nir_shader *shader);
 bool agx_nir_opt_factor_blends(struct nir_shader *shader);
+bool agx_nir_opt_affine_fp(struct nir_shader *shader);
+bool agx_nir_opt_trig_identities(struct nir_shader *shader,
+                                 bool has_native_sinc);
 bool agx_nir_opt_finite_checks(struct nir_shader *shader);
+bool agx_nir_reduce_finite_checks(struct nir_shader *shader,
+                                  bool has_fcmpsel_abs);
 bool agx_nir_opt_conditional_sums(struct nir_shader *shader);
 bool agx_nir_fold_pixel_center(struct nir_shader *shader);
 bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
@@ -129,9 +134,11 @@ bool agx_nir_unflatten_wide_selects(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains_wide(struct nir_shader *shader);
+bool agx_nir_opt_reuse_guarded_trig(struct nir_shader *shader);
 bool agx_nir_opt_workgroup_origin(struct nir_shader *shader);
 bool agx_nir_opt_workgroup_z_invariant_tex(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
+bool agx_nir_opt_const_lut_select(struct nir_shader *shader);
 bool agx_nir_opt_factor_loop_mac(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_affine_scale(struct nir_shader *shader);
 bool agx_nir_opt_uniform_affine_bcsel(struct nir_shader *shader);
@@ -148,11 +155,14 @@ bool agx_nir_opt_guard_alu(struct nir_shader *shader);
 /* Invoked by agx_nir_opt_guard_alu(); exported for unit tests. */
 bool agx_nir_opt_dedup_sqrt_rsq(struct nir_shader *shader);
 bool agx_nir_opt_flatten_short_circuit_uniform_loads(struct nir_shader *shader);
+bool agx_nir_opt_sink_frag_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_sink_loop_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_pair_cond_tex(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
+bool agx_nir_has_pack_disjoint_phi_candidate(struct nir_shader *shader);
+bool agx_nir_opt_pack_disjoint_phis(struct nir_shader *shader);
 bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
 bool agx_nir_opt_phi_loads(struct nir_shader *shader);
 bool agx_nir_fold_u16_layer(struct nir_shader *shader);
@@ -263,6 +273,7 @@ bool agx_nir_subsume_dom_ubo_bounds(struct nir_shader *s, bool soft_fault);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
 bool agx_nir_lower_atomics_ex(struct nir_shader *s, bool native_fadd,
                               bool hw_ftz_fp32);
+bool agx_nir_opt_divergent_atomics(struct nir_shader *shader);
 bool agx_nir_lower_shared_atomic64(struct nir_shader *s);
 bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
                                       uint32_t overflow_root_offset);
@@ -341,6 +352,12 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * let Borealis switch to a long-texel twin if one is described later. Gallium
  * never creates such a view. */
 #define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
+/* Unbound pages of sparse residency buffers are left unmapped under hardware
+ * soft faults, so ordinary texel-buffer reads soft-fault to zero without
+ * software masking (sparse_buffer_residency = false), while storage texel
+ * buffer stores and atomics still guard unmapped pages so dropped writes
+ * cannot linger in cache for subsequent reads. */
+#define AGX_NIR_TEXTURE_SPARSE_BUFFER_STORES (1u << 13)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
 /* robust_texel_fetch: texel fetches must be bounded to the view, in software
  * unless AGX_NIR_TEXTURE_HW_TXF_BOUNDS says the hardware does it. */

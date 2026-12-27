@@ -235,6 +235,14 @@ struct hk_queue {
        * back to drmSyncobjQuery instead of the queue progress page. */
       uint64_t non_kick_timeline_point;
 
+      /* Primary kernel-queue CDM ordinal and queue timeline point of the
+       * latest sparse SSTT-invalidate flush submitted on this queue, cleared
+       * to 0 once observed complete. Preserves FIFO ordering between
+       * back-to-back sparse image binds on the same queue without waiting on
+       * unrelated renders or computes from vkQueueSubmit(). */
+      uint64_t last_sstt_flush_cdm_ord;
+      uint64_t last_sstt_flush_point;
+
       /* Latest empty_wait_syncobj point transferred from an unsignalled wait
        * not proven pure device-internal GPU-submitted; 0 once complete. */
       uint64_t empty_wait_external_point;
@@ -364,6 +372,9 @@ struct hk_queue {
     * a binary semaphore's record of them is only valid in its generation
     * (hk_gpu_waits.h). */
    uint64_t gpu_wait_generation;
+
+   /* Highest Gen1 AS table patch generation this queue has ordered after. */
+   uint64_t gen1_as_table_seen_gen;
 
    /* Transient per-submit cache valid only during hk_queue_submit() under
     * vk_queue_lock(): avoids repeating drmSyncobjQuery() across lazy-twin,
@@ -918,6 +929,9 @@ unsigned hk_host_qreset_select_streams(struct hk_cmd_buffer *const *cmds,
                                        unsigned stream_count,
                                        unsigned *reset_count_out,
                                        unsigned *same_submit_fb_out);
+
+bool hk_queue_timeline_point_retired(struct hk_device *dev,
+                                     struct hk_queue *queue, uint64_t point);
 
 bool hk_queue_has_pending_external_wait(struct hk_device *dev,
                                         struct hk_queue *queue);

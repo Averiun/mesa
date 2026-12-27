@@ -112,16 +112,17 @@ static const uint8_t mesa_g17p_float2_vs[] = {
    0x57,0x86,0x54,0x06,0x60,0x40,0x4b,0x00,0x0e,0x00,0x00,0x00,
 };
 
-/* Exact post-lowering R16G16_SFLOAT vertex path.  The two six-byte f32add
- * instructions at +0x12/+0x18 are the corpus-grounded half-to-float widens;
- * both preserve their raw LDDEV halves through separate UVS exports. */
+/* Exact post-lowering R16G16_SFLOAT vertex path.  Both LDDEV loads issue back
+ * to back at +0x04/+0x12 (overlapping across ST_VARY), and the two six-byte
+ * f32add instructions at +0x20/+0x26 are the corpus-grounded half-to-float
+ * widens; both preserve their raw LDDEV halves through separate UVS exports. */
 static const uint8_t mesa_g17p_half2_varying_vs[] = {
-   0x0c,0xdd,0x10,0x06,0x67,0x10,0x54,0x02,0x01,0x00,0x20,0x00,0x49,0x01,0x00,0x40,
-   0x44,0x00,0x29,0x02,0x1c,0x81,0x00,0xc2,0x39,0x02,0x1c,0x81,0x08,0x02,0x67,0x00,
-   0x44,0x08,0x00,0x00,0x20,0x00,0x57,0x00,0x00,0x40,0x40,0x00,0x0b,0x08,0x21,0x44,
+   0x0c,0xdd,0x10,0x06,0x67,0x10,0x54,0x08,0x00,0x00,0x20,0x00,0x57,0x01,0x00,0x40,
+   0x40,0x00,0x67,0x00,0x44,0x00,0x01,0x00,0x20,0x00,0x49,0x00,0x00,0x40,0x44,0x00,
+   0x19,0x00,0x1c,0x81,0x00,0x42,0x29,0x00,0x1c,0x81,0x08,0x02,0x0b,0x08,0x21,0xc4,
    0x1b,0x0b,0x27,0x00,0x42,0x00,0x00,0x04,0x00,0x00,0x2b,0x0d,0x27,0x00,0x42,0x00,
-   0x00,0x08,0x00,0x00,0x3b,0x0f,0x27,0x00,0x42,0x00,0x00,0x0c,0x00,0x00,0x4b,0x05,
-   0x27,0x00,0x42,0x00,0x00,0x10,0x00,0x00,0x5b,0x07,0x27,0x00,0x42,0x00,0x00,0x14,
+   0x00,0x08,0x00,0x00,0x3b,0x0f,0x27,0x00,0x42,0x00,0x00,0x0c,0x00,0x00,0x4b,0x03,
+   0x27,0x00,0x42,0x00,0x00,0x10,0x00,0x00,0x5b,0x05,0x27,0x00,0x42,0x00,0x00,0x14,
    0x00,0x00,0x57,0x16,0x54,0x00,0x00,0x40,0x48,0x00,0x57,0x26,0x54,0x02,0x20,0x40,
    0x49,0x00,0x57,0x46,0x54,0x04,0x40,0x40,0x4a,0x00,0x57,0x86,0x54,0x06,0x60,0x40,
    0x4b,0x00,0x57,0x06,0x55,0x08,0x80,0x40,0x4c,0x00,0x57,0x06,0x56,0x0a,0xa0,0x40,
@@ -809,6 +810,153 @@ test_g17p_frag_sidefx_late_depth_once(void)
          }
       }
       ralloc_free(b.shader);
+   }
+   return true;
+}
+
+static unsigned
+count_zs_emit(const nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_store_zs_agx)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static bool
+test_early_fragment_tests_sample_mask_contract(void)
+{
+   static const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+      {AGX_ISA_ENCODING_AGX3D, AGX_CHIP_G18G},
+   };
+
+   /* mode 0: early_fragment_tests + writes_memory (no discard, no depth):
+    *         must keep entry sample_mask_agx (and zero store_zs_agx) so TBDR
+    *         HSR cannot drop earlier memory writes behind a closer later draw.
+    * mode 1: early_fragment_tests + writes_memory + discard:
+    *         must emit forced-early sample_mask_agx.
+    * mode 2: early_fragment_tests + writes_memory + depth write:
+    *         must emit forced-early sample_mask_agx (lower_zs_emit drops the
+    *         ignored depth write under force_early_z).
+    * mode 3: late writes_memory (!early_fragment_tests):
+    *         must keep late pass-through depth feedback (store_zs_agx), plus
+    *         the emulate_depth_never kill on native AGX3.
+    * mode 4: plain early_fragment_tests (!writes_memory, no discard, no depth):
+    *         must emit zero sample_mask_agx and zero store_zs_agx so hardware
+    *         ISP early-Z runs. */
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+      const bool agx2 = targets[t].enc == AGX_ISA_ENCODING_AGX2;
+      for (unsigned mode = 0; mode < 5; ++mode) {
+         const bool early = mode != 3;
+         const bool writes_memory = mode != 4;
+         const bool with_discard = mode == 1;
+         const bool with_depth = mode == 2;
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options,
+            "early_sample_mask_contract");
+         b.shader->info.internal = false;
+         nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *val = nir_load_preamble(&b, 4, 32, .base = 4);
+         if (writes_memory) {
+            nir_store_global(&b, nir_channel(&b, val, 0), addr,
+                             .write_mask = 0x1, .align_mul = 4);
+         }
+         if (with_discard) {
+            nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+            nir_demote_if(&b, nir_flt_imm(&b, x, 8.0f));
+         }
+         fs_store_colour(&b, val);
+         b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+         if (with_depth) {
+            nir_store_output(&b, nir_imm_float(&b, 0.5f), nir_imm_int(&b, 0),
+                             .base = 1, .write_mask = 0x1,
+                             .src_type = nir_type_float32,
+                             .io_semantics.location = FRAG_RESULT_DEPTH,
+                             .io_semantics.num_slots = 1);
+            b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+         }
+         b.shader->info.writes_memory = writes_memory;
+         b.shader->info.fs.early_fragment_tests = early;
+         b.shader->info.fs.uses_discard = with_discard;
+
+         if (agx2)
+            agx_preprocess_nir(b.shader);
+         else
+            agx_preprocess_nir_g17p(b.shader);
+
+         NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
+         if (agx2)
+            NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
+         else if (targets[t].enc == AGX_ISA_ENCODING_AGX3B)
+            NIR_PASS(_, b.shader, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+         else
+            NIR_PASS(_, b.shader, agx_nir_lower_sample_mask_deferred_m5,
+                     targets[t].enc == AGX_ISA_ENCODING_AGX3C);
+
+         const unsigned sm_count = count_sample_mask(b.shader);
+         const unsigned zs_count = count_zs_emit(b.shader);
+         const bool expect_sm =
+            (early && (writes_memory || with_discard || with_depth)) ||
+            (!early && !agx2);
+         const bool expect_zs = !early;
+         if ((sm_count != 0) != expect_sm || (zs_count != 0) != expect_zs) {
+            fprintf(stderr,
+                    "early_sm enc=%u mode=%u: sample_mask=%u (exp %u) "
+                    "store_zs=%u (exp %u)\n",
+                    targets[t].enc, mode, sm_count, expect_sm, zs_count,
+                    expect_zs);
+            ralloc_free(b.shader);
+            return false;
+         }
+
+         if (mode == 0 || mode == 4) {
+            /* Compile end-to-end and verify agx_shader_info contract. */
+            struct agx_shader_key key = {
+               .fs.nr_samples = 1,
+               .reserved_preamble = 8,
+               .no_preamble = true,
+            };
+            agx_device_key_set_target(&key.dev, targets[t].chip);
+            struct agx_shader_part part = {0};
+            const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+            const bool ok =
+               compiled && (part.info.writes_sample_mask == writes_memory) &&
+               part.info.early_fragment_tests &&
+               (!writes_memory ||
+                (!part.info.tag_write_disable &&
+                 part.info.disable_tri_merging));
+            free(part.binary);
+            ralloc_free(b.shader);
+            if (!ok) {
+               fprintf(stderr,
+                       "early_sm compile enc=%u mode=%u failed: compiled=%u "
+                       "wsm=%u early=%u twd=%u dtm=%u\n",
+                       targets[t].enc, mode, compiled,
+                       part.info.writes_sample_mask,
+                       part.info.early_fragment_tests,
+                       part.info.tag_write_disable,
+                       part.info.disable_tri_merging);
+               return false;
+            }
+         } else {
+            ralloc_free(b.shader);
+         }
+      }
    }
    return true;
 }
@@ -13030,6 +13178,7 @@ main(int argc, char **argv)
    RUN(test_agx3_native_relative_shuffles);
    RUN(test_g17p_half_rgb10_epilog);
    RUN(test_g17p_frag_sidefx_late_depth_once);
+   RUN(test_early_fragment_tests_sample_mask_contract);
    RUN(test_agx3_heavy_branch_loop_unroll_limit);
    RUN(test_agx3b_quadrant_fold);
    RUN(test_agx3_graphics_costs);

@@ -339,7 +339,6 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
        !ctx->key->dev.emit_agx3d && ctx->stage != MESA_SHADER_FRAGMENT)
       return;
 
-   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    /* AGX2 inserts scoreboard waits (agx_insert_waits) before this pass, so
     * forwarding an in-flight async STACK_LOAD into a synchronous register copy
     * would read its destination before the matching WAIT. On AGX3, waits are
@@ -463,7 +462,7 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
                }
 
                /* 3. Forward contiguous uniform stored to TPS -> uniform copy. */
-               if (!is_g18g && (tps_val[0] & AGX_VAL_UNI_TAG)) {
+               if (tps_val[0] & AGX_VAL_UNI_TAG) {
                   const uint32_t u = tps_val[0] & ~AGX_VAL_UNI_TAG;
                   const bool uni_ok =
                      stack_count == 1
@@ -486,7 +485,7 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
                }
 
                /* 4. Forward from another live physical register -> reg copy. */
-               if (!is_g18g || stack_count == 2) {
+               {
                   unsigned match_sr = AGX_NUM_REGS;
                   for (unsigned sr = 0; sr + stack_count <= AGX_NUM_REGS;
                        sr += stack_count) {
@@ -1112,17 +1111,15 @@ writes_reg(const agx_instr *I, unsigned reg)
    return false;
 }
 
-/* Last-use hints in divergent control flow, from physical liveness. On AGX3B
- * and AGX3C (Dynamic Caching, no declared register count), a source marked
- * as its last use releases the register for the whole SIMD-group. AGX2's
- * hint is a register-cache discard only, and AGX3D declares its register
- * count per dispatch again and has no hardware verification row yet; both
- * keep the old rule in divergent blocks.
+/* Last-use hints in divergent control flow, from physical liveness. On AGX3
+ * (AGX3B, AGX3C, and AGX3D), physical liveness marks last uses in divergent
+ * blocks while protecting every register that masked-off threads still need
+ * via the inactive set. AGX2 keeps the legacy rule in divergent blocks.
  */
 static bool
 agx_divergent_last_use(const agx_context *ctx)
 {
-   return agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d;
+   return agx_isa_is_agx3(ctx->key->dev.encoding);
 }
 
 static bool
@@ -1917,6 +1914,419 @@ agx_compute_register_cache(agx_context *ctx)
          }
       }
    }
+}
+
+static bool
+agx_is_plain_reg_copy(const agx_instr *I, unsigned *dst_out, unsigned *src_out,
+                      unsigned *count_out)
+{
+   if (I->op != AGX_OPCODE_BITOP || (I->truth_table & 0xfu) != UTIL_LUT2(a) ||
+       I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate || I->shift ||
+       I->invert_cond || I->memory_is_packed || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coord_component || I->agx3_tex_coord_start ||
+       I->agx3_inline_stage)
+      return false;
+
+   const agx_index dst = I->dest[0];
+   const agx_index src = I->src[0];
+   const agx_index zero = I->src[1];
+   if (dst.type != AGX_INDEX_REGISTER || dst.memory || dst.abs || dst.neg ||
+       agx_channels(dst) != 1 ||
+       (dst.size != AGX_SIZE_16 && dst.size != AGX_SIZE_32))
+      return false;
+   if (src.type != AGX_INDEX_REGISTER || src.memory || src.abs || src.neg ||
+       src.kill || agx_channels(src) != 1 || src.size != dst.size)
+      return false;
+   if (zero.type != AGX_INDEX_IMMEDIATE || zero.value != 0 || zero.memory ||
+       zero.abs || zero.neg)
+      return false;
+
+   const unsigned count = dst.size == AGX_SIZE_32 ? 2u : 1u;
+   if ((dst.value & (count - 1u)) || (src.value & (count - 1u)) ||
+       dst.value + count > AGX_NUM_REGS || src.value + count > AGX_NUM_REGS ||
+       dst.value == src.value)
+      return false;
+
+   *dst_out = dst.value;
+   *src_out = src.value;
+   *count_out = count;
+   return true;
+}
+
+static bool
+agx_regs_overlap(unsigned a, unsigned an, unsigned b, unsigned bn)
+{
+   return a < b + bn && b < a + an;
+}
+
+static bool
+agx_is_plain_alu_op(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_CONVERT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+agx_bank_compatible(const agx_context *ctx, unsigned new_reg, unsigned old_reg)
+{
+   if (new_reg >= 128 && old_reg < 128)
+      return false;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       new_reg >= 192 && old_reg < 192)
+      return false;
+   return true;
+}
+
+static bool
+agx_alu_accepts_forwarded_copy(const agx_context *ctx, const agx_instr *I,
+                               unsigned s, unsigned dst_reg, unsigned src_reg,
+                               unsigned count)
+{
+   if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+       I->agx3_tex_coord_start || I->agx3_inline_stage)
+      return false;
+
+   const bool is_cf_cmp =
+      I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP ||
+      I->op == AGX_OPCODE_WHILE_ICMP || I->op == AGX_OPCODE_WHILE_FCMP ||
+      I->op == AGX_OPCODE_BREAK_IF_ICMP || I->op == AGX_OPCODE_BREAK_IF_FCMP;
+
+   if (!is_cf_cmp && !agx_is_plain_alu_op(I->op))
+      return false;
+
+   if (!is_cf_cmp) {
+      if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_REGISTER ||
+          I->dest[0].memory || agx_channels(I->dest[0]) != 1)
+         return false;
+      if (agx_regs_overlap(I->dest[0].value, agx_index_size_16(I->dest[0]),
+                           dst_reg, count))
+         return false;
+   }
+
+   if (!agx_bank_compatible(ctx, src_reg, dst_reg))
+      return false;
+
+   /* Do not alias any other source (avoids tied-minmax / duplicate-discard
+    * hazards) or leave another source still referencing dst_reg. */
+   agx_foreach_reg_src(I, t) {
+      if (t == s)
+         continue;
+      const unsigned r = I->src[t].value;
+      const unsigned rn = agx_index_size_16(I->src[t]);
+      if (agx_regs_overlap(r, rn, dst_reg, count) ||
+          agx_regs_overlap(r, rn, src_reg, count))
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+agx_def_can_coalesce_to_copy(const agx_context *ctx, const agx_instr *P,
+                             unsigned old_dst, unsigned new_dst, unsigned count)
+{
+   if (P->agx3_tex_coord_stage || P->agx3_tex_coord_component ||
+       P->agx3_tex_coord_start || P->agx3_inline_stage || P->nr_dests != 1)
+      return false;
+
+   if (P->op != AGX_OPCODE_MOV_IMM && !agx_is_plain_alu_op(P->op))
+      return false;
+
+   const agx_index dst = P->dest[0];
+   if (dst.type != AGX_INDEX_REGISTER || dst.memory || dst.abs || dst.neg ||
+       agx_channels(dst) != 1 || dst.value != old_dst ||
+       agx_index_size_16(dst) != count)
+      return false;
+
+   if (P->op != AGX_OPCODE_MOV_IMM) {
+      if (!agx_bank_compatible(ctx, new_dst, old_dst))
+         return false;
+   } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+              new_dst >= 192 && old_dst < 192) {
+      return false;
+   }
+
+   return true;
+}
+
+struct agx_dead_copy_entry {
+   agx_instr *def;
+   uint16_t dst;
+   uint16_t src;
+   uint8_t count;
+};
+
+struct agx_dead_def_entry {
+   agx_instr *def;
+   uint16_t dst;
+   uint8_t count;
+   uint32_t seq;
+};
+
+static void
+agx_kill_copy_touching(struct agx_dead_copy_entry copies[AGX_NUM_REGS],
+                       unsigned reg, unsigned nr)
+{
+   for (unsigned r = 0; r < AGX_NUM_REGS; ++r) {
+      if (!copies[r].def)
+         continue;
+      if (agx_regs_overlap(copies[r].dst, copies[r].count, reg, nr) ||
+          agx_regs_overlap(copies[r].src, copies[r].count, reg, nr))
+         copies[r].def = NULL;
+   }
+}
+
+static void
+agx_kill_def_touching(struct agx_dead_def_entry defs[AGX_NUM_REGS],
+                      unsigned reg, unsigned nr)
+{
+   for (unsigned r = 0; r < AGX_NUM_REGS; ++r) {
+      if (!defs[r].def)
+         continue;
+      if (agx_regs_overlap(defs[r].dst, defs[r].count, reg, nr))
+         defs[r].def = NULL;
+   }
+}
+
+/* Eliminate block-local single-use physical register copies on AGX3 after
+ * texture-publication lowering, using exact logical + physical liveness from
+ * `.discard` computed by agx_compute_register_cache():
+ *   1. Forward: `r_dst = mov r_src` -> forward `r_src` into a killing scalar
+ *      STACK_STORE, chained MOV (deleting self-copies), CF compare, or
+ *      bank-safe scalar ALU consumer.
+ *   2. Backward: `r_tmp = ALU/MOV_IMM(...); ...; r_dst = mov r_tmp.discard` ->
+ *      rewrite the producer to write `r_dst` directly when neither `r_tmp`
+ *      nor `r_dst` is touched in between. */
+unsigned
+agx_opt_postra_dead_copies(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+      return 0;
+
+   unsigned removed = 0;
+   struct agx_dead_copy_entry copies[AGX_NUM_REGS];
+   struct agx_dead_def_entry defs[AGX_NUM_REGS];
+   uint32_t last_touch[AGX_NUM_REGS];
+
+   agx_foreach_block(ctx, block) {
+      memset(copies, 0, sizeof(copies));
+      memset(defs, 0, sizeof(defs));
+      memset(last_touch, 0, sizeof(last_touch));
+      uint32_t seq = 0;
+
+      agx_foreach_instr_in_block_safe(block, I) {
+         seq++;
+
+         bool stack_is_store = false;
+         uint32_t tps_half = 0;
+         unsigned stack_count = 0;
+         const bool is_stack_store =
+            agx_is_static_scalar_stack_op(I, &stack_is_store, &tps_half,
+                                          &stack_count) &&
+            stack_is_store;
+
+         unsigned copy_dst = 0, copy_src = 0, copy_count = 0;
+         const bool is_copy =
+            agx_is_plain_reg_copy(I, &copy_dst, &copy_src, &copy_count);
+
+         /* 1. Forward dead copies into a killing consumer. */
+         bool removed_self = false;
+         agx_foreach_reg_src(I, s) {
+            const agx_index src = I->src[s];
+            if (!src.discard || src.memory || src.kill ||
+                agx_channels(src) != 1 ||
+                (src.size != AGX_SIZE_16 && src.size != AGX_SIZE_32))
+               continue;
+            const unsigned nr = src.size == AGX_SIZE_32 ? 2u : 1u;
+            if (src.value + nr > AGX_NUM_REGS)
+               continue;
+            struct agx_dead_copy_entry e = copies[src.value];
+            if (!e.def || e.dst != src.value || e.count != nr)
+               continue;
+
+            bool can_forward = false;
+            if (is_stack_store && s == 0 && !src.abs && !src.neg) {
+               can_forward = true;
+            } else if (is_copy && s == 0 &&
+                       (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
+                        e.src < 192 || e.dst >= 192)) {
+               can_forward = true;
+            } else if (agx_alu_accepts_forwarded_copy(ctx, I, s, e.dst, e.src,
+                                                      e.count)) {
+               can_forward = true;
+            }
+
+            if (!can_forward)
+               continue;
+
+            agx_remove_instruction(e.def);
+            copies[e.dst].def = NULL;
+            I->src[s].value = e.src;
+            I->src[s].discard = false;
+            I->src[s].cache = false;
+            for (unsigned c = 0; c < e.count; ++c)
+               last_touch[e.src + c] = seq;
+            removed++;
+
+            if (is_copy && copy_dst == e.src) {
+               /* Forwarding turned `r_a = mov r_b` into `r_a = mov r_a`. */
+               agx_remove_instruction(I);
+               removed++;
+               removed_self = true;
+               break;
+            }
+            if (is_copy)
+               copy_src = e.src;
+         }
+
+         if (removed_self)
+            continue;
+
+         /* 2. Backward def-to-copy coalescing: if I is `r_dst = mov r_tmp.discard`
+          * and r_tmp was defined by a tracked single-dest ALU/MOV_IMM P with no
+          * intervening touch of r_tmp or r_dst, redirect P straight to r_dst. */
+         if (is_copy && I->src[0].discard) {
+            struct agx_dead_def_entry d = defs[copy_src];
+            if (d.def && d.dst == copy_src && d.count == copy_count &&
+                agx_def_can_coalesce_to_copy(ctx, d.def, copy_src, copy_dst,
+                                             copy_count)) {
+               bool dst_clean = true;
+               for (unsigned c = 0; c < copy_count; ++c) {
+                  if (last_touch[copy_dst + c] > d.seq) {
+                     dst_clean = false;
+                     break;
+                  }
+               }
+               if (dst_clean) {
+                  d.def->dest[0].value = copy_dst;
+                  d.def->dest[0].cache = false;
+                  agx_remove_instruction(I);
+                  agx_kill_copy_touching(copies, copy_dst, copy_count);
+                  agx_kill_copy_touching(copies, copy_src, copy_count);
+                  agx_kill_def_touching(defs, copy_dst, copy_count);
+                  agx_kill_def_touching(defs, copy_src, copy_count);
+                  for (unsigned c = 0; c < copy_count; ++c) {
+                     last_touch[copy_dst + c] = seq;
+                     last_touch[copy_src + c] = seq;
+                  }
+                  defs[copy_dst] = (struct agx_dead_def_entry){
+                     .def = d.def,
+                     .dst = (uint16_t)copy_dst,
+                     .count = (uint8_t)copy_count,
+                     .seq = d.seq,
+                  };
+                  removed++;
+                  continue;
+               }
+            }
+         }
+
+         /* Any remaining read of a tracked copy destination or def means it has
+          * another consumer before being killed -> stop tracking it. */
+         agx_foreach_reg_src(I, s) {
+            const unsigned r = I->src[s].value;
+            const unsigned rn = agx_index_size_16(I->src[s]);
+            for (unsigned c = 0; c < rn && r + c < AGX_NUM_REGS; ++c)
+               last_touch[r + c] = seq;
+            for (unsigned c = 0; c < AGX_NUM_REGS; ++c) {
+               if (copies[c].def &&
+                   agx_regs_overlap(copies[c].dst, copies[c].count, r, rn))
+                  copies[c].def = NULL;
+            }
+            agx_kill_def_touching(defs, r, rn);
+         }
+
+         /* Conservatively reset across texture/image/barrier/call/non-plain
+          * ops that may clobber undeclared scratch or control-flow state. */
+         const struct agx_opcode_info *info = &agx_opcodes_info[I->op];
+         if (!is_stack_store &&
+             I->op != AGX_OPCODE_DEVICE_STORE &&
+             I->op != AGX_OPCODE_LOCAL_STORE &&
+             I->op != AGX_OPCODE_DEVICE_LOAD &&
+             I->op != AGX_OPCODE_LOCAL_LOAD &&
+             (!info->can_eliminate || !info->can_reorder ||
+              info->schedule_class != AGX_SCHEDULE_CLASS_NONE ||
+              I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+              I->op == AGX_OPCODE_TEXTURE_LOAD ||
+              I->op == AGX_OPCODE_IMAGE_LOAD)) {
+            memset(copies, 0, sizeof(copies));
+            memset(defs, 0, sizeof(defs));
+            continue;
+         }
+
+         /* Invalidate any tracked copy or def whose register is overwritten. */
+         agx_foreach_dest(I, d) {
+            const agx_index dest = I->dest[d];
+            const unsigned n = agx_index_size_16(dest);
+            if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
+                dest.value + n > AGX_NUM_REGS) {
+               memset(copies, 0, sizeof(copies));
+               memset(defs, 0, sizeof(defs));
+               goto next_instr;
+            }
+            for (unsigned c = 0; c < n; ++c)
+               last_touch[dest.value + c] = seq;
+            agx_kill_copy_touching(copies, dest.value, n);
+            agx_kill_def_touching(defs, dest.value, n);
+         }
+
+         if (is_copy) {
+            copies[copy_dst] = (struct agx_dead_copy_entry){
+               .def = I,
+               .dst = (uint16_t)copy_dst,
+               .src = (uint16_t)copy_src,
+               .count = (uint8_t)copy_count,
+            };
+         } else if (I->nr_dests == 1 &&
+                    (I->op == AGX_OPCODE_MOV_IMM || agx_is_plain_alu_op(I->op)) &&
+                    !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
+                    !I->agx3_tex_coord_start && !I->agx3_inline_stage &&
+                    I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory &&
+                    !I->dest[0].abs && !I->dest[0].neg &&
+                    agx_channels(I->dest[0]) == 1 &&
+                    (I->dest[0].size == AGX_SIZE_16 ||
+                     I->dest[0].size == AGX_SIZE_32)) {
+            const unsigned n = I->dest[0].size == AGX_SIZE_32 ? 2u : 1u;
+            const unsigned r = I->dest[0].value;
+            if ((r & (n - 1u)) == 0 && r + n <= AGX_NUM_REGS) {
+               defs[r] = (struct agx_dead_def_entry){
+                  .def = I,
+                  .dst = (uint16_t)r,
+                  .count = (uint8_t)n,
+                  .seq = seq,
+               };
+            }
+         }
+      next_instr:;
+      }
+   }
+
+   return removed;
 }
 
 /*

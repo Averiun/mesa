@@ -802,7 +802,11 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    const uint8_t dep = MAX2(ea->tail_dep, eb->head_dep);
    if (dep >= HK_M5_MERGE_DEP_END)
       return "dependency";
-   if (first->sync.usc_inval_elided)
+   if (first->sync.usc_inval_elided &&
+       (!first->agx3_vdm_barrier_ptr ||
+        (first->cmd &&
+         (first->cmd->usage_flags &
+          VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))))
       return "usc inval needed";
 
    const bool g17p_dirty =
@@ -3016,6 +3020,7 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
    slice->sync.used_alias_att_bloom = source->sync.used_alias_att_bloom;
    slice->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
+   slice->sync.has_usc_inval_elided = source->sync.has_usc_inval_elided;
    slice->sync.buf_barrier_skipped_gfx_img =
       source->sync.buf_barrier_skipped_gfx_img;
    if (carry_tail_req || carry_in_slice_req)
@@ -3566,6 +3571,7 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle || cs->g17p_timestamp_query ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
+       cs->reads_ro_shadow ||
        cs->g17p_storage_no_merge || cs->rt_global_stack_bo ||
        cs->rt_stack_replay || cs->sparse_sites || cs->lazy_twin_sites ||
        cs->sync.brl_transition || cs->uses_global_atomics ||

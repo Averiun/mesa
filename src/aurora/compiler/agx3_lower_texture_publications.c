@@ -3,6 +3,7 @@
  */
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx3_alu_core.h"
 #include "agx3_resource_ir.h"
 #include "agx3_staging.h"
 #include <string.h>
@@ -942,17 +943,19 @@ g18g_split_coords_candidate(const agx_instr *I)
    if (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D)
       return true;
 
-   /* Plain immediate-descriptor 2D implicit/const-bias/const-level samples
-    * may address or bound their staging block from src[0].value directly;
-    * keep their contiguous coordinate vector. Every other 2D sample stages
-    * each coordinate independently into its own staging block. */
+   /* Plain immediate-descriptor 2D constant-bias samples address their
+    * staging block from src[0].value directly; keep their contiguous
+    * coordinate vector. Every other 2D sample (including implicit-LOD and
+    * explicit-level samples via g18g_binding / g17g_block) stages each
+    * coordinate independently into its own staging block. */
+   const bool imm_desc = I->src[3].type == AGX_INDEX_IMMEDIATE &&
+                         I->src[4].type == AGX_INDEX_IMMEDIATE;
    return I->dim == AGX_DIM_2D &&
-          (I->src[3].type != AGX_INDEX_IMMEDIATE ||
-           I->src[4].type != AGX_INDEX_IMMEDIATE || I->shadow ||
-           I->gather != AGX_GATHER_NONE ||
+          (!imm_desc || I->shadow || I->gather != AGX_GATHER_NONE ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+           I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
            I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
-           ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-             I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+           (I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
             I->src[1].type != AGX_INDEX_IMMEDIATE));
 }
 
@@ -1391,7 +1394,7 @@ agx3_fold_m5_zero_layers(agx_context *ctx)
 bool
 agx3_reserve_cube_scratch(agx_context *ctx)
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->key->dev.emit_agx3d)
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
 
    bool progress = false;
@@ -1984,6 +1987,27 @@ fma_staging_producer(const agx_instr *I, enum agx_isa_encoding enc,
 }
 
 static bool
+fcmpsel_staging_producer(const agx_context *ctx, const agx_instr *I,
+                         bool immutable_uniforms)
+{
+   if (!I || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       I->op != AGX_OPCODE_FCMPSEL || I->agx3_tex_coord_stage)
+      return false;
+   if (!immutable_uniforms) {
+      agx_foreach_src(I, s) {
+         if (I->src[s].type == AGX_INDEX_UNIFORM)
+            return false;
+      }
+   }
+   struct agx3_fsel32_gpu1_desc d;
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+   /* Probe with staging slot 2 so the producer is guaranteed to encode on
+    * any scoreboard slot 1..8 (not only slot 1's compact forms). */
+   return agx3_m5_fcmpsel_stage_desc(ctx, I, true, 0, 2, &d) &&
+          agx3_alu_fcmp_select32_gpu1(&d, bytes, &len);
+}
+
+static bool
 cleanup_single_use_texture_publications(agx_context *ctx, bool include_direct)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
@@ -2256,10 +2280,21 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          const agx_index src = publication->src[c];
          if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
              agx_channels(src) != 1 || src.abs || src.neg || src.memory ||
-             uses[src.value] != 1 || def_block[src.value] != pub_block ||
-             !fma_staging_producer(defs[src.value], enc, immutable))
+             uses[src.value] != 1 || def_block[src.value] != pub_block)
             continue;
          agx_instr *P = defs[src.value];
+         if (!P)
+            continue;
+         const bool fma_ok = fma_staging_producer(P, enc, immutable);
+         const bool fsel_ok =
+            !fma_ok && fcmpsel_staging_producer(ctx, P, immutable);
+         uint8_t probe_bytes[16], probe_len = 0;
+         const bool alu_ok =
+            !fma_ok && !fsel_ok && enc == AGX_ISA_ENCODING_AGX3C &&
+            agx3c_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
+                                          0xff, probe_bytes, &probe_len);
+         if (!fma_ok && !fsel_ok && !alu_ok)
+            continue;
          bool dup = false;
          for (unsigned p = 0; p < c; ++p)
             dup |= producer[p] == P;
@@ -2595,10 +2630,20 @@ agx3_fuse_inline_staging(agx_context *ctx)
                continue;
             agx_instr *P = defs[src.value];
             agx_block *pblk = def_block[src.value];
-            if (!P ||
-                (P->op != AGX_OPCODE_FADD && P->op != AGX_OPCODE_FMUL &&
-                 P->op != AGX_OPCODE_FFMA) ||
-                !fma_staging_producer(P, enc, immutable))
+            if (!P)
+               continue;
+            const bool fma_ok =
+               (P->op == AGX_OPCODE_FADD || P->op == AGX_OPCODE_FMUL ||
+                P->op == AGX_OPCODE_FFMA) &&
+               fma_staging_producer(P, enc, immutable);
+            const bool fsel_ok =
+               !fma_ok && fcmpsel_staging_producer(ctx, P, immutable);
+            uint8_t probe_bytes[16], probe_len = 0;
+            const bool alu_ok =
+               !fma_ok && !fsel_ok && enc == AGX_ISA_ENCODING_AGX3C &&
+               agx3c_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
+                                             0xff, probe_bytes, &probe_len);
+            if (!fma_ok && !fsel_ok && !alu_ok)
                continue;
             if (pblk != consumer_block && !(can_sink_pred && pblk == single_pred))
                continue;

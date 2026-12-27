@@ -87,6 +87,9 @@ stage_batch_prepare(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
 
    stage_batch_restore(dev, stages, dropped, dropped_mem, stage);
 
+   if (cmd->state.pre_gfx_reads_ro_shadow)
+      cs->reads_ro_shadow = true;
+
    /* stage_batch_prepare() solely controls intra-stage barrier elision;
     * clear dispatch-level overlap markers so a non-overlapping launch
     * cannot have its trailing barrier rewound by the emitter. */

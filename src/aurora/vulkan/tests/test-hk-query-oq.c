@@ -480,6 +480,15 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    (void)cs;
 }
 
+void
+hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint32_t flags)
+{
+   (void)cmd;
+   (void)cs;
+   (void)flags;
+}
+
 /* Nothing here defers an attachment dependency. */
 void
 hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)

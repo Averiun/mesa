@@ -1035,8 +1035,11 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (!hk_cmd_alias_scope(cmd)) {
-         hk_cdm_note_alias_site(cmd, cs);
+      const bool flush_mem =
+         hk_cmd_alias_scope(cmd) ||
+         (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
+      if (!flush_mem) {
+         hk_cdm_note_alias_site_flags(cmd, cs, HK_ALIAS_SITE_RO_SHADOW);
       } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, true);

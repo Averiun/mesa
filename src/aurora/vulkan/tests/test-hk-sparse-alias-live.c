@@ -629,15 +629,17 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(p_atomic_read(&dev->alias_live) == 0);
 
    /* 4. Failed lazy RO-shadow promotion rolls back cleanly without setting
-    *    ro_shadow_active, raising alias_live, or corrupting sparse_scratch_B
-    *    on either G17P or M5 (G17S). */
+    *    ro_shadow_active/ro_shadow_scoped, raising alias_live/ro_shadow_live,
+    *    or corrupting sparse_scratch_B on either G17P or M5 (G17S). */
    g_fail_next_bind = true;
    assert(hk_buffer_ensure_ro_shadow(dev, &buf) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(!buf.ro_shadow_active);
+   assert(!buf.ro_shadow_scoped);
    assert(buf.sparse_alias_tracked);
    assert(hk_buffer_single_va_sparse(dev, &buf));
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
    assert(buf.sparse_scratch_B == 0);
    assert(p_atomic_read(&dev->sparse_scratch_B) == 0);
 
@@ -646,17 +648,30 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(hk_buffer_ensure_ro_shadow(dev, &buf) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(!buf.ro_shadow_active);
+   assert(!buf.ro_shadow_scoped);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
    assert(buf.sparse_scratch_B == 0);
    assert(p_atomic_read(&dev->sparse_scratch_B) == 0);
    dev->dev.chip = AGX_CHIP_G17P;
 
-   /* 5. Successful lazy RO-shadow promotion fills zero_bo + replays coalesced
-    *    bound pages (VA 0 -> bo0[0], VA 4..6 -> bo1[3..5] coalesced into one
-    *    3-page op), raises alias_live 0 -> 1, patches live executable CBs, and
-    *    transitions buffer to dual-VA. */
+   /* 5. Successful scoped lazy RO-shadow promotion fills zero_bo + replays
+    *    coalesced bound pages (VA 0 -> bo0[0], VA 4..6 -> bo1[3..5] coalesced
+    *    into one 3-page op), raises ro_shadow_live 0 -> 1 while keeping
+    *    alias_live == 0 and per-page sparse VA-alias tracking active, keeps
+    *    shader/descriptor/VBO RO reads on primary VA while routing VDM RO
+    *    readers to +sparse_ro_offset, and selectively patches ONLY
+    *    HK_ALIAS_SITE_RO_SHADOW sites in live executable CBs. */
    struct hk_cmd_buffer cmd;
-   uint32_t barrier_word = 0;
-   register_patch_cmd(dev, &cmd, &barrier_word);
+   uint32_t mid_barrier_word = 0;
+   uint32_t ro_shadow_barrier_word = 0x60000160u;
+   register_patch_cmd(dev, &cmd, &mid_barrier_word);
+   struct hk_alias_site ro_site = {
+      .word = &ro_shadow_barrier_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_RO_SHADOW,
+   };
+   util_dynarray_append(&cmd.alias_sites, ro_site);
+   cmd.has_ro_shadow_sites = true;
 
    const uint64_t ro_base = va0.addr + dev->dev.sparse_ro_offset;
    assert(hk_buffer_require_ro_shadow(dev, &buf) == VK_SUCCESS);
@@ -674,23 +689,33 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(g_last_bind_ops[2].range == 3 * AIL_PAGESIZE);
 
    assert(buf.ro_shadow_active);
-   assert(!buf.sparse_alias_tracked);
+   assert(buf.ro_shadow_scoped);
+   assert(buf.sparse_alias_tracked);
    assert(!hk_buffer_single_va_sparse(dev, &buf));
-   assert(hk_buffer_address_ro(&buf, 4096) == ro_base + 4096);
-   assert(p_atomic_read(&dev->sparse_alias.active_objects) == 0);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   assert(p_atomic_read(&dev->va_alias_resources) == 1);
-   assert(barrier_word == dev->host_alias.flush_word);
-   cleanup_patch_cmd(dev, &cmd);
+   assert(hk_buffer_primary_ro_sparse(dev, &buf));
+   assert(hk_buffer_reads_ro_shadow(dev, &buf));
+   assert(hk_buffer_address_ro(&buf, 4096) == va0.addr + 4096);
+   assert(hk_buffer_address_vdm_ro(&buf, 4096) == ro_base + 4096);
+   assert(p_atomic_read(&dev->sparse_alias.active_objects) == 1);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(!hk_cdm_alias_scope(dev));
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(ro_shadow_barrier_word == dev->host_alias.flush_word);
+   assert(mid_barrier_word == 0x60000160u);
+   assert(p_atomic_read(&cmd.ro_shadow_patched) == 1);
+   assert(p_atomic_read(&cmd.alias_patched) == 0);
+   assert(p_atomic_read(&cmd.alias_registered) == 1);
 
    /* 6. Idempotent repeat call emits zero additional VM_BINDs. */
    const unsigned calls_before = g_bind_calls;
    assert(hk_buffer_ensure_ro_shadow(dev, &buf) == VK_SUCCESS);
    assert(g_bind_calls == calls_before);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
 
-   /* 7. Post-promotion binds emit 2 ops (RW + RO shadow) and update sparse_map
-    *    with stride=2. */
+   /* 7. Post-promotion canonical bind emits 2 ops (RW + RO shadow), updates
+    *    sparse_map with stride=2, and keeps alias_live == 0. */
    VkSparseMemoryBind post_bind = {
       .resourceOffset = 2 * AIL_PAGESIZE,
       .size = AIL_PAGESIZE,
@@ -705,16 +730,50 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(g_last_bind_addrs[1] == ro_base + 2 * AIL_PAGESIZE);
    assert(bitmap[0] == (BITFIELD_BIT(0) | BITFIELD_BIT(2) | BITFIELD_BIT(4) |
                         BITFIELD_BIT(5) | BITFIELD_BIT(6)));
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(mid_barrier_word == 0x60000160u);
 
-   /* Simulate hk_DestroyBuffer on a promoted buffer. */
-   hk_device_va_alias_put(dev);
-   simple_mtx_destroy(&buf.ro_shadow_lock);
-   buf.ro_shadow_lock_init = false;
+   /* 7b. A real multi-VA bind on the SAME scoped promoted buffer (VA page 3 ->
+    *     bo0[0], aliasing VA page 0) still escalates alias_live 0 -> 1 and
+    *     patches the remaining mid-stream barrier word in the registered CB;
+    *     unbinding drops alias_live back to 0 while ro_shadow_live stays 1. */
+   VkSparseMemoryBind real_alias = {
+      .resourceOffset = 3 * AIL_PAGESIZE,
+      .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&mem0),
+      .memoryOffset = 0,
+   };
+   info.pBinds = &real_alias;
+   assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(g_last_bind_op_count == 2);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->va_alias_resources) == 1);
+   assert(hk_cdm_alias_scope(dev));
+   assert(mid_barrier_word == dev->host_alias.flush_word);
+   assert(p_atomic_read(&cmd.alias_patched) == 1);
+   assert(p_atomic_read(&cmd.alias_registered) == 0);
+   cleanup_patch_cmd(dev, &cmd);
+
+   real_alias.memory = VK_NULL_HANDLE;
+   assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
 
-   /* 8. Freed BO is NOT replayed during lazy RO-shadow promotion, and
-    *    promoting an already-aliased residency buffer keeps alias_live >= 1. */
+   /* Simulate hk_DestroyBuffer on a scoped promoted buffer. */
+   hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_device_ro_shadow_put(dev);
+   simple_mtx_destroy(&buf.ro_shadow_lock);
+   buf.ro_shadow_lock_init = false;
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(p_atomic_read(&dev->sparse_alias.active_objects) == 0);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
+
+   /* 8. Freed BO is NOT replayed during lazy RO-shadow promotion, and scoped
+    *    promotion keeps alias_live == 0 once the freed alias is gone. */
    struct agx_va va1 = {
       .addr = UINT64_C(0x4600000000),
       .size_B = 4 * AIL_PAGESIZE,
@@ -762,14 +821,20 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(hk_buffer_ensure_ro_shadow(dev, &buf2) == VK_SUCCESS);
    assert(g_last_bind_op_count == 1);
    assert(g_last_bind_ops[0].handle == zero.uapi_handle);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   hk_device_va_alias_put(dev);
+   assert(buf2.ro_shadow_scoped);
+   assert(buf2.sparse_alias_tracked);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   hk_sparse_va_table_fini(dev, &buf2.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_device_ro_shadow_put(dev);
    simple_mtx_destroy(&buf2.ro_shadow_lock);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
-   /* 9. Pre-existing sparse_overflow triggers immediate RO-shadow promotion
-    *    inside hk_sparse_buffer_bind_memory() from the still-exact VA table
-    *    before issuing the new bind batch with dual-VA (stride=2). */
+   /* 9. Pre-existing sparse_overflow triggers immediate NON-scoped RO-shadow
+    *    promotion inside hk_sparse_buffer_bind_memory() from the still-exact
+    *    VA table before issuing the new bind batch with dual-VA (stride=2). */
    struct agx_va va2 = {
       .addr = UINT64_C(0x4700000000),
       .size_B = 4 * AIL_PAGESIZE,
@@ -814,7 +879,11 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    info3.pBinds = &b3_second;
    assert(hk_sparse_buffer_bind_memory(dev, &info3) == VK_SUCCESS);
    assert(buf3.ro_shadow_active);
+   assert(!buf3.ro_shadow_scoped);
    assert(!buf3.sparse_alias_tracked);
+   assert(hk_buffer_address_ro(&buf3, 0) ==
+          va2.addr + dev->dev.sparse_ro_offset);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
    assert(g_last_bind_op_count == 2);
    assert(g_last_bind_addrs[0] == va2.addr + AIL_PAGESIZE);
    assert(g_last_bind_addrs[1] ==

@@ -145,7 +145,7 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
           !cs->g17p_timestamp_query && !cs->gen1_native_rq &&
           !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
-          !cs->cdm_barrier_split;
+          !cs->cdm_barrier_split && !cs->reads_ro_shadow;
 }
 
 /* Conservative instruction count per query thread for libagx_reset_query_struct
@@ -284,7 +284,7 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
        cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
        cs->pending_indirect.size ||
        (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
-       cs->g18_dispatch_sealed || cs->cdm_barrier_split)
+       cs->g18_dispatch_sealed || cs->cdm_barrier_split || cs->reads_ro_shadow)
       return NULL;
 
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);

@@ -301,6 +301,13 @@ enum hk_coherent_xfer_barrier_flags {
     * caller must track pending_memory_read_flush for descriptor-buffer and
     * ray-tracing SBT consumers. */
    HK_COHERENT_XFER_ALLOW_MEMORY_READ = 1u << 2,
+   /* Enforce stricter image-barrier rules when deferring coherent pure-buffer
+    * transfers inside an open optimal-image compute stream
+    * (cdm_stream_has_images && cdm_stream_optimal_images_only): reject discard
+    * layout transitions (UNDEFINED / PREINITIALIZED / newLayout == UNDEFINED)
+    * and image transfer-write barriers (oldLayout == TRANSFER_DST_OPTIMAL or
+    * transfer-stage write accesses on image barriers). */
+   HK_COHERENT_XFER_OPTIMAL_IMG_STREAM = 1u << 3,
 };
 
 /* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU

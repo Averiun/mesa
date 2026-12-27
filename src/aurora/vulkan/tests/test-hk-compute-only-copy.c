@@ -5,6 +5,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -27,6 +28,7 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "libagx_shaders.h"
+#include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_meta.h"
 
@@ -4722,6 +4724,388 @@ test_gen10_compressed_transfer_pixel_crossover(void)
    }
 }
 
+static void
+test_clear_image_rect_subrect(void)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = AGX_CHIP_G16G;
+
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   assert(hk_device_init_meta(dev) == VK_SUCCESS);
+
+   struct hk_device_memory mem = {0};
+   struct hk_image atlas = {0};
+   atlas.vk.image_type = VK_IMAGE_TYPE_2D;
+   atlas.vk.format = VK_FORMAT_D16_UNORM;
+   atlas.vk.extent = (VkExtent3D){8192, 8192, 1};
+   atlas.vk.mip_levels = 1;
+   atlas.vk.array_layers = 1;
+   atlas.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   atlas.plane_count = 1;
+   atlas.planes[0].addr = UINT64_C(0x400000000);
+   atlas.planes[0].mem = &mem;
+   atlas.planes[0].layout = (struct ail_layout){
+      .width_px = 8192,
+      .height_px = 8192,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_Z16_UNORM,
+   };
+   ail_make_miptree(&atlas.planes[0].layout);
+   assert(ail_is_level_logically_compressed(&atlas.planes[0].layout, 0));
+
+   const struct ail_tile meta_tile = ail_metadata_tile(&atlas.planes[0].layout);
+   assert(meta_tile.width_el == 16 && meta_tile.height_el == 16);
+   const uint32_t meta_w = ail_metadata_width_tl(&atlas.planes[0].layout, 0);
+   const uint32_t meta_h = ail_metadata_height_tl(&atlas.planes[0].layout, 0);
+   assert(meta_w == 512 && meta_h == 512);
+
+   const uint32_t clear_one[4] = {fui(1.0f), 0, 0, 0};
+   const uint32_t clear_zero[4] = {fui(0.0f), 0, 0, 0};
+
+   /* 1. 4-quadrant 8192x8192 Z16_UNORM sub-rect clears on M4 (G16G): verify
+    * exact grid dimensions, tile offsets, body/meta bases, and packed clear. */
+   const VkRect2D quadrants[4] = {
+      {{0, 0}, {4096, 4096}},
+      {{4096, 0}, {4096, 4096}},
+      {{0, 4096}, {4096, 4096}},
+      {{4096, 4096}, {4096, 4096}},
+   };
+   for (unsigned q = 0; q < ARRAY_SIZE(quadrants); ++q) {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      cmd->zclear.enabled = true;
+      assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &quadrants[q], clear_one));
+      assert(fast_clear_dispatch_count == 1);
+      assert(fast_clear_dispatches[0].barrier == AGX_BARRIER_OVERLAP);
+      assert(fast_clear_dispatches[0].grid.count[0] == 256);
+      assert(fast_clear_dispatches[0].grid.count[1] == 256);
+      assert(fast_clear_dispatches[0].grid.count[2] == 1);
+      assert(fast_clear_dispatches[0].args.width_tl == meta_w);
+      assert(fast_clear_dispatches[0].args.height_tl == meta_h);
+      assert(fast_clear_dispatches[0].args.tile_x_off ==
+             (uint32_t)quadrants[q].offset.x / 16u);
+      assert(fast_clear_dispatches[0].args.tile_y_off ==
+             (uint32_t)quadrants[q].offset.y / 16u);
+      assert(fast_clear_dispatches[0].args.body == atlas.planes[0].addr);
+      assert(fast_clear_dispatches[0].args.meta ==
+             atlas.planes[0].addr + atlas.planes[0].layout.metadata_offset_B);
+      assert(fast_clear_dispatches[0].args.a == 0xffffffffu);
+      assert(fast_clear_dispatches[0].args.b == 0xffffffffu);
+      assert(fast_clear_dispatches[0].args.c == 0xffffffffu);
+      assert(fast_clear_dispatches[0].args.d == 0xffffffffu);
+      /* Partial sub-rect clear must never populate uniform full-level zclear. */
+      assert(cmd->zclear.layer_count == 0);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 2. hk_zclear state: full-level mip-0 sets tracked uniform depth; a
+    * subsequent sub-rect clear invalidates the tracked entry without leaving
+    * stale full-level state; re-clearing full-level restores tracking. */
+   {
+      const VkRect2D full_rect = {{0, 0}, {8192, 8192}};
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      cmd->zclear.enabled = true;
+      assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &full_rect, clear_one));
+      assert(fast_clear_dispatch_count == 1);
+      assert(fast_clear_dispatches[0].grid.count[0] == meta_w);
+      assert(fast_clear_dispatches[0].grid.count[1] == meta_h);
+      assert(fast_clear_dispatches[0].args.tile_x_off == 0);
+      assert(fast_clear_dispatches[0].args.tile_y_off == 0);
+      assert(cmd->zclear.layer_count == 1);
+      assert(cmd->zclear.layers[0].value == 0xffffu);
+      assert(cmd->zclear.layers[0].format == PIPE_FORMAT_Z16_UNORM);
+
+      assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &quadrants[1], clear_zero));
+      assert(fast_clear_dispatch_count == 2);
+      assert(cmd->zclear.layer_count == 0);
+
+      assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &full_rect, clear_zero));
+      assert(fast_clear_dispatch_count == 3);
+      assert(cmd->zclear.layer_count == 1);
+      assert(cmd->zclear.layers[0].value == 0u);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 3. Non-POT edge alignment (100x100 Z16_UNORM, 7x7 metadata tiles):
+    * right/bottom edges flush with level_extent are accepted even when not a
+    * multiple of 16, while interior unaligned edges or origins are rejected. */
+   {
+      struct hk_image npot = atlas;
+      npot.vk.extent = (VkExtent3D){100, 100, 1};
+      npot.planes[0].layout = (struct ail_layout){
+         .width_px = 100,
+         .height_px = 100,
+         .depth_px = 1,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_Z16_UNORM,
+      };
+      ail_make_miptree(&npot.planes[0].layout);
+      assert(ail_is_level_logically_compressed(&npot.planes[0].layout, 0));
+      assert(ail_metadata_width_tl(&npot.planes[0].layout, 0) == 7);
+      assert(ail_metadata_height_tl(&npot.planes[0].layout, 0) == 7);
+
+      const VkRect2D edge_ok = {{32, 48}, {68, 52}};
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      assert(hk_clear_image_rect(cmd, &npot, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &edge_ok, clear_one));
+      assert(fast_clear_dispatch_count == 1);
+      assert(fast_clear_dispatches[0].args.tile_x_off == 2);
+      assert(fast_clear_dispatches[0].args.tile_y_off == 3);
+      assert(fast_clear_dispatches[0].grid.count[0] == 5);
+      assert(fast_clear_dispatches[0].grid.count[1] == 4);
+
+      const VkRect2D bad_rects[] = {
+         {{0, 0}, {50, 100}},    /* interior unaligned x1 */
+         {{0, 0}, {100, 50}},    /* interior unaligned y1 */
+         {{8, 0}, {92, 100}},    /* unaligned x0 */
+         {{0, 8}, {100, 92}},    /* unaligned y0 */
+         {{32, 0}, {80, 100}},   /* x1 > level width */
+         {{-16, 0}, {32, 32}},   /* negative offset */
+         {{0, 0}, {0, 32}},      /* empty extent */
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(bad_rects); ++i) {
+         reset_counters();
+         assert(!hk_clear_image_rect(cmd, &npot, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+                                     0, &bad_rects[i], clear_one));
+         assert(fast_clear_dispatch_count == 0);
+      }
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 4. Z32_FLOAT mip-1 clear: dispatches properly and does not populate
+    * mip-0-only hk_zclear state. */
+   {
+      struct hk_image z32 = atlas;
+      z32.vk.format = VK_FORMAT_D32_SFLOAT;
+      z32.vk.extent = (VkExtent3D){128, 128, 1};
+      z32.vk.mip_levels = 2;
+      z32.planes[0].layout = (struct ail_layout){
+         .width_px = 128,
+         .height_px = 128,
+         .depth_px = 1,
+         .levels = 2,
+         .sample_count_sa = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_Z32_FLOAT,
+      };
+      ail_make_miptree(&z32.planes[0].layout);
+      assert(ail_is_level_logically_compressed(&z32.planes[0].layout, 1));
+
+      const uint32_t clear_half[4] = {fui(0.5f), 0, 0, 0};
+      const uint32_t clear_03[4] = {fui(0.3f), 0, 0, 0};
+      const VkRect2D mip1_rect = {{0, 0}, {64, 64}};
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      cmd->zclear.enabled = true;
+      assert(hk_clear_image_rect(cmd, &z32, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 0,
+                                 &mip1_rect, clear_half));
+      assert(fast_clear_dispatch_count == 1);
+      assert(fast_clear_dispatches[0].grid.count[0] == 4);
+      assert(fast_clear_dispatches[0].grid.count[1] == 4);
+      assert(fast_clear_dispatches[0].args.a == fui(0.5f));
+      assert(cmd->zclear.layer_count == 0);
+
+      /* Z32_FLOAT 0.3f preserves exact IEEE-754 float bits (0x3e99999a). */
+      assert(hk_clear_image_rect(cmd, &z32, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 0,
+                                 &mip1_rect, clear_03));
+      assert(fast_clear_dispatch_count == 2);
+      assert(fast_clear_dispatches[1].args.a == UINT32_C(0x3e99999a));
+      assert(fast_clear_dispatches[1].args.b == UINT32_C(0x3e99999a));
+      assert(fast_clear_dispatches[1].args.c == UINT32_C(0x3e99999a));
+      assert(fast_clear_dispatches[1].args.d == UINT32_C(0x3e99999a));
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 4b. Z16_UNORM exact double-precision float->unorm16 rounding: verifies
+    * 0.3f packs to 0x4ccd (19661, matching Apple GPU rasterization & Vulkan
+    * fixed-point conversion) rather than float32 double-rounded 0x4ccc, across
+    * hk_pack_z16_unorm(), hk_clear_image_rect(), hk_clear_image(), and
+    * hk_zclear_note_clear_aspect(). */
+   {
+      const struct {
+         float depth;
+         uint16_t expected;
+      } z16_cases[] = {
+         { 0.0f,  0x0000u },
+         { 0.1f,  0x199au },
+         { 0.2f,  0x3333u },
+         { 0.25f, 0x4000u },
+         { 0.3f,  0x4ccdu },
+         { 0.4f,  0x6666u },
+         { 0.5f,  0x8000u },
+         { 0.6f,  0x9999u },
+         { 0.7f,  0xb332u },
+         { 0.75f, 0xbfffu },
+         { 0.8f,  0xccccu },
+         { 0.9f,  0xe665u },
+         { 1.0f,  0xffffu },
+         { -0.0f, 0x0000u },
+         { -0.1f, 0x0000u },
+         { 1.5f,  0xffffu },
+         { NAN,   0x0000u },
+      };
+      const VkRect2D full_rect = {{0, 0}, {8192, 8192}};
+      for (unsigned i = 0; i < ARRAY_SIZE(z16_cases); ++i) {
+         const uint16_t packed = hk_pack_z16_unorm(z16_cases[i].depth);
+         assert(packed == z16_cases[i].expected);
+
+         const uint32_t words[4] = {fui(z16_cases[i].depth), 0, 0, 0};
+         const uint32_t splat =
+            (uint32_t)z16_cases[i].expected |
+            ((uint32_t)z16_cases[i].expected << 16);
+         reset_counters();
+         init_cmd(cmd, pool, dev);
+         cmd->zclear.enabled = true;
+         assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+                                    0, &full_rect, words));
+         assert(fast_clear_dispatch_count == 1);
+         assert(fast_clear_dispatches[0].args.a == splat);
+         assert(fast_clear_dispatches[0].args.b == splat);
+         assert(fast_clear_dispatches[0].args.c == splat);
+         assert(fast_clear_dispatches[0].args.d == splat);
+         assert(cmd->zclear.layer_count == 1);
+         assert(cmd->zclear.layers[0].value == z16_cases[i].expected);
+         vk_object_base_finish(&cmd->vk.base);
+      }
+
+      /* Full-image vkCmdClearDepthStencilImage path (hk_clear_image) and
+       * hk_zclear_note_clear_aspect() also pack 0.3f -> 0x4ccd. */
+      const uint32_t clear_03[4] = {fui(0.3f), 0, 0, 0};
+      const VkImageSubresourceRange full_range = {
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .baseMipLevel = 0,
+         .levelCount = 1,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      cmd->zclear.enabled = true;
+      hk_clear_image(cmd, &atlas, PIPE_FORMAT_NONE, clear_03, &full_range,
+                     true);
+      assert(fast_clear_dispatch_count == 1);
+      assert(fast_clear_dispatches[0].args.a == UINT32_C(0x4ccd4ccd));
+      assert(fast_clear_dispatches[0].args.b == UINT32_C(0x4ccd4ccd));
+      assert(fast_clear_dispatches[0].args.c == UINT32_C(0x4ccd4ccd));
+      assert(fast_clear_dispatches[0].args.d == UINT32_C(0x4ccd4ccd));
+      assert(cmd->zclear.layer_count == 1);
+      assert(cmd->zclear.layers[0].value == 0x4ccdu);
+      vk_object_base_finish(&cmd->vk.base);
+
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      cmd->zclear.enabled = true;
+      const VkClearDepthStencilValue ds_03 = {.depth = 0.3f, .stencil = 0};
+      hk_zclear_note_clear_aspect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &ds_03, false);
+      assert(cmd->zclear.layer_count == 1);
+      assert(cmd->zclear.layers[0].value == 0x4ccdu);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 5. Rejections: stencil aspect, MSAA, uncompressed depth, and chips where
+    * raw metadata writes leave stale texture metadata. */
+   {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      assert(!hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_STENCIL_BIT, 0,
+                                  0, &quadrants[0], clear_one));
+      assert(!hk_clear_image_rect(cmd, &atlas,
+                                  VK_IMAGE_ASPECT_DEPTH_BIT |
+                                     VK_IMAGE_ASPECT_STENCIL_BIT,
+                                  0, 0, &quadrants[0], clear_one));
+
+      struct hk_image msaa = atlas;
+      msaa.vk.samples = VK_SAMPLE_COUNT_4_BIT;
+      msaa.planes[0].layout = (struct ail_layout){
+         .width_px = 256,
+         .height_px = 256,
+         .depth_px = 1,
+         .levels = 1,
+         .sample_count_sa = 4,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_Z16_UNORM,
+      };
+      ail_make_miptree(&msaa.planes[0].layout);
+      const VkRect2D r64 = {{0, 0}, {64, 64}};
+      assert(!hk_clear_image_rect(cmd, &msaa, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                  &r64, clear_one));
+
+      struct hk_image uncomp = atlas;
+      uncomp.planes[0].layout.compressed = false;
+      assert(!hk_clear_image_rect(cmd, &uncomp, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                  &quadrants[0], clear_one));
+      assert(fast_clear_dispatch_count == 0);
+
+      const enum agx_chip stale_meta_chips[] = {
+         AGX_CHIP_G17G,
+         AGX_CHIP_G17S,
+         AGX_CHIP_G18G,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(stale_meta_chips); ++i) {
+         dev->dev.chip = stale_meta_chips[i];
+         assert(!hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+                                     0, &quadrants[0], clear_one));
+         assert(fast_clear_dispatch_count == 0);
+      }
+
+      /* AGX2 (G14G) accepts with AGX_BARRIER_ALL; G17P accepts with OVERLAP. */
+      dev->dev.chip = AGX_CHIP_G14G;
+      assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &quadrants[0], clear_one));
+      assert(fast_clear_dispatch_count == 1);
+      assert(fast_clear_dispatches[0].barrier == AGX_BARRIER_ALL);
+
+      dev->dev.chip = AGX_CHIP_G17P;
+      assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &quadrants[2], clear_one));
+      assert(fast_clear_dispatch_count == 2);
+      assert(fast_clear_dispatches[1].barrier == AGX_BARRIER_OVERLAP);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   vk_meta_device_finish(&dev->vk, &dev->meta);
+   vk_object_base_finish(&pool->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -4760,6 +5144,7 @@ main(void)
    test_explicit_barriers_blit_and_resolve();
    test_explicit_barriers_agx2_copy_and_fill();
    test_explicit_barriers_r11_compressed_copies();
+   test_clear_image_rect_subrect();
 
    /* Verify <8-core G17P (e.g. 5-core A18 Pro / J700) takes PBE write-bypass
     * for >= 32 MiB copies onto GPU-cached drm/aurora destinations while

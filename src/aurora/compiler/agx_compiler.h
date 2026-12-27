@@ -931,6 +931,11 @@ typedef struct {
    /* Interlock waits guard memory, not the tilebuffer, so keep them. */
    bool any_interlock;
 
+   /* On AGX3, whether begin_invocation_interlock must acquire class 1
+    * alongside pair 0 (0xd) because a depth/stencil or testing sample-mask
+    * update runs after the interlock (in this part or in a linked epilog). */
+   bool agx3_interlock_needs_class1;
+
    /* Mask of pixel fences we've definitely already waited for. */
    uint16_t already_pixel_waited;
 
@@ -1022,6 +1027,10 @@ typedef struct {
     * near-tier AGX3C rematerialization retries. */
    unsigned occupancy_remat_cap;
    bool compute_split_remat;
+   /* Pressure-aware early vertex output writeout on 192-half register-file
+    * GPUs: skip agx3_sink_vertex_outputs() and schedule ST_VARY stores early
+    * so per-output live ranges retire immediately after their producers. */
+   bool early_vertex_outputs;
    /* Set by agx_pressure_schedule() when it left a compute block above the
     * targeted occupancy tier because the block has texture reads and no buffer
     * loads. */
@@ -1941,6 +1950,11 @@ unsigned agx3_frag_dense_tier_limit(enum agx_isa_encoding encoding,
 bool agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
                                        const struct agx_shader_info *cand,
                                        unsigned tier_limit);
+bool agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
+                                         const struct agx_shader_info *cand,
+                                         unsigned tier_limit);
+bool agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
+                                           const struct agx_shader_info *cand);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
@@ -2045,7 +2059,7 @@ agx_trial_coalesces_killed_split(const agx_context *ctx)
             ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
+            !ctx->key->is_helper) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding);
 }
@@ -2146,6 +2160,7 @@ void agx_insert_waits(agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
 void agx_compute_register_cache(agx_context *ctx);
+unsigned agx_opt_postra_dead_copies(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
@@ -2161,6 +2176,15 @@ bool agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission);
 struct agx3_fsel32_gpu1_desc;
 bool agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
                                bool ssa, struct agx3_fsel32_gpu1_desc *d);
+bool agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
+                                bool ssa, uint16_t staging_dest,
+                                uint8_t staging_slot,
+                                struct agx3_fsel32_gpu1_desc *d);
+bool agx3c_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
+                                   bool ssa, bool allow_uniform,
+                                   uint16_t stage_dest, uint8_t stage_slot,
+                                   uint16_t wait_mask, uint8_t out[16],
+                                   uint8_t *len);
 /* agx3_pack_binary, packed once more for a G18G vertex shader whose texture
  * reads reach past AGX3_G18G_READ_STAGING_LIMIT, with its outputs above
  * them (agx3_pack_binary.c). */
@@ -2256,7 +2280,7 @@ agx_fcmpsel_is_tied_minmax(const agx_instr *I)
 static inline bool
 agx3b_cf_uniform_minifloat(enum agx_isa_encoding enc, const agx_instr *I)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 2 ||
+   if (!agx_isa_is_agx3(enc) || I->nr_srcs != 2 ||
        (I->op != AGX_OPCODE_IF_FCMP && I->op != AGX_OPCODE_WHILE_FCMP &&
         I->op != AGX_OPCODE_BREAK_IF_FCMP))
       return false;

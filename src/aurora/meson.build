@@ -199,6 +199,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Transfers targeting sparse residency buffers must guard stores to unbound
+  # pages or flush unmapped lines through the MMU so soft-fault single-VA reads
+  # never hit stale dirty cache lines.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-sparse-transfer-dest',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_sparse_transfer_dest_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Buffer copies, fills and updates run beside the launch before them unless a
   # barrier or the bytes they share order the two.
   foreach chip : ['g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
@@ -368,6 +384,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # G15 on 27.2 firmware (COMPUTE_TI_SPILL_LAUNCH) enables compute CProg
+  # preambles and unlocks >48-GPR rolled-loop compressed block-store FS2CS.
+  foreach chip : ['g15g', 'g15s']
+    test(
+      'hk-' + chip + '-spill-fs2cs-rolled-blockstore',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_fs2cs_rolled_blockstore_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
         'HK_FS2CS_STATS=true',
         'MESA_SHADER_CACHE_DISABLE=true',
       ],

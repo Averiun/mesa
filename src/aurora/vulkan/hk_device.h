@@ -9,6 +9,7 @@
 
 #include <strings.h>
 
+#include "util/cnd_monotonic.h"
 #include "util/u_atomic.h"
 #include "util/u_queue.h"
 #include "util/vma.h"
@@ -147,8 +148,12 @@ struct hk_gen1_as_slot {
    uint32_t next_free;
    uint32_t window;
    uint32_t window_base;
+   bool table_dirty;
    uint64_t base;
+   uint64_t synced_base;
 };
+
+#define HK_GEN1_AS_PATCH_RING 4u
 
 /* 256 consecutive 16 KiB base pages; see hk_gen1_as_window_assign(). */
 struct hk_gen1_as_window {
@@ -217,6 +222,10 @@ struct hk_device {
     * and host imports that may alias. hk_cdm_alias_scope() asks for memory
     * scope while it is not 0. */
    uint32_t alias_live;
+   /* With host_alias.dynamic: live sparse-residency buffers whose lazy
+    * read-only shadow mapping is scoped strictly to fixed-function VDM
+    * readers (index / indirect args) without raising alias_live. Atomic. */
+   uint32_t ro_shadow_live;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -412,19 +421,18 @@ struct hk_device {
    uint64_t next_pack_gen;
    /* One bit per main-heap page: only unbound sparse buffer pages are set. */
    struct agx_bo *physical_sparse_map;
-   /* The buffers with a residency map (hk_buffer::sparse_map), for texel
-    * buffer descriptors that name only an address (VK_EXT_descriptor_buffer,
-    * hk_sparse_texel_word_at()). */
+   /* Sparse buffers reserve disjoint virtual addresses. Residency word and
+    * attachment lookups need only the buffers with maps. Address commands
+    * and AGX2 texel descriptors must also find buffers without maps.
+    */
    struct {
       struct u_rwlock lock;
-      struct list_head list;
-      /* Entries in list, read without the lock */
+      struct rb_tree with_map;
+      struct rb_tree without_map;
+      /* Counts and bounds are read without the lock. The bounds cover all
+       * buffers with maps and may include holes left by destruction. */
       uint32_t count;
-      /* Entries in list with a non-NULL sparse_map, plus monotonic VA bounds
-       * covering all such entries so vkGetDescriptorEXT skips locking for
-       * non-sparse or binding-only buffers. */
       uint32_t map_count;
-      bool map_bounds_valid;
       uint64_t map_min_va;
       uint64_t map_max_end;
    } sparse_buffers;
@@ -488,13 +496,27 @@ struct hk_device {
       mtx_t pause_mtx;
       cnd_t pause_cnd;
       uint32_t pause_count;
-      /* Hotness-prioritized Tier-1 scheduler state (lists and next_seq are
-       * guarded by pause_mtx; use_epoch and hot_*_pending are also read
-       * locklessly by command recording and cooperative preemption checks). */
+      /* Hotness-prioritized Tier-1 scheduler state (lists, key_table, and
+       * next_seq are guarded by pause_mtx; use_epoch, hot_*_pending, and
+       * last_submit_ns are also read/written locklessly by command recording,
+       * queue submission, and cooperative preemption checks). */
       bool sched_lists_init;
       struct list_head new_pending;
-      struct list_head recover_pending;
+      struct list_head recover_used_pending;
+      struct list_head recover_cold_pending;
+      uint32_t recover_used_count;
+      uint32_t recover_cold_count;
+      uint32_t recover_cold_budget_count;
+      uint64_t recover_cold_budget_bytes;
+      uint32_t recover_tokens;
+      struct u_cnd_monotonic cold_cnd;
+      bool cold_cnd_init;
+      bool cold_thread_started;
+      bool cold_resume_armed;
+      thrd_t cold_thread;
+      struct hash_table *key_table;
       uint64_t next_seq;
+      uint64_t last_submit_ns;
       uint32_t use_epoch;
       uint32_t hot_new_pending;
       uint32_t hot_recover_pending;
@@ -541,6 +563,25 @@ struct hk_device {
    struct agx_bo *gen1_as_window_roots;
    struct util_dynarray gen1_as_windows; /* struct hk_gen1_as_window */
    uint32_t gen1_as_window_hint;
+   /* GPU-patched Gen1 AS table state when gen1_as_table_pages is mapped
+    * GPU-cached (AGX_BO_GPU_CACHED + AGX_BIND_CACHED). Dirty slot indices are
+    * deduplicated via slot->table_dirty under gen1_as_lock and flushed on a
+    * wait-free unlisted internal queue before any queue submission runs. */
+   bool gen1_as_table_gpu_patched;
+   struct util_dynarray gen1_as_table_dirty_ids; /* uint32_t slot index */
+   uint32_t gen1_as_table_dirty_count;           /* atomic */
+   uint64_t gen1_as_table_patch_gen;             /* atomic */
+   struct {
+      simple_mtx_t lock;
+      bool lock_ready;
+      struct hk_queue *queue;
+      VkCommandPool pool;
+      VkCommandBuffer cmds[HK_GEN1_AS_PATCH_RING];
+      uint64_t slot_gen[HK_GEN1_AS_PATCH_RING];
+      uint32_t ring_cursor;
+      struct vk_sync *sync;
+      uint64_t gen;
+   } gen1_as_patch;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
    /* Immutable generated user images, shared by candidate (304 B/thread) and
     * compact (88 B/thread) query launches. */
@@ -1099,6 +1140,28 @@ unsigned hk_device_patch_alias_sites(struct hk_device *dev);
  * (linear_img_deferred_ro_tex), leaving pure-SSBO recordings untouched. */
 unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
 
+/* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (e.g. SetEvent2 and
+ * G18G stream ends) of live executable command buffers when the first scoped
+ * sparse-residency RO shadow is materialized, leaving mid-stream compute
+ * barriers untouched. */
+unsigned hk_device_patch_ro_shadow_sites(struct hk_device *dev);
+void hk_device_ro_shadow_began(struct hk_device *dev);
+
+static inline bool
+hk_device_ro_shadow_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->ro_shadow_live) == 1;
+}
+
+static inline void
+hk_device_ro_shadow_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->ro_shadow_live);
+}
+
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,
@@ -1201,6 +1264,9 @@ VkResult hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
 void hk_submit_patch_linear_image_sites(struct hk_device *dev,
                                         struct vk_command_buffer *const *cmds,
                                         unsigned count);
+void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
+                                     struct vk_command_buffer *const *cmds,
+                                     unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)

@@ -986,31 +986,16 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
 {
    enum ra_class cls = ra_class_for_index(I->dest[d]);
    unsigned limit = rctx->bound[cls];
-   /* G17P TEX encodes a seven-bit half-register destination, for image
+   /* AGX3B TEX encodes a seven-bit half-register destination, for image
     * reads as for texture reads. Coordinate and other staged sources are
-    * bounded separately through texture_gpr below. AGX3C's destination is
-    * eight bits: G17G samples and reads land at halves 148 and 174 under
-    * register pressure (port/rawit k_tex_hi, k_read_hi). G18G keeps the
-    * seven-bit bound its mixed descriptor samples were qualified with. */
-   if ((rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_agx3d(&rctx->shader->key->dev)) &&
+    * bounded separately through texture_gpr below. AGX3C and AGX3D encode
+    * an eight-bit destination across the full 256-half file, and uniform
+    * MOV/PHI copies reach the full 256-half file via copy.ep1 on AGX3B,
+    * AGX3C, and AGX3D. */
+   if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
         I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD))
       limit = MIN2(limit, 128);
-   /* A move from the uniform file packs to a compact COPY on G18G, which
-    * names a seven-bit destination. AGX3B and AGX3C reach the full register
-    * file at both 16-bit and 32-bit widths via copy.ep1. */
-   if (agx_is_agx3d(&rctx->shader->key->dev) &&
-       I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM)
-      limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
-   /* So does the move a phi reading the uniform file becomes on that edge on
-    * G18G. AGX3B and AGX3C encode both 16-bit and 32-bit uniform copies across
-    * the full register file via copy.ep1. A spilled phi gets the uniform
-    * through a scratch register instead, and the memory file cannot split live
-    * ranges to make room under the bound. */
-   if (I->op == AGX_OPCODE_PHI && cls == RA_GPR && phi_reads_uniform(I) &&
-       agx_is_agx3d(&rctx->shader->key->dev))
-      limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        BITSET_TEST(rctx->low_gpr, I->dest[d].value))
       limit = MIN2(limit, rctx->tile_gpr_limit);
@@ -6468,34 +6453,58 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* G18G unsplit TEXTURE_SAMPLE has a 64-half direct-coordinate bound (max
-       * base half 60); mark its coordinate SSA web separately so a low TEX
-       * destination cannot relocate still-live sample coordinates above half
-       * 60. G18G split sample coordinates, TEXTURE_LOAD, and IMAGE_LOAD stage
-       * each scalar coordinate from the 128-half COPY/PACK_SMPIR bank, so keep
-       * them in texture_gpr instead. */
+      /* On AGX3D, only unsplit immediate-descriptor 2D constant-bias (and
+       * unsupported min_lod) samples address their staging bank directly from
+       * src[0].value (max base half 60); mark only those in
+       * g18g_sample_coord_gpr. All other unsplit 2D/3D samples stage through
+       * wide scalar COPY across the full 256-half file, while unsplit
+       * 2D_ARRAY/CUBE/CUBE_ARRAY vectors, split 2D_ARRAY layers (PACK_SMPIR),
+       * and unsplit TEXTURE_LOAD/IMAGE_LOAD vectors stay in texture_gpr (< 128). */
       if (agx_is_agx3d(&ctx->key->dev)) {
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
             if (I->agx3_split_coords) {
-               if (I->src[0].type == AGX_INDEX_NORMAL)
-                  BITSET_SET(texture_gpr, I->src[0].value);
-               if (I->nr_srcs > 6 && I->src[6].type == AGX_INDEX_NORMAL)
-                  BITSET_SET(texture_gpr, I->src[6].value);
-               if (I->nr_srcs > 7 && I->src[7].type == AGX_INDEX_NORMAL)
+               if (I->dim == AGX_DIM_2D_ARRAY && I->nr_srcs > 7 &&
+                   I->src[7].type == AGX_INDEX_NORMAL)
                   BITSET_SET(texture_gpr, I->src[7].value);
             } else if (I->src[0].type == AGX_INDEX_NORMAL) {
-               BITSET_SET(g18g_sample_coord_gpr, I->src[0].value);
-               BITSET_SET(texture_gpr, I->src[0].value);
+               const bool imm_desc = I->src[3].type == AGX_INDEX_IMMEDIATE &&
+                                     I->src[4].type == AGX_INDEX_IMMEDIATE;
+               const bool g18g_direct_coord =
+                  I->dim == AGX_DIM_2D && !I->shadow && !I->query_lod &&
+                  I->gather == AGX_GATHER_NONE &&
+                  I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+                  I->lod_mode != AGX_LOD_MODE_LOD_GRAD &&
+                  I->lod_mode != AGX_LOD_MODE_LOD_GRAD_MIN &&
+                  !(I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+                    I->src[1].type != AGX_INDEX_IMMEDIATE) &&
+                  !(I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                    I->src[1].value == 0 &&
+                    ctx->stage == MESA_SHADER_FRAGMENT && !I->sparse &&
+                    !I->agx3_tex_coords_staged && !agx_texture_resource(I) &&
+                    (!I->offset || I->offset_xyz > 0)) &&
+                  !(I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                    ctx->stage == MESA_SHADER_FRAGMENT && !I->sparse &&
+                    !I->agx3_tex_coords_staged && !agx_texture_resource(I) &&
+                    (!I->offset || I->offset_xyz > 0) && !imm_desc);
+               if (g18g_direct_coord) {
+                  BITSET_SET(g18g_sample_coord_gpr, I->src[0].value);
+                  BITSET_SET(texture_gpr, I->src[0].value);
+               } else if (I->dim == AGX_DIM_2D_ARRAY ||
+                          I->dim == AGX_DIM_CUBE ||
+                          I->dim == AGX_DIM_CUBE_ARRAY) {
+                  BITSET_SET(texture_gpr, I->src[0].value);
+               }
             }
          } else if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
                     I->op == AGX_OPCODE_IMAGE_LOAD) {
-            if (I->src[0].type == AGX_INDEX_NORMAL)
-               BITSET_SET(texture_gpr, I->src[0].value);
             if (I->agx3_split_coords) {
-               if (I->nr_srcs > 6 && I->src[6].type == AGX_INDEX_NORMAL)
-                  BITSET_SET(texture_gpr, I->src[6].value);
-               if (I->nr_srcs > 7 && I->src[7].type == AGX_INDEX_NORMAL)
+               if (I->dim == AGX_DIM_2D_ARRAY && I->nr_srcs > 7 &&
+                   I->src[7].type == AGX_INDEX_NORMAL)
                   BITSET_SET(texture_gpr, I->src[7].value);
+            } else if (I->src[0].type == AGX_INDEX_NORMAL) {
+               BITSET_SET(texture_gpr, I->src[0].value);
             }
          }
       }
@@ -6558,8 +6567,10 @@ agx_ra(agx_context *ctx)
                   I->op == AGX_OPCODE_IMAGE_LOAD)) {
          /* Split M5 fetch and sample coordinates stage x and y through the
           * wide scalar COPY, which reads the whole register file; a sample
-          * index or layer keeps PACK_SMPIR's seven-bit source. */
-         if (I->src[0].type == AGX_INDEX_NORMAL && !I->agx3_split_coords)
+          * index or layer keeps PACK_SMPIR's seven-bit source. G18G handles
+          * src[0] and split src[7] bounds precisely above. */
+         if (!agx_is_agx3d(&ctx->key->dev) &&
+             I->src[0].type == AGX_INDEX_NORMAL && !I->agx3_split_coords)
             BITSET_SET(texture_gpr, I->src[0].value);
          if (I->agx3_cube_scalar_coords) {
             for (unsigned s = 6; s < 8; ++s) {
@@ -6567,7 +6578,9 @@ agx_ra(agx_context *ctx)
                   BITSET_SET(texture_gpr, I->src[s].value);
             }
          }
-         if (I->agx3_split_coords && I->src[7].type == AGX_INDEX_NORMAL)
+         if (I->agx3_split_coords &&
+             (!agx_is_agx3d(&ctx->key->dev) || I->dim != AGX_DIM_3D) &&
+             I->src[7].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[7].value);
 
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
@@ -7260,7 +7273,7 @@ agx_sampled_compute_cap_for_ctx(const agx_context *ctx, unsigned *level_inout)
    const bool check_dense =
       level == AGX_SAMPLED_CAP_DENSE &&
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_agx3d(&ctx->key->dev) && tight_cap == 144u;
+      tight_cap == 144u;
 
    if (check_dense) {
       unsigned nr_blocks = 0;

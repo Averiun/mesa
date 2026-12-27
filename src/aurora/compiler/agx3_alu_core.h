@@ -132,6 +132,20 @@ bool agx3_alu_bit_imm(enum agx_isa_encoding enc, enum agx3_alu_op op,
                       uint16_t wait_mask,
                       uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+/*
+ * Complemented bitwise ANDC (a & ~u8, tt=0x2), ORC (a | ~u8, tt=0xb), and
+ * XNOR (~(a ^ u8) == a ^ ~u8, tt=0x9) with an 8-bit zero-extended immediate
+ * second operand (f37=1, f38=2, f29=imm) on AGX3B and AGX3C (and AGX3D via
+ * transcoding).
+ */
+bool agx3_alu_bit_complement_imm(enum agx_isa_encoding enc,
+                                 unsigned truth_table, bool narrow,
+                                 uint16_t dest, uint16_t src,
+                                 uint8_t immediate, enum agx3_alu_hint hint,
+                                 bool dest_cache, uint16_t wait_mask,
+                                 uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                 uint8_t *len);
+
 /* G17P unary bitwise NOT (`inv`) of a half or a 32-bit register: dest cache
  * f11, src f16 (cache/discard f25/f27), and producer slot waits f30..f35. */
 bool agx3_alu_bit_not(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
@@ -225,8 +239,10 @@ struct agx3b_uniform_shift {
    enum agx3_alu_hint value_hint, count_hint;
 };
 
-bool agx3b_uniform_shift_valid(const struct agx3b_uniform_shift *d);
-bool agx3b_alu_uniform_shift(const struct agx3b_uniform_shift *d,
+bool agx3b_uniform_shift_valid(enum agx_isa_encoding enc,
+                               const struct agx3b_uniform_shift *d);
+bool agx3b_alu_uniform_shift(enum agx_isa_encoding enc,
+                             const struct agx3b_uniform_shift *d,
                              uint16_t wait_mask,
                              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
@@ -1203,6 +1219,10 @@ bool agx3_alu_sqrt_step_mod(enum agx_isa_encoding enc, uint16_t dest,
 struct agx3_fsel32_gpu1_desc {
    uint16_t dest;
    bool dest_cache;
+   /* Write directly to a sampler/image staging bank half (f9=5, f5=dest,
+    * f12=stage_slot in 1..8) instead of a GPR (`fseli32`/`fself32` only). */
+   bool stage_dest;
+   uint8_t stage_slot;
 
    uint16_t cmp0; /* 32-bit register, first comparand */
    bool cmp0_16;
@@ -1413,6 +1433,33 @@ bool agx3_alu_half_add_imm_to_f32_m5(uint16_t dest, uint16_t src,
                                      bool dest_cache, uint16_t wait_mask,
                                      uint8_t out[AGX3_ALU_MAX_LENGTH],
                                      uint8_t *len);
+
+/* AGX3C/AGX3D inline-staging (f9=5, f12=1..8) 32-bit ALU encoders. */
+bool agx3c_stage_int_to_float(uint16_t stage_dest, uint8_t stage_slot,
+                              uint16_t src, bool src_16, bool is_signed,
+                              enum agx3_alu_hint hint, uint16_t wait_mask,
+                              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3c_stage_float_to_int32(uint16_t stage_dest, uint8_t stage_slot,
+                                uint16_t src, bool src_16, bool is_signed,
+                                enum agx3_alu_hint hint, uint16_t wait_mask,
+                                uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3c_stage_unary_float(enum agx3_funop op, bool is_rcp,
+                             uint16_t stage_dest, uint8_t stage_slot,
+                             uint16_t src, bool src_half, bool src_uniform,
+                             bool src_abs, bool src_neg, bool saturate,
+                             enum agx3_alu_hint hint, uint16_t wait_mask,
+                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3c_stage_iadd32(bool subtract, uint16_t stage_dest, uint8_t stage_slot,
+                        const uint8_t kind[2], const uint16_t val[2],
+                        const bool src_16[2], const bool src_signed[2],
+                        const enum agx3_alu_hint hints[2], uint8_t shift,
+                        uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                        uint8_t *len);
+bool agx3c_stage_bit32(unsigned truth_table, uint16_t stage_dest,
+                       uint8_t stage_slot, const uint8_t kind[2],
+                       const uint16_t val[2],
+                       const enum agx3_alu_hint hints[2], uint16_t wait_mask,
+                       uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
 #ifdef __cplusplus
 }

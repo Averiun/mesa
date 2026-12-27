@@ -2638,7 +2638,7 @@ cutset_alu_is_pure_trap_free(const nir_instr *instr)
 }
 
 static bool
-cutset_instr_is_spec_const_load(const nir_instr *instr)
+cutset_instr_is_spec_const_load(const nir_instr *instr, bool is_cond)
 {
    if (instr->type != nir_instr_type_intrinsic)
       return false;
@@ -2648,11 +2648,37 @@ cutset_instr_is_spec_const_load(const nir_instr *instr)
        !nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
       return false;
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
-   return (access & ACCESS_CAN_SPECULATE) &&
-          (access & ACCESS_NON_WRITEABLE) &&
-          !(access & (ACCESS_COHERENT | ACCESS_VOLATILE |
-                      ACCESS_BUFFER_DESCRIPTOR_AGX |
+   if (!(access & ACCESS_CAN_SPECULATE) ||
+       (access & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+      return false;
+   /* In direct loop bodies and exit-dominating blocks, load_constant_agx is
+    * always lowered from load_global_constant (immutable constant memory) and
+    * carries ACCESS_CAN_SPECULATE only when soft-fault or zero-page bounds
+    * clamping guarantees fault-free execution; Borealis descriptor and sparse
+    * header loads set ACCESS_CAN_SPECULATE without ACCESS_NON_WRITEABLE (or
+    * with ACCESS_BUFFER_DESCRIPTOR_AGX / ACCESS_BUFFER_BINDING_AGX).
+    * In conditional blocks, keep the strict readonly non-descriptor filter so
+    * cold-branch texture handle loads are not speculated across sibling peak
+    * branches. */
+   if (!is_cond && intr->intrinsic == nir_intrinsic_load_constant_agx)
+      return true;
+   return (access & ACCESS_NON_WRITEABLE) &&
+          !(access & (ACCESS_BUFFER_DESCRIPTOR_AGX |
                       ACCESS_BUFFER_BINDING_AGX));
+}
+
+static bool
+cutset_instr_is_extended_const_load(const nir_instr *instr)
+{
+   if (!cutset_instr_is_spec_const_load(instr, false))
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+      return false;
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   return !(access & ACCESS_NON_WRITEABLE) ||
+          (access & (ACCESS_BUFFER_DESCRIPTOR_AGX |
+                     ACCESS_BUFFER_BINDING_AGX));
 }
 
 static unsigned
@@ -2710,7 +2736,7 @@ cutset_evaluate(const struct licm_estimate *est, nir_loop *loop, nir_block *pre,
             out->non_mov_ops++;
          if (alu_is_expensive_sfu(alu->op))
             out->sfu_ops++;
-      } else if (cutset_instr_is_spec_const_load(instr)) {
+      } else if (cutset_instr_is_spec_const_load(instr, cand_is_cond[j])) {
          out->non_mov_ops++;
          out->const_loads++;
          out->has_load = true;
@@ -2998,6 +3024,69 @@ cutset_build_sfu_prefix(const struct licm_estimate *est, nir_instr *const *carr,
    return true;
 }
 
+/* Extract the backward closure of a single direct-body speculatable constant
+ * load `load_idx` inside `base_set` (plus, unless `bare`, its direct pure-ALU
+ * consumers inside `base_set` whose in-component operands stay inside the
+ * slice, e.g. pack_64_2x32_split + usub_sat narrowing a vec4 buffer descriptor
+ * into pointer + bounds), then prune redundant leaves. */
+static bool
+cutset_build_const_load_slice(const struct licm_estimate *est,
+                              nir_instr *const *carr, const int *cand_idx,
+                              const bool *base_set, unsigned nr_cands,
+                              unsigned load_idx, bool bare, bool *out_set)
+{
+   memset(out_set, 0, nr_cands * sizeof(bool));
+   if (!base_set[load_idx])
+      return false;
+   out_set[load_idx] = true;
+
+   for (unsigned j = nr_cands; j-- > 0;) {
+      if (!out_set[j])
+         continue;
+      const unsigned nsrcs = cutset_instr_num_srcs(carr[j]);
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         nir_def *sd = cutset_instr_src(carr[j], s)->ssa;
+         int sidx = sd->index < est->ssa_alloc ? cand_idx[sd->index] : -1;
+         if (sidx >= 0 && base_set[sidx])
+            out_set[sidx] = true;
+      }
+   }
+
+   for (unsigned j = load_idx + 1; !bare && j < nr_cands; ++j) {
+      if (!base_set[j] || carr[j]->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(carr[j]);
+      bool uses_out = false;
+      bool all_in = true;
+      const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         nir_def *sd = alu->src[s].src.ssa;
+         int sidx = sd->index < est->ssa_alloc ? cand_idx[sd->index] : -1;
+         if (sidx >= 0 && base_set[sidx]) {
+            if (out_set[sidx])
+               uses_out = true;
+            else
+               all_in = false;
+         }
+      }
+      if (uses_out && all_in)
+         out_set[j] = true;
+   }
+
+   cutset_prune_redundant_leaves(est, carr, cand_idx, out_set, nr_cands);
+   return true;
+}
+
+static unsigned
+cutset_proposal_score(const struct cutset_metrics *m)
+{
+   unsigned denom = m->net_halves <= 0 ? 1u : (unsigned)(m->net_halves + 1);
+   unsigned score = (m->benefit * 16u) / denom;
+   if (m->net_halves <= 0)
+      score += 10000u;
+   return score;
+}
+
 static bool
 cutset_is_eligible(const struct cutset_metrics *m)
 {
@@ -3057,7 +3146,8 @@ static bool
 cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
                       unsigned budget, bool cap_rt_compute, nir_loop *loop,
                       nir_block *pre, nir_instr *const *hoist_instrs,
-                      unsigned nr_hoist, unsigned initial_occ_max)
+                      unsigned nr_hoist, unsigned initial_occ_max,
+                      bool require_peak_neutral)
 {
    nir_metadata_require(impl, nir_metadata_block_index |
                                  nir_metadata_dominance |
@@ -3098,6 +3188,7 @@ cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
 
    unsigned func_base = 0;
    unsigned loop_base = 0;
+   unsigned *base_pk = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
    nir_foreach_block(block, impl) {
       struct sim_block *sb = &blocks[block->index];
       sb->block = block;
@@ -3110,6 +3201,7 @@ cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
       unsigned pk = block_peak_instrs(
          &est, block, &block->live_out, NULL, util_dynarray_begin(&sb->instrs),
          util_dynarray_num_elements(&sb->instrs, nir_instr *));
+      base_pk[block->index] = pk;
       func_base = MAX2(func_base, pk);
       if (pn_block_inside_loop(block, loop))
          loop_base = MAX2(loop_base, pk);
@@ -3138,6 +3230,7 @@ cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
 
    unsigned func_post = 0;
    unsigned loop_post = 0;
+   bool block_near_peak_grew = false;
    nir_foreach_block(block, impl) {
       struct sim_block *sb = &blocks[block->index];
       unsigned pk = block_peak_instrs(
@@ -3145,12 +3238,33 @@ cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
          util_dynarray_begin(&sb->instrs),
          util_dynarray_num_elements(&sb->instrs, nir_instr *));
       func_post = MAX2(func_post, pk);
-      if (pn_block_inside_loop(block, loop))
+      const bool in_loop = pn_block_inside_loop(block, loop);
+      if (in_loop)
          loop_post = MAX2(loop_post, pk);
+      if (require_peak_neutral && pk > base_pk[block->index]) {
+         /* Guard against backend RA peak shift: a loop block with wide vector
+          * loads or backedge phi copies can be the true backend RA peak even
+          * when its NIR peak is slightly below `loop_base` or `func_base`.
+          * Keep any growing loop block strictly below `loop_base` (by >=4
+          * halves) and any growing block strictly below `func_base` (by >=16
+          * halves) so RA expansion cannot cross an occupancy cliff. */
+         if ((in_loop && pk + 4u > loop_base) || pk + 16u > func_base)
+            block_near_peak_grew = true;
+         /* When the function's overall demand already exceeds `limit`
+          * (`initial_occ_max == 0`), keep growing blocks well below the
+          * physical register file ceiling so backend RA expansion cannot add
+          * spills. */
+         if (initial_occ_max == 0 &&
+             ALIGN_POT(pk + est.reserve + 48u, est.align) > max_file)
+            block_near_peak_grew = true;
+      }
    }
 
    bool fits = true;
-   if (func_post > func_base) {
+   if (require_peak_neutral &&
+       (func_post > func_base || loop_post > loop_base || block_near_peak_grew))
+      fits = false;
+   if (fits && func_post > func_base) {
       unsigned post_demand = ALIGN_POT(func_post + est.reserve, est.align);
       if (post_demand > occ_max)
          fits = false;
@@ -3207,8 +3321,10 @@ struct cutset_proposal {
    bool *in_set;
    struct cutset_metrics metrics;
    unsigned score;
+   bool require_peak_neutral;
    bool *fallback_set;
    struct cutset_metrics fallback_metrics;
+   bool fallback_peak_neutral;
    bool has_fallback;
 };
 
@@ -3251,7 +3367,7 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
       const bool is_cond = !dom_exit && !direct_body;
 
       nir_foreach_instr(instr, block) {
-         bool is_spec_const = cutset_instr_is_spec_const_load(instr);
+         bool is_spec_const = cutset_instr_is_spec_const_load(instr, is_cond);
          /* In conditional blocks, only allow load_constant_agx (which Borealis
           * robustness lowering bounds-clamps to the zero page before setting
           * ACCESS_CAN_SPECULATE); keep raw load_global_constant direct-only. */
@@ -3451,15 +3567,113 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
          }
       }
 
+      /* Build the dependency-closed direct-body sub-component when conditional
+       * ALU/loads merged with direct-body constant loads via union-find (e.g.
+       * format-switch `ieq` ops inside `if` branches reading a direct-body
+       * descriptor load), so conditional consumers cannot poison direct-body
+       * hoisting. */
+      bool *direct_set = comp_set;
+      unsigned direct_const_loads = 0;
+      if (pm.has_cond) {
+         direct_set = rzalloc_array(mem_ctx, bool, nr_cands);
+         for (unsigned j = 0; j < nr_cands; ++j)
+            direct_set[j] = comp_set[j] && !cand_is_cond[j];
+         bool dropped;
+         do {
+            dropped = false;
+            for (unsigned j = 0; j < nr_cands; ++j) {
+               if (!direct_set[j])
+                  continue;
+               const unsigned nsrcs = cutset_instr_num_srcs(carr[j]);
+               for (unsigned s = 0; s < nsrcs; ++s) {
+                  nir_def *sd = cutset_instr_src(carr[j], s)->ssa;
+                  int sidx =
+                     sd->index < impl->ssa_alloc ? cand_idx[sd->index] : -1;
+                  if (sidx >= 0 && comp_set[sidx] && !direct_set[sidx]) {
+                     direct_set[j] = false;
+                     dropped = true;
+                     break;
+                  }
+               }
+            }
+         } while (dropped);
+      }
+      for (unsigned j = 0; j < nr_cands; ++j) {
+         if (direct_set[j] && cutset_instr_is_spec_const_load(carr[j], false))
+            direct_const_loads++;
+      }
+
+      if (!prop.in_set && pm.has_cond && direct_const_loads > 0) {
+         bool *dpruned = ralloc_array(mem_ctx, bool, nr_cands);
+         memcpy(dpruned, direct_set, nr_cands * sizeof(bool));
+         cutset_prune_redundant_leaves(&est, carr, cand_idx, dpruned, nr_cands);
+         struct cutset_metrics dm;
+         cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond, dpruned,
+                         nr_cands, &dm, mem_ctx);
+         if (cutset_is_eligible(&dm)) {
+            prop.in_set = dpruned;
+            prop.metrics = dm;
+            prop.require_peak_neutral = true;
+         }
+      }
+
+      /* If a direct-body component containing speculatable constant loads is
+       * still too wide (or has positive net_halves with multiple loads), try
+       * per-load backward slices (with and without direct narrowing ALU) to
+       * find an eligible cut-set or tighter fallback. Avoid splitting a single-
+       * load eligible component, which could orphan a pack_64 consumer. */
+      if (direct_const_loads > 0 &&
+          (!prop.in_set ||
+           (direct_const_loads >= 2 && prop.metrics.net_halves > 0 &&
+            !prop.has_fallback))) {
+         unsigned loads_tried = 0;
+         for (unsigned j = 0; j < nr_cands && loads_tried < 8; ++j) {
+            if (!direct_set[j] ||
+                !cutset_instr_is_spec_const_load(carr[j], false))
+               continue;
+            loads_tried++;
+            for (unsigned bare = 0; bare < 2; ++bare) {
+               bool *sub = rzalloc_array(mem_ctx, bool, nr_cands);
+               if (!cutset_build_const_load_slice(&est, carr, cand_idx,
+                                                  direct_set, nr_cands, j,
+                                                  bare != 0, sub))
+                  continue;
+               struct cutset_metrics sm;
+               cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
+                               sub, nr_cands, &sm, mem_ctx);
+               if (!cutset_is_eligible(&sm))
+                  continue;
+               if (!prop.in_set) {
+                  prop.in_set = sub;
+                  prop.metrics = sm;
+                  prop.require_peak_neutral = true;
+               } else {
+                  unsigned sc = cutset_proposal_score(&sm);
+                  unsigned cur_sc = cutset_proposal_score(&prop.metrics);
+                  if (sm.net_halves < prop.metrics.net_halves &&
+                      (!prop.has_fallback ||
+                       sm.net_halves < prop.fallback_metrics.net_halves ||
+                       (sm.net_halves == prop.fallback_metrics.net_halves &&
+                        sc > cutset_proposal_score(&prop.fallback_metrics)))) {
+                     prop.fallback_set = sub;
+                     prop.fallback_metrics = sm;
+                     prop.fallback_peak_neutral = true;
+                     prop.has_fallback = true;
+                  } else if (sc > cur_sc &&
+                             sm.net_halves <= prop.metrics.net_halves) {
+                     prop.in_set = sub;
+                     prop.metrics = sm;
+                     prop.require_peak_neutral = true;
+                  }
+               }
+            }
+         }
+      }
+
       if (!prop.in_set)
          continue;
 
-      unsigned denom = prop.metrics.net_halves <= 0
-                          ? 1u
-                          : (unsigned)(prop.metrics.net_halves + 1);
-      prop.score = (prop.metrics.benefit * 16u) / denom;
-      if (prop.metrics.net_halves <= 0)
-         prop.score += 10000u;
+      prop.score = cutset_proposal_score(&prop.metrics);
       util_dynarray_append(&proposals, prop);
    }
 
@@ -3487,43 +3701,68 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
 
    bool hoisted_any = false;
    unsigned hoisted_count = 0;
-   /* On heavy shaders (occ_max >= 144, e.g. HeavyMarch/VolFog/TileLight),
-    * cap total net live-through growth added per loop at 4 halves across all
-    * rounds so multiple cut-sets cannot accumulate into occupancy drops or
-    * backend RA spills, while still admitting pressure-neutral (net_halves <= 0)
-    * and high-ROI tiny-footprint cut-sets. */
-   const unsigned max_loop_added = initial_occ_max >= 144 ? 4u : 12u;
+   /* On heavy shaders (occ_max == 0 or occ_max >= 144, e.g. HeavyMarch/VolFog/
+    * TileLight), cap total net live-through growth added per loop at 4 halves
+    * across all rounds so multiple cut-sets cannot accumulate into occupancy
+    * drops or backend RA spills, while still admitting pressure-neutral
+    * (net_halves <= 0) and high-ROI tiny-footprint cut-sets. */
+   const unsigned max_loop_added =
+      (initial_occ_max == 0 || initial_occ_max >= 144) ? 4u : 12u;
    struct util_dynarray to_hoist;
    util_dynarray_init(&to_hoist, mem_ctx);
 
    for (unsigned p = 0; p < nr_props && hoisted_count < 6; ++p) {
       const bool *chosen = parr[p].in_set;
       const struct cutset_metrics *cm = &parr[p].metrics;
+      bool peak_neutral = parr[p].require_peak_neutral;
       for (unsigned attempt = 0; attempt < 2; ++attempt) {
          if (attempt == 1) {
             if (!parr[p].has_fallback)
                break;
             chosen = parr[p].fallback_set;
             cm = &parr[p].fallback_metrics;
+            peak_neutral = parr[p].fallback_peak_neutral;
          }
 
-         unsigned add_h = cm->net_halves > 0 ? (unsigned)cm->net_halves : 0u;
-         if (add_h > 0 && *loop_added_halves + add_h > max_loop_added)
+         /* When the function's baseline demand already exceeds `limit`
+          * (`initial_occ_max == 0`), only allow strictly peak-neutral
+          * direct-body speculatable constant-load cut-sets. */
+         if (initial_occ_max == 0 && (cm->has_cond || cm->const_loads == 0))
             continue;
 
+         bool has_ext_const_load = false;
          util_dynarray_clear(&to_hoist);
          for (unsigned j = 0; j < nr_cands; ++j) {
-            if (chosen[j])
+            if (chosen[j]) {
                util_dynarray_append(&to_hoist, carr[j]);
+               if (cutset_instr_is_extended_const_load(carr[j]))
+                  has_ext_const_load = true;
+            }
          }
          unsigned nr_hoist =
             util_dynarray_num_elements(&to_hoist, nir_instr *);
          if (nr_hoist == 0)
             continue;
 
+         const bool req_pn =
+            initial_occ_max == 0 || peak_neutral || has_ext_const_load;
+         unsigned add_h = cm->net_halves > 0 ? (unsigned)cm->net_halves : 0u;
+         /* Peak-neutral direct-body speculatable constant-load cut-sets are
+          * verified to not increase the loop or function's peak register
+          * demand, so allow up to 12 net halves even on heavy shaders (or 8
+          * halves when RA reserves >= 16 low half-registers, e.g. cubemap
+          * scratch, where wide live-through vectors tighten vector alignment
+          * around in-loop texture ops). */
+         unsigned cap =
+            (req_pn && !cm->has_cond)
+               ? (est.reserve >= 16u ? 8u : 12u)
+               : max_loop_added;
+         if (add_h > 0 && *loop_added_halves + add_h > cap)
+            continue;
+
          if (cutset_fits_occupancy(impl, encoding, budget, cap_rt_compute, loop,
                                    pre, util_dynarray_begin(&to_hoist),
-                                   nr_hoist, initial_occ_max)) {
+                                   nr_hoist, initial_occ_max, req_pn)) {
             cutset_commit_hoist(loop, pre, util_dynarray_begin(&to_hoist),
                                 nr_hoist);
             nir_progress(true, impl, nir_metadata_control_flow);
@@ -3651,7 +3890,15 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
             : 0u;
       ralloc_free(mem_ctx);
 
-      if (occ_max == 0) {
+      /* When baseline demand already exceeds the stage budget (`occ_max == 0`),
+       * skip compute shaders running under a reduced register budget (RT or
+       * workgroup-occupancy cap) and massively spilling shaders well above the
+       * physical register file, where sub-peak hoists can perturb RA spill
+       * coloring without improving occupancy. */
+      if (occ_max == 0 &&
+          ((shader->info.stage == MESA_SHADER_COMPUTE &&
+            (cap_rt_compute || budget < max_file)) ||
+           base_demand > max_file + 80u)) {
          nir_no_progress(impl);
          continue;
       }

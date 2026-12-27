@@ -210,7 +210,7 @@ hk_m5_loader_matches(const struct hk_m5_compute_loader *l,
        a->threadgroup_memory_size_B != d->threadgroup_memory_size_B ||
        a->uniform_range_count != d->uniform_range_count ||
        d->fragment || d->writes_sample_mask || d->colour_classes ||
-       d->preloaded_root || d->patchable ||
+       d->preloaded_root || d->patchable || d->long_ldimm ||
        a->constant_program.code_va != d->constant_program.code_va ||
        a->constant_program.code_size != d->constant_program.code_size ||
        a->constant_program.request_prelude != d->constant_program.request_prelude ||
@@ -297,15 +297,17 @@ hk_m5_loader_create(struct hk_device *dev,
    l = calloc(1, sizeof(*l) + t->program.length);
    if (!l)
       goto out;
-   if (!hk_ioto_patch_plan_init(&l->plan, desc.uniform_ranges,
-                                desc.uniform_range_count, t->relocations,
-                                t->relocation_count, t->program.length, false)) {
+   if (!hk_ioto_patch_plan_init_groups(&l->plan, desc.uniform_ranges,
+                                       desc.uniform_range_count, t->relocations,
+                                       t->relocation_count, t->program.length,
+                                       0, desc.base_groups)) {
       free(l);
       l = NULL;
       goto out;
    }
    l->desc = desc;
    l->desc.uniform_ranges = l->ranges;
+   l->desc.base_groups = NULL;
    memcpy(l->ranges, desc.uniform_ranges,
           desc.uniform_range_count * sizeof(l->ranges[0]));
    l->length = t->program.length;
@@ -422,11 +424,12 @@ hk_g17p_loader_matches(const struct hk_g17p_loader *l,
 static struct hk_g17p_loader *
 hk_g17p_loader_create(struct hk_device *dev,
                       const struct agx3_g17p_compute_program_desc *desc,
-                      bool independent)
+                      bool independent, bool force_long_ldimm)
 {
    if (desc->uniform_range_count > HK_G17P_COMPUTE_MAX_RANGES)
       return NULL;
 
+   const uint8_t *eff_groups = independent ? NULL : desc->base_groups;
    struct agx_ioto_load_relocation rels[HK_IOTO_PATCH_MAX_RELOCS];
    size_t rel_count = 0;
    struct agx3_g17p_compute_program_desc composed = *desc;
@@ -437,6 +440,8 @@ hk_g17p_loader_create(struct hk_device *dev,
    composed.relocation_capacity = ARRAY_SIZE(rels);
    composed.relocation_count = &rel_count;
    composed.patchable = independent;
+   composed.long_ldimm = force_long_ldimm;
+   composed.base_groups = eff_groups;
 
    /* The composer's output object is too large for the recording stack. */
    bool heap_fallback = false;
@@ -480,9 +485,11 @@ hk_g17p_loader_create(struct hk_device *dev,
       l->range_size[i] = desc->uniform_ranges[i].size_halfs;
    }
 
-   if (!hk_ioto_patch_plan_init(&l->plan, desc->uniform_ranges,
-                                desc->uniform_range_count, rels, rel_count,
-                                program->length, independent)) {
+   const uint64_t ind_mask =
+      independent ? BITFIELD64_MASK(desc->uniform_range_count) : 0;
+   if (!hk_ioto_patch_plan_init_groups(&l->plan, desc->uniform_ranges,
+                                       desc->uniform_range_count, rels, rel_count,
+                                       program->length, ind_mask, eff_groups)) {
       free(l);
       l = NULL;
    }
@@ -538,10 +545,23 @@ hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
        hk_g17p_ranges_overlap(desc->uniform_ranges, desc->uniform_range_count))
       return NULL;
 
-   /* A layout whose ranges keep moving relative to each other gets one
-    * program with a base per range, which fits any addresses. */
-   struct hk_g17p_loader *created = hk_g17p_loader_create(
-      dev, desc, force_independent || shapes >= HK_G17P_LOADER_MAX_SHAPES);
+   /* A layout whose ranges keep moving relative to each other first widens
+    * LDIMMs while keeping lockstep base_groups shared, then falls back to one
+    * base per range if intra-group offsets ever fail to fit. */
+   bool create_ind = force_independent;
+   bool create_long_ldimm = false;
+   if (!create_ind) {
+      if (desc->base_groups) {
+         if (shapes > HK_G17P_LOADER_MAX_SHAPES)
+            create_ind = true;
+         else if (shapes == HK_G17P_LOADER_MAX_SHAPES)
+            create_long_ldimm = true;
+      } else if (shapes >= HK_G17P_LOADER_MAX_SHAPES) {
+         create_ind = true;
+      }
+   }
+   struct hk_g17p_loader *created =
+      hk_g17p_loader_create(dev, desc, create_ind, create_long_ldimm);
    if (!created)
       return NULL;
    if (force_independent && created->plan.shared) {
@@ -795,6 +815,17 @@ hk_cmd_resolve_compute_emulation_slow(struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (shader->store_window_source &&
+       hk_api_shader_needs_store_window_twin(phys, shader)) {
+      struct hk_api_shader *twin = hk_store_window_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    if (shader->min_lod_source && hk_api_shader_needs_min_lod_twin(phys, shader)) {
       struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
       if (twin) {
@@ -859,7 +890,7 @@ hk_cs_needs_minmax_twin_relaxed(const struct hk_physical_device *phys,
            shader->minmax_set_mask) != 0;
 }
 
-static struct hk_tier1_reopt *
+static struct hk_api_shader *
 hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
 {
    struct hk_api_shader *shader = cmd->state.cs.shader;
@@ -880,6 +911,8 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
               hk_api_shader_needs_lod_bias_twin_relaxed(phys, shader)) ||
              (shader->long_texel_source &&
               hk_api_shader_needs_long_texel_twin_relaxed(phys, shader)) ||
+             (shader->store_window_source &&
+              hk_api_shader_needs_store_window_twin_relaxed(phys, shader)) ||
              (shader->min_lod_source &&
               hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
              hk_cs_needs_minmax_twin_relaxed(phys, &cmd->state.cs, shader) ||
@@ -888,7 +921,9 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       }
    }
 
-   if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt) &&
+   if (shader && shader == tier0_orig &&
+       unlikely(__atomic_load_n(&shader->tier1_reopt, __ATOMIC_ACQUIRE) ||
+                shader->tier1_recover_deferred) &&
        !shader->identity_copy4 && !shader->im2col_vec4 &&
        !shader->compute_pair && !shader->compute_pair_producer &&
        !shader->depthwise_vec4 && !shader->gemm_cmat16 &&
@@ -901,7 +936,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       if (opt)
          cmd->state.cs.shader = opt;
       else
-         return shader->tier1_reopt;
+         return shader;
    }
 
    return NULL;
@@ -1002,17 +1037,18 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                   bool pure_ssbo)
 {
    assert(cs->type == HK_CS_CDM);
-   assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
-          "caller must ensure space");
 
    switch (agx_chip_command_stream_generation(dev->dev.chip)) {
    case AGX_CS_GENERATION_AGX2:
       cs->cdm_flush_pending = false;
       if (cs->current == cs->strong_flush_end) {
          cs->pending_ssbo_image_flush = false;
+         cs->pending_image_write_flush = false;
          cs->pending_gfx_visibility_flush = false;
          cs->pending_gfx_visibility_alias = false;
          cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
+         cs->pending_indirect_arg_flush = false;
+         cs->pending_memory_read_flush = false;
          cs->has_unflushed_xfer_write = false;
          cs->has_unflushed_tiled_upload = false;
          cs->has_unflushed_xfer_image_write = false;
@@ -1021,11 +1057,15 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_xfer_chain = false;
          cs->pending_xfer_reaches = 0;
          cs->pending_xfer_one_address = false;
+         cs->pending_att_flush = false;
+         cs->unflushed_cut = false;
+         cs->unflushed_avail = false;
          cs->pending_robust_index_flush = false;
          cs->pending_indirect_vdm_flush = false;
          cs->pending_dgc_prep_flush = false;
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
          cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          hk_cdm_forget_fs2cs_passes(cs);
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1039,6 +1079,9 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       }
 
       {
+         assert((uint8_t *)cs->current + AGX_CDM_BARRIER_LENGTH <
+                   (uint8_t *)cs->end &&
+                "caller must ensure space");
          /* The only Borealis AGX2 barrier-word path: pure compute-to-compute
           * SSBO dependencies inside an open stream derive 0x170 from the
           * device's measured 0x1ff default word (dropping bit 3 USC cache
@@ -1060,9 +1103,12 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
              mask == AGX_CDM_BARRIER_FULL_WORD) {
             cs->strong_flush_end = cs->current;
             cs->pending_ssbo_image_flush = false;
+            cs->pending_image_write_flush = false;
             cs->pending_gfx_visibility_flush = false;
             cs->pending_gfx_visibility_alias = false;
             cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
+            cs->pending_indirect_arg_flush = false;
+            cs->pending_memory_read_flush = false;
             cs->has_unflushed_xfer_write = false;
             cs->has_unflushed_tiled_upload = false;
             cs->has_unflushed_xfer_image_write = false;
@@ -1071,11 +1117,15 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             cs->pending_xfer_chain = false;
             cs->pending_xfer_reaches = 0;
             cs->pending_xfer_one_address = false;
+            cs->pending_att_flush = false;
+            cs->unflushed_cut = false;
+            cs->unflushed_avail = false;
             cs->pending_robust_index_flush = false;
             cs->pending_indirect_vdm_flush = false;
             cs->pending_dgc_prep_flush = false;
             cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
             cs->app_dispatch_end = NULL;
+            cs->overlap_precomp_end = NULL;
             hk_cdm_forget_fs2cs_passes(cs);
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1213,6 +1263,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          return;
       }
 
+      assert((uint8_t *)cs->current + sizeof(packed) < (uint8_t *)cs->end &&
+             "caller must ensure space");
       const bool at_stream_start = cs->current == cs->start;
       memcpy(cs->current, packed, sizeof(packed));
       cs->current = (uint32_t *)((uint8_t *)cs->current + sizeof(packed));
@@ -1318,10 +1370,50 @@ hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
 }
 
 void
-hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            uint32_t *word, uint32_t flags)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!dev->host_alias.dynamic || cs->stats.cmds == 0)
+   if (!dev->host_alias.dynamic || !word ||
+       agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2 ||
+       ((uintptr_t)word & (sizeof(*word) - 1)))
+      return;
+
+   if (cmd->alias_sites.size) {
+      struct hk_alias_site *top =
+         util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
+      if (top->word == word) {
+         top->flags |= flags;
+         if (flags & HK_ALIAS_SITE_RO_SHADOW)
+            cmd->has_ro_shadow_sites = true;
+         return;
+      }
+   }
+
+   struct hk_alias_site *site =
+      util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, 1);
+   if (site) {
+      *site = (struct hk_alias_site){
+         .word = word,
+         .value = dev->host_alias.flush_word,
+         .flags = flags,
+      };
+      if (cs)
+         cs->alias_sites++;
+      if (flags & HK_ALIAS_SITE_RO_SHADOW)
+         cmd->has_ro_shadow_sites = true;
+   }
+}
+
+void
+hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint32_t flags)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->host_alias.dynamic || cs->stats.cmds == 0 ||
+       agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2)
       return;
 
    /* The record just before current: the strong flush or the last
@@ -1335,10 +1427,16 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
    if ((strong || cs->current == cs->weak_barrier_end) &&
        !((uintptr_t)word & (sizeof(*word) - 1))) {
-      if (cmd->alias_sites.size &&
-          util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site)
-                ->word == word)
-         return;
+      if (cmd->alias_sites.size) {
+         struct hk_alias_site *top =
+            util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
+         if (top->word == word) {
+            top->flags |= flags;
+            if (flags & HK_ALIAS_SITE_RO_SHADOW)
+               cmd->has_ro_shadow_sites = true;
+            return;
+         }
+      }
 
       struct hk_alias_site *site =
          util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, 1);
@@ -1346,8 +1444,11 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          *site = (struct hk_alias_site){
             .word = word,
             .value = dev->host_alias.flush_word,
+            .flags = flags,
          };
          cs->alias_sites++;
+         if (flags & HK_ALIAS_SITE_RO_SHADOW)
+            cmd->has_ro_shadow_sites = true;
          /* A following launch must not drop the record (application
           * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
@@ -1362,8 +1463,26 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * if the trace is empty. Then the strong barrier before the link is the
     * last record. Patch it and the templates. */
    if (cs->current == cs->link_weak_end) {
-      if (cs->current == cs->alias_pin)
+      if (cs->current == cs->alias_pin) {
+         if (flags & HK_ALIAS_SITE_RO_SHADOW) {
+            const uint32_t count = cs->link_template_count + 1;
+            const size_t total = util_dynarray_num_elements(
+               &cmd->alias_sites, struct hk_alias_site);
+            struct hk_alias_site *sites = cmd->alias_sites.data;
+            const size_t stride =
+               AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / sizeof(uint32_t);
+            for (size_t i = total > count ? total - count : 0; i < total; ++i) {
+               if (sites[i].word == cs->link_tail ||
+                   (sites[i].word >= cs->link_template_tails &&
+                    sites[i].word <
+                       cs->link_template_tails +
+                          (size_t)cs->link_template_count * stride))
+                  sites[i].flags |= flags;
+            }
+            cmd->has_ro_shadow_sites = true;
+         }
          return;
+      }
 
       const uint32_t count = cs->link_template_count + 1;
       struct hk_alias_site *site =
@@ -1377,17 +1496,26 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                                       (AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE /
                                        sizeof(uint32_t)),
                .value = dev->host_alias.flush_word,
+               .flags = flags,
             };
          }
          cs->alias_sites += count;
+         if (flags & HK_ALIAS_SITE_RO_SHADOW)
+            cmd->has_ro_shadow_sites = true;
          cs->alias_pin = cs->current;
          return;
       }
    }
 
    /* No record to write later: give the dependency memory scope now. */
-   hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+   hk_cdm_ensure_flush_space(cmd, cs);
    hk_cdm_visibility_flush(dev, cs, true);
+}
+
+void
+hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   hk_cdm_note_alias_site_flags(cmd, cs, 0);
 }
 
 void
@@ -1490,7 +1618,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if ((robust_flush_pending || indirect_vdm_flush_pending ||
            dgc_prep_flush_pending || pre_gfx_overlap_pending || need_mem) &&
           hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       return;
@@ -1505,7 +1633,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if ((alias_scope || gfx_vis_alias || cs->pre_gfx_writes_preamble ||
         ssbo_image_flush || hk_cs_has_unflushed_fs2cs(dev, cs)) &&
        hk_cdm_visibility_flush_needed(dev, cs, flush_mem_scope)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, flush_mem_scope);
    }
 
@@ -1522,14 +1650,16 @@ hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2;
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, alias_scope);
    }
-   if (!alias_scope)
+   if (!agx2 && !alias_scope)
       hk_cdm_note_alias_site(cmd, cs);
    cs->pending_att_flush = false;
 }
@@ -1552,9 +1682,7 @@ hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, cs,
-                             agx2 ? AGX_CDM_BARRIER_LENGTH
-                                  : AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, alias_scope);
    }
    if (!agx2 && !alias_scope)
@@ -1905,7 +2033,7 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
             const bool flush_mem =
                alias_scope || chains_cdm_host ||
                cs->pending_gfx_visibility_alias;
-            hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_ensure_flush_space(cmd, cs);
             hk_cdm_visibility_flush(dev, cs, flush_mem);
             if (!flush_mem && cs->current != cs->memory_flush_end)
                hk_cdm_note_alias_site(cmd, cs);
@@ -2717,6 +2845,10 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (!internal_graphics &&
+       hk_ioto_compute_compute_base_groups(s, ranges, range_count, base_groups))
+      desc.base_groups = base_groups;
 
    /* The recorded Ioto program dereferences these executable/constant BOs
     * after vkQueueSubmit returns. Their originating pipeline need not remain
@@ -2818,6 +2950,10 @@ hk_g17p_prewarm_linked_compute_program_kind(
        !hk_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
                                     &desc))
       return;
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (!vertex_graphics &&
+       hk_ioto_compute_compute_base_groups(s, ranges, range_count, base_groups))
+      desc.base_groups = base_groups;
 
    hk_g17p_loader_get(dev, &linked->g17p_compute_templates, &desc);
 }
@@ -3038,7 +3174,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * before the K mode-2 launches. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (agx_chip_indirect_geometry_flush(dev->dev.chip)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+      hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_cdm_visibility_flush(dev, cs, true);
@@ -3310,7 +3446,11 @@ hk_agx3_shader_accesses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                        const struct hk_shader *s,
                                        const struct hk_linked_shader *linked)
 {
-   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+   const bool pure_buffer_xfer_meta =
+      cmd->state.xfer_global_store_recording && cmd->sync.xfer_depth > 0 &&
+      cmd->sync.xfer_dst.img_bloom_known && cmd->sync.xfer_dst.img_bloom == 0;
+   const bool meta_blocks = cmd->in_meta && !pure_buffer_xfer_meta;
+   if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
        s->info.writes_images || s->info.reads_images ||
        s->b.info.texture_state_count != 0 ||
@@ -3379,7 +3519,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cur_overlap_class != HK_PRE_GFX_OVERLAP_VDM;
    if (flush_robust) {
       if (hk_cdm_visibility_flush_needed(dev, cs, false)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, false);
       }
       cs->pending_robust_index_flush = false;
@@ -3390,7 +3530,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (flush_indirect_vdm) {
       const bool need_mem = hk_cdm_visible_completion(dev);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       cs->pending_indirect_vdm_flush = false;
@@ -3400,7 +3540,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (flush_dgc_prep) {
       const bool need_mem = hk_cdm_visible_completion(dev);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       cs->pending_dgc_prep_flush = false;
@@ -3413,7 +3553,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool need_mem =
          hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
       if (!need_mem && pending_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP)
@@ -3434,7 +3574,14 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !needs_flush && !writes_images &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) &&
-      !cmd->state.cs.cdm_stream_has_images;
+      (!cmd->state.cs.cdm_stream_has_images ||
+       (cmd->state.cs.cdm_stream_optimal_images_only &&
+        !cs->has_unflushed_xfer_image_write &&
+        !cs->has_unflushed_tiled_upload &&
+        hk_cmd_no_linear_image_alias(dev)));
+   if (pure_ssbo_xfer_can_skip && cmd->state.cs.cdm_stream_has_images &&
+       dev->host_alias.dynamic)
+      cmd->linear_img_deferred_ro_tex = true;
    const bool xfer_can_skip =
       (one_address || !cs->pending_xfer_one_address) &&
       ((cmd->state.xfer_upload_recording &&
@@ -3447,10 +3594,9 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_xfer_visibility_flush && !xfer_can_skip;
    const bool meta_blocks_image_defer =
       cmd->in_meta &&
-      (!cmd->state.xfer_global_store_recording ||
-       (cmd->sync.xfer_depth &&
-        (!cmd->sync.xfer_dst.img_bloom_known ||
-         cmd->sync.xfer_dst.img_bloom != 0)));
+      !(cmd->state.xfer_global_store_recording && cmd->sync.xfer_depth > 0 &&
+        cmd->sync.xfer_dst.img_bloom_known &&
+        cmd->sync.xfer_dst.img_bloom == 0);
    const bool flush_image_write =
       cs->pending_image_write_flush &&
       (needs_flush || writes_images || meta_blocks_image_defer);
@@ -3459,7 +3605,7 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         cs->pending_ssbo_image_flush))) {
       const bool flush_mem = alias_scope || cs->pending_gfx_visibility_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
-         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, flush_mem);
       }
       if (!flush_mem)
@@ -3600,7 +3746,7 @@ hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
    }
 
    if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_cdm_visibility_flush(dev, cs, true);
@@ -3643,6 +3789,7 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
    case LIBAGX_GEN1_AS_REBASE:
    case LIBAGX_GEN1_AS_RESTORE_RECORDS:
    case LIBAGX_GEN1_AS_EMPTY:
+   case LIBAGX_GEN1_AS_PATCH_TABLE:
    case LIBAGX_PREDICATE_INDIRECT_0:
    case LIBAGX_PREDICATE_INDIRECT_1:
    case LIBAGX_BUILD_INDIRECT_VDM:
@@ -3763,18 +3910,12 @@ hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
       (!cmd->sync.xfer_dst.img_bloom_known ||
        cmd->sync.xfer_dst.img_bloom != 0);
    const bool pure_global =
-      hk_precomp_is_pure_global_mem(idx, prog) ||
-      (cmd->state.xfer_global_store_recording && !xfer_targets_image &&
-       prog && !prog->info.uses_txf &&
-       (idx == LIBAGX_COPY_UINT4 || idx == LIBAGX_FILL_UINT4));
-   const bool no_linear_image_alias =
-      (dev->host_alias.dynamic
-          ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
-          : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
-      (dev->host_alias.dynamic ||
-       !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
-         dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
-         dev->vk.enabled_extensions.EXT_descriptor_buffer));
+      !xfer_targets_image &&
+      (hk_precomp_is_pure_global_mem(idx, prog) ||
+       (cmd->state.xfer_global_store_recording &&
+        prog && !prog->info.uses_txf &&
+        (idx == LIBAGX_COPY_UINT4 || idx == LIBAGX_FILL_UINT4)));
+   const bool no_linear_image_alias = hk_cmd_no_linear_image_alias(dev);
    const bool images_ok =
       !cmd->state.cs.cdm_stream_has_images ||
       (cmd->state.cs.cdm_stream_optimal_images_only && no_linear_image_alias);
@@ -4646,6 +4787,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (s->b.info.agx3_preamble_tps_inputs)
          desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
    }
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (!internal &&
+       hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
+      desc.base_groups = base_groups;
    hk_m5_compute_program_desc_set_device(dev, &desc);
    struct agx3_g17p_graphics_program program;
    const struct hk_m5_compute_loader *loader =
@@ -4761,7 +4906,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                     cmd->state.cs.shader->minmax_source ||
                     cmd->state.cs.shader->min_lod_source ||
                     cmd->state.cs.shader->lod_bias_source ||
-                    cmd->state.cs.shader->long_texel_source) &&
+                    cmd->state.cs.shader->long_texel_source ||
+                    cmd->state.cs.shader->store_window_source) &&
                    s == hk_only_variant(cmd->state.cs.shader))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
@@ -4773,6 +4919,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -4862,7 +5010,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  cmd->state.cs.shader->minmax_source ||
                  cmd->state.cs.shader->min_lod_source ||
                  cmd->state.cs.shader->lod_bias_source ||
-                 cmd->state.cs.shader->long_texel_source) &&
+                 cmd->state.cs.shader->long_texel_source ||
+                 cmd->state.cs.shader->store_window_source) &&
                 s == hk_only_variant(cmd->state.cs.shader))) {
       struct hk_api_shader *api = cmd->state.cs.shader;
       struct hk_lazy_twin_site site = {
@@ -4875,6 +5024,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
          .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+         .store_window_unemulated_mask =
+            hk_api_shader_store_window_unemulated_mask(api),
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = root,
@@ -5437,6 +5588,9 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return true;
    }
 
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
+      desc.base_groups = base_groups;
    const struct hk_m5_compute_loader *loader =
       hk_m5_loader_get(dev, linked, &desc);
    if (loader) {
@@ -5602,6 +5756,9 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           dev, s, linked, AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3, ranges,
           count, &desc))
       return false;
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
+      desc.base_groups = base_groups;
 
    const struct hk_g17p_loader *loader =
       hk_g17p_loader_get_ex(dev, &linked->g17p_compute_templates, &desc, false);
@@ -5822,6 +5979,8 @@ hk_g17p_indirect_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
       .long_texel_trigger_mask =
          api->long_texel_source ? api->long_texel_trigger_mask : 0,
+      .store_window_unemulated_mask =
+         hk_api_shader_store_window_unemulated_mask(api),
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -6305,7 +6464,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            cmd->state.cs.shader->minmax_set_mask)) ||
        cmd->state.cs.shader->min_lod_source ||
        cmd->state.cs.shader->lod_bias_source ||
-       cmd->state.cs.shader->long_texel_source) &&
+       cmd->state.cs.shader->long_texel_source ||
+       cmd->state.cs.shader->store_window_source) &&
       s == hk_only_variant(cmd->state.cs.shader);
    const bool inline_indirect_groups =
       indirect && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
@@ -6475,6 +6635,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -6622,6 +6784,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
             .root_gpu = root_ptr,
@@ -7515,10 +7679,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
       cs->strong_flush_end = NULL;
    }
+   const bool will_seal =
+      g18 && (cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES || rt_replay);
    const bool flush_mem =
       g18 && (hk_cmd_alias_scope(cmd) ||
-              ((cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES || rt_replay) &&
-               cs->pending_gfx_visibility_alias));
+              (will_seal &&
+               (cs->pending_gfx_visibility_alias ||
+                (dev->host_alias.dynamic &&
+                 p_atomic_read(&dev->ro_shadow_live) != 0))));
    const bool appended = g18_indirect
       ? (ind_local
             ? agx3_g17g_native_indirect_compute_launch_append_ex(
@@ -7603,6 +7771,11 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * single-launch stream so vkQueueSubmit() can materialize a fresh stack
        * and launch without sharing across concurrent submissions. */
       if (cs->stats.cmds + 1 >= batch_limit || rt_replay) {
+         if (!flush_mem && dev->host_alias.dynamic && !rt_replay) {
+            hk_cdm_note_alias_site_word(
+               cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
+               HK_ALIAS_SITE_RO_SHADOW);
+         }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
          if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
              sink.capacity - sink.length < sizeof(terminate)) {
@@ -7625,7 +7798,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            cmd->state.cs.shader->minmax_source ||
                            cmd->state.cs.shader->min_lod_source ||
                            cmd->state.cs.shader->lod_bias_source ||
-                           cmd->state.cs.shader->long_texel_source) &&
+                           cmd->state.cs.shader->long_texel_source ||
+                           cmd->state.cs.shader->store_window_source) &&
                           s == hk_only_variant(cmd->state.cs.shader))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
@@ -7638,6 +7812,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -7775,8 +7951,11 @@ hk_g18_materialize_rt_stack_launch(
       .data = stream_cpu,
       .capacity = stream_cap,
    };
+   const bool flush_mem =
+      hk_cdm_alias_scope(dev) ||
+      (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
    if (!agx3_g17g_native_compute_dispatch_append_ex(
-          &launch, &replay->direct, 5, hk_cdm_alias_scope(dev), &sink))
+          &launch, &replay->direct, 5, flush_mem, &sink))
       return false;
 
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -8658,6 +8837,10 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
             MAX2(launch_desc.launch_sources.ti_spill_bytes, cprog_frame);
       }
 
+      uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+      if (hk_ioto_compute_compute_base_groups(s, ranges, range_count,
+                                              base_groups))
+         desc.base_groups = base_groups;
       const struct hk_m5_compute_loader *ml = hk_m5_loader_get(dev, linked, &desc);
       if (ml) {
          if (ml->length > ioto_cap)
@@ -8725,6 +8908,10 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
          ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u)) : 0;
       desc.ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3;
 
+      uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+      if (hk_ioto_compute_compute_base_groups(s, ranges, range_count,
+                                              base_groups))
+         desc.base_groups = base_groups;
       const struct hk_g17p_loader *l =
          hk_g17p_loader_get(dev, &linked->g17p_compute_templates, &desc);
       if (!l || l->length > ioto_cap)
@@ -10159,7 +10346,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
         hk_descriptor_state_may_need_late_minmax(&cmd->state.cs.descriptors,
                                                  api->minmax_set_mask)) ||
        api->min_lod_source || api->lod_bias_source ||
-       api->long_texel_source) &&
+       api->long_texel_source || api->store_window_source) &&
       s == hk_only_variant(api);
    /* The kernels that stand in for a recognized shader are chosen by the push
     * constants it would read. */
@@ -10398,6 +10585,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
          .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+         .store_window_unemulated_mask =
+            hk_api_shader_store_window_unemulated_mask(api),
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = desc->uploaded_root.gpu,
@@ -10590,7 +10779,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                   api->minmax_source != NULL ||
                                   api->border_source != NULL ||
                                   api->lod_bias_source != NULL ||
-                                  api->long_texel_source != NULL;
+                                  api->long_texel_source != NULL ||
+                                  api->store_window_source != NULL;
          fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
          fast->instrs = s->b.info.stats.instrs;
          fast->has_loops = s->b.info.has_loops;
@@ -10892,12 +11082,12 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 static void
 dispatch_grid(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
 {
-   struct hk_tier1_reopt *reopt = hk_cmd_resolve_compute_border(cmd);
-   if (unlikely(reopt)) {
-      hk_tier1_reopt_note_use(hk_cmd_buffer_device(cmd), reopt,
-                              cmd->m5_rt_capture
-                                 ? HK_REOPT_USE_WEIGHT_CAPTURE
-                                 : HK_REOPT_USE_WEIGHT_DIRECT);
+   struct hk_api_shader *tier0_shader = hk_cmd_resolve_compute_border(cmd);
+   if (unlikely(tier0_shader)) {
+      hk_tier1_reopt_note_shader_use(hk_cmd_buffer_device(cmd), tier0_shader,
+                                     cmd->m5_rt_capture
+                                        ? HK_REOPT_USE_WEIGHT_CAPTURE
+                                        : HK_REOPT_USE_WEIGHT_DIRECT);
    }
    struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
    dispatch_grid_shader(cmd, s, grid, in_threads);
@@ -10977,35 +11167,113 @@ hk_agx3_push_relocs_have_short(const struct hk_agx3_push_ioto_reloc *rels,
    return false;
 }
 
-/* Predict the GPU VA that hk_cmd_buffer_upload_compute_root() will allocate
- * when the current uploader BO has space, so short-LDIMM relocation checks
- * can reject before advancing uploader state. Returns false on BO rollover or
- * same-generation reuse, where callers must conservatively reject short relocs. */
+/* Validate short-LDIMM relocations against both the next allocator VA and any
+ * cached compute root VA that hk_cmd_buffer_upload_compute_root() may reuse,
+ * before advancing uploader state. Returns false on BO rollover or any short
+ * relocation constraint failure. */
 static inline bool
-hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
-                                const struct hk_shader *s,
-                                uint64_t *cand_va_out)
+hk_agx3_check_predicted_compute_root_relocs(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_agx3_push_ioto_reloc *rels, uint8_t count,
+   uint64_t base_delta)
 {
+   if (!hk_agx3_push_relocs_have_short(rels, count))
+      return true;
+
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    const size_t root_size = hk_shader_root_size(s);
-   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
-       desc->uploaded_root_size >= root_size &&
-       desc->generation == desc->uploaded_root_generation &&
-       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end)
-      return false;
-
    const struct hk_uploader *up =
       agx_chip_agx3_path(dev->dev.chip)
          ? &cmd->uploader.root
          : &cmd->uploader.main;
    const uint32_t off = align(up->offset, 8u);
-   if (up->map != NULL && off <= up->capacity &&
-       root_size <= up->capacity - off) {
-      *cand_va_out = up->base + off;
-      return true;
+   if (unlikely(up->map == NULL || off > up->capacity ||
+                root_size > up->capacity - off))
+      return false;
+
+   if (unlikely(!hk_agx3_check_push_relocs(rels, count,
+                                           up->base + off + base_delta)))
+      return false;
+
+   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+       hk_descriptor_root_inval_gen(desc) == desc->uploaded_root_inval_gen &&
+       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
+      if (desc->uploaded_root_size >= root_size &&
+          unlikely(!hk_agx3_check_push_relocs(
+                      rels, count, desc->uploaded_root.gpu + base_delta)))
+         return false;
+      for (unsigned h = 0; h < desc->root_history_count; ++h) {
+         const struct hk_root_upload_history_entry *e =
+            &desc->root_history[desc->root_history_order[h]];
+         if (e->size >= root_size &&
+             unlikely(!hk_agx3_check_push_relocs(rels, count,
+                                                 e->ptr.gpu + base_delta)))
+            return false;
+      }
    }
-   return false;
+   return true;
+}
+
+static inline bool
+hk_agx3_check_predicted_compute_root_short_plan(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_ioto_patch_plan *plan,
+   const struct agx3_ioto_uniform_range *ranges, uint64_t root_range_mask,
+   uint64_t prev_root_ptr)
+{
+   if (!plan->short_count)
+      return true;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   const size_t root_size = hk_shader_root_size(s);
+   const struct hk_uploader *up =
+      agx_chip_agx3_path(dev->dev.chip)
+         ? &cmd->uploader.root
+         : &cmd->uploader.main;
+   const uint32_t off = align(up->offset, 8u);
+   const bool have_cand =
+      up->map != NULL && off <= up->capacity && root_size <= up->capacity - off;
+   const uint64_t cand_va = have_cand ? up->base + off : 0;
+
+   uint64_t reuse_vas[1 + HK_ROOT_UPLOAD_HISTORY_SLOTS];
+   unsigned reuse_count = 0;
+   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+       hk_descriptor_root_inval_gen(desc) == desc->uploaded_root_inval_gen &&
+       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
+      if (desc->uploaded_root_size >= root_size)
+         reuse_vas[reuse_count++] = desc->uploaded_root.gpu;
+      for (unsigned h = 0; h < desc->root_history_count; ++h) {
+         const struct hk_root_upload_history_entry *e =
+            &desc->root_history[desc->root_history_order[h]];
+         if (e->size >= root_size)
+            reuse_vas[reuse_count++] = e->ptr.gpu;
+      }
+   }
+
+   for (unsigned k = 0; k < plan->short_count; ++k) {
+      const struct hk_ioto_patch_reloc *rel =
+         &plan->relocs[plan->short_relocs[k]];
+      if (root_range_mask & BITFIELD64_BIT(rel->range)) {
+         if (!have_cand)
+            return false;
+         const uint64_t base_off =
+            ranges[rel->range].address - prev_root_ptr + rel->delta;
+         if (!hk_ioto_patch_reloc_fits(rel->short_mask, cand_va + base_off))
+            return false;
+         for (unsigned r = 0; r < reuse_count; ++r) {
+            if (!hk_ioto_patch_reloc_fits(rel->short_mask,
+                                          reuse_vas[r] + base_off))
+               return false;
+         }
+      } else {
+         const uint64_t base = ranges[rel->range].address + rel->delta;
+         if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
+            return false;
+      }
+   }
+   return true;
 }
 
 static inline void
@@ -11089,19 +11357,13 @@ hk_agx3_fast_direct_dispatch_repatch_root(
                    !hk_agx3_check_set_relocs(fast->set_relocs,
                                              fast->set_reloc_count, desc)))
          return false;
-      /* Validate root short relocations against the predicted upload VA before
+      /* Validate root short relocations against predicted/reusable VAs before
        * uploading a new compute root so a decline never advances the root
        * uploader or uploaded_root_generation state. */
-      uint64_t cand_root_va = 0;
-      if (hk_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va)) {
-         if (unlikely(!hk_agx3_check_push_relocs(fast->ioto_relocs,
-                                                 fast->ioto_reloc_count,
-                                                 cand_root_va)))
-            return false;
-      } else if (unlikely(hk_agx3_push_relocs_have_short(
-                             fast->ioto_relocs, fast->ioto_reloc_count))) {
+      if (unlikely(!hk_agx3_check_predicted_compute_root_relocs(
+                      cmd, fast->s, fast->ioto_relocs, fast->ioto_reloc_count,
+                      0)))
          return false;
-      }
 
       const uint64_t root_ptr =
          hk_cmd_buffer_upload_compute_root(cmd, fast->s);
@@ -11192,25 +11454,10 @@ hk_agx3_fast_direct_dispatch_repatch_root(
                       l, cache->root_range_mask, 0,
                       non_push_changed ? cache->set_range_mask : 0)))
          return false;
-      uint64_t cand_root_va = 0;
-      const bool have_cand_root =
-         hk_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va);
-      const uint64_t cand_delta =
-         have_cand_root ? cand_root_va - cache->root_ptr : 0;
-      for (unsigned k = 0; k < l->plan.short_count; ++k) {
-         const struct hk_ioto_patch_reloc *rel =
-            &l->plan.relocs[l->plan.short_relocs[k]];
-         uint64_t addr = ranges[rel->range].address;
-         if (cache->root_range_mask & BITFIELD64_BIT(rel->range)) {
-            if (!have_cand_root)
-               return false;
-            addr += cand_delta;
-         }
-         const uint64_t base = addr + rel->delta;
-         if (((rel->short_mask & 1) && (uint32_t)base >= 128) ||
-             ((rel->short_mask & 2) && (base >> 32) >= 128))
-            return false;
-      }
+      if (unlikely(!hk_agx3_check_predicted_compute_root_short_plan(
+                      cmd, fast->s, &l->plan, ranges, cache->root_range_mask,
+                      cache->root_ptr)))
+         return false;
 
       const uint64_t root_ptr =
          hk_cmd_buffer_upload_compute_root(cmd, fast->s);
@@ -11313,25 +11560,16 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
       /* Validate all relocation constraints BEFORE committing any root or pool
        * upload so a decline leaves uploader state completely untouched. */
       if (need_full_root) {
-         uint64_t cand_root_va = 0;
-         if (hk_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va)) {
-            if (unlikely(!hk_agx3_check_push_relocs(fast->root0_relocs,
-                                                    fast->root0_reloc_count,
-                                                    cand_root_va)))
-               return false;
-            if (unlikely(push_from_full_root &&
-                         !hk_agx3_check_push_relocs(
-                            fast->ioto_relocs, fast->ioto_reloc_count,
-                            cand_root_va + hk_root_descriptor_offset(push) +
-                               fast->push_min_B)))
-               return false;
-         } else if (unlikely(hk_agx3_push_relocs_have_short(
-                                fast->root0_relocs, fast->root0_reloc_count) ||
-                             (push_from_full_root &&
-                              hk_agx3_push_relocs_have_short(
-                                 fast->ioto_relocs, fast->ioto_reloc_count)))) {
+         if (unlikely(!hk_agx3_check_predicted_compute_root_relocs(
+                         cmd, fast->s, fast->root0_relocs,
+                         fast->root0_reloc_count, 0)))
             return false;
-         }
+         if (unlikely(push_from_full_root &&
+                      !hk_agx3_check_predicted_compute_root_relocs(
+                         cmd, fast->s, fast->ioto_relocs,
+                         fast->ioto_reloc_count,
+                         hk_root_descriptor_offset(push) + fast->push_min_B)))
+            return false;
       }
       if (total_bytes > 0) {
          if (likely(up_fast)) {
@@ -11534,6 +11772,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
            hk_api_shader_needs_lod_bias_twin_relaxed(pdev, api)) ||
           (api->long_texel_source &&
            hk_api_shader_needs_long_texel_twin_relaxed(pdev, api)) ||
+          (api->store_window_source &&
+           hk_api_shader_needs_store_window_twin_relaxed(pdev, api)) ||
           hk_api_shader_needs_min_lod_twin_relaxed(pdev, api) ||
           hk_cs_needs_minmax_twin_relaxed(pdev, &cmd->state.cs, api) ||
           hk_cs_needs_border_twin_relaxed(pdev, &cmd->state.cs, api))
@@ -11706,7 +11946,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                  fast->api_shader->minmax_source ||
                  fast->api_shader->min_lod_source ||
                  fast->api_shader->lod_bias_source ||
-                 fast->api_shader->long_texel_source))) {
+                 fast->api_shader->long_texel_source ||
+                 fast->api_shader->store_window_source))) {
       const struct hk_api_shader *api = fast->api_shader;
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       struct hk_lazy_twin_site site = {
@@ -11718,6 +11959,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
          .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+         .store_window_unemulated_mask =
+            hk_api_shader_store_window_unemulated_mask(api),
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = fast->last_root_ptr,
@@ -11847,7 +12090,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
               desc, cmd->state.cs.shader->minmax_set_mask)) ||
           cmd->state.cs.shader->min_lod_source ||
           cmd->state.cs.shader->lod_bias_source ||
-          cmd->state.cs.shader->long_texel_source)) &&
+          cmd->state.cs.shader->long_texel_source ||
+          cmd->state.cs.shader->store_window_source)) &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||
         cmd->state.cs.shader->compute_opt) &&
@@ -11919,6 +12163,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
       (s->info.agx3_root_reads & HK_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0 &&
       !api->sparse_bda_source && !api->lod_bias_source &&
       !(api->long_texel_source && api->late_desc_lazy_twin) &&
+      !(api->store_window_source && api->late_desc_lazy_twin) &&
+      !hk_api_shader_needs_store_window_twin(pdev, api) &&
       !hk_api_shader_needs_min_lod_twin(pdev, api) &&
       !api->border_source &&
       !api->minmax_source &&
@@ -12092,7 +12338,8 @@ static uint64_t
 hk_dispatch_indirect_buffer_addr(struct hk_cmd_buffer *cmd,
                                  struct hk_device *dev,
                                  const struct hk_buffer *buffer,
-                                 VkDeviceSize offset, uint64_t *sparse_map_addr)
+                                 VkDeviceSize offset, uint64_t *sparse_map_addr,
+                                 bool *reads_ro_shadow_out)
 {
    /* Arguments are normally read through the sparse read-only shadow, so that
     * a sparse resident buffer honours sparseResidencyNonResidentStrict: an
@@ -12141,6 +12388,7 @@ hk_dispatch_indirect_buffer_addr(struct hk_cmd_buffer *cmd,
       if (unlikely(res != VK_SUCCESS)) {
          vk_command_buffer_set_error(&cmd->vk, res);
          *sparse_map_addr = 0;
+         *reads_ro_shadow_out = false;
          return AGX_ZERO_PAGE_ADDRESS;
       }
    }
@@ -12148,7 +12396,27 @@ hk_dispatch_indirect_buffer_addr(struct hk_cmd_buffer *cmd,
    *sparse_map_addr = (use_primary && buffer->sparse_map)
                          ? hk_buffer_sparse_map_addr(buffer)
                          : 0;
-   return hk_buffer_address(buffer, offset, !use_primary);
+   *reads_ro_shadow_out = !use_primary && hk_buffer_reads_ro_shadow(dev, buffer);
+   return use_primary ? hk_buffer_address(buffer, offset, false)
+                      : hk_buffer_address_vdm_ro(buffer, offset);
+}
+
+static void
+hk_dispatch_indirect_prepare_ro_shadow(struct hk_cmd_buffer *cmd,
+                                       struct hk_device *dev)
+{
+   struct hk_cs *cs = cmd->current_cs.cs;
+   if (!cs || cs->stats.cmds == 0)
+      return;
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      /* Start the RO-shadow indirect dispatch in a fresh CDM stream so the
+       * preceding stream ends with FLUSH_MEMORY (dev->ro_shadow_live > 0). */
+      hk_cmd_buffer_end_compute(cmd);
+   } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
+      hk_cdm_ensure_flush_space(cmd, cs);
+      hk_cdm_visibility_flush(dev, cs, true);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -12164,11 +12432,16 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_buffer_note_qcopy_gpu_bound(dev, buffer);
 
    uint64_t sparse_map_addr;
+   bool reads_ro_shadow = false;
    const uint64_t addr = hk_dispatch_indirect_buffer_addr(
-      cmd, dev, buffer, offset, &sparse_map_addr);
+      cmd, dev, buffer, offset, &sparse_map_addr, &reads_ro_shadow);
    if (unlikely(cmd->vk.record_result != VK_SUCCESS))
       return;
+   if (unlikely(reads_ro_shadow))
+      hk_dispatch_indirect_prepare_ro_shadow(cmd, dev);
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
+   if (unlikely(reads_ro_shadow) && cmd->current_cs.cs)
+      cmd->current_cs.cs->reads_ro_shadow = true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -12184,14 +12457,20 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    /* Arguments in a sparse buffer are read as its buffer command reads them;
     * any other address is bound memory, read directly. */
    uint64_t offset = 0, sparse_map_addr = 0;
+   bool reads_ro_shadow = false;
    const struct hk_buffer *buffer = hk_address_command_buffer(
       dev, pInfo->addressRange.address, pInfo->addressFlags, &offset);
-   const uint64_t addr = buffer ? hk_dispatch_indirect_buffer_addr(
-                                     cmd, dev, buffer, offset, &sparse_map_addr)
-                                : pInfo->addressRange.address;
+   const uint64_t addr =
+      buffer ? hk_dispatch_indirect_buffer_addr(
+                  cmd, dev, buffer, offset, &sparse_map_addr, &reads_ro_shadow)
+             : pInfo->addressRange.address;
    if (unlikely(cmd->vk.record_result != VK_SUCCESS))
       return;
+   if (unlikely(reads_ro_shadow))
+      hk_dispatch_indirect_prepare_ro_shadow(cmd, dev);
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
+   if (unlikely(reads_ro_shadow) && cmd->current_cs.cs)
+      cmd->current_cs.cs->reads_ro_shadow = true;
 }
 
 static inline void
@@ -12716,8 +12995,9 @@ hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
       const bool multi_tri =
          twin_key.num_verts == HK_FS2CS_NUM_VERTS_MULTI_TRI;
       twin_key.roll_block_fast_loop =
-         hk_fs2cs_block_store_roll_fast_loop(dev->dev.chip, twin_key.rt_count,
-                                             multi_tri, fs_s->b.info.nr_gprs)
+         (site->fs2cs.key.roll_block_fast_loop ||
+          hk_fs2cs_block_store_roll_fast_loop(&dev->dev, twin_key.rt_count,
+                                              multi_tri, fs_s->b.info.nr_gprs))
             ? 1
             : 0;
    }
