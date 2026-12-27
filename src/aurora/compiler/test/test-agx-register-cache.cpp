@@ -304,10 +304,9 @@ TEST(DivergentLastUse, ReuseNoMaskedThreadNeedsIsMarked)
    EXPECT_TRUE(u_read->src[0].discard);
 }
 
-/* The rule follows the instruction set: AGX3B and AGX3C (Dynamic Caching) mark
- * the last use of ReuseNoMaskedThreadNeedsIsMarked, while AGX2 (register-cache
- * discard only) and AGX3D (static register count, unverified) keep no hints in
- * divergent control flow. */
+/* The rule follows the instruction set: AGX3B, AGX3C, and AGX3D mark
+ * the last use of ReuseNoMaskedThreadNeedsIsMarked from physical liveness,
+ * while AGX2 keeps no hints in divergent control flow. */
 TEST(DivergentLastUse, FollowsTheInstructionSet)
 {
    const struct {
@@ -317,7 +316,7 @@ TEST(DivergentLastUse, FollowsTheInstructionSet)
    } cases[] = {
       {AGX_ISA_ENCODING_AGX3B, false, true},
       {AGX_ISA_ENCODING_AGX3C, false, true},
-      {AGX_ISA_ENCODING_AGX3C, true, false},
+      {AGX_ISA_ENCODING_AGX3C, true, true},
       {AGX_ISA_ENCODING_AGX2, false, false},
    };
 
