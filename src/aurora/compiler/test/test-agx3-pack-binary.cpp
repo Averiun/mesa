@@ -11719,6 +11719,280 @@ TEST_F(AGX3PackBinary, LoopEntryNeverAddsCarriersToTheBody)
    }
 }
 
+/* Exhaustively verify unified AGX3B (6-bit) and AGX3C/AGX3D (8-bit) scoreboard
+ * wait encoding via agx3_decode across scoped barriers (f16..f21/f23),
+ * structured CF (cndst/cndef/cndend/b/bn + patch_branch), and AGX3C->AGX3D
+ * transcode wait preservation. */
+TEST_F(AGX3PackBinary, AGX3UnifiedWaitRoundTrip)
+{
+   struct enc_case {
+      enum agx_isa_encoding enc;
+      const agx3_table *table;
+      unsigned slots;
+   };
+   const struct enc_case cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, &agx3b_table, 6},
+      {AGX_ISA_ENCODING_AGX3C, &agx3c_table, 8},
+      {AGX_ISA_ENCODING_AGX3D, &agx3d_table, 8},
+   };
+   const enum agx3_barrier_scope scopes_b[] = {
+      AGX3_BARRIER_SCOPE_EXECUTION,
+      AGX3_BARRIER_SCOPE_THREADGROUP,
+      AGX3_BARRIER_SCOPE_DEVICE,
+      AGX3_BARRIER_SCOPE_TEXTURE,
+      AGX3_BARRIER_SCOPE_DEVICE_FENCE,
+      AGX3_BARRIER_SCOPE_TEXTURE_FENCE,
+      AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT,
+      AGX3_BARRIER_SCOPE_THREADGROUP_FENCE,
+      AGX3_BARRIER_SCOPE_IMAGEBLOCK,
+   };
+   const enum agx3_barrier_scope scopes_cd[] = {
+      AGX3_BARRIER_SCOPE_EXECUTION,
+      AGX3_BARRIER_SCOPE_THREADGROUP,
+      AGX3_BARRIER_SCOPE_DEVICE,
+      AGX3_BARRIER_SCOPE_TEXTURE,
+      AGX3_BARRIER_SCOPE_DEVICE_FENCE,
+      AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT,
+      AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP,
+      AGX3_BARRIER_SCOPE_MESH_PAYLOAD_ENTRY,
+      AGX3_BARRIER_SCOPE_OBJECT_PAYLOAD_EXIT,
+      AGX3_BARRIER_SCOPE_THREADGROUP_FENCE,
+      AGX3_BARRIER_SCOPE_SCS_PUBLISH,
+   };
+
+   auto decode_wait = [](const uint64_t f[AGX3_MAX_FIELDS], unsigned first,
+                         unsigned slots) -> uint16_t {
+      uint16_t got = 0;
+      for (unsigned bit = 0; bit < slots; ++bit)
+         if (f[first + bit])
+            got |= 1u << bit;
+      return got;
+   };
+
+   /* 1. Scoped barriers across AGX3B (64 masks) and AGX3C/AGX3D (256 masks). */
+   for (const struct enc_case &c : cases) {
+      const uint16_t max_masks = 1u << c.slots;
+      EXPECT_EQ(agx3_wait_slot_count(c.enc), c.slots);
+      EXPECT_EQ(agx3_wait_mask_all(c.enc), max_masks - 1u);
+      EXPECT_TRUE(agx3_wait_mask_valid(c.enc, max_masks - 1u));
+      EXPECT_FALSE(agx3_wait_mask_valid(c.enc, max_masks));
+
+      struct agx3_encoded_scoped_barrier sub = {};
+      ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+         c.enc, AGX3_BARRIER_SCOPE_SUBGROUP_SHARED, 0, &sub));
+      EXPECT_EQ(sub.length, 0u);
+      EXPECT_FALSE(agx3_pack_scoped_barrier_wait(
+         c.enc, AGX3_BARRIER_SCOPE_SUBGROUP_SHARED, 1, &sub));
+
+      const enum agx3_barrier_scope *scopes =
+         c.enc == AGX_ISA_ENCODING_AGX3B ? scopes_b : scopes_cd;
+      const unsigned nscopes = c.enc == AGX_ISA_ENCODING_AGX3B
+                                  ? ARRAY_SIZE(scopes_b)
+                                  : ARRAY_SIZE(scopes_cd);
+      for (unsigned s = 0; s < nscopes; ++s) {
+         const enum agx3_barrier_scope scope = scopes[s];
+         struct agx3_encoded_scoped_barrier base = {};
+         ASSERT_TRUE(agx3_pack_scoped_barrier(c.enc, scope, &base))
+            << "enc=" << c.enc << " scope=" << scope;
+         for (uint16_t wait = 0; wait < max_masks; ++wait) {
+            struct agx3_encoded_scoped_barrier enc = {};
+            ASSERT_TRUE(agx3_pack_scoped_barrier_wait(c.enc, scope, wait, &enc))
+               << "enc=" << c.enc << " scope=" << scope << " wait=" << wait;
+            ASSERT_EQ(enc.length, base.length);
+            ASSERT_GE(enc.length, 6u);
+            EXPECT_TRUE(agx3_scoped_barrier_matches_any_wait(c.enc, &base,
+                                                             enc.bytes));
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            const int32_t form =
+               agx3_decode(c.table, enc.bytes, 6, AGX3_MN_barrier, f);
+            ASSERT_GE(form, 0)
+               << "enc=" << c.enc << " scope=" << scope << " wait=" << wait;
+            const uint16_t expected =
+               (c.enc == AGX_ISA_ENCODING_AGX3B &&
+                scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT && wait == 0)
+                  ? 1u
+                  : wait;
+            EXPECT_EQ(decode_wait(f, 16, c.slots), expected)
+               << "enc=" << c.enc << " scope=" << scope << " wait=" << wait;
+            if (c.enc == AGX_ISA_ENCODING_AGX3D) {
+               struct agx3_encoded_scoped_barrier enc_c = {};
+               ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+                  AGX_ISA_ENCODING_AGX3C, scope, wait, &enc_c));
+               EXPECT_EQ(enc.length, enc_c.length);
+               EXPECT_EQ(memcmp(enc.bytes, enc_c.bytes, enc.length), 0)
+                  << "scope=" << scope << " wait=" << wait;
+            }
+         }
+         struct agx3_encoded_scoped_barrier bad = {};
+         EXPECT_FALSE(
+            agx3_pack_scoped_barrier_wait(c.enc, scope, max_masks, &bad));
+      }
+   }
+
+   /* 2. Structured CF waits (cndst, cndef, cndend, b/bn + patch_branch) across
+    * AGX3B (64 masks) and AGX3C/AGX3D (256 masks), plus Apple's observed AGX3B
+    * cndst wait=1 witness (0f 15 54 01). */
+   uint8_t witness[AGX3_CF_MAX_LENGTH] = {};
+   uint8_t wlen = 0;
+   ASSERT_TRUE(agx3_cf_cndst_wait(AGX_ISA_ENCODING_AGX3B, 0, false, 1, 1,
+                                  witness, &wlen));
+   ASSERT_EQ(wlen, 4u);
+   EXPECT_EQ(witness[0], 0x0f);
+   EXPECT_EQ(witness[1], 0x15);
+   EXPECT_EQ(witness[2], 0x54);
+   EXPECT_EQ(witness[3], 0x01);
+
+   const int64_t disps[] = {0, 2, -24, 0x1234, -0x1234};
+   for (const struct enc_case &c : cases) {
+      const uint16_t max_masks = 1u << c.slots;
+      uint8_t bytes[AGX3_CF_MAX_LENGTH] = {};
+      uint8_t len = 0;
+
+      EXPECT_FALSE(agx3_cf_cndst_wait(c.enc, 0, false, 1, max_masks, bytes, &len));
+      EXPECT_FALSE(agx3_cf_cndef_wait(c.enc, max_masks, bytes, &len));
+      EXPECT_FALSE(agx3_cf_cndend_wait(c.enc, 1, max_masks, bytes, &len));
+      EXPECT_FALSE(agx3_cf_branch_wait(c.enc, false, max_masks, bytes, &len));
+      EXPECT_FALSE(agx3_cf_branch_wait(c.enc, true, max_masks, bytes, &len));
+
+      for (uint16_t wait = 0; wait < max_masks; ++wait) {
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+
+         for (unsigned d = 1; d <= 2; ++d) {
+            for (unsigned slot : {0u, 6u}) {
+               const bool invert = (slot == 0 && d == 2);
+               ASSERT_TRUE(agx3_cf_cndst_wait(c.enc, slot, invert, d, wait,
+                                              bytes, &len))
+                  << "enc=" << c.enc << " slot=" << slot << " wait=" << wait;
+               ASSERT_GE(agx3_decode(c.table, bytes, len, AGX3_MN_cndst, f), 0);
+               EXPECT_EQ(decode_wait(f, 4, c.slots), wait);
+               EXPECT_EQ(f[12], d);
+               if (c.enc == AGX_ISA_ENCODING_AGX3D) {
+                  EXPECT_EQ(f[1], slot == 6 ? 0u : slot + 1u);
+                  EXPECT_EQ(f[0], slot == 6 ? (uint64_t)!invert : (uint64_t)invert);
+               } else {
+                  EXPECT_EQ(f[1], slot);
+                  EXPECT_EQ(f[0], (uint64_t)invert);
+               }
+            }
+
+            ASSERT_TRUE(agx3_cf_cndend_wait(c.enc, d, wait, bytes, &len))
+               << "enc=" << c.enc << " pop=" << d << " wait=" << wait;
+            ASSERT_GE(agx3_decode(c.table, bytes, len, AGX3_MN_cndend, f), 0);
+            EXPECT_EQ(decode_wait(f, 2, c.slots), wait);
+            EXPECT_EQ(f[10], d);
+         }
+
+         ASSERT_TRUE(agx3_cf_cndef_wait(c.enc, wait, bytes, &len))
+            << "enc=" << c.enc << " wait=" << wait;
+         ASSERT_GE(agx3_decode(c.table, bytes, len, AGX3_MN_cndef, f), 0);
+         EXPECT_EQ(decode_wait(f, 4, c.slots), wait);
+
+         for (bool is_bn : {false, true}) {
+            uint8_t tmpl[AGX3_CF_MAX_LENGTH] = {};
+            ASSERT_TRUE(agx3_cf_branch_wait(c.enc, is_bn, wait, tmpl, &len))
+               << "enc=" << c.enc << " bn=" << is_bn << " wait=" << wait;
+            EXPECT_EQ(len, AGX3_CF_BRANCH_LENGTH);
+
+            for (int64_t disp : disps) {
+               memcpy(bytes, tmpl, len);
+               ASSERT_TRUE(agx3_cf_patch_branch(c.enc, is_bn, bytes, disp));
+               ASSERT_GE(agx3_decode(c.table, bytes, len,
+                                     is_bn ? AGX3_MN_bn : AGX3_MN_b, f), 0);
+               EXPECT_EQ(decode_wait(f, 3, c.slots), wait);
+               EXPECT_EQ(f[20], 0u);
+               const uint64_t expected_disp =
+                  (uint64_t)disp & ((UINT64_C(1) << 48) - 1);
+               EXPECT_EQ(f[0], expected_disp);
+            }
+         }
+      }
+   }
+
+   /* 3. Verify AGX3C->AGX3D transcoding preserves 8-bit wait masks on
+    * barriers and structured control flow (cndst/cndef/cndend/b/bn). */
+   struct util_dynarray stream;
+   util_dynarray_init(&stream, mem_ctx);
+   auto append_bytes = [&](const uint8_t *p, uint8_t n) {
+      memcpy(util_dynarray_grow_bytes(&stream, 1, n), p, n);
+   };
+   struct agx3_encoded_scoped_barrier bar = {};
+   ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+      AGX_ISA_ENCODING_AGX3C, AGX3_BARRIER_SCOPE_DEVICE, 0x5a, &bar));
+   append_bytes(bar.bytes, bar.length);
+   ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+      AGX_ISA_ENCODING_AGX3C, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT, 0xa5,
+      &bar));
+   append_bytes(bar.bytes, bar.length);
+
+   uint8_t cf[AGX3_CF_MAX_LENGTH] = {};
+   uint8_t cflen = 0;
+   const unsigned cndst_off = stream.size;
+   ASSERT_TRUE(agx3_cf_cndst_wait(AGX_ISA_ENCODING_AGX3C, 6, false, 2, 0xc3, cf,
+                                  &cflen));
+   append_bytes(cf, cflen);
+   ASSERT_TRUE(agx3_cf_cndef_wait(AGX_ISA_ENCODING_AGX3C, 0x3c, cf, &cflen));
+   append_bytes(cf, cflen);
+   const unsigned bn_off = stream.size;
+   ASSERT_TRUE(agx3_cf_branch_wait(AGX_ISA_ENCODING_AGX3C, true, 0x99, cf,
+                                   &cflen));
+   append_bytes(cf, cflen);
+   const unsigned b_off = stream.size;
+   ASSERT_TRUE(agx3_cf_branch_wait(AGX_ISA_ENCODING_AGX3C, false, 0x66, cf,
+                                   &cflen));
+   append_bytes(cf, cflen);
+   const unsigned cndend_off = stream.size;
+   ASSERT_TRUE(agx3_cf_cndend_wait(AGX_ISA_ENCODING_AGX3C, 2, 0xff, cf, &cflen));
+   append_bytes(cf, cflen);
+   struct agx3_encoded_end end_ins = {};
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3C, &end_ins));
+   append_bytes(end_ins.bytes, end_ins.length);
+
+   uint8_t *raw = static_cast<uint8_t *>(stream.data);
+   ASSERT_TRUE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3C, true, raw + bn_off,
+                                    (int64_t)cndend_off - (int64_t)bn_off));
+   ASSERT_TRUE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3C, false, raw + b_off,
+                                    (int64_t)cndst_off - (int64_t)b_off));
+
+   const char *why = NULL;
+   unsigned fail_off = 0;
+   ASSERT_TRUE(agx3_transcode_agx3d(&stream, 0, &why, &fail_off))
+      << (why ? why : "unknown") << " at " << fail_off;
+
+   const struct {
+      enum agx3_mnemonic mn;
+      unsigned wait_first;
+      uint16_t wait;
+   } expected_seq[] = {
+      {AGX3_MN_barrier, 16, 0x5a},
+      {AGX3_MN_barrier, 16, 0xa5},
+      {AGX3_MN_barrier, 16, 0x00},
+      {AGX3_MN_cndst, 4, 0xc3},
+      {AGX3_MN_cndef, 4, 0x3c},
+      {AGX3_MN_bn, 3, 0x99},
+      {AGX3_MN_b, 3, 0x66},
+      {AGX3_MN_cndend, 2, 0xff},
+      {AGX3_MN_end, 0, 0},
+   };
+   const uint8_t *dcode = static_cast<const uint8_t *>(stream.data);
+   unsigned off = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(expected_seq); ++i) {
+      ASSERT_LT(off, stream.size) << "step=" << i;
+      const int ilen = agx3d_instr_length(dcode + off, stream.size - off, NULL);
+      ASSERT_GT(ilen, 0) << "step=" << i << " off=" << off;
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      ASSERT_GE(agx3_decode(&agx3d_table, dcode + off, (unsigned)ilen,
+                            expected_seq[i].mn, f), 0)
+         << "step=" << i << " off=" << off;
+      if (expected_seq[i].mn != AGX3_MN_end) {
+         EXPECT_EQ(decode_wait(f, expected_seq[i].wait_first, 8),
+                   expected_seq[i].wait)
+            << "step=" << i;
+      }
+      off += (unsigned)ilen;
+   }
+   EXPECT_EQ(off, stream.size);
+}
+
 /* Build: loop { load r4; [if (r8 < r10) { break }] break if (r0 < r2);
  * [store r4] } store r4. When the body consumes its load after the break,
  * the lanes that stay retire it before the backedge, and the lanes that

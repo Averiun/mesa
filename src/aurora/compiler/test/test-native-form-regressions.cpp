@@ -6013,13 +6013,17 @@ TEST(NativeForms, M5TextureFenceWitnesses)
       {AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT, 0,
        {0x87, 0x26, 0x00, 0x06, 0x00, 0x00, 0x87, 0x1e, 0x00, 0x06, 0x00, 0x00}},
    };
-   for (const auto &r : rows) {
-      agx3_encoded_scoped_barrier enc = {};
-      ASSERT_TRUE(agx3_pack_scoped_barrier_wait(AGX_ISA_ENCODING_AGX3C,
-                                                r.scope, r.wait, &enc))
-         << r.scope << " " << r.wait;
-      EXPECT_EQ(std::vector<uint8_t>(enc.bytes, enc.bytes + enc.length),
-                r.native) << r.scope << " " << r.wait;
+   for (enum agx_isa_encoding encoding :
+        {AGX_ISA_ENCODING_AGX3C, AGX_ISA_ENCODING_AGX3D}) {
+      for (const auto &r : rows) {
+         agx3_encoded_scoped_barrier enc = {};
+         ASSERT_TRUE(
+            agx3_pack_scoped_barrier_wait(encoding, r.scope, r.wait, &enc))
+            << encoding << " " << r.scope << " " << r.wait;
+         EXPECT_EQ(std::vector<uint8_t>(enc.bytes, enc.bytes + enc.length),
+                   r.native)
+            << encoding << " " << r.scope << " " << r.wait;
+      }
    }
 
    agx3_encoded_scoped_barrier enc = {};
@@ -6028,11 +6032,31 @@ TEST(NativeForms, M5TextureFenceWitnesses)
       &enc));
    EXPECT_FALSE(agx3_pack_scoped_barrier(
       AGX_ISA_ENCODING_AGX3C, AGX3_BARRIER_SCOPE_TEXTURE_FENCE, &enc));
-   EXPECT_FALSE(agx3_pack_scoped_barrier_wait(
+   EXPECT_FALSE(agx3_pack_scoped_barrier(
+      AGX_ISA_ENCODING_AGX3D, AGX3_BARRIER_SCOPE_TEXTURE_FENCE, &enc));
+   EXPECT_TRUE(agx3_pack_scoped_barrier_wait(
       AGX_ISA_ENCODING_AGX3B, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT, 0x2,
       &enc));
+   EXPECT_EQ(enc.bytes[1], 0x24);
    EXPECT_FALSE(agx3_pack_scoped_barrier_wait(
-      AGX_ISA_ENCODING_AGX3C, AGX3_BARRIER_SCOPE_DEVICE, 0x2, &enc));
+      AGX_ISA_ENCODING_AGX3B, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT, 0x40,
+      &enc));
+   for (enum agx_isa_encoding encoding :
+        {AGX_ISA_ENCODING_AGX3C, AGX_ISA_ENCODING_AGX3D}) {
+      agx3_encoded_scoped_barrier base_dev = {};
+      ASSERT_TRUE(agx3_pack_scoped_barrier(encoding, AGX3_BARRIER_SCOPE_DEVICE,
+                                           &base_dev));
+      EXPECT_TRUE(agx3_pack_scoped_barrier_wait(
+         encoding, AGX3_BARRIER_SCOPE_DEVICE, 0x2, &enc));
+      EXPECT_EQ(enc.length, 6u);
+      EXPECT_EQ(enc.bytes[5], 0x08);
+      EXPECT_TRUE(agx3_scoped_barrier_matches_any_wait(encoding, &base_dev,
+                                                       enc.bytes));
+      EXPECT_FALSE(agx3_pack_scoped_barrier_wait(
+         encoding, AGX3_BARRIER_SCOPE_DEVICE, 0x100, &enc));
+      EXPECT_FALSE(agx3_pack_scoped_barrier_wait(
+         encoding, AGX3_BARRIER_SCOPE_SUBGROUP_SHARED, 0x1, &enc));
+   }
 }
 
 /* Each AGX3C image write's fence waits on that write's own result slot in
