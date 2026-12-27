@@ -11229,6 +11229,153 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
    return stopped && cf_depth == 0 && (dense_wide || sparse_high) ? output_count : 0;
 }
 
+/* Validate early interleaved vertex output writeout on AGX3C (G17G/M5 and
+ * G18G/M6): every vertex store must target a unique immediate output slot at
+ * cf_depth == 0 outside any loop, STOP must sit only in the final block at
+ * cf_depth == 0, CF nesting must be balanced, and no image write, ZS emit, or
+ * sample-mask write may follow the first store. Texture reads and subsequent
+ * loops remain valid: on G18G vertex outputs occupy a disjoint staging region
+ * above all texture reads, on G17G staging_banks tracks every live UVSW slot
+ * against overlapping staging users, and retire_before_cf retires in-flight
+ * UVSWs before any CF/loop entry. */
+static bool
+agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
+{
+   if (enc != AGX_ISA_ENCODING_AGX3C || !ctx->early_vertex_outputs ||
+       ctx->stage != MESA_SHADER_VERTEX || ctx->is_preamble ||
+       list_is_empty(&ctx->blocks))
+      return false;
+
+   unsigned num_blocks = 0, max_bidx = 0;
+   agx_block *output_block = NULL;
+   agx_foreach_block(ctx, block) {
+      num_blocks++;
+      max_bidx = MAX2(max_bidx, block->index);
+      output_block = block;
+   }
+
+   unsigned *ord_of_idx = calloc(max_bidx + 1u, sizeof(*ord_of_idx));
+   bool *in_loop = calloc(num_blocks, sizeof(*in_loop));
+   if (!ord_of_idx || !in_loop) {
+      free(ord_of_idx);
+      free(in_loop);
+      return false;
+   }
+
+   {
+      unsigned ord = 0;
+      agx_foreach_block(ctx, block)
+         ord_of_idx[block->index] = ord++;
+   }
+
+   {
+      unsigned ord = 0;
+      agx_foreach_block(ctx, block) {
+         if (block->loop_header)
+            in_loop[ord] = true;
+         agx_foreach_instr_in_block(block, I) {
+            if (I->op == AGX_OPCODE_WHILE_ICMP ||
+                I->op == AGX_OPCODE_WHILE_FCMP ||
+                I->op == AGX_OPCODE_BREAK ||
+                I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+                I->op == AGX_OPCODE_BREAK_IF_FCMP ||
+                I->op == AGX_OPCODE_JMP_EXEC_ANY) {
+               in_loop[ord] = true;
+            }
+            if ((I->op == AGX_OPCODE_JMP_EXEC_ANY ||
+                 I->op == AGX_OPCODE_JMP_EXEC_NONE ||
+                 I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER) &&
+                I->target) {
+               const unsigned dst = ord_of_idx[I->target->index];
+               if (dst <= ord) {
+                  for (unsigned k = dst; k <= ord; ++k)
+                     in_loop[k] = true;
+               }
+            }
+         }
+         ord++;
+      }
+   }
+
+   bool outputs[AGX3_MAX_VERTEX_OUTPUTS] = {false};
+   unsigned output_count = 0;
+   bool stopped = false;
+   unsigned cf_depth = 0;
+   unsigned block_ord = 0;
+   bool ok = true;
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (stopped) {
+            ok = false;
+            goto out;
+         }
+         switch (I->op) {
+         case AGX_OPCODE_STOP:
+            if (block != output_block || cf_depth != 0) {
+               ok = false;
+               goto out;
+            }
+            stopped = true;
+            break;
+         case AGX_OPCODE_ST_VARY:
+         case AGX_OPCODE_ST_VARY_MUL_AGX3:
+         case AGX_OPCODE_ST_VARY_FMA_AGX3:
+            if (cf_depth != 0 || in_loop[block_ord] || I->nr_dests != 0 ||
+                I->nr_srcs < 2 || I->src[0].type != AGX_INDEX_IMMEDIATE ||
+                I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
+                outputs[I->src[0].value] ||
+                (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1]) &&
+                 !agx3_vary_uniform32(enc, I->src[1]) &&
+                 !agx3_vary_imm32(enc, I->src[1])) ||
+                agx_channels(I->src[1]) != 1) {
+               ok = false;
+               goto out;
+            }
+            outputs[I->src[0].value] = true;
+            output_count++;
+            break;
+         case AGX_OPCODE_IF_ICMP:
+         case AGX_OPCODE_IF_FCMP:
+            cf_depth++;
+            break;
+         case AGX_OPCODE_ELSE_ICMP:
+         case AGX_OPCODE_ELSE_FCMP:
+            if (cf_depth == 0) {
+               ok = false;
+               goto out;
+            }
+            break;
+         case AGX_OPCODE_POP_EXEC:
+            if (I->nest > cf_depth) {
+               ok = false;
+               goto out;
+            }
+            cf_depth -= I->nest;
+            break;
+         case AGX_OPCODE_IMAGE_WRITE:
+         case AGX_OPCODE_ZS_EMIT:
+         case AGX_OPCODE_ZS_EMIT_AGX3:
+         case AGX_OPCODE_SAMPLE_MASK:
+         case AGX_OPCODE_SAMPLE_MASK_AGX3:
+            if (output_count) {
+               ok = false;
+               goto out;
+            }
+            break;
+         default:
+            break;
+         }
+      }
+      block_ord++;
+   }
+
+out:
+   free(ord_of_idx);
+   free(in_loop);
+   return ok && stopped && cf_depth == 0 && output_count > 0;
+}
+
 /* The sources of a dense terminal store bundle cannot be overwritten before
  * their injected staging COPY reads retire. Each six-store batch must use all
  * six distinct scoreboard slots, assigned by batch position rather than
@@ -17310,16 +17457,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       (ctx->key->g17p_sparse_vertex_outputs && g17p_output_count > 0 &&
        agx3_outputs_leave_staging_alone(ctx)) ||
       g17p_firefox_dense_outputs;
-   /* Nonterminal AGX3B vertex outputs interleaved with loads/ALU: pipeline
+   /* Nonterminal AGX3 vertex outputs interleaved with loads/ALU: pipeline
     * each contiguous run of up to nslots stores into distinct staging halves
     * and flush their UVSWs before the next non-store instruction, retiring
     * every staging COPY's GPR read on the UVSW wait without band r0 carriers
     * or unrelated load drains. Legacy single-source and the exact Firefox
     * suffix keep their existing wire shapes. */
    const bool early_vertex_outputs =
-      ctx->early_vertex_outputs && g17p_user_output_protocol &&
-      !g17p_terminal_outputs && !g17p_legacy_single_source &&
-      !g17p_firefox_dense_outputs && agx3_outputs_leave_staging_alone(ctx);
+      (ctx->early_vertex_outputs && g17p_user_output_protocol &&
+       !g17p_terminal_outputs && !g17p_legacy_single_source &&
+       !g17p_firefox_dense_outputs && agx3_outputs_leave_staging_alone(ctx)) ||
+      agx3_agx3c_early_vertex_outputs_ok(ctx, enc);
    unsigned g17p_outputs_staged = 0;
    agx3_early_uvsw_batch early_uvsw_batch = {{0}};
    unsigned early_uvsw_batch_len = 0;
@@ -18931,7 +19079,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                const uint16_t next_slot_bit =
                   (uint16_t)(1u << (res[k].slot - 1));
                const uint16_t next_half =
-                  agx3_g17p_output_staging_half(I->src[0].value);
+                  g17p_user_output_protocol
+                     ? agx3_g17p_output_staging_half(I->src[0].value)
+                     : (uint16_t)(g18g_output_staging_base +
+                                  2 * (res[k].slot - 1));
                if (res[k].war_mask != 0 ||
                    (early_uvsw_batch_slots & (res[k].wait_mask | next_slot_bit)))
                   flush_batch = true;
@@ -20540,9 +20691,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   agx3_staging_forget(&staging_banks, staging_conflicts);
                }
             }
+            const bool defer_uvsw = g17p_position_protocol ||
+                                    g17p_user_output_protocol ||
+                                    early_vertex_outputs;
             if (!agx3_emit_uvsw(ctx, emission, enc, I, staging_half, stage_slot,
-                                stage_wait, g17p_position_protocol ||
-                                            g17p_user_output_protocol))
+                                stage_wait, defer_uvsw))
                AGX3_REFUSE(I);
             ctx->agx3_staging_halfs =
                MAX2(ctx->agx3_staging_halfs, staging_half + 2);
@@ -20551,7 +20704,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             g18g_other_staging_end =
                MAX2(g18g_other_staging_end, staging_half + 2);
             outstanding &= (uint16_t)~stage_wait;
-            if (!g17p_position_protocol && !g17p_user_output_protocol) {
+            if (!defer_uvsw) {
                /* UVSW consumes its two staging halves asynchronously and
                 * signals stage_slot (f12) when done. Hold those halves in
                 * staging_banks and keep stage_slot outstanding so a following
