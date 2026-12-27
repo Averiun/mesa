@@ -907,6 +907,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A parked submission that needs a decompression pass is submitted from
+  # vkSignalSemaphore without waiting for itself.
+  foreach chip : ['g15g', 'g16g', 'g17p']
+    test(
+      'hk-' + chip + '-storage-prep-parked',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_storage_prep_parked_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Draws of one and of several instances in a pass that changes nothing else:
   # each links a fragment program for its instance count.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
