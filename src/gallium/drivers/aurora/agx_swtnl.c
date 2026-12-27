@@ -1460,6 +1460,61 @@ agx_swtnl_init(struct agx_context *ctx)
    return true;
 }
 
+#define AGX_SWTNL_SHADER_CACHE_LIMIT 256u
+
+struct agx_swtnl_cached_shader {
+   void *shader;
+   mesa_shader_stage type;
+   bool failed;
+};
+
+static void
+agx_swtnl_delete_entry(struct agx_context *ctx,
+                       struct agx_swtnl_cached_shader *entry)
+{
+   if (!entry)
+      return;
+
+   if (entry->shader && ctx->swtnl_draw) {
+      switch (entry->type) {
+      case MESA_SHADER_VERTEX:
+         if (ctx->swtnl_draw->vs.vertex_shader == entry->shader)
+            draw_bind_vertex_shader(ctx->swtnl_draw, NULL);
+         draw_delete_vertex_shader(ctx->swtnl_draw, entry->shader);
+         break;
+      case MESA_SHADER_TESS_CTRL:
+         if (ctx->swtnl_draw->tcs.tess_ctrl_shader == entry->shader)
+            draw_bind_tess_ctrl_shader(ctx->swtnl_draw, NULL);
+         draw_delete_tess_ctrl_shader(ctx->swtnl_draw, entry->shader);
+         break;
+      case MESA_SHADER_TESS_EVAL:
+         if (ctx->swtnl_draw->tes.tess_eval_shader == entry->shader)
+            draw_bind_tess_eval_shader(ctx->swtnl_draw, NULL);
+         draw_delete_tess_eval_shader(ctx->swtnl_draw, entry->shader);
+         break;
+      case MESA_SHADER_GEOMETRY:
+         if (ctx->swtnl_draw->gs.geometry_shader == entry->shader)
+            draw_bind_geometry_shader(ctx->swtnl_draw, NULL);
+         draw_delete_geometry_shader(ctx->swtnl_draw, entry->shader);
+         break;
+      default:
+         break;
+      }
+   }
+   FREE(entry);
+}
+
+static void
+agx_swtnl_clear_shaders(struct agx_context *ctx)
+{
+   if (!ctx->swtnl_shaders)
+      return;
+
+   hash_table_u64_foreach(ctx->swtnl_shaders, entry)
+      agx_swtnl_delete_entry(ctx, entry.data);
+   _mesa_hash_table_u64_clear(ctx->swtnl_shaders);
+}
+
 void
 agx_swtnl_destroy(struct agx_context *ctx)
 {
@@ -1471,6 +1526,12 @@ agx_swtnl_destroy(struct agx_context *ctx)
          ctx->base.delete_vs_state(&ctx->base, entry.data);
       _mesa_hash_table_u64_destroy(ctx->swtnl_vs);
       ctx->swtnl_vs = NULL;
+   }
+
+   if (ctx->swtnl_shaders) {
+      agx_swtnl_clear_shaders(ctx);
+      _mesa_hash_table_u64_destroy(ctx->swtnl_shaders);
+      ctx->swtnl_shaders = NULL;
    }
 
    /* The vbuf stage owns the render. */
@@ -2094,7 +2155,7 @@ agx_swtnl_can_interpret(nir_shader *nir)
    return true;
 }
 
-/* The draw module's copy of a shader, created on first use. */
+/* The draw module's per-context copy of a shader, created on first use. */
 static void *
 agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 {
@@ -2102,11 +2163,28 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
       return NULL;
 
    agx_shader_wait_ready(so);
-   if (so->swtnl_shader || so->swtnl_failed)
-      return so->swtnl_shader;
+
+   const uint64_t key = agx_shader_ctx_cache_key(so);
+   if (ctx->swtnl_shaders) {
+      struct agx_swtnl_cached_shader *cached =
+         _mesa_hash_table_u64_search(ctx->swtnl_shaders, key);
+      if (cached)
+         return cached->shader;
+   } else {
+      ctx->swtnl_shaders = _mesa_hash_table_u64_create(NULL);
+      if (!ctx->swtnl_shaders)
+         return NULL;
+   }
+
+   struct agx_swtnl_cached_shader *entry =
+      CALLOC_STRUCT(agx_swtnl_cached_shader);
+   if (!entry)
+      return NULL;
+   entry->type = so->type;
 
    if (!so->early_serialized_nir.data || !so->early_serialized_nir.size) {
-      so->swtnl_failed = true;
+      entry->failed = true;
+      _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
       return NULL;
    }
 
@@ -2115,13 +2193,15 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
                     so->early_serialized_nir.size);
    nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
    if (!nir) {
-      so->swtnl_failed = true;
+      entry->failed = true;
+      _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
       return NULL;
    }
    agx_swtnl_lower_for_draw(nir);
    if (!ctx->swtnl_draw->llvm && !agx_swtnl_can_interpret(nir)) {
       ralloc_free(nir);
-      so->swtnl_failed = true;
+      entry->failed = true;
+      _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
       return NULL;
    }
 
@@ -2133,13 +2213,13 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 
    switch (so->type) {
    case MESA_SHADER_VERTEX:
-      so->swtnl_shader = draw_create_vertex_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_vertex_shader(ctx->swtnl_draw, &state);
       break;
    case MESA_SHADER_TESS_CTRL:
-      so->swtnl_shader = draw_create_tess_ctrl_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_tess_ctrl_shader(ctx->swtnl_draw, &state);
       break;
    case MESA_SHADER_TESS_EVAL:
-      so->swtnl_shader = draw_create_tess_eval_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_tess_eval_shader(ctx->swtnl_draw, &state);
       break;
    case MESA_SHADER_GEOMETRY:
       /* The interpreter runs geometry shaders from TGSI only. nir_to_tgsi
@@ -2151,7 +2231,7 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
          if (!state.tokens)
             break;
       }
-      so->swtnl_shader = draw_create_geometry_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_geometry_shader(ctx->swtnl_draw, &state);
       if (state.type == PIPE_SHADER_IR_TGSI)
          FREE((void *)state.tokens);
       break;
@@ -2160,44 +2240,40 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
    }
 
    /* On success the draw module owns the NIR. */
-   if (!so->swtnl_shader) {
+   if (!entry->shader) {
       ralloc_free(nir);
-      so->swtnl_failed = true;
+      entry->failed = true;
    }
-   return so->swtnl_shader;
+   _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
+   return entry->shader;
+}
+
+void *
+agx_swtnl_lookup_shader(struct agx_context *ctx,
+                        const struct agx_uncompiled_shader *so)
+{
+   if (!ctx || !so || !ctx->swtnl_shaders)
+      return NULL;
+
+   struct agx_swtnl_cached_shader *entry = _mesa_hash_table_u64_search(
+      ctx->swtnl_shaders, agx_shader_ctx_cache_key(so));
+   return entry ? entry->shader : NULL;
 }
 
 void
 agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 {
-   if (!ctx || !so || !so->swtnl_shader || !ctx->swtnl_draw)
+   if (!ctx || !so || !ctx->swtnl_shaders)
       return;
 
-   switch (so->type) {
-   case MESA_SHADER_VERTEX:
-      if (ctx->swtnl_draw->vs.vertex_shader == so->swtnl_shader)
-         draw_bind_vertex_shader(ctx->swtnl_draw, NULL);
-      draw_delete_vertex_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   case MESA_SHADER_TESS_CTRL:
-      if (ctx->swtnl_draw->tcs.tess_ctrl_shader == so->swtnl_shader)
-         draw_bind_tess_ctrl_shader(ctx->swtnl_draw, NULL);
-      draw_delete_tess_ctrl_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   case MESA_SHADER_TESS_EVAL:
-      if (ctx->swtnl_draw->tes.tess_eval_shader == so->swtnl_shader)
-         draw_bind_tess_eval_shader(ctx->swtnl_draw, NULL);
-      draw_delete_tess_eval_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   case MESA_SHADER_GEOMETRY:
-      if (ctx->swtnl_draw->gs.geometry_shader == so->swtnl_shader)
-         draw_bind_geometry_shader(ctx->swtnl_draw, NULL);
-      draw_delete_geometry_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   default:
-      break;
-   }
-   so->swtnl_shader = NULL;
+   const uint64_t key = agx_shader_ctx_cache_key(so);
+   struct agx_swtnl_cached_shader *entry =
+      _mesa_hash_table_u64_search(ctx->swtnl_shaders, key);
+   if (!entry)
+      return;
+
+   _mesa_hash_table_u64_remove(ctx->swtnl_shaders, key);
+   agx_swtnl_delete_entry(ctx, entry);
 }
 
 /*
@@ -2233,7 +2309,8 @@ agx_swtnl_applies(struct agx_context *ctx)
    const bool vs_layer =
       vs && vs->info.writes_layer &&
       (util_framebuffer_get_num_layers(&ctx->framebuffer) > 1 ||
-       (ctx->streamout.num_targets && vs->has_xfb_info && !vs->xfb_cpu_vs));
+       (ctx->streamout.num_targets && vs->has_xfb_info &&
+        !vs->xfb_cpu_eligible));
    if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader && !vs_layer)
       return false;
@@ -2493,6 +2570,15 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct agx_uncompiled_shader *gs = ctx->stage[MESA_SHADER_GEOMETRY].shader;
    if (!vs || !ctx->rast || !ctx->attributes)
       return;
+
+   /* Bound per-context cache growth when shared shaders are deleted on other
+    * contexts. All draw stages are unbound at the end of agx_swtnl_draw(). */
+   if (ctx->swtnl_shaders &&
+       _mesa_hash_table_u64_num_entries(ctx->swtnl_shaders) >=
+          AGX_SWTNL_SHADER_CACHE_LIMIT &&
+       !draw->vs.vertex_shader && !draw->tcs.tess_ctrl_shader &&
+       !draw->tes.tess_eval_shader && !draw->gs.geometry_shader)
+      agx_swtnl_clear_shaders(ctx);
 
    void *dvs = agx_swtnl_shader(ctx, vs);
    void *dtcs = tcs ? agx_swtnl_shader(ctx, tcs) : NULL;
