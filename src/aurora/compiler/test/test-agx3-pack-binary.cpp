@@ -38023,3 +38023,342 @@ TEST_F(AGX3PackBinary, G18GFixedBankSampleLazyLifetimeAndFoldedConflict)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST_F(AGX3PackBinary, ShiftImadMovInlineStagingEncodesAndTranscodes)
+{
+   enum {
+      MODE_AGX3B = 0,
+      MODE_AGX3C = 1,
+      MODE_AGX3D = 2,
+   };
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      for (unsigned kind = 0; kind < 9; ++kind) {
+         /* 16-bit masked BFEIL and 16-bit ASR are AGX3C/AGX3D only. */
+         if (mode == MODE_AGX3B && (kind == 3 || kind == 5))
+            continue;
+         SCOPED_TRACE(::testing::Message()
+                      << "mode=" << mode << " kind=" << kind);
+         const enum agx_isa_encoding enc =
+            mode == MODE_AGX3B ? AGX_ISA_ENCODING_AGX3B
+                               : AGX_ISA_ENCODING_AGX3C;
+         agx_builder *b = builder(enc);
+         if (mode == MODE_AGX3D)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         agx_instr *p0 = nullptr;
+         enum agx3_mnemonic expect_mn = AGX3_MN_NONE;
+         agx_index r0 = agx_register(0, AGX_SIZE_32);
+         r0.kill = r0.discard = true;
+         agx_index r2 = agx_register(2, AGX_SIZE_32);
+         r2.kill = r2.discard = true;
+         agx_index r1h = agx_register(1, AGX_SIZE_16);
+         r1h.kill = r1h.discard = true;
+
+         if (kind == 0) {
+            /* BFI (sll): r0 << 4 */
+            p0 = agx_bfi_to(b, agx_null(), agx_zero(), r0, agx_immediate(4), 0);
+            expect_mn = AGX3_MN_sll;
+         } else if (kind == 1) {
+            /* BFEIL unmasked (srl): r0 >> 16 */
+            p0 = agx_bfeil_to(b, agx_null(), agx_zero(), r0, agx_immediate(16),
+                              0);
+            expect_mn = AGX3_MN_srl;
+         } else if (kind == 2) {
+            /* BFEIL masked 32-bit (srl): (r0 >> 3) & ((1 << 5) - 1) */
+            p0 = agx_bfeil_to(b, agx_null(), agx_zero(), r0, agx_immediate(3),
+                              5);
+            expect_mn = AGX3_MN_srl;
+         } else if (kind == 3) {
+            /* BFEIL masked 16-bit (srl, AGX3C/AGX3D) */
+            p0 = agx_bfeil_to(b, agx_null(), agx_zero(), r1h, agx_immediate(4),
+                              6);
+            expect_mn = AGX3_MN_srl;
+         } else if (kind == 4) {
+            /* ASR 32-bit (sra): (int)r0 >> 5 */
+            p0 = agx_asr_to(b, agx_null(), r0, agx_immediate(5));
+            expect_mn = AGX3_MN_sra;
+         } else if (kind == 5) {
+            /* ASR 16-bit (sra, AGX3C/AGX3D): (int16)r1h >> 3 */
+            p0 = agx_asr_to(b, agx_null(), r1h, agx_immediate(3));
+            expect_mn = AGX3_MN_sra;
+         } else if (kind == 6) {
+            /* IMAD (imadd / imadd32): r0 * 13 + r2 */
+            p0 = agx_imad_to(b, agx_null(), r0, agx_immediate(13), r2, 0);
+            expect_mn = mode == MODE_AGX3B ? AGX3_MN_imadd : AGX3_MN_imadd32;
+         } else if (kind == 7) {
+            /* MOV 16->32 zero-extend (preserved across agx_lower_pseudo) */
+            p0 = agx_mov_to(b, agx_null(), r1h);
+            expect_mn = mode == MODE_AGX3B ? AGX3_MN_iadd : AGX3_MN_iadd32;
+         } else {
+            /* BITOP mov1 16->32 zero-extend */
+            p0 = agx_bitop_to(b, agx_null(), r1h, agx_zero(), AGX3_SEL_TT_MOV);
+            expect_mn = mode == MODE_AGX3B ? AGX3_MN_iadd : AGX3_MN_iadd32;
+         }
+
+         /* Verify SSA probe accepts killed normal sources. */
+         agx_instr probe = *p0;
+         agx_index probe_dest = agx_get_index(100, AGX_SIZE_32);
+         agx_index probe_srcs[4] = {};
+         probe.dest = &probe_dest;
+         probe.src = probe_srcs;
+         for (unsigned s = 0; s < p0->nr_srcs; ++s) {
+            probe_srcs[s] = p0->src[s];
+            if (probe_srcs[s].type == AGX_INDEX_REGISTER) {
+               const enum agx_size sz = probe_srcs[s].size;
+               const bool kill = probe_srcs[s].kill;
+               probe_srcs[s] = agx_get_index(101 + s, sz);
+               probe_srcs[s].kill = kill;
+            }
+         }
+         uint8_t probe_bytes[16], probe_len = 0;
+         const uint16_t probe_wait = mode == MODE_AGX3B ? 0x3fu : 0xffu;
+         ASSERT_TRUE(agx3_encode_inline_stage_alu(b->shader, &probe, true, true,
+                                                  0, 2, probe_wait, probe_bytes,
+                                                  &probe_len));
+
+         p0->dest[0].size = AGX_SIZE_32;
+         p0->agx3_tex_coord_stage = true;
+         p0->agx3_inline_stage = true;
+         p0->agx3_tex_coord_start = true;
+         p0->agx3_tex_coord_component = 0;
+
+         agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0,
+                                        AGX3_SPLIT_WRITE_SRCS);
+         w->dim = AGX_DIM_2D;
+         w->format = AGX_FORMAT_I8;
+         w->agx3_split_write_data = true;
+         w->agx3_split_write_coords = true;
+         w->agx3_inline_stage = true;
+         w->src[0] = agx_null();
+         w->src[1] = agx_register(10, AGX_SIZE_32);
+         w->src[2] = agx_immediate(0);
+         w->src[3] = agx_uniform(20, AGX_SIZE_64);
+         w->src[4] = agx_uniform(24, AGX_SIZE_32);
+         w->src[5] = agx_register(4, AGX_SIZE_32);
+         w->src[6] = agx_register(6, AGX_SIZE_32);
+         w->src[7] = agx_register(8, AGX_SIZE_32);
+         w->src[8] = agx_immediate32(0);
+         w->src[9] = agx_null();
+         agx_builder_insert(&b->cursor, w);
+         agx_stop(b);
+
+         /* Ensure agx_lower_pseudo preserves inline-staged MOV. */
+         agx_lower_pseudo(b->shader);
+
+         agx3_native_stats = {};
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         /* 3 unfused data components + 1 unfused coord (x; y is immediate 0) */
+         EXPECT_LE(agx3_native_stats.staging_copies, 4u);
+
+         const agx3_table *tbl = &agx3c_table;
+         if (mode == MODE_AGX3B) {
+            tbl = &agx3b_table;
+         } else if (mode == MODE_AGX3D) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            tbl = &agx3d_table;
+         }
+
+         const uint8_t *p = (const uint8_t *)bin.data;
+         const size_t n = bin.size;
+         bool saw = false;
+         for (size_t off = 0; off < n;) {
+            const int len =
+               mode == MODE_AGX3B
+                  ? agx3b_instr_length(p + off, n - off, NULL)
+                  : mode == MODE_AGX3C
+                       ? agx3c_instr_length(p + off, n - off, NULL)
+                       : agx3d_instr_length(p + off, n - off, NULL);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {};
+            if (agx3_decode(tbl, p + off, (unsigned)len, expect_mn, f) >= 0 &&
+                f[9] == 5 && f[12] >= 1) {
+               saw = true;
+            }
+            off += (unsigned)len;
+         }
+         EXPECT_TRUE(saw);
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, InlineStagingRewritesDeadSplitMovAndRespectsLiveSplit)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      /* 1. Dead 32->2x16 split feeding only 16->32 zero-extend MOV alongside
+       *    an earlier IMAD reading the same 32-bit value: the MOV is rewritten
+       *    to direct BFEIL, the split is removed, and all 4 data ops fuse. */
+      {
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+         b->shader->nir->info.workgroup_size[0] = 32;
+         b->shader->nir->info.workgroup_size[1] = 1;
+         b->shader->nir->info.workgroup_size[2] = 1;
+
+         agx_index v0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index v1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index v2 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index v3 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+         agx_index cx = agx_preload(b, agx_register(8, AGX_SIZE_32));
+         agx_index cy = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+         agx_index c3 = agx_imad(b, v0, agx_immediate(13), v3, 0);
+         agx_instr *sp = agx_split(b, 2, v0);
+         agx_index lo16 = agx_temp(b->shader, AGX_SIZE_16);
+         sp->dest[0] = lo16;
+         sp->dest[1] = agx_null();
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_mov_to(b, c0, lo16);
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, c1, agx_zero(), v1, agx_immediate(16), 0);
+         agx_index c2 = agx_asr(b, v2, agx_immediate(5));
+
+         agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *dcol = agx_collect_to(b, data, 4);
+         dcol->src[0] = c0;
+         dcol->src[1] = c1;
+         dcol->src[2] = c2;
+         dcol->src[3] = c3;
+
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *ccol = agx_collect_to(b, coords, 2);
+         ccol->src[0] = cx;
+         ccol->src[1] = cy;
+
+         agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0, 5);
+         w->dim = AGX_DIM_2D;
+         w->format = AGX_FORMAT_I8;
+         w->src[0] = data;
+         w->src[1] = coords;
+         w->src[2] = agx_immediate(0);
+         w->src[3] = agx_uniform(20, AGX_SIZE_64);
+         w->src[4] = agx_uniform(24, AGX_SIZE_32);
+         agx_builder_insert(&b->cursor, w);
+         agx_stop(b);
+
+         ASSERT_TRUE(agx3_split_image_writes(b->shader));
+         agx_dce(b->shader, false);
+         ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+         agx_validate(b->shader, "dead split mov rewrite");
+
+         unsigned inline_prods = 0;
+         unsigned splits = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->agx3_inline_stage && I->agx3_tex_coord_stage)
+               inline_prods++;
+            if (I->op == AGX_OPCODE_SPLIT)
+               splits++;
+         }
+         EXPECT_EQ(inline_prods, 4u);
+         EXPECT_EQ(splits, 0u);
+
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         agx3_native_stats = {};
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         /* Only the 2 unfused coordinate copies remain (0 data copies). */
+         EXPECT_EQ(agx3_native_stats.staging_copies, 2u);
+         if (key.dev.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << (why ? why : "transcode failed");
+         }
+         util_dynarray_fini(&bin);
+      }
+
+      /* 2. Live split of v0 (dest used after consumer): earlier IMAD reading
+       *    v0 must NOT be sunk past the split (avoiding RA split copies). */
+      {
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+         b->shader->nir->info.workgroup_size[0] = 32;
+         b->shader->nir->info.workgroup_size[1] = 1;
+         b->shader->nir->info.workgroup_size[2] = 1;
+
+         agx_index v0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index v1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index v2 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index v3 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+         agx_index cx = agx_preload(b, agx_register(8, AGX_SIZE_32));
+         agx_index cy = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+         agx_index c0 = agx_imad(b, v0, agx_immediate(13), v3, 0);
+         agx_instr *sp = agx_split(b, 2, v0);
+         agx_index lo16 = agx_temp(b->shader, AGX_SIZE_16);
+         sp->dest[0] = lo16;
+         sp->dest[1] = agx_null();
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, c1, agx_zero(), v1, agx_immediate(16), 0);
+
+         agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *dcol = agx_collect_to(b, data, 4);
+         dcol->src[0] = c0;
+         dcol->src[1] = c1;
+         dcol->src[2] = v2;
+         dcol->src[3] = v3;
+
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *ccol = agx_collect_to(b, coords, 2);
+         ccol->src[0] = cx;
+         ccol->src[1] = cy;
+
+         agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0, 5);
+         w->dim = AGX_DIM_2D;
+         w->format = AGX_FORMAT_I8;
+         w->src[0] = data;
+         w->src[1] = coords;
+         w->src[2] = agx_immediate(0);
+         w->src[3] = agx_uniform(20, AGX_SIZE_64);
+         w->src[4] = agx_uniform(24, AGX_SIZE_32);
+         agx_builder_insert(&b->cursor, w);
+
+         agx_index keep = agx_temp(b->shader, AGX_SIZE_32);
+         agx_mov_to(b, keep, lo16);
+         agx_export(b, keep, 16);
+         agx_stop(b);
+
+         ASSERT_TRUE(agx3_split_image_writes(b->shader));
+         agx_dce(b->shader, false);
+         ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+         agx_validate(b->shader, "live split barrier");
+
+         bool imad_fused = false;
+         bool bfeil_fused = false;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_IMAD && I->agx3_inline_stage)
+               imad_fused = true;
+            if (I->op == AGX_OPCODE_BFEIL && I->agx3_inline_stage)
+               bfeil_fused = true;
+         }
+         EXPECT_FALSE(imad_fused);
+         EXPECT_TRUE(bfeil_fused);
+      }
+   }
+}

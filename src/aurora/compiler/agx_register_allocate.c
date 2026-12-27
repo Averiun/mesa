@@ -376,7 +376,8 @@ agx3c_late_read_retire_range(struct agx3c_late_read_state *st, unsigned base,
 static bool
 agx3c_mov_can_coalesce(const agx_instr *I)
 {
-   return I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && !I->dest[0].memory &&
+   return I->op == AGX_OPCODE_MOV && !I->agx3_inline_stage &&
+          I->nr_dests == 1 && !I->dest[0].memory &&
           I->nr_srcs >= 1 && I->src[0].type == AGX_INDEX_NORMAL &&
           !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
           I->dest[0].size == I->src[0].size;
@@ -6785,9 +6786,10 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* AGX3B inline-staged CONVERT, unary float, IADD, and IMAD encode their
-       * GPR sources in halves 0..191 (whereas staged BITOP/FCMPSEL/ICMPSEL/FMA
-       * reach the full 256-half file). Bound those sources in RA. */
+      /* AGX3B inline-staged CONVERT, unary float, IADD, IMAD, shifts, and
+       * MOV encode their GPR sources in halves 0..191 (whereas staged
+       * BITOP/FCMPSEL/ICMPSEL/FMA reach the full 256-half file). Bound those
+       * sources in RA. */
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->agx3_inline_stage &&
           (I->op == AGX_OPCODE_CONVERT || I->op == AGX_OPCODE_FLOOR ||
@@ -6795,7 +6797,9 @@ agx_ra(agx_context *ctx)
            I->op == AGX_OPCODE_ROUNDEVEN || I->op == AGX_OPCODE_LOG2 ||
            I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_RSQRT ||
            I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_IADD ||
-           I->op == AGX_OPCODE_IMAD)) {
+           I->op == AGX_OPCODE_IMAD || I->op == AGX_OPCODE_MOV ||
+           I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+           I->op == AGX_OPCODE_ASR)) {
          agx_foreach_ssa_src(I, s) {
             BITSET_SET(log2_gpr, I->src[s].value);
             if (split_source[I->src[s].value])
@@ -7323,7 +7327,8 @@ agx_ra(agx_context *ctx)
 
       /* Coalesced moves can be removed */
       case AGX_OPCODE_MOV:
-         if (I->src[0].type == AGX_INDEX_REGISTER &&
+         if (!I->agx3_inline_stage &&
+             I->src[0].type == AGX_INDEX_REGISTER &&
              I->dest[0].size == I->src[0].size &&
              I->src[0].value == I->dest[0].value &&
              I->src[0].memory == I->dest[0].memory &&

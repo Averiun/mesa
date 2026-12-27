@@ -2496,6 +2496,59 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
 }
 
 static bool
+split_dead_after_mov_rewrite(const agx_instr *S, agx_instr *const *producer,
+                             agx_block *const *def_block, agx_block *s_block,
+                             unsigned ncomps, unsigned mask,
+                             const unsigned *uses)
+{
+   if (!S || S->op != AGX_OPCODE_SPLIT || S->nr_srcs != 1 ||
+       S->src[0].type != AGX_INDEX_NORMAL || S->src[0].memory ||
+       S->src[0].size != AGX_SIZE_32 || agx_channels(S->src[0]) != 1 ||
+       S->nr_dests != 2)
+      return false;
+
+   bool used_by_mov = false;
+   for (unsigned d = 0; d < 2; ++d) {
+      if (agx_is_null(S->dest[d]))
+         continue;
+      if (S->dest[d].type != AGX_INDEX_NORMAL || S->dest[d].memory ||
+          S->dest[d].size != AGX_SIZE_16 || agx_channels(S->dest[d]) != 1)
+         return false;
+      const unsigned v = S->dest[d].value;
+      if (uses[v] == 0)
+         continue;
+      if (uses[v] != 1)
+         return false;
+      bool matched = false;
+      for (unsigned c = 0; c < ncomps; ++c) {
+         if (!(mask & BITFIELD_BIT(c)))
+            continue;
+         const agx_instr *P = producer[c];
+         if (P && P->op == AGX_OPCODE_MOV && P->nr_srcs == 1 &&
+             P->src[0].type == AGX_INDEX_NORMAL && P->src[0].value == v &&
+             def_block[P->dest[0].value] == s_block) {
+            matched = true;
+            used_by_mov = true;
+            break;
+         }
+      }
+      if (!matched)
+         return false;
+   }
+   return used_by_mov;
+}
+
+static bool
+instr_reads_ssa(const agx_instr *I, unsigned ssa)
+{
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].value == ssa)
+         return true;
+   }
+   return false;
+}
+
+static bool
 inline_staging_barrier(const agx_instr *I, bool allow_cf_end)
 {
    if (allow_cf_end && instr_after_logical_end(I))
@@ -2723,51 +2776,86 @@ agx3_fuse_inline_staging(agx_context *ctx)
             continue;
 
          /* Check predecessor block for barriers between pred producers and
-          * the branch into consumer_block. */
-         if (pred_mask) {
-            unsigned seen = 0;
-            agx_foreach_instr_in_block(single_pred, I) {
+          * the branch into consumer_block, and never sink a producer past a
+          * live SPLIT of one of its sources (which would un-kill the split's
+          * source and force RA parallel copies). */
+         for (unsigned iter = 0; iter < ncomps; ++iter) {
+            const unsigned prev_same = same_mask;
+            const unsigned prev_pred = pred_mask;
+            if (pred_mask) {
+               unsigned seen = 0;
+               agx_foreach_instr_in_block(single_pred, I) {
+                  bool matched = false;
+                  for (unsigned c = 0; c < ncomps; ++c) {
+                     if ((pred_mask & BITFIELD_BIT(c)) && I == producer[c]) {
+                        seen |= BITFIELD_BIT(c);
+                        matched = true;
+                        break;
+                     }
+                  }
+                  if (matched)
+                     continue;
+                  if (seen && inline_staging_barrier(I, true)) {
+                     pred_mask &= ~seen;
+                     seen = 0;
+                  } else if (seen && I->op == AGX_OPCODE_SPLIT &&
+                             I->nr_srcs >= 1 &&
+                             I->src[0].type == AGX_INDEX_NORMAL &&
+                             !split_dead_after_mov_rewrite(
+                                I, producer, def_block, single_pred, ncomps,
+                                same_mask | pred_mask, uses)) {
+                     for (unsigned c = 0; c < ncomps; ++c) {
+                        if ((seen & BITFIELD_BIT(c)) &&
+                            instr_reads_ssa(producer[c], I->src[0].value)) {
+                           pred_mask &= ~BITFIELD_BIT(c);
+                           seen &= ~BITFIELD_BIT(c);
+                        }
+                     }
+                  }
+               }
+               pred_mask &= seen;
+            }
+
+            /* Walk consumer_block up to consumer. Any barrier clears all
+             * producers seen before it (including cross-block pred
+             * producers). */
+            unsigned seen_same = 0;
+            agx_foreach_instr_in_block(consumer_block, I) {
+               if (I == consumer)
+                  break;
                bool matched = false;
                for (unsigned c = 0; c < ncomps; ++c) {
-                  if ((pred_mask & BITFIELD_BIT(c)) && I == producer[c]) {
-                     seen |= BITFIELD_BIT(c);
+                  if ((same_mask & BITFIELD_BIT(c)) && I == producer[c]) {
+                     seen_same |= BITFIELD_BIT(c);
                      matched = true;
                      break;
                   }
                }
                if (matched)
                   continue;
-               if (seen && inline_staging_barrier(I, true)) {
-                  pred_mask &= ~seen;
-                  seen = 0;
+               if (inline_staging_barrier(I, false)) {
+                  pred_mask = 0;
+                  same_mask &= ~seen_same;
+                  seen_same = 0;
+               } else if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs >= 1 &&
+                          I->src[0].type == AGX_INDEX_NORMAL &&
+                          !split_dead_after_mov_rewrite(
+                             I, producer, def_block, consumer_block, ncomps,
+                             same_mask | pred_mask, uses)) {
+                  for (unsigned c = 0; c < ncomps; ++c) {
+                     if (((seen_same | pred_mask) & BITFIELD_BIT(c)) &&
+                         instr_reads_ssa(producer[c], I->src[0].value)) {
+                        same_mask &= ~BITFIELD_BIT(c);
+                        pred_mask &= ~BITFIELD_BIT(c);
+                        seen_same &= ~BITFIELD_BIT(c);
+                     }
+                  }
                }
             }
-            pred_mask &= seen;
-         }
-
-         /* Walk consumer_block up to consumer. Any barrier clears all
-          * producers seen before it (including cross-block pred producers). */
-         unsigned seen_same = 0;
-         agx_foreach_instr_in_block(consumer_block, I) {
-            if (I == consumer)
+            same_mask &= seen_same;
+            if (same_mask == prev_same && pred_mask == prev_pred)
                break;
-            bool matched = false;
-            for (unsigned c = 0; c < ncomps; ++c) {
-               if ((same_mask & BITFIELD_BIT(c)) && I == producer[c]) {
-                  seen_same |= BITFIELD_BIT(c);
-                  matched = true;
-                  break;
-               }
-            }
-            if (matched)
-               continue;
-            if (inline_staging_barrier(I, false)) {
-               pred_mask = 0;
-               same_mask &= ~seen_same;
-               seen_same = 0;
-            }
          }
-         same_mask &= seen_same;
          eligible_mask = same_mask | pred_mask;
          if (!eligible_mask)
             continue;
@@ -2838,18 +2926,64 @@ agx3_fuse_inline_staging(agx_context *ctx)
                continue;
          }
 
-         /* Record original positions in block order for exact rollback. */
-         agx_instr *orig_order[4] = {NULL, NULL, NULL, NULL};
-         struct list_head *orig_prev[4] = {NULL, NULL, NULL, NULL};
+         /* Identify 32->2x16 SPLITs that become completely dead when their
+          * 16->32 zero-extend MOV consumer(s) are rewritten to direct 32-bit
+          * BFEIL inline stages, avoiding RA split-copy penalties. */
+         agx_instr *mov_split[4] = {NULL, NULL, NULL, NULL};
+         unsigned mov_split_half[4] = {0, 0, 0, 0};
+         for (unsigned c = 0; c < ncomps; ++c) {
+            if (!(eligible_mask & BITFIELD_BIT(c)))
+               continue;
+            agx_instr *P = producer[c];
+            if (P->op != AGX_OPCODE_MOV || P->nr_srcs != 1 ||
+                P->src[0].type != AGX_INDEX_NORMAL ||
+                P->src[0].size != AGX_SIZE_16)
+               continue;
+            agx_instr *S = defs[P->src[0].value];
+            agx_block *sblk = def_block[P->src[0].value];
+            if (!split_dead_after_mov_rewrite(S, producer, def_block, sblk,
+                                              ncomps, eligible_mask, uses))
+               continue;
+            for (unsigned d = 0; d < 2; ++d) {
+               if (!agx_is_null(S->dest[d]) &&
+                   S->dest[d].value == P->src[0].value) {
+                  mov_split[c] = S;
+                  mov_split_half[c] = d;
+                  break;
+               }
+            }
+         }
+
+         /* Record original positions in block order (producers and dead
+          * splits) for exact rollback. */
+         agx_instr *orig_order[8] = {NULL};
+         struct list_head *orig_prev[8] = {NULL};
+         bool orig_is_split[8] = {false};
+         unsigned norig = 0;
          unsigned nfused = 0;
          if (pred_mask) {
             agx_foreach_instr_in_block(single_pred, I) {
+               bool matched = false;
                for (unsigned c = 0; c < ncomps; ++c) {
                   if ((pred_mask & BITFIELD_BIT(c)) && I == producer[c]) {
-                     orig_order[nfused] = I;
-                     orig_prev[nfused] = I->link.prev;
+                     orig_order[norig] = I;
+                     orig_prev[norig] = I->link.prev;
+                     orig_is_split[norig] = false;
+                     norig++;
                      nfused++;
+                     matched = true;
                      break;
+                  }
+               }
+               if (!matched) {
+                  for (unsigned c = 0; c < ncomps; ++c) {
+                     if (mov_split[c] == I) {
+                        orig_order[norig] = I;
+                        orig_prev[norig] = I->link.prev;
+                        orig_is_split[norig] = true;
+                        norig++;
+                        break;
+                     }
                   }
                }
             }
@@ -2858,12 +2992,27 @@ agx3_fuse_inline_staging(agx_context *ctx)
             agx_foreach_instr_in_block(consumer_block, I) {
                if (I == consumer)
                   break;
+               bool matched = false;
                for (unsigned c = 0; c < ncomps; ++c) {
                   if ((same_mask & BITFIELD_BIT(c)) && I == producer[c]) {
-                     orig_order[nfused] = I;
-                     orig_prev[nfused] = I->link.prev;
+                     orig_order[norig] = I;
+                     orig_prev[norig] = I->link.prev;
+                     orig_is_split[norig] = false;
+                     norig++;
                      nfused++;
+                     matched = true;
                      break;
+                  }
+               }
+               if (!matched) {
+                  for (unsigned c = 0; c < ncomps; ++c) {
+                     if (mov_split[c] == I) {
+                        orig_order[norig] = I;
+                        orig_prev[norig] = I->link.prev;
+                        orig_is_split[norig] = true;
+                        norig++;
+                        break;
+                     }
                   }
                }
             }
@@ -2871,9 +3020,16 @@ agx3_fuse_inline_staging(agx_context *ctx)
          if (!nfused)
             continue;
 
+         for (unsigned i = 0; i < norig; ++i) {
+            if (orig_is_split[i])
+               list_del(&orig_order[i]->link);
+         }
+
          agx_index saved_dest[4];
          agx_index saved_src[4];
+         agx_instr *rewritten[4] = {NULL, NULL, NULL, NULL};
          bool started = false;
+         agx_builder rb = agx_init_builder(ctx, agx_before_instr(consumer));
          for (unsigned c = 0; c < ncomps; ++c) {
             saved_src[c] = consumer->src[src_slot[c]];
             if (!(eligible_mask & BITFIELD_BIT(c)))
@@ -2881,15 +3037,28 @@ agx3_fuse_inline_staging(agx_context *ctx)
             agx_instr *P = producer[c];
             saved_dest[c] = P->dest[0];
             list_del(&P->link);
-            list_addtail(&P->link, &consumer->link);
-            P->dest[0] = agx_null();
-            P->dest[0].size = AGX_SIZE_32;
+            agx_instr *emitted = P;
+            if (mov_split[c]) {
+               agx_index v = mov_split[c]->src[0];
+               v.kill = v.cache = v.discard = false;
+               const unsigned hi = mov_split_half[c];
+               agx_instr *R = agx_bfeil_to(&rb, agx_null(), agx_zero(), v,
+                                           agx_immediate(hi ? 16 : 0),
+                                           hi ? 0 : 16);
+               R->dest[0].size = AGX_SIZE_32;
+               rewritten[c] = R;
+               emitted = R;
+            } else {
+               list_addtail(&P->link, &consumer->link);
+               P->dest[0] = agx_null();
+               P->dest[0].size = AGX_SIZE_32;
+            }
             consumer->src[src_slot[c]] = agx_null();
-            P->agx3_tex_coord_stage = true;
-            P->agx3_inline_stage = true;
-            P->agx3_tex_coord_component = c;
+            emitted->agx3_tex_coord_stage = true;
+            emitted->agx3_inline_stage = true;
+            emitted->agx3_tex_coord_component = c;
             if (!started) {
-               P->agx3_tex_coord_start = true;
+               emitted->agx3_tex_coord_start = true;
                started = true;
             }
          }
@@ -2909,6 +3078,22 @@ agx3_fuse_inline_staging(agx_context *ctx)
          }
 
          if (fits) {
+            for (unsigned i = 0; i < norig; ++i) {
+               if (orig_is_split[i]) {
+                  agx_instr *S = orig_order[i];
+                  if (uses[S->src[0].value])
+                     uses[S->src[0].value]--;
+                  ralloc_free(S);
+               }
+            }
+            for (unsigned c = 0; c < ncomps; ++c) {
+               if (rewritten[c]) {
+                  uses[rewritten[c]->src[1].value]++;
+                  if (uses[producer[c]->src[0].value])
+                     uses[producer[c]->src[0].value]--;
+                  ralloc_free(producer[c]);
+               }
+            }
             progress = true;
             continue;
          }
@@ -2918,17 +3103,20 @@ agx3_fuse_inline_staging(agx_context *ctx)
          for (unsigned c = 0; c < ncomps; ++c) {
             if (!(eligible_mask & BITFIELD_BIT(c)))
                continue;
-            agx_instr *P = producer[c];
-            P->dest[0] = saved_dest[c];
             consumer->src[src_slot[c]] = saved_src[c];
-            P->agx3_tex_coord_stage = false;
-            P->agx3_inline_stage = false;
-            P->agx3_tex_coord_component = 0;
-            P->agx3_tex_coord_start = false;
+            if (rewritten[c]) {
+               agx_remove_instruction(rewritten[c]);
+            } else {
+               agx_instr *P = producer[c];
+               list_del(&P->link);
+               P->dest[0] = saved_dest[c];
+               P->agx3_tex_coord_stage = false;
+               P->agx3_inline_stage = false;
+               P->agx3_tex_coord_component = 0;
+               P->agx3_tex_coord_start = false;
+            }
          }
-         for (unsigned i = 0; i < nfused; ++i)
-            list_del(&orig_order[i]->link);
-         for (unsigned i = 0; i < nfused; ++i)
+         for (unsigned i = 0; i < norig; ++i)
             list_add(&orig_order[i]->link, orig_prev[i]);
          if (pred_mask)
             agx_compute_liveness(ctx);
