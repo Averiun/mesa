@@ -21664,10 +21664,14 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
        !key->fs.static_non_first_fan)
       fan_nir = nir_shader_clone(NULL, nir);
 
+   /* Tier-0 fragment shaders are superseded by their Tier-1 twin, so skip
+    * capturing pre-optimized inline-blend NIR while fast_compile is active
+    * (M5 inline sample shading and uniform-color shaders use preserve_raw_mono
+    * independently of keep_mono). */
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
                                         rs, key, features, shader, sw_stage,
                                         hw, xfb_info, set_count, static_set_mask,
-                                        true, fast_compile, false);
+                                        !fast_compile, fast_compile, false);
    if (fan_nir && result == VK_SUCCESS &&
        shader->info.fs.needs_first_fan_variant) {
       result = hk_compile_first_fan_variant(dev, pAllocator, fan_nir,
@@ -23910,6 +23914,7 @@ hk_tier1_reopt_cancel_and_destroy(struct hk_device *dev,
    struct hk_api_shader *opt = NULL;
 
    __atomic_store_n(&reopt->cancelled_atomic, 1, __ATOMIC_RELEASE);
+   hk_device_bg_compile_wake(dev);
 
    simple_mtx_lock(&reopt->lock);
    reopt->cancelled = true;
@@ -24360,6 +24365,18 @@ hk_tier1_reopt_should_abort(void *data)
    if (reopt->started_hot || reopt->preempt_count >= HK_REOPT_MAX_PREEMPTS)
       return false;
 
+   /* If a cold (never-drawn) job is compiling when active 3D rendering starts
+    * or while a high-priority job (drawn fs_mono or HOT Tier-1 reopt) is
+    * waiting for the active-render compile budget, yield promptly so active 3D
+    * stays within its background compile cap. */
+   if (__atomic_load_n(&reopt->use_count, __ATOMIC_RELAXED) == 0 &&
+       hk_device_bg_compile_is_active(dev)) {
+      if (__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED) >
+             dev->bg_compile.active_limit ||
+          __atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) > 0)
+         return true;
+   }
+
    const uint32_t hot_new =
       __atomic_load_n(&dev->reopt.hot_new_pending, __ATOMIC_RELAXED);
    const uint32_t hot_rec =
@@ -24435,6 +24452,13 @@ hk_tier1_reopt_classify_abort(const struct hk_tier1_reopt *reopt)
        hk_reopt_tier_for(&self_key, cur_epoch) == HK_REOPT_TIER_COLD &&
        !__atomic_load_n(&reopt->promoted_to_reopt_atomic, __ATOMIC_ACQUIRE) &&
        hk_reopt_rendering_active(dev))
+      return HK_REOPT_OUTCOME_YIELDED_RENDER;
+
+   if (__atomic_load_n(&reopt->use_count, __ATOMIC_RELAXED) == 0 &&
+       hk_device_bg_compile_is_active(dev) &&
+       (__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED) >
+           dev->bg_compile.active_limit ||
+        __atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) > 0))
       return HK_REOPT_OUTCOME_YIELDED_RENDER;
 
    return HK_REOPT_OUTCOME_PREEMPTED;
@@ -24964,6 +24988,35 @@ hk_tier1_reopt_pop_best_locked(struct hk_device *dev, bool is_recover_worker)
    return best;
 }
 
+static bool
+hk_tier1_reopt_acquire_cancel(void *data)
+{
+   struct hk_tier1_reopt *reopt = data;
+   struct hk_device *dev = reopt->dev;
+
+   if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&reopt->cancelled_atomic, __ATOMIC_ACQUIRE))
+      return true;
+
+   if (reopt->started_hot)
+      return false;
+
+   /* Re-evaluate queue ordering if a HOT Tier-1 job became ready on a list
+    * this worker can pop while it was parked waiting for a compile slot. Do
+    * not abort merely because another pool (e.g. fs_mono) holds high_waiters:
+    * sleeping on bg_compile.cnd already yields cleanly without busy-spinning. */
+   const uint32_t hot_new =
+      __atomic_load_n(&dev->reopt.hot_new_pending, __ATOMIC_RELAXED);
+   const uint32_t hot_rec =
+      __atomic_load_n(&dev->reopt.hot_recover_pending, __ATOMIC_RELAXED);
+   if (reopt->running_on_recover)
+      return hot_rec > 0;
+   const bool can_take_rec =
+      __atomic_load_n(&dev->reopt.promoted_recover_active, __ATOMIC_RELAXED) ==
+      0;
+   return hot_new > 0 || (can_take_rec && hot_rec > 0);
+}
+
 static void
 hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
 {
@@ -25081,20 +25134,40 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
       reopt->running_on_recover = is_recover_worker;
       void *blob_data = NULL;
       size_t blob_size = 0;
-      const enum hk_tier1_reopt_outcome outcome =
-         hk_tier1_reopt_run(reopt, &blob_data, &blob_size);
-      if (outcome == HK_REOPT_OUTCOME_PREEMPTED) {
-         free(blob_data);
-         reopt->preempt_count++;
-         requeue = reopt;
-         requeue_was_promoted = is_promoted;
-         continue;
-      }
-      if (outcome == HK_REOPT_OUTCOME_YIELDED_RENDER) {
-         free(blob_data);
-         requeue = reopt;
-         requeue_was_promoted = is_promoted;
-         continue;
+      enum hk_tier1_reopt_outcome outcome;
+
+      const enum hk_bg_compile_prio prio =
+         reopt->started_hot  ? HK_BG_COMPILE_PRIO_HIGH
+         : !reopt->recovered ? HK_BG_COMPILE_PRIO_NORMAL
+                             : HK_BG_COMPILE_PRIO_LOW;
+      const bool acquired = hk_device_bg_compile_acquire(
+         dev, prio, hk_tier1_reopt_acquire_cancel, reopt);
+      if (!acquired) {
+         if (!__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&reopt->cancelled_atomic, __ATOMIC_ACQUIRE)) {
+            requeue = reopt;
+            requeue_was_promoted = is_promoted;
+            continue;
+         }
+         outcome = __atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)
+            ? HK_REOPT_OUTCOME_FAILED_NO_RETRY
+            : HK_REOPT_OUTCOME_FAILED_RETRY_FOLLOWERS;
+      } else {
+         outcome = hk_tier1_reopt_run(reopt, &blob_data, &blob_size);
+         hk_device_bg_compile_release(dev);
+         if (outcome == HK_REOPT_OUTCOME_PREEMPTED) {
+            free(blob_data);
+            reopt->preempt_count++;
+            requeue = reopt;
+            requeue_was_promoted = is_promoted;
+            continue;
+         }
+         if (outcome == HK_REOPT_OUTCOME_YIELDED_RENDER) {
+            free(blob_data);
+            requeue = reopt;
+            requeue_was_promoted = is_promoted;
+            continue;
+         }
       }
 
       bool finish_kick_reopt = false;
@@ -25226,8 +25299,8 @@ hk_tier1_reopt_note_use(struct hk_device *dev, struct hk_tier1_reopt *reopt,
    bool kick_reopt_queue = false;
    bool kick_recover_queue = false;
    bool attached_evicted = false;
+   bool became_hot = false;
    struct util_dynarray evicted = UTIL_DYNARRAY_INIT;
-
    mtx_lock(&dev->reopt.pause_mtx);
    hk_reopt_ensure_lists_locked(dev);
 
@@ -25306,11 +25379,16 @@ hk_tier1_reopt_note_use(struct hk_device *dev, struct hk_tier1_reopt *reopt,
       const uint32_t cur_epoch =
          __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
       const struct hk_reopt_prio_key key = hk_reopt_job_prio_key(target);
-      if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT &&
-          hk_reopt_mark_hot_locked(dev, target))
-         kick_reopt_queue = true;
+      if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT) {
+         if (hk_reopt_mark_hot_locked(dev, target))
+            kick_reopt_queue = true;
+         became_hot = true;
+      }
    }
    mtx_unlock(&dev->reopt.pause_mtx);
+
+   if (became_hot)
+      hk_device_bg_compile_wake(dev);
 
    util_dynarray_foreach(&evicted, struct hk_tier1_reopt *, slot)
       hk_tier1_reopt_unref(*slot);
@@ -25575,6 +25653,7 @@ hk_tier1_reopt_note_shader_use(struct hk_device *dev, struct hk_api_shader *obj,
 
    bool kick_reopt_queue = false;
    bool kick_recover_queue = false;
+   bool became_hot = false;
    struct util_dynarray evicted = UTIL_DYNARRAY_INIT;
    struct hk_tier1_reopt *existing_reopt = NULL;
 
@@ -25630,9 +25709,11 @@ hk_tier1_reopt_note_shader_use(struct hk_device *dev, struct hk_api_shader *obj,
                      __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
                   const struct hk_reopt_prio_key key =
                      hk_reopt_job_prio_key(leader);
-                  if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT &&
-                      hk_reopt_mark_hot_locked(dev, leader))
-                     kick_reopt_queue = true;
+                  if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT) {
+                     if (hk_reopt_mark_hot_locked(dev, leader))
+                        kick_reopt_queue = true;
+                     became_hot = true;
+                  }
                }
             }
          } else {
@@ -25666,6 +25747,9 @@ hk_tier1_reopt_note_shader_use(struct hk_device *dev, struct hk_api_shader *obj,
       }
    }
    mtx_unlock(&dev->reopt.pause_mtx);
+
+   if (became_hot)
+      hk_device_bg_compile_wake(dev);
 
    util_dynarray_foreach(&evicted, struct hk_tier1_reopt *, slot)
       hk_tier1_reopt_unref(*slot);

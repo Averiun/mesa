@@ -54,6 +54,15 @@ struct vk_pipeline_cache;
 #define HK_SHADER_BINARY_CACHE_MAX 256
 #define HK_SHADER_BINARY_CACHE_BUCKETS 512
 #define HK_CMD_SYNCOBJ_POOL 64
+#define HK_BG_COMPILE_ACTIVE_WINDOW_NS (500ull * 1000ull * 1000ull)
+#define HK_BG_COMPILE_SUBMIT_DEBOUNCE_NS (50ull * 1000ull * 1000ull)
+
+enum hk_bg_compile_prio {
+   HK_BG_COMPILE_PRIO_LOW = 0,
+   HK_BG_COMPILE_PRIO_NORMAL = 1,
+   HK_BG_COMPILE_PRIO_HIGH = 2,
+   HK_BG_COMPILE_PRIO_COUNT = 3,
+};
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
 
@@ -571,6 +580,23 @@ struct hk_device {
       uint32_t recover_waiters;
       bool promoted_recover_kicked;
    } reopt;
+
+   /* Unified concurrency budget shared across background shader compiler pools
+    * (fs_mono_queue, reopt.queue, and reopt.recover_queue) so active 3D
+    * rendering is not starved by simultaneous background compiler threads
+    * while idle/loading periods still warm shaders in parallel. */
+   struct {
+      bool initialized;
+      mtx_t lock;
+      struct u_cnd_monotonic cnd;
+      uint32_t active;
+      uint32_t idle_limit;
+      uint32_t active_limit;
+      uint32_t waiters[HK_BG_COMPILE_PRIO_COUNT];
+      uint32_t high_waiters;
+      uint32_t stopping;
+      uint64_t last_submit_ns;
+   } bg_compile;
 
    struct hk_descriptor_table occlusion_queries;
    struct hk_sampler_heap samplers;
@@ -1549,3 +1575,38 @@ hk_device_tier0_reopt_supported(enum agx_chip chip, bool requested,
  * agx_bo_unreference(). */
 struct agx_bo *hk_code_alloc(struct hk_device *dev, size_t size,
                              uint32_t *offset);
+
+static inline void
+hk_device_bg_compile_note_submit(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   const uint64_t now = (uint64_t)os_time_get_nano();
+   const uint64_t prev =
+      __atomic_load_n(&dev->bg_compile.last_submit_ns, __ATOMIC_RELAXED);
+   if (prev == 0 || (now > prev && now - prev >= HK_BG_COMPILE_SUBMIT_DEBOUNCE_NS))
+      __atomic_store_n(&dev->bg_compile.last_submit_ns, now, __ATOMIC_RELAXED);
+}
+
+static inline bool
+hk_device_bg_compile_is_active(const struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return false;
+   const uint64_t last =
+      __atomic_load_n(&dev->bg_compile.last_submit_ns, __ATOMIC_RELAXED);
+   if (!last)
+      return false;
+   const uint64_t now = (uint64_t)os_time_get_nano();
+   return now >= last && now - last < HK_BG_COMPILE_ACTIVE_WINDOW_NS;
+}
+
+void hk_device_bg_compile_init(struct hk_device *dev);
+void hk_device_bg_compile_stop(struct hk_device *dev);
+void hk_device_bg_compile_finish(struct hk_device *dev);
+void hk_device_bg_compile_wake(struct hk_device *dev);
+bool hk_device_bg_compile_acquire(struct hk_device *dev,
+                                  enum hk_bg_compile_prio prio,
+                                  bool (*cancel_fn)(void *),
+                                  void *cancel_data);
+void hk_device_bg_compile_release(struct hk_device *dev);
