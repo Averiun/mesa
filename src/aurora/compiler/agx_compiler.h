@@ -1838,17 +1838,26 @@ bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch(enum agx_isa_encoding enc,
                                     const agx_block *block,
                                     const agx_instr *fetch, bool allow_samples,
-                                    bool same_op_only);
+                                    bool same_op_only,
+                                    bool allow_3d_and_reg_lod,
+                                    bool allow_inline);
 const agx_instr *agx3_m5_next_array_sample(enum agx_isa_encoding enc,
                                            const agx_block *block,
                                            const agx_instr *sample,
-                                           bool allow_interleaved);
+                                           bool allow_interleaved,
+                                           bool allow_inline);
+const agx_instr *agx3_m5_next_3d_sample(enum agx_isa_encoding enc,
+                                        const agx_block *block,
+                                        const agx_instr *sample,
+                                        bool allow_interleaved,
+                                        bool allow_inline);
 const agx_instr *agx3_m5_next_sample_xy(enum agx_isa_encoding enc,
                                         const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
                                         bool allow_packed_level,
-                                        bool allow_unpacked_level);
+                                        bool allow_unpacked_level,
+                                        bool allow_inline);
 bool agx3_m5_banked_2d_grad(const agx_instr *I);
 bool agx3_m5_banked_explicit_3d(const agx_instr *I);
 const agx_instr *agx3_m5_next_grad_sample(enum agx_isa_encoding enc,

@@ -16695,8 +16695,39 @@ agx3_g18g_bank_free_until(agx_instr *const *ordered,
       const agx_instr *J = ordered[j];
       if (J == target)
          return true;
-      if (J->agx3_inline_stage || J->op == AGX_OPCODE_IMAGE_WRITE)
+      if (J->op == AGX_OPCODE_IMAGE_WRITE || J->op == AGX_OPCODE_ST_VARY)
          return false;
+      if (J->agx3_inline_stage) {
+         if (J->agx3_tex_coord_stage) {
+            unsigned m = j + 1;
+            while (m < count &&
+                   !(ordered[m]->agx3_inline_stage &&
+                     !ordered[m]->agx3_tex_coord_stage)) {
+               if (ordered[m] == target || agx3_is_cf_op(ordered[m]))
+                  return false;
+               ++m;
+            }
+            if (m >= count)
+               return false;
+            const agx_instr *C = ordered[m];
+            const bool c_rotated =
+               (C->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                agx3_g17g_staged_block(C, true)) ||
+               ((C->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 C->op == AGX_OPCODE_IMAGE_LOAD) &&
+                agx3_g18g_rotated_fetch_block(C, compact_image_banks));
+            if (!c_rotated || !res[m].slot)
+               return false;
+            const uint16_t c_base = (uint16_t)(8u * (res[m].slot - 1));
+            if (c_base < bank_end && bank_base < c_base + 8u)
+               return false;
+            continue;
+         }
+         if (J->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+             J->op != AGX_OPCODE_TEXTURE_LOAD &&
+             J->op != AGX_OPCODE_IMAGE_LOAD)
+            return false;
+      }
       if (J->op == AGX_OPCODE_TEXTURE_SAMPLE) {
          if (!agx3_g17g_staged_block(J, true) || !res[j].slot)
             return false;
@@ -22302,7 +22333,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   const agx_instr *cand = agx3_m5_next_fetch(
                      enc, block, I,
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
-                     same_op_only);
+                     same_op_only, true, true);
                   if (cand &&
                       agx3_g18g_rotated_fetch_block(
                          cand, g18g_compact_image_banks) &&
@@ -22341,7 +22372,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   next_cached_fetch = agx3_m5_next_fetch(
                      enc, block, I,
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
-                     same_op_only);
+                     same_op_only, false, false);
                }
                fetch_group.keep = next_cached_fetch != NULL;
                fetch_group.reserved_halves = stage_cache_halves;
@@ -22877,7 +22908,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                }
 
                if (reuse_xy &&
-                   (I->dim == AGX_DIM_2D_ARRAY ||
+                   (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D ||
                     (I->dim == AGX_DIM_2D &&
                      (I->lod_mode != AGX_LOD_MODE_LOD_GRAD || reuse_grad)))) {
                   /* A full-bank hit lets SMP carry a single wait directly. */
@@ -22973,9 +23004,24 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                              (enc == AGX_ISA_ENCODING_AGX3B ||
                               enc == AGX_ISA_ENCODING_AGX3C)) {
                      next_sample = agx3_m5_next_array_sample(
-                        enc, block, I, allow_interleaved);
+                        enc, block, I, allow_interleaved,
+                        ctx->key->dev.emit_agx3d);
                      if (ctx->key->dev.emit_agx3d && next_sample &&
                          (!agx3_g17g_staged_block(next_sample, true) ||
+                          !agx3_g18g_bank_free_until(
+                             ordered, res, count, instr_index, next_sample,
+                             bank_base, cache_span, g18g_compact_image_banks)))
+                        next_sample = NULL;
+                  } else if (g18g_block_cache && I->dim == AGX_DIM_3D) {
+                     next_sample = agx3_m5_next_3d_sample(
+                        enc, block, I, allow_interleaved, true);
+                     if (next_sample &&
+                         (!agx3_g17g_staged_block(next_sample, true) ||
+                          next_sample->shadow ||
+                          (I->memory_is_packed &&
+                           !agx3_g18g_packed_lod_reg(I)) ||
+                          (next_sample->memory_is_packed &&
+                           !agx3_g18g_packed_lod_reg(next_sample)) ||
                           !agx3_g18g_bank_free_until(
                              ordered, res, count, instr_index, next_sample,
                              bank_base, cache_span, g18g_compact_image_banks)))
@@ -22987,7 +23033,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         enc == AGX_ISA_ENCODING_AGX3B ||
                            enc == AGX_ISA_ENCODING_AGX3C,
                         enc == AGX_ISA_ENCODING_AGX3B ||
-                           ctx->key->dev.emit_agx3d);
+                           ctx->key->dev.emit_agx3d,
+                        ctx->key->dev.emit_agx3d);
                      if (ctx->key->dev.emit_agx3d && next_sample &&
                          (!agx3_g17g_staged_block(next_sample, true) ||
                           next_sample->shadow ||
