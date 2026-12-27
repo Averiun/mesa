@@ -38797,3 +38797,237 @@ TEST_F(AGX3PackBinary, Fp16SourceFloatAluInlineStagingEncodesAndTranscodes)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST_F(AGX3PackBinary, IcmpselInlineStagingEncodesAndTranscodesOnAgx3cAndAgx3d)
+{
+   /* Direct AGX3C staged iseli32 encoding + decode + AGX3D transcode,
+    * including the max-override 16-bit signed compare with all 4 reg hints and
+    * full 8-bit wait mask. */
+   {
+      struct agx3_isel_desc d = {};
+      d.staged = true;
+      d.dest = 16;
+      d.stage_slot = 5;
+      d.cmp_16 = true;
+      d.cmp0 = 1;
+      d.cmp1 = 3;
+      d.cond = AGX3_ISEL_ICOND_SLT;
+      d.true_kind = AGX3_ISEL_REGISTER;
+      d.false_kind = AGX3_ISEL_REGISTER;
+      d.sel_true = 4;
+      d.sel_false = 6;
+      d.cache[0] = true;
+      d.discard[1] = true;
+      d.cache[2] = true;
+      d.discard[3] = true;
+      d.wait_mask = 0xffu;
+
+      uint8_t bytes[AGX3_ISEL_MAX_LENGTH];
+      uint8_t len = 0;
+      ASSERT_TRUE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len));
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      ASSERT_GE(agx3_decode(&agx3c_table, bytes, len, AGX3_MN_iseli32, f), 0);
+      EXPECT_EQ(f[9], 5u);
+      EXPECT_EQ(f[5], 16u);
+      EXPECT_EQ(f[12], 5u);
+      EXPECT_EQ(f[13], 0u);
+      EXPECT_EQ(f[72], 1u);
+
+      /* Invalid staged descriptor rejections. */
+      struct agx3_isel_desc bad = d;
+      bad.dest_16 = true;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &bad, bytes, &len));
+      bad = d;
+      bad.dest_cache = true;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &bad, bytes, &len));
+      bad = d;
+      bad.dest = 17;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &bad, bytes, &len));
+      bad = d;
+      bad.stage_slot = 0;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &bad, bytes, &len));
+      bad = d;
+      bad.stage_slot = 9;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &bad, bytes, &len));
+      bad = d;
+      bad.staged = false;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &bad, bytes, &len));
+   }
+
+   /* End-to-end SSA fusion, packing, and AGX3D transcoding for clamped
+    * TEXTURE_LOAD coordinates and IMAGE_WRITE data via ICMPSEL. */
+   for (bool g18g : {false, true}) {
+      for (bool is_write : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "g18g=" << g18g << " is_write=" << is_write);
+         agx_device_key_set_target(&key.dev, g18g ? AGX_CHIP_G18G : AGX_CHIP_G17G);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+         b->shader->nir->info.workgroup_size[0] = 32;
+         b->shader->nir->info.workgroup_size[1] = 1;
+         b->shader->nir->info.workgroup_size[2] = 1;
+
+         agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index ulim = agx_uniform(16, AGX_SIZE_32);
+         agx_index p0 = agx_icmpsel(b, x, ulim, x, ulim, AGX_ICOND_ULT);
+         agx_index p1 = agx_icmpsel(b, y, agx_immediate(63), y,
+                                    agx_immediate(63), AGX_ICOND_ULT);
+
+         if (is_write) {
+            agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+            agx_instr *dcol = agx_collect_to(b, data, 4);
+            dcol->src[0] = p0;
+            dcol->src[1] = p1;
+            dcol->src[2] = x;
+            dcol->src[3] = y;
+            agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+            agx_instr *ccol = agx_collect_to(b, coords, 2);
+            ccol->src[0] = x;
+            ccol->src[1] = y;
+            agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0, 5);
+            w->dim = AGX_DIM_2D;
+            w->format = AGX_FORMAT_I8;
+            w->src[0] = data;
+            w->src[1] = coords;
+            w->src[2] = agx_immediate(0);
+            w->src[3] = agx_uniform(20, AGX_SIZE_64);
+            w->src[4] = agx_uniform(24, AGX_SIZE_32);
+            agx_builder_insert(&b->cursor, w);
+            agx_stop(b);
+
+            ASSERT_TRUE(agx3_split_image_writes(b->shader));
+            agx_dce(b->shader, false);
+         } else {
+            agx_index handle = agx_preload(b, agx_register(20, AGX_SIZE_64));
+            agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+            agx_instr *txf = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 8);
+            txf->dest[0] = dst;
+            txf->dim = AGX_DIM_2D;
+            txf->lod_mode = AGX_LOD_MODE_LOD_MIN;
+            txf->mask = 0xf;
+            txf->agx3_split_coords = true;
+            txf->src[0] = p0;
+            txf->src[1] = agx_immediate(0);
+            txf->src[2] = agx_immediate(0);
+            txf->src[3] = handle;
+            txf->src[4] = agx_immediate(0);
+            txf->src[5] = agx_null();
+            txf->src[6] = p1;
+            txf->src[7] = agx_null();
+            agx_builder_insert(&b->cursor, txf);
+            agx_device_store(b, dst, agx_uniform(0, AGX_SIZE_64),
+                             agx_immediate(0), AGX_FORMAT_I32, 0xf, 0, 0);
+            agx_stop(b);
+         }
+
+         ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+         agx_validate(b->shader, "agx3c/d icmpsel inline staging");
+
+         unsigned fused_icmpsel = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_ICMPSEL && I->agx3_inline_stage &&
+                I->agx3_tex_coord_stage)
+               fused_icmpsel++;
+         }
+         EXPECT_EQ(fused_icmpsel, 2u);
+
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         agx3_native_stats = {};
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (!is_write) {
+            EXPECT_EQ(agx3_native_stats.staging_copies, 0u);
+         }
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+         unsigned staged_isel = 0;
+         if (g18g) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            for (size_t off = 0; off < bin.size;) {
+               const int len = agx3d_instr_length(p + off, bin.size - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               AGX3_MN_iseli32, f) >= 0 &&
+                   f[9] == 5 && f[12] >= 1)
+                  staged_isel++;
+               off += (unsigned)len;
+            }
+         } else {
+            const uint8_t *p = (const uint8_t *)bin.data;
+            for (size_t off = 0; off < bin.size;) {
+               const int len = agx3c_instr_length(p + off, bin.size - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3c_table, p + off, (unsigned)len,
+                               AGX3_MN_iseli32, f) >= 0 &&
+                   f[9] == 5 && f[12] >= 1)
+                  staged_isel++;
+               off += (unsigned)len;
+            }
+         }
+         EXPECT_EQ(staged_isel, 2u);
+         util_dynarray_fini(&bin);
+      }
+   }
+
+   /* High-demand shaders (> 136h peak demand) skip ICMPSEL inline staging so
+    * 4-source selects stay rematerializable and schedulable across spilling. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_index live[70];
+      for (unsigned i = 0; i < 70; ++i)
+         live[i] = agx_preload(b, agx_register(i * 2, AGX_SIZE_32));
+
+      agx_index p0 = agx_icmpsel(b, live[0], agx_immediate(63), live[0],
+                                 agx_immediate(63), AGX_ICOND_ULT);
+      agx_index p1 = agx_icmpsel(b, live[1], agx_immediate(63), live[1],
+                                 agx_immediate(63), AGX_ICOND_ULT);
+      agx_index handle = agx_preload(b, agx_register(140, AGX_SIZE_64));
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *txf = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 8);
+      txf->dest[0] = dst;
+      txf->dim = AGX_DIM_2D;
+      txf->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      txf->mask = 0xf;
+      txf->agx3_split_coords = true;
+      txf->src[0] = p0;
+      txf->src[1] = agx_immediate(0);
+      txf->src[2] = agx_immediate(0);
+      txf->src[3] = handle;
+      txf->src[4] = agx_immediate(0);
+      txf->src[5] = agx_null();
+      txf->src[6] = p1;
+      txf->src[7] = agx_null();
+      agx_builder_insert(&b->cursor, txf);
+
+      agx_index acc = dst;
+      for (unsigned i = 0; i < 70; ++i)
+         acc = agx_iadd(b, live[i], agx_immediate(1), 0);
+      agx_device_store(b, acc, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 0x1, 0, 0);
+      agx_device_store(b, dst, agx_uniform(0, AGX_SIZE_64), agx_immediate(16),
+                       AGX_FORMAT_I32, 0xf, 0, 0);
+      agx_stop(b);
+
+      EXPECT_FALSE(agx3_fuse_inline_staging(b->shader));
+   }
+}

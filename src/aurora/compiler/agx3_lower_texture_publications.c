@@ -2886,6 +2886,25 @@ agx3_fuse_inline_staging(agx_context *ctx)
             measured = true;
          }
 
+         /* Pinning a 4-source ICMPSEL with agx3_tex_coord_stage before
+          * agx_pressure_schedule and agx_spill disables rematerialization
+          * (can_repeat_alu) and prevents scheduling around up to 4 live
+          * inputs, which can trigger extra spills in high-pressure shaders
+          * (> 136h peak demand). Keep ICMPSEL inline staging to shaders
+          * within the 136h non-spilling ceiling. */
+         if (demand > 136) {
+            for (unsigned c = 0; c < ncomps; ++c) {
+               if ((eligible_mask & BITFIELD_BIT(c)) &&
+                   producer[c]->op == AGX_OPCODE_ICMPSEL) {
+                  same_mask &= ~BITFIELD_BIT(c);
+                  pred_mask &= ~BITFIELD_BIT(c);
+               }
+            }
+            eligible_mask = same_mask | pred_mask;
+            if (!eligible_mask)
+               continue;
+         }
+
          const unsigned orig_consumer_demand =
             agx_calc_block_register_demand(ctx, consumer_block, &demand_info);
          const unsigned orig_pred_demand =

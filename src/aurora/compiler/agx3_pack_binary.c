@@ -15183,8 +15183,9 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
    }
 
    case AGX_OPCODE_ICMPSEL: {
-      if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 4 || I->saturate ||
-          I->invert_cond || util_bitcount(wait_mask) > 1)
+      if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
+          I->nr_srcs != 4 || I->saturate || I->invert_cond ||
+          (enc == AGX_ISA_ENCODING_AGX3B && util_bitcount(wait_mask) > 1))
          return false;
       agx_index a = I->src[0], b = I->src[1];
       const bool swap_compare = a.type == AGX_INDEX_IMMEDIATE;
@@ -15292,7 +15293,7 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
       d.false_kind = kind[1];
       d.sel_true = value[0];
       d.sel_false = value[1];
-      return agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, out, len);
+      return agx3_isel_encode(enc, &d, out, len);
    }
 
    default:
