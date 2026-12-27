@@ -118,6 +118,14 @@
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_linker.h"
 #include "aurora/lib/agx_tilebuffer.h"
+
+/* Bit layout in nir->info.texture_buffers preserved across texture lowering
+ * and NIR serialization (nir_shader_gather_info() leaves this bitset alone). */
+#define HK_NIR_TB_READS_TEXEL_BUF   0
+#define HK_NIR_TB_WRITES_TEXEL_BUF  1
+#define HK_NIR_TB_IMG_DIMS_RECORDED 2
+#define HK_NIR_TB_READS_DIM_SHIFT   3 /* 3 bits: HK_IMG_DIM_{1D,2D,3D} */
+#define HK_NIR_TB_WRITES_DIM_SHIFT  6 /* 3 bits: HK_IMG_DIM_{1D,2D,3D} */
 #include "aurora/lib/agx_uvs.h"
 #include "compiler/spirv/nir_spirv.h"
 
@@ -14622,6 +14630,30 @@ hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
    return progress;
 }
 
+static void
+hk_nir_record_img_dims(nir_shader *nir)
+{
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED))
+      return;
+   if (hk_shader_reads_texel_buffers(nir))
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF);
+   if (hk_shader_writes_texel_buffers(nir))
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_WRITES_TEXEL_BUF);
+   const uint8_t rdims = hk_shader_reads_img_dims(nir);
+   const uint8_t wdims = hk_shader_writes_img_dims(nir);
+   for (unsigned b = 0; b < 3; ++b) {
+      if (rdims & BITFIELD_BIT(b))
+         BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_READS_DIM_SHIFT + b);
+      else
+         BITSET_CLEAR(nir->info.texture_buffers, HK_NIR_TB_READS_DIM_SHIFT + b);
+      if (wdims & BITFIELD_BIT(b))
+         BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_WRITES_DIM_SHIFT + b);
+      else
+         BITSET_CLEAR(nir->info.texture_buffers, HK_NIR_TB_WRITES_DIM_SHIFT + b);
+   }
+   BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED);
+}
+
 static bool
 hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       const struct vk_pipeline_robustness_state *rs,
@@ -14693,14 +14725,11 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                hk_device_physical(dev));
    }
 
-   /* Record texel-buffer reads and writes before agx_nir_lower_texture* lowers
-    * GLSL_SAMPLER_DIM_BUF into 2D texture/image ops. nir_shader_gather_info()
-    * does not touch nir->info.texture_buffers, and nir_serialize() preserves
-    * it across variant sources. */
-   if (hk_shader_reads_texel_buffers(nir))
-      BITSET_SET(nir->info.texture_buffers, 0);
-   if (hk_shader_writes_texel_buffers(nir))
-      BITSET_SET(nir->info.texture_buffers, 1);
+   /* Record texel-buffer reads/writes and non-buffer VkImage dimension masks
+    * before agx_nir_lower_texture* lowers GLSL_SAMPLER_DIM_BUF into 2D
+    * texture/image ops (idempotent if hk_lower_nir_ex() already recorded them
+    * before agx_nir_lower_*texture_early() lowered GLSL_SAMPLER_DIM_1D). */
+   hk_nir_record_img_dims(nir);
 
    if (store_window_mask) {
       bool lowered_sw = false;
@@ -15127,6 +15156,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       };
       NIR_PASS(_, nir, hk_nir_fold_known_lod_bias, &lookup);
    }
+
+   /* Record pre-lowering texel-buffer and VkImage dimension masks before
+    * agx_nir_lower_*texture_early() lowers GLSL_SAMPLER_DIM_1D into 2D and
+    * agx_nir_lower_texture* lowers GLSL_SAMPLER_DIM_BUF into 2D. */
+   hk_nir_record_img_dims(nir);
 
    /* G17P's texture_load has no witnessed integer-offset form, and a txf
     * offset is defined as plain integer coordinate addition, so fold it into
@@ -17746,7 +17780,8 @@ hk_nir_intrinsic_is_image_access(const nir_intrinsic_instr *intr)
 {
    const char *name = nir_intrinsic_infos[intr->intrinsic].name;
    return strstr(name, "image") && !strstr(name, "_size") &&
-          !strstr(name, "_samples") && !strstr(name, "descriptor");
+          !strstr(name, "_samples") && !strstr(name, "descriptor") &&
+          strcmp(name, "bindless_image_agx") != 0;
 }
 
 static bool
@@ -17758,10 +17793,14 @@ hk_nir_intrinsic_is_texel_buffer(const nir_intrinsic_instr *intr)
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_samples_identical:
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
-   case nir_intrinsic_image_deref_texel_address: {
+   case nir_intrinsic_image_deref_texel_address:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_samples: {
       const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
       if (d) {
          const struct glsl_type *t = glsl_without_array(d->type);
@@ -17777,6 +17816,365 @@ hk_nir_intrinsic_is_texel_buffer(const nir_intrinsic_instr *intr)
    return false;
 }
 
+/* Whether an unlowered Vulkan shader may read external buffer/non-image memory
+ * covered by SHADER_READ / SHADER_STORAGE_READ / SHADER_SAMPLED_READ (SSBOs,
+ * global/BDA, shared, texel buffers, ray queries, cooperative matrices, or any
+ * external write/atomic). Pure VBO/IBO/UBO/push-constant/sysval AND pure
+ * non-buffer VkImage texture/image reads return false. Must run before
+ * hk_lower_nir_ex() lowers UBOs/SSBOs to global loads. */
+static bool
+hk_nir_function_reads_buffer_memory(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+               return true;
+            continue;
+         }
+         if (instr->type == nir_instr_type_call) {
+            nir_function *callee = nir_instr_as_call(instr)->callee;
+            if (!callee->impl ||
+                hk_nir_function_reads_buffer_memory(callee->impl))
+               return true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_writes_external_memory(intr))
+            return true;
+
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_deref:
+         case nir_intrinsic_store_deref: {
+            const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref || !deref->modes ||
+                nir_deref_mode_may_be(deref, nir_var_mem_ssbo |
+                                             nir_var_mem_global |
+                                             nir_var_mem_shared |
+                                             nir_var_image))
+               return true;
+            break;
+         }
+         case nir_intrinsic_copy_deref:
+         case nir_intrinsic_memcpy_deref: {
+            const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            const nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+            if (!dst || !dst->modes || !src || !src->modes ||
+                nir_deref_mode_may_be(dst, nir_var_mem_ssbo |
+                                           nir_var_mem_global |
+                                           nir_var_mem_shared |
+                                           nir_var_image) ||
+                nir_deref_mode_may_be(src, nir_var_mem_ssbo |
+                                           nir_var_mem_global |
+                                           nir_var_mem_shared |
+                                           nir_var_image))
+               return true;
+            break;
+         }
+         case nir_intrinsic_image_load:
+         case nir_intrinsic_image_sparse_load:
+         case nir_intrinsic_image_samples_identical:
+         case nir_intrinsic_image_deref_load:
+         case nir_intrinsic_image_deref_sparse_load:
+         case nir_intrinsic_image_deref_samples_identical:
+         case nir_intrinsic_bindless_image_load:
+         case nir_intrinsic_bindless_image_sparse_load:
+         case nir_intrinsic_bindless_image_samples_identical:
+         case nir_intrinsic_image_heap_load:
+         case nir_intrinsic_image_heap_sparse_load:
+         case nir_intrinsic_image_heap_samples_identical:
+         case nir_intrinsic_image_size:
+         case nir_intrinsic_image_deref_size:
+         case nir_intrinsic_bindless_image_size:
+         case nir_intrinsic_image_heap_size:
+         case nir_intrinsic_image_levels:
+         case nir_intrinsic_image_deref_levels:
+         case nir_intrinsic_bindless_image_levels:
+         case nir_intrinsic_image_heap_levels:
+         case nir_intrinsic_image_samples:
+         case nir_intrinsic_image_deref_samples:
+         case nir_intrinsic_bindless_image_samples:
+         case nir_intrinsic_image_heap_samples:
+            if (hk_nir_intrinsic_is_texel_buffer(intr))
+               return true;
+            break;
+         case nir_intrinsic_deref_atomic:
+         case nir_intrinsic_deref_atomic_swap:
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_global_bounded:
+         case nir_intrinsic_load_global_constant_bounded:
+         case nir_intrinsic_load_global_constant_offset:
+         case nir_intrinsic_get_ssbo_size:
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_terminate:
+         case nir_intrinsic_rq_generate_intersection:
+         case nir_intrinsic_rq_confirm_intersection:
+         case nir_intrinsic_rq_load:
+         case nir_intrinsic_intersect_ray_gen1_agx:
+         case nir_intrinsic_trace_ray:
+         case nir_intrinsic_execute_callable:
+            return true;
+
+         default: {
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (strstr(name, "ssbo") || strstr(name, "global") ||
+                strstr(name, "shared") ||
+                (strstr(name, "image") && !strstr(name, "descriptor")) ||
+                strstr(name, "cmat_load") || strstr(name, "cmat_store") ||
+                !strncmp(name, "rq_", 3) || strstr(name, "trace_ray") ||
+                strstr(name, "atomic"))
+               return true;
+            break;
+         }
+         }
+      }
+   }
+   return false;
+}
+
+bool
+hk_shader_reads_buffer_memory(nir_shader *nir)
+{
+   if (!nir || nir->info.ray_queries ||
+       nir->info.has_transform_feedback_varyings || nir->info.writes_memory)
+      return true;
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   if (!entry)
+      return true;
+   return hk_nir_function_reads_buffer_memory(entry);
+}
+
+static uint8_t
+hk_glsl_sampler_dim_mask(enum glsl_sampler_dim dim)
+{
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      return HK_IMG_DIM_1D;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_RECT:
+   case GLSL_SAMPLER_DIM_MS:
+   case GLSL_SAMPLER_DIM_CUBE:
+   case GLSL_SAMPLER_DIM_EXTERNAL:
+   case GLSL_SAMPLER_DIM_SUBPASS:
+   case GLSL_SAMPLER_DIM_SUBPASS_MS:
+      return HK_IMG_DIM_2D;
+   case GLSL_SAMPLER_DIM_3D:
+      return HK_IMG_DIM_3D;
+   case GLSL_SAMPLER_DIM_BUF:
+      return 0;
+   default:
+      return HK_IMG_DIM_ALL;
+   }
+}
+
+static uint8_t
+hk_nir_intrinsic_image_dim_mask(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_image_dim(intr))
+      return hk_glsl_sampler_dim_mask(nir_intrinsic_image_dim(intr));
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_samples_identical:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_texel_address: {
+      const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+      if (d) {
+         const struct glsl_type *t = glsl_without_array(d->type);
+         if (glsl_type_is_image(t))
+            return hk_glsl_sampler_dim_mask(glsl_get_sampler_dim(t));
+      }
+      break;
+   }
+   default:
+      break;
+   }
+   /* Unknown/untyped image access (e.g. bindless_image_agx): fail closed. */
+   return HK_IMG_DIM_ALL;
+}
+
+static bool
+hk_nir_intrinsic_is_image_write(const nir_intrinsic_instr *intr)
+{
+   const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+   if (!strstr(name, "image"))
+      return false;
+   if (strstr(name, "_size") || strstr(name, "_samples") ||
+       strstr(name, "descriptor") || strstr(name, "_load") ||
+       !strcmp(name, "bindless_image_agx"))
+      return false;
+   return true;
+}
+
+static bool
+hk_nir_intrinsic_is_pure_image_write(const nir_intrinsic_instr *intr)
+{
+   if (hk_nir_intrinsic_is_texel_buffer(intr))
+      return false;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_store_block_agx:
+   case nir_intrinsic_image_deref_store_block_agx:
+   case nir_intrinsic_bindless_image_store_block_agx:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_nir_function_writes_buffer_memory(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            nir_function *callee = nir_instr_as_call(instr)->callee;
+            if (!callee->impl ||
+                hk_nir_function_writes_buffer_memory(callee->impl))
+               return true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (hk_nir_intrinsic_is_pure_image_write(intr))
+            continue;
+         if (nir_intrinsic_writes_external_memory(intr))
+            return true;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_agx:
+         case nir_intrinsic_global_atomic_agx:
+         case nir_intrinsic_global_atomic_swap_agx:
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_terminate:
+         case nir_intrinsic_rq_generate_intersection:
+         case nir_intrinsic_rq_confirm_intersection:
+         case nir_intrinsic_rq_load:
+         case nir_intrinsic_intersect_ray_gen1_agx:
+         case nir_intrinsic_trace_ray:
+         case nir_intrinsic_execute_callable:
+            return true;
+         case nir_intrinsic_copy_deref:
+         case nir_intrinsic_memcpy_deref: {
+            const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            if (!dst || !dst->modes ||
+                nir_deref_mode_may_be(dst, nir_var_mem_ssbo |
+                                           nir_var_mem_global))
+               return true;
+            break;
+         }
+         default: {
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (strstr(name, "store_global") || strstr(name, "store_ssbo") ||
+                strstr(name, "global_atomic") || strstr(name, "ssbo_atomic") ||
+                strstr(name, "cmat_store") ||
+                strstr(name, "image_texel_address") ||
+                strstr(name, "image_deref_texel_address"))
+               return true;
+            break;
+         }
+         }
+      }
+   }
+   return false;
+}
+
+/* Bitmask of enum hk_img_dim_bits accessed by non-buffer VkImage ops.
+ * Uses the pre-lowering mask recorded in nir->info.texture_buffers when
+ * available so lowered GLSL_SAMPLER_DIM_BUF texel-buffer ops do not pollute
+ * HK_IMG_DIM_2D; fails closed to HK_IMG_DIM_ALL on use_lowered_image_to_global. */
+uint8_t
+hk_shader_reads_img_dims(const nir_shader *nir)
+{
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return HK_IMG_DIM_ALL;
+
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED)) {
+      uint8_t dims = 0;
+      for (unsigned b = 0; b < 3; ++b) {
+         if (BITSET_TEST(nir->info.texture_buffers,
+                         HK_NIR_TB_READS_DIM_SHIFT + b))
+            dims |= BITFIELD_BIT(b);
+      }
+      return dims;
+   }
+
+   uint8_t dims = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               const nir_texop op = tex->op;
+               if (op != nir_texop_txs && op != nir_texop_query_levels &&
+                   op != nir_texop_texture_samples)
+                  dims |= hk_glsl_sampler_dim_mask(tex->sampler_dim);
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (hk_nir_intrinsic_is_image_access(intr))
+                  dims |= hk_nir_intrinsic_image_dim_mask(intr);
+            }
+         }
+      }
+   }
+   return dims;
+}
+
+/* Bitmask of enum hk_img_dim_bits written or atomically modified by non-buffer
+ * VkImage ops. Fails closed to HK_IMG_DIM_ALL on use_lowered_image_to_global. */
+uint8_t
+hk_shader_writes_img_dims(const nir_shader *nir)
+{
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return HK_IMG_DIM_ALL;
+
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED)) {
+      uint8_t dims = 0;
+      for (unsigned b = 0; b < 3; ++b) {
+         if (BITSET_TEST(nir->info.texture_buffers,
+                         HK_NIR_TB_WRITES_DIM_SHIFT + b))
+            dims |= BITFIELD_BIT(b);
+      }
+      return dims;
+   }
+
+   uint8_t dims = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (hk_nir_intrinsic_is_image_write(intr))
+               dims |= hk_nir_intrinsic_image_dim_mask(intr);
+         }
+      }
+   }
+   return dims;
+}
+
 /* Whether a shader accesses VkImage texel data: a non-buffer texture
  * instruction other than a size or sample-count query, or any non-buffer image
  * intrinsic other than those queries. Bindless handles count, so the answer
@@ -17786,29 +18184,7 @@ hk_nir_intrinsic_is_texel_buffer(const nir_intrinsic_instr *intr)
 bool
 hk_shader_reads_images(const nir_shader *nir)
 {
-   if (nir->info.use_lowered_image_to_global)
-      return true;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               const nir_tex_instr *tex = nir_instr_as_tex(instr);
-               const nir_texop op = tex->op;
-               if (op != nir_texop_txs && op != nir_texop_query_levels &&
-                   op != nir_texop_texture_samples &&
-                   tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
-                  return true;
-            } else if (instr->type == nir_instr_type_intrinsic) {
-               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (hk_nir_intrinsic_is_image_access(intr) &&
-                   !hk_nir_intrinsic_is_texel_buffer(intr))
-                  return true;
-            }
-         }
-      }
-   }
-   return false;
+   return hk_shader_reads_img_dims(nir) != 0;
 }
 
 /* Whether a shader accesses texel buffers (GLSL_SAMPLER_DIM_BUF, VkBufferView)
@@ -17816,7 +18192,7 @@ hk_shader_reads_images(const nir_shader *nir)
 bool
 hk_shader_reads_texel_buffers(const nir_shader *nir)
 {
-   if (BITSET_TEST(nir->info.texture_buffers, 0))
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF))
       return true;
 
    nir_foreach_function_impl(impl, nir) {
@@ -17850,7 +18226,7 @@ hk_shader_reads_texel_buffers(const nir_shader *nir)
 bool
 hk_shader_writes_texel_buffers(const nir_shader *nir)
 {
-   if (BITSET_TEST(nir->info.texture_buffers, 1) ||
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_WRITES_TEXEL_BUF) ||
        nir->info.use_lowered_image_to_global)
       return true;
 
@@ -17862,14 +18238,8 @@ hk_shader_writes_texel_buffers(const nir_shader *nir)
             const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (!hk_nir_intrinsic_is_texel_buffer(intr))
                continue;
-            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
-            if (!strstr(name, "image"))
-               continue;
-            if (strstr(name, "_size") || strstr(name, "_samples") ||
-                strstr(name, "descriptor") || strstr(name, "_load") ||
-                !strcmp(name, "bindless_image_agx"))
-               continue;
-            return true;
+            if (hk_nir_intrinsic_is_image_write(intr))
+               return true;
          }
       }
    }
@@ -17893,19 +18263,30 @@ hk_shader_writes_images(const nir_shader *nir)
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
-            const char *name = nir_intrinsic_infos[
-               nir_instr_as_intrinsic(instr)->intrinsic].name;
-            if (!strstr(name, "image"))
-               continue;
-            if (strstr(name, "_size") || strstr(name, "_samples") ||
-                strstr(name, "descriptor") || strstr(name, "_load") ||
-                !strcmp(name, "bindless_image_agx"))
-               continue;
-            return true;
+            if (hk_nir_intrinsic_is_image_write(nir_instr_as_intrinsic(instr)))
+               return true;
          }
       }
    }
    return false;
+}
+
+/* Whether every external memory write in this shader is a non-buffer VkImage
+ * store/atomic whose dimension mask is recorded in hk_shader_writes_img_dims(). */
+bool
+hk_shader_writes_optimal_images_only(const nir_shader *nir)
+{
+   if (!nir || nir->info.use_lowered_image_to_global ||
+       nir->info.has_transform_feedback_varyings || nir->info.ray_queries)
+      return false;
+   if (hk_shader_writes_texel_buffers(nir))
+      return false;
+   if (!hk_shader_writes_images(nir) || !hk_shader_writes_img_dims(nir))
+      return false;
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   if (!entry)
+      return false;
+   return !hk_nir_function_writes_buffer_memory(entry);
 }
 
 /* Whether the shader accesses any storage-image descriptor for texel data
@@ -19262,10 +19643,14 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    }
 
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
-   const bool reads_images = hk_shader_reads_images(nir);
+   const uint8_t reads_img_dims = hk_shader_reads_img_dims(nir);
+   const uint8_t writes_img_dims = hk_shader_writes_img_dims(nir);
+   const bool reads_images = reads_img_dims != 0;
    const bool reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    const bool writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
    const bool writes_images = hk_shader_writes_images(nir);
+   const bool writes_optimal_images_only =
+      hk_shader_writes_optimal_images_only(nir);
    const bool reads_storage_images = hk_shader_reads_storage_images(nir);
    /* Facts recorded before lowering obscures them. */
    if (sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -20552,12 +20937,16 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.stage = sw_stage;
    shader->info.writes_external_memory = writes_external_memory;
    shader->info.reads_external_memory = true;
+   shader->info.reads_external_images_only = false;
    shader->info.reads_ubo = true;
    shader->info.reads_global_memory = true;
    shader->info.reads_images = reads_images;
    shader->info.reads_texel_buffers = reads_texel_buffers;
    shader->info.writes_texel_buffers = writes_texel_buffers;
    shader->info.writes_images = writes_images;
+   shader->info.writes_optimal_images_only = writes_optimal_images_only;
+   shader->info.reads_img_dims = reads_img_dims;
+   shader->info.writes_img_dims = writes_img_dims;
    shader->info.reads_storage_images = reads_storage_images;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
@@ -20942,6 +21331,8 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.reads_texel_buffers = meta->reads_texel_buffers;
    s->info.writes_texel_buffers = meta->writes_texel_buffers;
    s->info.writes_images = meta->writes_images;
+   s->info.reads_img_dims = meta->reads_img_dims;
+   s->info.writes_img_dims = meta->writes_img_dims;
    s->info.reads_storage_images = meta->reads_storage_images;
    s->info.set_count = meta->set_count;
    s->info.agx3_uses_root = meta->agx3_uses_root;
@@ -21633,7 +22024,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
 
    struct hk_local_read_shader_meta meta = {0};
    meta.writes_external_memory = hk_shader_writes_external_memory(nir);
-   meta.reads_images = hk_shader_reads_images(nir);
+   meta.reads_img_dims = hk_shader_reads_img_dims(nir);
+   meta.writes_img_dims = hk_shader_writes_img_dims(nir);
+   meta.reads_images = meta.reads_img_dims != 0;
    meta.reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    meta.writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
    meta.writes_images = hk_shader_writes_images(nir);
@@ -26754,6 +27147,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const struct hk_vs_cover_info *vs_covers,
                   const struct hk_fs_copy_1to1 *fs_copy_in,
                   const bool *reads_external_memory_in,
+                  const bool *reads_buffer_memory_in,
                   const bool *reads_ubo_in,
                   const bool *reads_global_memory_in,
                   bool m5_no_grid_record,
@@ -26872,6 +27266,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       twin_of != NULL ? true
       : reads_external_memory_in != NULL ? *reads_external_memory_in
       : (nir->info.io_lowered || hk_shader_reads_external_memory(nir));
+   const bool api_reads_buffer_memory =
+      twin_of != NULL ? true
+      : reads_buffer_memory_in != NULL ? *reads_buffer_memory_in
+      : (nir->info.io_lowered || hk_shader_reads_buffer_memory(nir));
    const bool api_reads_ubo =
       twin_of != NULL ? true
       : reads_ubo_in != NULL ? *reads_ubo_in
@@ -29329,6 +29727,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                shader->info.reads_images ||
                shader->info.reads_texel_buffers ||
                shader->info.agx3_gen1_fragment_rq;
+            shader->info.reads_external_images_only =
+               sw_stage == MESA_SHADER_VERTEX &&
+               !api_reads_buffer_memory &&
+               !shader->info.writes_external_memory &&
+               !shader->info.reads_texel_buffers &&
+               !shader->info.writes_texel_buffers &&
+               !shader->info.agx3_gen1_fragment_rq &&
+               shader->info.reads_images;
             shader->info.reads_ubo = api_reads_ubo;
             shader->info.reads_global_memory =
                api_reads_global_memory ||
@@ -29801,6 +30207,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    VkResult result = hk_compile_shader_impl(dev, info, state, features,
                                             allocator, NULL, NULL, false, false,
                                             false, NULL, NULL, NULL, NULL, NULL,
+                                            NULL,
                                             false, false, bs_ptr, s2d_ptr,
                                             co_ptr, NULL, NULL, false, 0u, NULL,
                                             HK_TWIN_BORDER,
@@ -29951,7 +30358,7 @@ hk_compile_meta_shader(struct hk_device *dev,
    hk_preprocess_nir_internal(dev->vk.physical, b.shader);
    VkResult result = hk_compile_shader_impl(
       dev, &info, NULL, NULL, NULL, NULL, NULL, false, false, false, NULL, NULL,
-      NULL, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, false, 0u,
+      NULL, NULL, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, false, 0u,
       NULL, HK_TWIN_BORDER, false, NULL, false, 0, true, true, NULL, NULL,
       conservative ? gs : NULL, out);
    if (result == VK_SUCCESS)
@@ -30251,7 +30658,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    };
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
-                                            NULL, twin_fs_copy, NULL, NULL, NULL,
+                                            NULL, twin_fs_copy, NULL, NULL,
+                                            NULL, NULL,
                                             m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
@@ -32340,6 +32748,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    bool cover_no_physical_writes[shader_count];
    bool no_physical_access[shader_count];
    bool vs_reads_external_memory[shader_count];
+   bool vs_reads_buffer_memory[shader_count];
    bool vs_reads_ubo[shader_count];
    bool vs_reads_global_memory[shader_count];
    struct hk_byte_stencil_candidate bs_cands[shader_count];
@@ -32367,6 +32776,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       hk_analyze_physical_access(infos[i].nir, &cover_no_physical_writes[i],
                                  &no_physical_access[i]);
       vs_reads_external_memory[i] = true;
+      vs_reads_buffer_memory[i] = true;
       vs_reads_ubo[i] = true;
       vs_reads_global_memory[i] = true;
    }
@@ -32423,6 +32833,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          if (nir->info.stage == MESA_SHADER_FRAGMENT)
             fs_copies[i] = hk_fs_analyze_pixel_copy(nir);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
+         vs_reads_buffer_memory[i] = hk_shader_reads_buffer_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);
          vs_reads_global_memory[i] = hk_shader_reads_global_memory(nir);
       }
@@ -33029,6 +33440,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    independent_layer_fs, &vs_covers[i],
                                    &fs_copies[i],
                                    &vs_reads_external_memory[i],
+                                   &vs_reads_buffer_memory[i],
                                    &vs_reads_ubo[i],
                                    &vs_reads_global_memory[i],
                                    no_grid_record, false,

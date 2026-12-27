@@ -1998,7 +1998,7 @@ render_pack_add_vertex_images(struct hk_cs *cs, unsigned sq, uint16_t prior,
    const bool known = !cs->sync.vtx_img_unsafe;
    const bool any_image = !vdm_img_bloom || vdm_img_bloom == UINT64_MAX;
    if (sq == HK_SYNC_VDM &&
-       (known || (any_image && hk_sync_stream_excl_ok(&cs->sync))))
+       (known || (any_image && hk_sync_stream_readonly_ta_ok(&cs->sync))))
       cs->sync.dep_ta_img_prior |= prior;
    else if (sq == HK_SYNC_CDM && known && cdm_img_bloom != UINT64_MAX &&
             !(cdm_img_bloom & cs->sync.vtx_img_bloom))
@@ -2259,6 +2259,9 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint64_t att_bloom = 0;
    uint64_t read_img_bloom = 0;
    uint64_t vtx_img_bloom = 0;
+   uint8_t att_img_dims = 0;
+   bool att_img_dims_unknown = false;
+   uint8_t vtx_img_dims = 0;
    bool vtx_img_full = false;
    bool atts_exact = true;
    bool any_atts = false;
@@ -2289,8 +2292,14 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       zls_elided_any |= item->render_pack_zls_elided_aspects;
       vtx_img_unsafe |= item->sync.vtx_img_unsafe;
       att_bloom |= item->sync.att_bloom;
+      if (item->sync.att_img_dims)
+         att_img_dims |= item->sync.att_img_dims;
+      else if (item->sync.att_bloom)
+         att_img_dims_unknown = true;
       read_img_bloom |= item->sync.read_img_bloom;
       vtx_img_bloom |= item->sync.vtx_img_bloom;
+      if (item->sync.vtx_images)
+         vtx_img_dims |= item->sync.vtx_img_dims ?: HK_IMG_DIM_ALL;
       vtx_img_full |= item->sync.vtx_img_full;
       /* As hk_sync_merge() joins two streams of a command buffer: the
        * packet writes what any member writes, and only what every member
@@ -2390,8 +2399,10 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.vtx_indirect = vtx_indirect;
    cs->sync.vtx_img_unsafe = vtx_img_unsafe;
    cs->sync.att_bloom = att_bloom;
+   cs->sync.att_img_dims = att_img_dims_unknown ? HK_IMG_DIM_ALL : att_img_dims;
    cs->sync.read_img_bloom = read_img_bloom;
    cs->sync.vtx_img_bloom = vtx_img_bloom;
+   cs->sync.vtx_img_dims = vtx_img_dims;
    cs->sync.vtx_img_full = vtx_img_full;
    cs->sync.atts_exact = atts_exact;
    cs->sync.written_atts = written_atts;
@@ -2744,6 +2755,9 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq],
                                     item->sync.dep_ta[sq].cut->sync.kind,
                                     UINT64_MAX);
+         if (sq == HK_SYNC_VDM && item->sync.vtx_dim_vdm_fallback)
+            cs->sync.dep_ta_img_prior |=
+               item->sync.vtx_dim_vdm_fallback->sync.kind;
       }
       if (has_suffix)
          continue;

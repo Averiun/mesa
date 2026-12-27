@@ -287,6 +287,20 @@ struct hk_device {
    uint32_t live_linear_image_buffer_aliases;
    simple_mtx_t linear_alias_lock;
 
+   /* Atomic cross-dimension image-aliasing guards for pre-rasterization
+    * HK_SYNC_GFX_IMG and pure-image CDM TA narrowing:
+    * - live_3d_image_2d_view_compat: live VK_IMAGE_TYPE_3D images created with
+    *   2D_ARRAY_COMPATIBLE or 2D_VIEW_COMPATIBLE (so 2D views may alias 3D).
+    * - live_untracked_non2d_images: live 1D/3D images whose memory aliasing is
+    *   not tracked in hk_device_memory::image_va_binds (sparse, external, or
+    *   non-optimal tiling).
+    * - had_cross_type_image_alias: sticky 0->1 flag set if any two images of
+    *   different VkImageType ever overlap in device memory or alias an
+    *   untracked/all-aliased memory object. */
+   uint32_t live_3d_image_2d_view_compat;
+   uint32_t live_untracked_non2d_images;
+   uint32_t had_cross_type_image_alias;
+
    /* Multi-queue packed-atomic submission coordination: serializes kernel
     * submissions that carry packed global atomics against other non-emulated
     * queues via GPU timeline waits so single-active-queue bursts can merge CDM
