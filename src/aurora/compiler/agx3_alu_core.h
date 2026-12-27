@@ -1471,6 +1471,17 @@ bool agx3_stage_bit32(enum agx_isa_encoding enc, unsigned truth_table,
                       const uint8_t kind[2], const uint16_t val[2],
                       const enum agx3_alu_hint hints[2], uint16_t wait_mask,
                       uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_stage_shift_imm32(enum agx_isa_encoding enc, bool left,
+                            uint16_t stage_dest, uint8_t stage_slot,
+                            uint16_t src, bool src_16, unsigned shift,
+                            unsigned width, enum agx3_alu_hint hint,
+                            uint16_t wait_mask,
+                            uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_stage_asr_imm32(enum agx_isa_encoding enc, uint16_t stage_dest,
+                          uint8_t stage_slot, uint16_t src, bool src_16,
+                          unsigned shift, enum agx3_alu_hint hint,
+                          uint16_t wait_mask,
+                          uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 bool agx3b_stage_fcmp_select32(const struct agx3_fsel_desc *d,
                                uint8_t stage_slot, bool minifloat_select,
                                uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);

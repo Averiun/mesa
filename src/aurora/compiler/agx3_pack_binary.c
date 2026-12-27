@@ -14830,8 +14830,7 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
    }
 
    case AGX_OPCODE_IMAD: {
-      if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 3 || I->saturate ||
-          I->shift)
+      if (I->nr_srcs != 3 || I->saturate || I->shift)
          return false;
       uint8_t kind[3];
       uint16_t val[3];
@@ -14880,10 +14879,40 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
                                src_signed, hints, wait_mask, out, len);
    }
 
+   case AGX_OPCODE_MOV:
    case AGX_OPCODE_BITOP: {
-      if (I->nr_srcs != 2 || I->saturate)
+      const bool is_mov = I->op == AGX_OPCODE_MOV;
+      if (I->saturate || I->nr_srcs != (is_mov ? 1u : 2u))
          return false;
-      unsigned tt = I->truth_table & 0xfu;
+      unsigned tt = is_mov ? 0xau : (I->truth_table & 0xfu);
+      if (tt == 0xau || tt == 0xcu) {
+         const agx_index s = I->src[tt == 0xau ? 0 : 1];
+         if (s.memory || s.abs || s.neg || (s.cache && s.discard) ||
+             agx_channels(s) != 1 ||
+             (s.size != AGX_SIZE_16 && s.size != AGX_SIZE_32))
+            return false;
+         uint8_t kind[2] = {0, 1};
+         uint16_t val[2] = {0, 0};
+         const bool src_16[2] = {s.size == AGX_SIZE_16, false};
+         const bool src_signed[2] = {false, false};
+         enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+         if (allow_uniform && s.type == AGX_INDEX_UNIFORM) {
+            if (s.kill || s.cache || s.discard)
+               return false;
+            kind[0] = 3;
+            val[0] = s.value;
+         } else if (ssa ? s.type == AGX_INDEX_NORMAL
+                        : agx3_src_is_register(s)) {
+            kind[0] = 2;
+            val[0] = ssa ? (src_16[0] ? 1 : 0) : s.value;
+            hints[0] = ssa ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(s);
+         } else {
+            return false;
+         }
+         return agx3_stage_iadd32(enc, false, stage_dest, stage_slot, kind, val,
+                                  src_16, src_signed, hints, 0, wait_mask, out,
+                                  len);
+      }
       bool swap = false;
       if (tt == 0x4u) {
          tt = 0x2u;
@@ -14926,6 +14955,64 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
       }
       return agx3_stage_bit32(enc, tt, stage_dest, stage_slot, kind, val, hints,
                               wait_mask, out, len);
+   }
+
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL: {
+      if (I->nr_srcs != 3 || I->saturate || !agx3_src_is_zero_imm(I->src[0]))
+         return false;
+      const agx_index base = I->src[0], val = I->src[1], sh = I->src[2];
+      if (base.memory || base.abs || base.neg || base.kill || base.cache ||
+          base.discard || sh.type != AGX_INDEX_IMMEDIATE || sh.memory ||
+          sh.abs || sh.neg || sh.kill || sh.cache || sh.discard)
+         return false;
+      if ((ssa ? val.type != AGX_INDEX_NORMAL : !agx3_src_is_register(val)) ||
+          val.memory || val.abs || val.neg ||
+          (val.cache && val.discard) || agx_channels(val) != 1)
+         return false;
+      const bool left = I->op == AGX_OPCODE_BFI;
+      const unsigned width = I->imm;
+      const bool src_16 = val.size == AGX_SIZE_16;
+      if (left) {
+         if (width != 0 || val.size != AGX_SIZE_32 || sh.value < 1 ||
+             sh.value > 31)
+            return false;
+      } else if (width == 0) {
+         if (val.size != AGX_SIZE_32 || sh.value < 1 || sh.value > 31)
+            return false;
+      } else {
+         if (width > 31 || sh.value > 31 ||
+             (val.size != AGX_SIZE_32 &&
+              !(enc == AGX_ISA_ENCODING_AGX3C && src_16)))
+            return false;
+      }
+      const uint16_t sv = ssa ? (src_16 ? 1 : 0) : val.value;
+      const enum agx3_alu_hint hint =
+         ssa ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(val);
+      return agx3_stage_shift_imm32(enc, left, stage_dest, stage_slot, sv,
+                                    src_16, sh.value, width, hint, wait_mask,
+                                    out, len);
+   }
+
+   case AGX_OPCODE_ASR: {
+      if (I->nr_srcs != 2 || I->saturate ||
+          I->src[1].type != AGX_INDEX_IMMEDIATE || I->src[1].memory ||
+          I->src[1].abs || I->src[1].neg || I->src[1].kill ||
+          I->src[1].cache || I->src[1].discard)
+         return false;
+      const agx_index val = I->src[0];
+      const bool src_16 = val.size == AGX_SIZE_16;
+      if ((ssa ? val.type != AGX_INDEX_NORMAL : !agx3_src_is_register(val)) ||
+          val.memory || val.abs || val.neg ||
+          (val.cache && val.discard) || agx_channels(val) != 1 ||
+          (val.size != AGX_SIZE_32 &&
+           !(enc == AGX_ISA_ENCODING_AGX3C && src_16)))
+         return false;
+      const uint16_t sv = ssa ? (src_16 ? 1 : 0) : val.value;
+      const enum agx3_alu_hint hint =
+         ssa ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(val);
+      return agx3_stage_asr_imm32(enc, stage_dest, stage_slot, sv, src_16,
+                                  I->src[1].value, hint, wait_mask, out, len);
    }
 
    case AGX_OPCODE_FCMPSEL: {
