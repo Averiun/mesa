@@ -142,6 +142,9 @@ struct hk_cover_shadow {
    uint8_t dst_flags; /* HK_COVER_DST_{VB,IB} bitmask. */
    uint8_t invalid_cause; /* enum hk_cover_retire_reason, under shader_reach.lock. */
    uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
+   /* hk_device_memory::cover_writes_gen + 1 when cover_writes last did not
+    * contain all of this range, or 0. Under shader_reach.lock. */
+   uint32_t unwritten_gen;
    uint8_t data[];
 };
 
@@ -255,6 +258,9 @@ struct hk_device_memory {
    bool cover_notes;
    /* Sorted, disjoint byte intervals under shader_reach.lock. */
    struct util_dynarray cover_writes;
+   /* Counts the changes to the union of cover_writes (same lock). The union
+    * only grows, by at least one byte each time. */
+   uint32_t cover_writes_gen;
    /* Coalesced sorted byte intervals of hardware-retired shadows reclaimed
     * from cover_shadows (same lock). Prevents host-visible allocations from
     * falling through to a stale CPU mapping and preserves rewritten tracking

@@ -288,6 +288,62 @@ test_narrow_address_write(void)
    fixture_destroy(f);
 }
 
+/* What reclaiming remembers about a shadow must not change its answer, however
+ * notes and queries interleave. */
+static void
+test_overwritten_shadows(void)
+{
+   enum { SHADOWS = 24 };
+   uint32_t seed = 0x2545f491;
+
+   for (unsigned round = 0; round < 400; ++round) {
+      struct fixture *f = fixture_create(1, MODEL_SIZE);
+      struct hk_device_memory *mem = &f->mem[0];
+      struct hk_cover_shadow shadows[SHADOWS] = {0};
+      bool written[MODEL_SIZE] = {0};
+      mem->cover_bda = false;
+      mem->cover_notes = round & 1;
+      for (unsigned i = 0; i < SHADOWS; ++i) {
+         shadows[i].offset = rnd(&seed) % MODEL_SIZE;
+         shadows[i].size =
+            1 + rnd(&seed) % MIN2(MODEL_SIZE - shadows[i].offset, 64);
+      }
+
+      for (unsigned step = 0; step < 96; ++step) {
+         const unsigned lo = rnd(&seed) % MODEL_SIZE;
+         const unsigned hi = lo + 1 + rnd(&seed) % MIN2(MODEL_SIZE - lo, 48);
+         const uint32_t gen = mem->cover_writes_gen;
+         bool grows = false;
+         for (unsigned b = lo; b < hi; ++b) {
+            grows |= !written[b];
+            written[b] = true;
+         }
+         hk_cover_note_range(mem, lo, hi - lo, HK_COVER_WRITE_COPY);
+         CHECK((mem->cover_writes_gen != gen) == grows);
+
+         simple_mtx_lock(&mem->shader_reach.lock);
+         for (unsigned i = 0; i < SHADOWS; ++i) {
+            /* Leave some for later, with an older answer. */
+            if (rnd(&seed) % 3 == 0)
+               continue;
+            bool all = true;
+            for (unsigned b = 0; b < shadows[i].size; ++b)
+               all &= written[shadows[i].offset + b];
+            CHECK(hk_cover_shadow_overwritten_locked(mem, &shadows[i]) == all);
+         }
+         simple_mtx_unlock(&mem->shader_reach.lock);
+      }
+
+      /* A write to all of the memory changes no range. */
+      hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
+      simple_mtx_lock(&mem->shader_reach.lock);
+      for (unsigned i = 0; i < SHADOWS; ++i)
+         CHECK(hk_cover_shadow_overwritten_locked(mem, &shadows[i]));
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      fixture_destroy(f);
+   }
+}
+
 struct worker {
    struct fixture *f;
    unsigned index, count, rounds;
@@ -488,6 +544,7 @@ main(int argc, char **argv)
    test_same_proofs();
    test_no_lock();
    test_narrow_address_write();
+   test_overwritten_shadows();
    puts("PASS");
    return 0;
 }

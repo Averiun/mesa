@@ -876,6 +876,23 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
    return total_charge;
 }
 
+/* hk_cover_range_fully_written_locked() for the range of a shadow. A range that
+ * cover_writes does not contain stays that way until their union grows, so do
+ * not search again before that. Call with mem->shader_reach.lock held. */
+static inline bool
+hk_cover_shadow_overwritten_locked(const struct hk_device_memory *mem,
+                                   struct hk_cover_shadow *s)
+{
+   const uint32_t gen = mem->cover_writes_gen + 1;
+   /* cover_gpu_written stands for every byte and is set without the lock. */
+   if (s->unwritten_gen == gen && !p_atomic_read(&mem->cover_gpu_written))
+      return false;
+   if (hk_cover_range_fully_written_locked(mem, s->offset, s->size))
+      return true;
+   s->unwritten_gen = gen;
+   return false;
+}
+
 /* Reclaim shadows that can no longer supply bytes or race any later write.
  * Returns exact bytes freed from dev->cover_shadow_bytes.
  * Call with mem->shader_reach.lock held. */
@@ -895,7 +912,7 @@ hk_cover_reclaim_shadows_locked(struct hk_device_memory *mem)
          continue;
       }
       if (s->invalid && (s->claimed || abandoned) &&
-          hk_cover_range_fully_written_locked(mem, s->offset, s->size)) {
+          hk_cover_shadow_overwritten_locked(mem, s)) {
          if (p_atomic_read(&s->refs) == 1)
             freed_bytes += hk_cover_shadow_charge(s);
          *pp = s->next;
