@@ -1331,12 +1331,25 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
       }
    }
 
+   const uint32_t hk_max_slices = 4096u;
    const VkVideoDecodeH264PictureInfoKHR *h264_pic =
       vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_H264_PICTURE_INFO_KHR);
+   const VkVideoDecodeH265PictureInfoKHR *h265_pic =
+      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_H265_PICTURE_INFO_KHR);
+   const VkVideoDecodeAV1PictureInfoKHR *av1_pic =
+      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_AV1_PICTURE_INFO_KHR);
+   const VkVideoDecodeVP9PictureInfoKHR *vp9_pic =
+      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_VP9_PICTURE_INFO_KHR);
+
    if (h264_pic && h264_pic->pStdPictureInfo) {
       pl->op = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
       pl->h264_pic = *h264_pic->pStdPictureInfo;
       if (h264_pic->sliceCount > 0 && h264_pic->pSliceOffsets) {
+         if (h264_pic->sliceCount > hk_max_slices) {
+            free(pl);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
          pl->offsets = malloc(h264_pic->sliceCount * sizeof(uint32_t));
          if (!pl->offsets) {
             free(pl);
@@ -1347,14 +1360,15 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
                 h264_pic->sliceCount * sizeof(uint32_t));
          pl->offset_count = h264_pic->sliceCount;
       }
-   }
-
-   const VkVideoDecodeH265PictureInfoKHR *h265_pic =
-      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_H265_PICTURE_INFO_KHR);
-   if (h265_pic && h265_pic->pStdPictureInfo) {
+   } else if (h265_pic && h265_pic->pStdPictureInfo) {
       pl->op = VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
       pl->h265_pic = *h265_pic->pStdPictureInfo;
       if (h265_pic->sliceSegmentCount > 0 && h265_pic->pSliceSegmentOffsets) {
+         if (h265_pic->sliceSegmentCount > hk_max_slices) {
+            free(pl);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
          pl->offsets = malloc(h265_pic->sliceSegmentCount * sizeof(uint32_t));
          if (!pl->offsets) {
             free(pl);
@@ -1365,11 +1379,7 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
                 h265_pic->sliceSegmentCount * sizeof(uint32_t));
          pl->offset_count = h265_pic->sliceSegmentCount;
       }
-   }
-
-   const VkVideoDecodeAV1PictureInfoKHR *av1_pic =
-      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_AV1_PICTURE_INFO_KHR);
-   if (av1_pic && av1_pic->pStdPictureInfo) {
+   } else if (av1_pic && av1_pic->pStdPictureInfo) {
       pl->op = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
       pl->av1_pic = *av1_pic->pStdPictureInfo;
       memcpy(pl->av1_ref_name_slots, av1_pic->referenceNameSlotIndices,
@@ -1429,6 +1439,11 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
          pl->av1_pic.pFilmGrain = &pl->av1_fg;
       }
       if (av1_pic->tileCount > 0 && av1_pic->pTileOffsets && av1_pic->pTileSizes) {
+         if (av1_pic->tileCount > hk_max_slices) {
+            free(pl);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
          pl->offsets = malloc(av1_pic->tileCount * sizeof(uint32_t));
          pl->sizes = malloc(av1_pic->tileCount * sizeof(uint32_t));
          if (!pl->offsets || !pl->sizes) {
@@ -1444,11 +1459,7 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
                 av1_pic->tileCount * sizeof(uint32_t));
          pl->offset_count = av1_pic->tileCount;
       }
-   }
-
-   const VkVideoDecodeVP9PictureInfoKHR *vp9_pic =
-      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_VP9_PICTURE_INFO_KHR);
-   if (vp9_pic && vp9_pic->pStdPictureInfo) {
+   } else if (vp9_pic && vp9_pic->pStdPictureInfo) {
       pl->op = VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
       pl->vp9_pic = *vp9_pic->pStdPictureInfo;
       memcpy(pl->vp9_ref_name_slots, vp9_pic->referenceNameSlotIndices,
@@ -2133,27 +2144,42 @@ write_query:
 }
 
 static void
-hk_video_write_decoded_plane(const struct hk_image_plane *pl, uint32_t layer,
+hk_video_write_decoded_plane(const struct hk_image_plane *pl,
+                             uint32_t array_layers, uint32_t layer,
                              uint32_t off_x, uint32_t off_y,
                              const uint8_t *src, uint32_t src_stride,
                              uint32_t row_bytes, uint32_t rows)
 {
-   if (!pl || !pl->mem || !src || !row_bytes || !rows)
+   if (!pl || !pl->mem || !src || !row_bytes || !rows || layer >= array_layers)
       return;
    uint8_t *base = hk_device_memory_copy_map(pl->mem);
    if (!base)
       return;
 
    const uint32_t bpp = util_format_get_blocksize(pl->layout.format);
-   const uint32_t width_el = row_bytes / MAX2(bpp, 1u);
+   if (bpp == 0)
+      return;
+   const uint32_t width_el = row_bytes / bpp;
+   if (width_el == 0 ||
+       off_x > pl->layout.width_px || width_el > pl->layout.width_px - off_x ||
+       off_y > pl->layout.height_px || rows > pl->layout.height_px - off_y)
+      return;
+
    const uint64_t layer_off =
       pl->bo_offset_B + ail_get_layer_level_B(&pl->layout, layer, 0);
 
    if (pl->layout.tiling == AIL_TILING_LINEAR) {
       const uint32_t dst_stride = ail_get_linear_stride_B(&pl->layout, 0);
+      const uint64_t x_off_b = (uint64_t)off_x * bpp;
+      if (x_off_b >= dst_stride)
+         return;
+      const uint32_t copy_w = MIN2(row_bytes, dst_stride - (uint32_t)x_off_b);
+      const uint64_t last_row_end =
+         layer_off + (uint64_t)(off_y + rows - 1u) * dst_stride + x_off_b + copy_w;
+      if (last_row_end > pl->mem->vk.size)
+         return;
       uint8_t *dst =
-         base + layer_off + (uint64_t)off_y * dst_stride + (uint64_t)off_x * bpp;
-      uint32_t copy_w = MIN2(row_bytes, dst_stride);
+         base + layer_off + (uint64_t)off_y * dst_stride + x_off_b;
       for (uint32_t y = 0; y < rows; y++) {
          memcpy(dst + (uint64_t)y * dst_stride,
                 src + (uint64_t)y * src_stride, copy_w);
@@ -2170,16 +2196,54 @@ hk_video_write_decoded_image(struct hk_image *img, uint32_t layer,
                              VkOffset2D offset,
                              const struct hk_v4l2_dec_frame_out *frame)
 {
-   if (!img || img->plane_count < 2)
+   if (!img || img->plane_count < 2 || layer >= img->vk.array_layers)
       return;
-   uint32_t off_x = (uint32_t)MAX2(offset.x, 0);
-   uint32_t off_y = (uint32_t)MAX2(offset.y, 0);
-   hk_video_write_decoded_plane(&img->planes[0], layer, off_x, off_y,
+   if (offset.x < 0 || offset.y < 0)
+      return;
+   uint32_t off_x = (uint32_t)offset.x;
+   uint32_t off_y = (uint32_t)offset.y;
+   hk_video_write_decoded_plane(&img->planes[0], img->vk.array_layers, layer,
+                                off_x, off_y,
                                 frame->y_data, frame->y_stride,
                                 frame->y_row_bytes, frame->y_rows);
-   hk_video_write_decoded_plane(&img->planes[1], layer, off_x / 2u, off_y / 2u,
+   hk_video_write_decoded_plane(&img->planes[1], img->vk.array_layers, layer,
+                                off_x / 2u, off_y / 2u,
                                 frame->uv_data, frame->uv_stride,
                                 frame->uv_row_bytes, frame->uv_rows);
+}
+
+static bool
+hk_video_decode_img_fits(const struct hk_image *img, uint32_t layer,
+                         VkOffset2D offset, uint32_t width, uint32_t height)
+{
+   if (!img)
+      return true;
+   if (layer >= img->vk.array_layers || offset.x < 0 || offset.y < 0)
+      return false;
+   if ((uint32_t)offset.x > img->vk.extent.width ||
+       width > img->vk.extent.width - (uint32_t)offset.x ||
+       (uint32_t)offset.y > img->vk.extent.height ||
+       height > img->vk.extent.height - (uint32_t)offset.y)
+      return false;
+   return true;
+}
+
+static const struct hk_v4l2_dec_codec_caps *
+hk_video_decode_codec_caps(const struct hk_video_decode_caps *dcaps,
+                           VkVideoCodecOperationFlagBitsKHR op)
+{
+   switch (op) {
+   case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+      return &dcaps->h264;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+      return &dcaps->hevc;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+      return &dcaps->av1;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
+      return &dcaps->vp9;
+   default:
+      return NULL;
+   }
 }
 
 static void
@@ -2215,6 +2279,30 @@ hk_video_exec_decode(struct hk_device *dev, struct hk_video_session *session,
    const uint32_t height = op->decode.dst_extent.height
                               ? op->decode.dst_extent.height
                               : (dst_img ? dst_img->vk.extent.height : 0);
+   if (!width || !height)
+      goto write_query;
+   if (session->vk.max_coded.width && width > session->vk.max_coded.width)
+      goto write_query;
+   if (session->vk.max_coded.height && height > session->vk.max_coded.height)
+      goto write_query;
+   const struct hk_v4l2_dec_codec_caps *ccaps =
+      hk_video_decode_codec_caps(dcaps, pl->op);
+   if (!ccaps || !ccaps->supported)
+      goto write_query;
+   if ((ccaps->min_width && width < ccaps->min_width) ||
+       (ccaps->min_height && height < ccaps->min_height) ||
+       (ccaps->max_width && width > ccaps->max_width) ||
+       (ccaps->max_height && height > ccaps->max_height))
+      goto write_query;
+   if (!hk_video_decode_img_fits(dst_img, op->decode.dst_base_layer,
+                                 op->decode.dst_offset, width, height))
+      goto write_query;
+   if (op->decode.setup_image && op->decode.setup_image != dst_img &&
+       !hk_video_decode_img_fits(op->decode.setup_image,
+                                 op->decode.setup_base_layer,
+                                 op->decode.setup_offset, width, height))
+      goto write_query;
+
    const bool is_10bit =
       session->vk.luma_bit_depth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
    const uint32_t max_dpb =
@@ -2284,8 +2372,9 @@ hk_video_exec_decode(struct hk_device *dev, struct hk_video_session *session,
    default:
       break;
    }
-   simple_mtx_unlock(&session->lock);
 
+   /* Keep session->lock held until copyout/FGS finishes reading the mmap'd
+    * V4L2 CAPTURE buffer pointers returned in `frame`. */
    if (ret == 0) {
       if (op->decode.setup_image && op->decode.setup_image != dst_img) {
          hk_video_write_decoded_image(op->decode.setup_image,
@@ -2329,6 +2418,7 @@ hk_video_exec_decode(struct hk_device *dev, struct hk_video_session *session,
    } else {
       mesa_loge("Borealis video decode op=0x%x failed: ret=%d", pl->op, ret);
    }
+   simple_mtx_unlock(&session->lock);
 
 write_query:
    if (op->decode.query_pool && op->decode.query_count > 0) {

@@ -116,6 +116,7 @@ struct hk_v4l2_dec_session {
    uint32_t height;
    bool is_10bit;
    uint32_t cap_stride;
+   uint32_t cap_uv_stride;
    uint32_t cap_coded_height;
    uint32_t cap_num_planes;
 

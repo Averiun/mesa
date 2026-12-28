@@ -2044,6 +2044,13 @@ struct mock_dec_state {
    struct v4l2_ctrl_av1_frame last_av1_fr;
    bool saw_av1_fr;
    bool inject_dqbuf_cap_error;
+   bool shrink_s_fmt;
+   uint32_t force_cap_num_planes;
+   uint32_t force_cap_uv_stride;
+   uint32_t force_cap_plane_len;
+   uint32_t last_cap_w;
+   uint32_t last_cap_h;
+   uint32_t last_cap_bpp;
    uint8_t *out_mem[4];
    uint8_t *cap_mem[24];
    uint32_t last_cap_idx;
@@ -2261,9 +2268,24 @@ mock_dec_ioctl(void *ctx, int fd, unsigned long req, void *arg)
          return 0;
       }
       if (fmt->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+         if (st->shrink_s_fmt) {
+            fmt->fmt.pix_mp.width /= 2u;
+            fmt->fmt.pix_mp.height /= 2u;
+         }
          uint32_t bpp = fmt->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
+         uint32_t nplanes = st->force_cap_num_planes ? st->force_cap_num_planes : 1u;
+         if (st->force_cap_num_planes == 0xffffffffu)
+            nplanes = 0u;
          fmt->fmt.pix_mp.plane_fmt[0].bytesperline = fmt->fmt.pix_mp.width * bpp;
-         fmt->fmt.pix_mp.num_planes = 1;
+         if (nplanes >= 2 && nplanes <= HK_V4L2_MAX_PLANES) {
+            fmt->fmt.pix_mp.plane_fmt[1].bytesperline =
+               st->force_cap_uv_stride ? st->force_cap_uv_stride
+                                       : fmt->fmt.pix_mp.width * bpp;
+         }
+         fmt->fmt.pix_mp.num_planes = (uint8_t)nplanes;
+         st->last_cap_w = fmt->fmt.pix_mp.width;
+         st->last_cap_h = fmt->fmt.pix_mp.height;
+         st->last_cap_bpp = bpp;
          return 0;
       }
       return 0;
@@ -2308,9 +2330,29 @@ mock_dec_ioctl(void *ctx, int fd, unsigned long req, void *arg)
    case VIDIOC_QUERYBUF: {
       struct v4l2_buffer *vb = arg;
       bool is_cap = vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-      vb->m.planes[0].length = is_cap ? (128 * 128 * 4) : (2u * 1024u * 1024u);
-      vb->m.planes[0].m.mem_offset =
-         ((uint32_t)is_cap << 24) | ((vb->index & 0xffu) << 16);
+      uint32_t w = st->last_cap_w ? st->last_cap_w : 128u;
+      uint32_t h = st->last_cap_h ? st->last_cap_h : 128u;
+      uint32_t bpp = st->last_cap_bpp ? st->last_cap_bpp : 1u;
+      uint32_t uv_stride = st->force_cap_uv_stride ? st->force_cap_uv_stride
+                                                   : (w * bpp);
+      uint32_t cap_len0 = st->force_cap_plane_len
+                             ? st->force_cap_plane_len
+                             : (w * bpp * (h + (h + 1u) / 2u));
+      if (is_cap) {
+         vb->m.planes[0].length = cap_len0;
+         vb->m.planes[0].m.mem_offset =
+            (1u << 24) | ((vb->index & 0xffu) << 16);
+         if (vb->length >= 2) {
+            vb->m.planes[1].length = st->force_cap_plane_len
+                                        ? st->force_cap_plane_len
+                                        : (uv_stride * ((h + 1u) / 2u));
+            vb->m.planes[1].m.mem_offset =
+               (1u << 24) | ((vb->index & 0xffu) << 16) | 0x8000u;
+         }
+      } else {
+         vb->m.planes[0].length = 2u * 1024u * 1024u;
+         vb->m.planes[0].m.mem_offset = (vb->index & 0xffu) << 16;
+      }
       return 0;
    }
    case VIDIOC_QBUF: {
@@ -2698,6 +2740,135 @@ test_av1_dpb_and_fgs(void)
    CHECK(src_clean10 && diff10 && range_ok10 && low6_zero);
 }
 
+static void
+test_v4l2_dec_review_hardening(void)
+{
+   struct mock_dec_state st;
+   memset(&st, 0, sizeof(st));
+   st.present = true;
+   st.has_requests = true;
+   st.next_fd = 200;
+
+   struct hk_v4l2_ops ops = {
+      .ctx = &st,
+      .open = mock_dec_open,
+      .close = mock_dec_close,
+      .ioctl = mock_dec_ioctl,
+      .mmap = mock_dec_mmap,
+      .munmap = mock_dec_munmap,
+      .poll = mock_dec_poll,
+      .enum_devices = mock_dec_enum_devices,
+   };
+
+   struct hk_video_decode_caps dcaps;
+   CHECK(hk_video_v4l2_dec_probe(&ops, &dcaps));
+
+   struct hk_v4l2_dec_session sess;
+   hk_v4l2_dec_init(&sess, &ops);
+
+   /* 1. Driver clamping S_FMT to a smaller size must fail configure(). */
+   st.shrink_s_fmt = true;
+   CHECK(hk_v4l2_dec_configure(&sess, &dcaps, V4L2_PIX_FMT_AV1_FRAME,
+                               640, 480, false, 8, NULL) == -EINVAL);
+   CHECK(!sess.configured && !sess.streaming);
+   st.shrink_s_fmt = false;
+
+   /* 2. Invalid cap_num_planes (0 and > HK_V4L2_MAX_PLANES) must fail. */
+   st.force_cap_num_planes = 0xffffffffu; /* maps to 0 in mock */
+   CHECK(hk_v4l2_dec_configure(&sess, &dcaps, V4L2_PIX_FMT_AV1_FRAME,
+                               64, 64, false, 8, NULL) == -EINVAL);
+   st.force_cap_num_planes = HK_V4L2_MAX_PLANES + 1u;
+   CHECK(hk_v4l2_dec_configure(&sess, &dcaps, V4L2_PIX_FMT_AV1_FRAME,
+                               64, 64, false, 8, NULL) == -EINVAL);
+   st.force_cap_num_planes = 0;
+
+   /* 3. Undersized CAPTURE buffer must fail configure(). */
+   st.force_cap_plane_len = 64;
+   CHECK(hk_v4l2_dec_configure(&sess, &dcaps, V4L2_PIX_FMT_AV1_FRAME,
+                               64, 64, false, 8, NULL) == -EINVAL);
+   st.force_cap_plane_len = 0;
+
+   /* 4. 2-plane CAPTURE with distinct plane-1 bytesperline reports uv_stride. */
+   st.force_cap_num_planes = 2u;
+   st.force_cap_uv_stride = 192u;
+   CHECK(hk_v4l2_dec_configure(&sess, &dcaps, V4L2_PIX_FMT_AV1_FRAME,
+                               64, 64, false, 8, NULL) == 0);
+   struct hk_v4l2_dec_frame_out out_f;
+   memset(&out_f, 0, sizeof(out_f));
+   const uint8_t dummy_bs[16] = { 0 };
+   CHECK(hk_v4l2_dec_submit(&sess, dummy_bs, sizeof(dummy_bs), NULL, 0,
+                            0, 0, &out_f) == 0);
+   CHECK(out_f.y_stride == 64u);
+   CHECK(out_f.uv_stride == 192u);
+
+   /* 5. Oversized bitstream must fail -ENOSPC before advancing next_out_idx
+    * or evicting DPB slot 0. */
+   uint32_t saved_next = sess.next_out_idx;
+   uint64_t saved_ts = hk_v4l2_dec_dpb_timestamp(&sess, 0);
+   CHECK(saved_ts != 0);
+   static uint8_t huge_bs[2u * 1024u * 1024u];
+   CHECK(hk_v4l2_dec_submit(&sess, huge_bs, sizeof(huge_bs), NULL, 0,
+                            0, 1, &out_f) == -ENOSPC);
+   CHECK(sess.next_out_idx == saved_next);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 0) == saved_ts);
+   hk_v4l2_dec_finish(&sess);
+   st.force_cap_num_planes = 0;
+   st.force_cap_uv_stride = 0;
+
+   /* 6. AV1 out-of-bounds tile_offsets / tile_sizes must fail -EINVAL. */
+   hk_v4l2_dec_init(&sess, &ops);
+   StdVideoAV1SequenceHeader av1_seq;
+   StdVideoDecodeAV1PictureInfo av1_pic;
+   memset(&av1_seq, 0, sizeof(av1_seq));
+   memset(&av1_pic, 0, sizeof(av1_pic));
+   int32_t av1_refs[STD_VIDEO_AV1_REFS_PER_FRAME] = { -1, -1, -1, -1, -1, -1, -1 };
+   const uint32_t bad_toffs[1] = { 12 }, bad_tsizes[1] = { 8 };
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                bad_toffs, bad_tsizes, 1, NULL, 0, 0, 64, 64,
+                                false, 8, dummy_bs, sizeof(dummy_bs), &out_f) == -EINVAL);
+   hk_v4l2_dec_finish(&sess);
+
+   /* 7. Adversarial AV1 FGS parameters must not OOB-read or shift UB. */
+   StdVideoAV1FilmGrain bad_fg;
+   memset(&bad_fg, 0, sizeof(bad_fg));
+   bad_fg.num_y_points = 255;
+   bad_fg.num_cb_points = 255;
+   bad_fg.num_cr_points = 255;
+   bad_fg.grain_scale_shift = 255;
+   bad_fg.ar_coeff_shift_minus_6 = 255;
+   bad_fg.grain_scaling_minus_8 = 255;
+   bad_fg.ar_coeff_lag = 3;
+   bad_fg.flags.overlap_flag = 1;
+   uint8_t fy_s[32 * 32], fy_d[32 * 32], fuv_s[32 * 16], fuv_d[32 * 16];
+   memset(fy_s, 128, sizeof(fy_s));
+   memset(fuv_s, 128, sizeof(fuv_s));
+   hk_av1_apply_film_grain(&bad_fg, 32, 32, false,
+                           fy_s, 32, fuv_s, 32, fy_d, 32, fuv_d, 32);
+
+   /* 8. HEVC PPS tile arrays (smaller in Vulkan std than V4L2) must not OOB. */
+   hk_v4l2_dec_init(&sess, &ops);
+   StdVideoH265SequenceParameterSet hevc_sps;
+   StdVideoH265PictureParameterSet hevc_pps;
+   StdVideoDecodeH265PictureInfo hevc_pic;
+   memset(&hevc_sps, 0, sizeof(hevc_sps));
+   memset(&hevc_pps, 0, sizeof(hevc_pps));
+   memset(&hevc_pic, 0, sizeof(hevc_pic));
+   hevc_sps.pic_width_in_luma_samples = 64;
+   hevc_sps.pic_height_in_luma_samples = 64;
+   hevc_sps.chroma_format_idc = STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
+   hevc_pps.flags.tiles_enabled_flag = 1;
+   hevc_pps.column_width_minus1[18] = 7;
+   hevc_pps.row_height_minus1[20] = 7;
+   /* Minimal non-slice NAL triggers configure + fill_sps_pps cleanly without
+    * needing full entropy-coded slice bitstream. */
+   const uint8_t hevc_bs[] = { 0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x00 };
+   const uint32_t hevc_offs[1] = { 0 };
+   (void)hk_v4l2_dec_decode_hevc(&sess, &dcaps, &hevc_sps, &hevc_pps, NULL,
+                                 &hevc_pic, hevc_offs, 1, NULL, 0, 0, 64, 64,
+                                 false, 8, hevc_bs, sizeof(hevc_bs), &out_f);
+   hk_v4l2_dec_finish(&sess);
+}
+
 int
 main(void)
 {
@@ -2709,6 +2880,7 @@ main(void)
    test_v4l2_dec_probe_and_all_codecs();
    test_v4l2_dec_fixes();
    test_av1_dpb_and_fgs();
+   test_v4l2_dec_review_hardening();
    printf("PASS hk_video_test\n");
    return 0;
 }

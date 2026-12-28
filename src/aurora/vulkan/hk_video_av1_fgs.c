@@ -293,6 +293,8 @@ av1_round2(int x, int n)
 {
    if (n <= 0)
       return x;
+   if (n >= 31)
+      return 0;
    return (x + (1 << (n - 1))) >> n;
 }
 
@@ -361,12 +363,13 @@ av1_fgs_generate_grain(const StdVideoAV1FilmGrain *fg, int bit_depth,
                        int16_t cb_grain[AV1_FGS_CHROMA_H][AV1_FGS_CHROMA_W],
                        int16_t cr_grain[AV1_FGS_CHROMA_H][AV1_FGS_CHROMA_W])
 {
-   const int shift = 12 - bit_depth + (int)fg->grain_scale_shift;
+   const int shift = 12 - bit_depth + av1_clip3(0, 3, (int)fg->grain_scale_shift);
    const int grain_min = -(1 << (bit_depth - 1));
    const int grain_max = (1 << (bit_depth - 1)) - 1;
    const int ar_lag = (int)(fg->ar_coeff_lag & 3u);
-   const int ar_shift = (int)fg->ar_coeff_shift_minus_6 + 6;
-   const int num_y = fg->num_y_points;
+   const int ar_shift = av1_clip3(0, 3, (int)fg->ar_coeff_shift_minus_6) + 6;
+   const int num_y = av1_clip3(0, STD_VIDEO_AV1_MAX_NUM_Y_POINTS,
+                               (int)fg->num_y_points);
 
    /* Luma grain template (AV1 Spec 7.18.3.2). */
    uint32_t seed = fg->grain_seed;
@@ -501,11 +504,17 @@ hk_av1_apply_film_grain(const StdVideoAV1FilmGrain *fg,
    const int bit_depth = is_10bit ? 10 : 8;
    const int bd_shift = bit_depth - 8;
    const int max_sample = (1 << bit_depth) - 1;
-   const int scaling_shift = (int)fg->grain_scaling_minus_8 + 8;
+   const int scaling_shift = av1_clip3(0, 3, (int)fg->grain_scaling_minus_8) + 8;
    const int grain_min = -(1 << (bit_depth - 1));
    const int grain_max = (1 << (bit_depth - 1)) - 1;
    const bool overlap = fg->flags.overlap_flag != 0;
    const bool csl = fg->flags.chroma_scaling_from_luma != 0;
+   const uint8_t num_y_points =
+      (uint8_t)av1_clip3(0, STD_VIDEO_AV1_MAX_NUM_Y_POINTS, (int)fg->num_y_points);
+   const uint8_t num_cb_points =
+      (uint8_t)av1_clip3(0, STD_VIDEO_AV1_MAX_NUM_CB_POINTS, (int)fg->num_cb_points);
+   const uint8_t num_cr_points =
+      (uint8_t)av1_clip3(0, STD_VIDEO_AV1_MAX_NUM_CR_POINTS, (int)fg->num_cr_points);
 
    const int min_y = fg->flags.clip_to_restricted_range ? (16 << bd_shift) : 0;
    const int max_y = fg->flags.clip_to_restricted_range ? (235 << bd_shift) : max_sample;
@@ -513,15 +522,15 @@ hk_av1_apply_film_grain(const StdVideoAV1FilmGrain *fg,
    const int max_c = fg->flags.clip_to_restricted_range ? (240 << bd_shift) : max_sample;
 
    uint8_t lut_y[256], lut_cb[256], lut_cr[256];
-   av1_fgs_build_scaling_lut(fg->num_y_points, fg->point_y_value,
+   av1_fgs_build_scaling_lut(num_y_points, fg->point_y_value,
                              fg->point_y_scaling, lut_y);
    if (csl) {
       memcpy(lut_cb, lut_y, 256);
       memcpy(lut_cr, lut_y, 256);
    } else {
-      av1_fgs_build_scaling_lut(fg->num_cb_points, fg->point_cb_value,
+      av1_fgs_build_scaling_lut(num_cb_points, fg->point_cb_value,
                                 fg->point_cb_scaling, lut_cb);
-      av1_fgs_build_scaling_lut(fg->num_cr_points, fg->point_cr_value,
+      av1_fgs_build_scaling_lut(num_cr_points, fg->point_cr_value,
                                 fg->point_cr_scaling, lut_cr);
    }
 
@@ -530,9 +539,9 @@ hk_av1_apply_film_grain(const StdVideoAV1FilmGrain *fg,
    int16_t cr_grain[AV1_FGS_CHROMA_H][AV1_FGS_CHROMA_W];
    av1_fgs_generate_grain(fg, bit_depth, y_grain, cb_grain, cr_grain);
 
-   const bool has_y = fg->num_y_points > 0;
-   const bool has_cb = fg->num_cb_points > 0 || (csl && has_y);
-   const bool has_cr = fg->num_cr_points > 0 || (csl && has_y);
+   const bool has_y = num_y_points > 0;
+   const bool has_cb = num_cb_points > 0 || (csl && has_y);
+   const bool has_cr = num_cr_points > 0 || (csl && has_y);
 
    const uint32_t uv_w = (width + 1u) >> 1;
    const uint32_t uv_h = (height + 1u) >> 1;
