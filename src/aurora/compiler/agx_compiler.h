@@ -1074,11 +1074,12 @@ typedef struct {
 
    /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
     * register halves, e.g. current occupancy tier ceiling minus 4) for
-    * spill-free dense sampled compute non-loop blocks (0 disables the trial).
-    * AGX_DENSE_CAP_AGX3B_SUBPEAK enables trial-gated sub-peak overlap recovery
-    * for high-pressure and spilling AGX3B fragment shaders without altering
-    * trial[0] or standard unflagged dense-sample trials. */
-#define AGX_DENSE_CAP_AGX3B_SUBPEAK (1u << 30)
+    * dense sampled compute and graphics non-loop blocks (0 disables the trial).
+    * AGX_DENSE_CAP_SUBPEAK enables trial-gated sub-peak overlap recovery for
+    * high-pressure and spilling AGX3 (AGX3B, AGX3C, AGX3D) fragment and compute
+    * shaders without altering trial[0] or standard unflagged dense-sample trials. */
+#define AGX_DENSE_CAP_SUBPEAK (1u << 30)
+#define AGX_DENSE_CAP_AGX3B_SUBPEAK AGX_DENSE_CAP_SUBPEAK
    unsigned m5_dense_sample_cap;
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1966,6 +1967,8 @@ struct agx_sample_overlap_stats {
 void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
 bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
+bool agx3_cs_spill_dense_sched_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
 /* Highest occupancy step inside AGX3B's 192-half register file (also matching
  * the 2D_MS_ARRAY cap in RA). */
