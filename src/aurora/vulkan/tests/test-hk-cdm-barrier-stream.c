@@ -18635,6 +18635,185 @@ test_ro_shadow_per_stream_scoping_and_soundness(void)
       destroy_all_control_streams(&f.cmd);
       alias_copy_fixture_fini(&f);
    }
+
+   /* 5. hk_flush_pending_indirect() preserves per-entry may_write_ro_shadow_buf
+    *    across pre-batch memory-scoped flushes (G15 indirect-geometry flush in
+    *    hk_flush_pending_indirect(), and intervening memory-scoped flushes on
+    *    G16G/G17P while a batch is queued) without over-marking read-only
+    *    queued indirect launches. */
+   {
+      const struct {
+         enum agx_chip chip;
+         unsigned gen;
+      } g15_chips[] = {
+         {AGX_CHIP_G15G, 15},
+         {AGX_CHIP_G15S, 15},
+         {AGX_CHIP_G15C, 15},
+      };
+      for (unsigned ci = 0; ci < ARRAY_SIZE(g15_chips); ++ci) {
+         struct agx3_cdm_direct_template_sources sources;
+         assert(agx3_cdm_direct_template_sources_compute(true, false, false,
+                                                         &sources));
+         struct agx3_compute_program main_prog, helper_prog;
+         struct agx3_g17p_native_compute_program_desc desc = {
+            .chip = g15_chips[ci].chip,
+            .program_va = UINT64_C(0x100000b0000),
+            .shader_va = UINT64_C(0x10000000100),
+            .launch_sources = sources,
+         };
+         assert(agx3_g17p_native_compute_program_bind(&desc, &main_prog));
+         assert(agx3_cdm_direct_template_sources_compute(false, false, false,
+                                                         &desc.launch_sources));
+         desc.program_va = UINT64_C(0x100000c0000);
+         assert(agx3_g17p_native_compute_program_bind(&desc, &helper_prog));
+
+         /* 5a & 5b: writable queued indirect launch -> CmdSetEvent2 records
+          * HK_ALIAS_SITE_RO_SHADOW (live==0) or emits FLUSH_MEMORY (live==1). */
+         for (unsigned live = 0; live < 2; ++live) {
+            alias_copy_fixture_init(&f, g15_chips[ci].chip, g15_chips[ci].gen,
+                                    4, 0);
+            f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+            p_atomic_set(&f.dev.ro_shadow_writable_live, live);
+            f.dev.host_alias.flush_word = memory_flush_record(&f);
+            struct hk_event ev = {.addr = 0x100000};
+            vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+            f.cmd.uploader.streams.map = ev_stream_buf;
+            f.cmd.uploader.streams.base = UINT64_C(0x200000);
+            f.cmd.uploader.streams.capacity = sizeof(ev_stream_buf);
+
+            assert(hk_g17p_append_indirect_helper(&f.cmd, &f.cs, &helper_prog));
+            uint8_t *after_helper = f.cs.current;
+            struct hk_g17p_pending_indirect *entry = hk_g17p_queue_indirect(
+               &f.cs, &main_prog, UINT64_C(0x100001014c0), true);
+            entry->may_write_ro_shadow_buf = true;
+            f.cs.may_write_ro_shadow_buf = true;
+            f.cs.stats.cmds = 1;
+
+            /* Flush with VK_SUCCESS so the G15 pre-batch flush and mode-2
+             * indirect launch actually emit, then verify may_write_ro_shadow_buf
+             * is restored before hk_CmdSetEvent2() consumes it. */
+            hk_flush_pending_indirect(&f.cmd, &f.cs);
+            assert(!f.cs.pending_indirect.size);
+            assert((uint8_t *)f.cs.current > after_helper);
+            assert(*((uint32_t *)after_helper - 1) ==
+                   f.dev.host_alias.flush_word);
+            assert(f.cs.may_write_ro_shadow_buf);
+
+            f.cmd.vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            hk_CmdSetEvent2(hk_cmd_buffer_to_handle(&f.cmd),
+                            hk_event_to_handle(&ev), &ev_dep);
+            f.cmd.vk.record_result = VK_SUCCESS;
+            uint32_t *ev_word = (uint32_t *)f.cs.current - 1;
+            if (live) {
+               assert(f.cs.memory_flush_end == f.cs.current);
+               assert(!f.cs.may_write_ro_shadow_buf);
+               assert(*ev_word == f.dev.host_alias.flush_word);
+            } else {
+               assert(f.cs.may_write_ro_shadow_buf);
+               assert(f.cs.memory_flush_end != f.cs.current);
+               assert(f.cmd.has_ro_shadow_sites);
+               struct vk_command_buffer *ev_cmds[] = {&f.cmd.vk};
+               hk_submit_patch_ro_shadow_sites(&f.dev, ev_cmds, 1);
+               assert(*ev_word == f.dev.host_alias.flush_word);
+            }
+            util_dynarray_fini(&f.cs.pending_indirect);
+            list_del(&f.cs.node);
+            destroy_all_control_streams(&f.cmd);
+            alias_copy_fixture_fini(&f);
+         }
+
+         /* 5c: non-RO-shadow-writing queued indirect launch on G15 stays clean
+          * after the pre-batch flush clears prior may_write_ro_shadow_buf. */
+         alias_copy_fixture_init(&f, g15_chips[ci].chip, g15_chips[ci].gen, 4,
+                                 0);
+         f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+         p_atomic_set(&f.dev.ro_shadow_writable_live, 1);
+         f.dev.host_alias.flush_word = memory_flush_record(&f);
+         struct hk_event ev = {.addr = 0x100000};
+         vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+         f.cmd.uploader.streams.map = ev_stream_buf;
+         f.cmd.uploader.streams.base = UINT64_C(0x200000);
+         f.cmd.uploader.streams.capacity = sizeof(ev_stream_buf);
+
+         assert(hk_g17p_append_indirect_helper(&f.cmd, &f.cs, &helper_prog));
+         uint8_t *after_helper = f.cs.current;
+         struct hk_g17p_pending_indirect *ro_entry = hk_g17p_queue_indirect(
+            &f.cs, &main_prog, UINT64_C(0x100001014c0), true);
+         assert(!ro_entry->may_write_ro_shadow_buf);
+         f.cs.may_write_ro_shadow_buf = true;
+         f.cs.stats.cmds = 1;
+
+         hk_flush_pending_indirect(&f.cmd, &f.cs);
+         assert(!f.cs.pending_indirect.size);
+         assert((uint8_t *)f.cs.current > after_helper);
+         assert(*((uint32_t *)after_helper - 1) == f.dev.host_alias.flush_word);
+         assert(!f.cs.may_write_ro_shadow_buf);
+
+         f.cmd.vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         hk_CmdSetEvent2(hk_cmd_buffer_to_handle(&f.cmd),
+                         hk_event_to_handle(&ev), &ev_dep);
+         f.cmd.vk.record_result = VK_SUCCESS;
+         assert(!f.cs.may_write_ro_shadow_buf);
+         assert(f.cs.memory_flush_end != f.cs.current);
+         assert(!f.cmd.has_ro_shadow_sites);
+         util_dynarray_fini(&f.cs.pending_indirect);
+         list_del(&f.cs.node);
+         destroy_all_control_streams(&f.cmd);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 5d: G16G/G17P intervening memory-scoped flush while queued, plus
+       * as_build_recording fail-closed propagation in hk_g17p_queue_indirect. */
+      const struct {
+         enum agx_chip chip;
+         unsigned gen;
+      } non_g15_chips[] = {
+         {AGX_CHIP_G16G, 16},
+         {AGX_CHIP_G17P, 17},
+      };
+      for (unsigned ci = 0; ci < ARRAY_SIZE(non_g15_chips); ++ci) {
+         struct agx3_cdm_direct_template_sources sources;
+         assert(agx3_cdm_direct_template_sources_compute(true, false, false,
+                                                         &sources));
+         struct agx3_compute_program main_prog;
+         struct agx3_g17p_native_compute_program_desc desc = {
+            .chip = non_g15_chips[ci].chip,
+            .program_va = UINT64_C(0x100000b0000),
+            .shader_va = UINT64_C(0x10000000100),
+            .launch_sources = sources,
+         };
+         assert(agx3_g17p_native_compute_program_bind(&desc, &main_prog));
+
+         for (unsigned as_mode = 0; as_mode < 2; ++as_mode) {
+            alias_copy_fixture_init(&f, non_g15_chips[ci].chip,
+                                    non_g15_chips[ci].gen, 4, 0);
+            f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+            emit_native_launch(&f);
+            f.cmd.state.as_build_recording = (as_mode == 1);
+            struct hk_g17p_pending_indirect *entry = hk_g17p_queue_indirect(
+               &f.cs, &main_prog, UINT64_C(0x100001014c0), true);
+            if (as_mode == 1)
+               assert(entry->may_write_ro_shadow_buf);
+            else
+               entry->may_write_ro_shadow_buf = true;
+            f.cmd.state.as_build_recording = false;
+            f.cs.may_write_ro_shadow_buf = true;
+
+            /* Intervening memory-scoped flush clears the stream flag before
+             * the queued indirect launches are emitted. */
+            hk_cdm_visibility_flush(&f.dev, &f.cs, true);
+            assert(!f.cs.may_write_ro_shadow_buf);
+
+            hk_flush_pending_indirect(&f.cmd, &f.cs);
+            assert(!f.cs.pending_indirect.size);
+            assert(f.cs.may_write_ro_shadow_buf);
+            util_dynarray_fini(&f.cs.pending_indirect);
+            list_del(&f.cs.node);
+            destroy_all_control_streams(&f.cmd);
+            alias_copy_fixture_fini(&f);
+         }
+      }
+   }
 }
 
 int

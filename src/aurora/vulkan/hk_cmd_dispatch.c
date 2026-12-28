@@ -3331,6 +3331,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
 
    bool writes_images = false, writes_texel_buffers = false, as_build = false;
+   bool may_write_ro_shadow_buf = false;
    for (unsigned k = 0; k < count; ++k) {
       struct agx3_compute_dispatch_sink sink = {
          .data = (uint8_t *)cs->current,
@@ -3358,6 +3359,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       writes_images |= entries[k].writes_images;
       writes_texel_buffers |= entries[k].writes_texel_buffers;
       as_build |= entries[k].as_build;
+      may_write_ro_shadow_buf |= entries[k].may_write_ro_shadow_buf;
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       if (!elide_barrier)
          cs->weak_barrier_end = cs->current;
@@ -3367,15 +3369,17 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->has_indirect_groups = true;
    cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
-   /* hk_agx3_prepare_cdm_launch() set these when it queued the launch, but a
-    * strong flush recorded since then cleared them: the G15 one above, or one
-    * that a later launch of the batch needed. Both precede the launch in the
-    * stream, so its image writes, or the acceleration structure it builds,
-    * still need a flush. */
+   /* hk_agx3_prepare_cdm_launch() and hk_dispatch_g17p_native() set these when
+    * queueing the launch, but a strong flush recorded since then cleared them:
+    * the G15 one above, or one that a later launch of the batch needed. Both
+    * precede the launch in the stream, so its image writes, RO-shadow buffer
+    * writes, or the acceleration structure it builds, still need a flush. */
    if (writes_images)
       hk_cdm_note_image_write(cmd, cs, writes_texel_buffers);
    if (as_build && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_as_build = true;
+   if (may_write_ro_shadow_buf)
+      cs->may_write_ro_shadow_buf = true;
 }
 
 bool
@@ -3425,6 +3429,7 @@ hk_g17p_queue_indirect(struct hk_cs *cs,
       .geometry_va = geometry_va,
       .can_overlap = can_overlap,
       .as_build = cs->cmd->state.as_build_recording,
+      .may_write_ro_shadow_buf = cs->cmd->state.as_build_recording,
    };
    util_dynarray_append(&cs->pending_indirect, entry);
    return util_dynarray_top_ptr(&cs->pending_indirect,
@@ -6921,16 +6926,19 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
               linked->b.agx3_spectpr_scratch_size) <=
             HK_M5_OVERLAP_MAX_SCRATCH_B &&
          agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+      const bool may_write_ro_shadow_buf =
+         hk_compute_launch_may_write_ro_shadow_buf(cmd, s, cmd->state.cs.shader);
       struct hk_g17p_pending_indirect *entry =
          hk_g17p_queue_indirect(cs, &program.launch, geometry_va, can_overlap);
       entry->writes_images = writes_images;
       entry->writes_texel_buffers = writes_texel_buffers;
+      entry->may_write_ro_shadow_buf = may_write_ro_shadow_buf;
       if (unlikely(late_lazy)) {
          const struct hk_lazy_twin_site site = hk_g17p_indirect_lazy_twin_site(
             cmd, cs, NULL, root_ptr, texture_pointers, local_size, rq_range);
          entry->lazy_twin_site = hk_cmd_buffer_add_lazy_twin_site(cmd, &site);
       }
-      if (hk_compute_launch_may_write_ro_shadow_buf(cmd, s, cmd->state.cs.shader))
+      if (may_write_ro_shadow_buf)
          cs->may_write_ro_shadow_buf = true;
       cs->stats.cmds++;
       return;
@@ -12920,8 +12928,20 @@ hk_dispatch_indirect_prepare_ro_shadow(struct hk_cmd_buffer *cmd,
    if (!cs || cs->stats.cmds == 0)
       return;
 
-   if (!cs->may_write_ro_shadow_buf && !cs->has_unflushed_sparse_xfer_dst)
+   bool pending_ro_shadow = false;
+   util_dynarray_foreach(&cs->pending_indirect,
+                         struct hk_g17p_pending_indirect, e) {
+      if (e->may_write_ro_shadow_buf) {
+         pending_ro_shadow = true;
+         break;
+      }
+   }
+   if (!cs->may_write_ro_shadow_buf && !cs->has_unflushed_sparse_xfer_dst &&
+       !pending_ro_shadow)
       return;
+
+   if (unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
 
    if (agx_chip_is_agx3d(dev->dev.chip)) {
       /* Start the RO-shadow indirect dispatch in a fresh CDM stream so the

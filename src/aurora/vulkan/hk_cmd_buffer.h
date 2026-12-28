@@ -5026,6 +5026,11 @@ struct hk_g17p_pending_indirect {
    /* Likewise for a launch of an acceleration-structure build. The build may
     * be over when the batch is emitted, so the launch has to remember it. */
    bool as_build;
+   /* The launch may write a non-transfer-only SPARSE_RESIDENCY_BIT buffer.
+    * A memory-scoped flush recorded before the batch is emitted (including
+    * the G15 indirect-geometry flush in hk_flush_pending_indirect()) clears
+    * cs->may_write_ro_shadow_buf, so restore it once the batch is emitted. */
+   bool may_write_ro_shadow_buf;
    /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
     * hk_flush_pending_indirect() gives that site its record. */
    uint32_t lazy_twin_site;
