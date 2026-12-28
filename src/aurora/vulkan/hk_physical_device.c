@@ -2713,14 +2713,30 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       &dispatch_table, &wsi_physical_device_entrypoints, false);
 
    hk_video_v4l2_probe(NULL, &pdev->video_encode);
+   hk_video_v4l2_dec_probe(NULL, &pdev->video_decode);
 
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
-   if (pdev->video_encode.supported) {
+   if (pdev->video_encode.supported || pdev->video_decode.supported) {
       supported_extensions.KHR_video_queue = true;
+      supported_extensions.KHR_video_maintenance1 = true;
+   }
+   if (pdev->video_encode.supported) {
       supported_extensions.KHR_video_encode_queue = true;
       supported_extensions.KHR_video_encode_h265 = true;
-      supported_extensions.KHR_video_maintenance1 = true;
+      if (pdev->video_encode.has_h264)
+         supported_extensions.KHR_video_encode_h264 = true;
+   }
+   if (pdev->video_decode.supported) {
+      supported_extensions.KHR_video_decode_queue = true;
+      if (pdev->video_decode.h264.supported)
+         supported_extensions.KHR_video_decode_h264 = true;
+      if (pdev->video_decode.hevc.supported)
+         supported_extensions.KHR_video_decode_h265 = true;
+      if (pdev->video_decode.av1.supported)
+         supported_extensions.KHR_video_decode_av1 = true;
+      if (pdev->video_decode.vp9.supported)
+         supported_extensions.KHR_video_decode_vp9 = true;
    }
    if (hk_gen1_as_only_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
@@ -2998,6 +3014,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    if (pdev->video_encode.supported) {
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
          .queue_flags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+         .queue_count = 1,
+      };
+   }
+   if (pdev->video_decode.supported) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+         .queue_flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
          .queue_count = 1,
       };
    }
@@ -3280,14 +3302,18 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
 
    uint32_t non_video_mask = 0;
    for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
-      if (!(pdev->queue_families[i].queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR))
+      if (!(pdev->queue_families[i].queue_flags &
+            (VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_VIDEO_DECODE_BIT_KHR)))
          non_video_mask |= BITFIELD_BIT(i);
    }
 
    for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
       const struct hk_queue_family *queue_family = &pdev->queue_families[i];
-      const bool is_video =
+      const bool is_enc =
          (queue_family->queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
+      const bool is_dec =
+         (queue_family->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0;
+      const bool is_video = is_enc || is_dec;
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p)
       {
@@ -3300,8 +3326,29 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
          VkQueueFamilyVideoPropertiesKHR *video = vk_find_struct(
             p->pNext, QUEUE_FAMILY_VIDEO_PROPERTIES_KHR);
          if (video) {
-            video->videoCodecOperations =
-               is_video ? VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR : 0;
+            video->videoCodecOperations = 0;
+            if (is_enc) {
+               video->videoCodecOperations |=
+                  VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+               if (pdev->video_encode.has_h264) {
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+               }
+            }
+            if (is_dec) {
+               if (pdev->video_decode.h264.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+               if (pdev->video_decode.hevc.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+               if (pdev->video_decode.av1.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+               if (pdev->video_decode.vp9.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+            }
          }
 
          VkQueueFamilyQueryResultStatusPropertiesKHR *qrs = vk_find_struct(
