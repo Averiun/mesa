@@ -1690,7 +1690,7 @@ write_buffer_view_metadata(uint8_t *dst, const struct hk_buffer_view *view,
     * R32/RG32/RGBA32 storage texel buffers keep their raw kind and lower to
     * coherent device memory in agx_nir_lower_texture.c.
     */
-   if (storage && meta.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)
+   if (storage && AGX_G17P_BUFFER_TEXTURE_RAW_IS_RGB32(meta.rgb32))
       meta.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
    memcpy(dst, &meta, sizeof(meta));
 }
