@@ -3784,6 +3784,12 @@ struct hk_cs {
     * on this stream. Keeps earlier retired or other-stream transfers from
     * poisoning subsequent pure-SSBO compute barriers. */
    bool has_unflushed_xfer_write;
+   /* Per-stream flag set when a strong CDM flush has made all prior transfer
+    * writes in this stream visible, and cleared whenever a new transfer write
+    * enters this stream. Lets xfer_forgets_to_gfx skip streams whose recorded
+    * transfer writes were already flushed while failing closed for streams
+    * with unrecorded or unflushed transfer state. */
+   bool xfer_writes_flushed;
    /* AGX3 CDM: set alongside has_unflushed_xfer_write when a tiled image
     * upload (hk_tiled_upload_pending_flush(), hk_g17p_tiled_upload(), or
     * hk_dispatch_raw_image_copy() with dest_tiled) wrote tiled image memory
@@ -4250,6 +4256,7 @@ struct hk_cs {
     * planes for split depth/stencil images). */
    uint64_t m5_read_img_view_bloom;
    uint64_t m5_read_img_view_desc_gen;
+   uint16_t m5_read_img_view_sets_scanned;
    /* Command-buffer reorder-fence epoch when this VDM stream began. */
    uint32_t reorder_fence_epoch;
    /* True if any draw recorded into this VDM stream used a pass type other
@@ -5664,6 +5671,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
             ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
             b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
+      a->xfer_writes_flushed = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->has_unflushed_xfer_buffer_only = false;
@@ -5727,6 +5735,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
             ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
             b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
+      a->xfer_writes_flushed = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->has_unflushed_xfer_buffer_only = false;
@@ -7833,6 +7842,7 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool xfer_img_write = !cmd->sync.xfer_dst.img_bloom_known ||
                                cmd->sync.xfer_dst.img_bloom != 0;
    cs->has_unflushed_xfer_write = true;
+   cs->xfer_writes_flushed = false;
    if (cmd->sync.xfer_dst.sparse_unmapped_dst &&
        !cmd->state.imm_write_recording)
       cs->has_unflushed_sparse_xfer_dst = true;
@@ -7879,20 +7889,45 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
       return;
    }
 
+   const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   const uint32_t read_sets =
+      accesses_images
+         ? (s->info.img_read_sets_mask ? (uint32_t)s->info.img_read_sets_mask
+                                       : all_sets)
+         : 0;
+   const uint32_t write_sets =
+      writes_images
+         ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
+                                        : all_sets)
+         : 0;
    uint64_t access_bloom = 0;
    uint64_t write_bloom = 0;
-   uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
+   uint32_t active_sets =
+      (desc->bound_sets_mask | desc->push_active) & (read_sets | write_sets);
    u_foreach_bit(idx, active_sets) {
-      if (desc->push_active & BITFIELD_BIT(idx)) {
+      const uint32_t bit = BITFIELD_BIT(idx);
+      const bool want_read =
+         (read_sets & bit) != 0 && access_bloom != UINT64_MAX;
+      const bool want_write =
+         (write_sets & bit) != 0 && write_bloom != UINT64_MAX;
+      if (!want_read && !want_write)
+         continue;
+      if (desc->push_active & bit) {
          const struct hk_push_descriptor_set *push = desc->push[idx];
-         if (!push || push->cs_img_unsafe) {
-            access_bloom = UINT64_MAX;
-            if (writes_images)
+         if (!push) {
+            if (want_read)
+               access_bloom = UINT64_MAX;
+            if (want_write)
                write_bloom = UINT64_MAX;
-            break;
+            continue;
          }
-         access_bloom |= push->cs_img_bloom;
-         if (writes_images) {
+         if (want_read) {
+            if (push->cs_img_unsafe)
+               access_bloom = UINT64_MAX;
+            else
+               access_bloom |= push->cs_img_bloom;
+         }
+         if (want_write) {
             if (push->cs_storage_img_unsafe)
                write_bloom = UINT64_MAX;
             else
@@ -7900,15 +7935,21 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
          }
       } else {
          const struct hk_descriptor_set *set = desc->sets[idx];
-         if (!set || !set->layout || set->layout->has_uab_cs_images ||
-             __atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED)) {
-            access_bloom = UINT64_MAX;
-            if (writes_images)
+         if (!set || !set->layout || set->layout->has_uab_cs_images) {
+            if (want_read)
+               access_bloom = UINT64_MAX;
+            if (want_write)
                write_bloom = UINT64_MAX;
-            break;
+            continue;
          }
-         access_bloom |= __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
-         if (writes_images) {
+         if (want_read) {
+            if (__atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
+               access_bloom = UINT64_MAX;
+            else
+               access_bloom |=
+                  __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
+         }
+         if (want_write) {
             if (__atomic_load_n(&set->cs_storage_img_unsafe, __ATOMIC_RELAXED))
                write_bloom = UINT64_MAX;
             else
@@ -12065,33 +12106,54 @@ hk_note_gfx_read_image_views(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         (fs && fs->info.reads_images))) {
       if (unlikely(cmd->in_meta || pre_raster_complex || desc->buffer_active)) {
          cs->m5_read_img_view_bloom = UINT64_MAX;
-      } else if (unlikely(desc->push_dirty) ||
-                 cs->m5_read_img_view_desc_gen !=
-                    desc->non_dynbuf_generation + 1) {
-         uint64_t view_bloom = 0;
-         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
-         u_foreach_bit(s, active_sets) {
-            if (desc->push_active & BITFIELD_BIT(s)) {
-               if (!desc->push[s] || desc->push[s]->gfx_img_view_unsafe) {
-                  view_bloom = UINT64_MAX;
-                  break;
+      } else {
+         const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+         uint32_t needed_sets = 0;
+         if (hw_vs && hw_vs->info.reads_images)
+            needed_sets |=
+               hw_vs->info.img_read_sets_mask ? hw_vs->info.img_read_sets_mask
+                                              : all_sets;
+         if (fs && fs->info.reads_images)
+            needed_sets |=
+               fs->info.img_read_sets_mask ? fs->info.img_read_sets_mask
+                                           : all_sets;
+         const bool gen_changed =
+            cs->m5_read_img_view_desc_gen != desc->non_dynbuf_generation + 1;
+         if (gen_changed)
+            cs->m5_read_img_view_sets_scanned = 0;
+         const uint32_t to_scan =
+            unlikely(desc->push_dirty)
+               ? needed_sets
+               : (needed_sets & ~(uint32_t)cs->m5_read_img_view_sets_scanned);
+         if (to_scan) {
+            uint64_t view_bloom = 0;
+            uint32_t active_sets =
+               (desc->bound_sets_mask | desc->push_active) & to_scan;
+            u_foreach_bit(s, active_sets) {
+               if (desc->push_active & BITFIELD_BIT(s)) {
+                  if (!desc->push[s] || desc->push[s]->gfx_img_view_unsafe) {
+                     view_bloom = UINT64_MAX;
+                     break;
+                  }
+                  view_bloom |= desc->push[s]->gfx_img_view_bloom;
+               } else {
+                  const struct hk_descriptor_set *set = desc->sets[s];
+                  if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+                      __atomic_load_n(&set->gfx_img_view_unsafe,
+                                      __ATOMIC_RELAXED)) {
+                     view_bloom = UINT64_MAX;
+                     break;
+                  }
+                  view_bloom |= __atomic_load_n(&set->gfx_img_view_bloom,
+                                                __ATOMIC_RELAXED);
                }
-               view_bloom |= desc->push[s]->gfx_img_view_bloom;
-            } else {
-               const struct hk_descriptor_set *set = desc->sets[s];
-               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-                   __atomic_load_n(&set->gfx_img_view_unsafe,
-                                   __ATOMIC_RELAXED)) {
-                  view_bloom = UINT64_MAX;
-                  break;
-               }
-               view_bloom |=
-                  __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
+            }
+            cs->m5_read_img_view_bloom |= view_bloom;
+            if (likely(!desc->push_dirty)) {
+               cs->m5_read_img_view_desc_gen = desc->non_dynbuf_generation + 1;
+               cs->m5_read_img_view_sets_scanned |= (uint16_t)to_scan;
             }
          }
-         cs->m5_read_img_view_bloom |= view_bloom;
-         if (likely(!desc->push_dirty))
-            cs->m5_read_img_view_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
 }
@@ -12122,35 +12184,60 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (unlikely(pre_raster_complex || desc->buffer_active)) {
          cs->sync.read_img_bloom = UINT64_MAX;
          cs->sync.read_img_def_gen = 0;
-      } else if (unlikely(desc->push_dirty) ||
-                 cs->sync.read_img_desc_gen !=
-                    desc->non_dynbuf_generation + 1) {
-         uint64_t gfx_bloom = 0;
-         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
-         u_foreach_bit(s, active_sets) {
-            if (desc->push_active & BITFIELD_BIT(s)) {
-               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
-                  gfx_bloom = UINT64_MAX;
-                  break;
+      } else {
+         const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+         uint32_t needed_sets = 0;
+         if (hw_vs && hw_vs->info.reads_texel_buffers)
+            needed_sets = all_sets;
+         else if (hw_vs && hw_vs->info.reads_images)
+            needed_sets |=
+               hw_vs->info.img_read_sets_mask ? hw_vs->info.img_read_sets_mask
+                                              : all_sets;
+         if (fs && fs->info.reads_texel_buffers)
+            needed_sets = all_sets;
+         else if (fs && fs->info.reads_images)
+            needed_sets |=
+               fs->info.img_read_sets_mask ? fs->info.img_read_sets_mask
+                                           : all_sets;
+         const bool gen_changed =
+            cs->sync.read_img_desc_gen != desc->non_dynbuf_generation + 1;
+         if (gen_changed)
+            cs->sync.read_img_sets_scanned = 0;
+         const uint32_t to_scan =
+            unlikely(desc->push_dirty)
+               ? needed_sets
+               : (needed_sets & ~(uint32_t)cs->sync.read_img_sets_scanned);
+         if (to_scan) {
+            uint64_t gfx_bloom = 0;
+            uint32_t active_sets =
+               (desc->bound_sets_mask | desc->push_active) & to_scan;
+            u_foreach_bit(s, active_sets) {
+               if (desc->push_active & BITFIELD_BIT(s)) {
+                  if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+                     gfx_bloom = UINT64_MAX;
+                     break;
+                  }
+                  gfx_bloom |= desc->push[s]->gfx_img_bloom;
+               } else {
+                  const struct hk_descriptor_set *set = desc->sets[s];
+                  if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+                      __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                     gfx_bloom = UINT64_MAX;
+                     break;
+                  }
+                  gfx_bloom |=
+                     __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
                }
-               gfx_bloom |= desc->push[s]->gfx_img_bloom;
-            } else {
-               const struct hk_descriptor_set *set = desc->sets[s];
-               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
-                  gfx_bloom = UINT64_MAX;
-                  break;
-               }
-               gfx_bloom |=
-                  __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+            }
+            const uint64_t prev_bloom = cs->sync.read_img_bloom;
+            cs->sync.read_img_bloom = prev_bloom | gfx_bloom;
+            if (cs->sync.read_img_bloom != prev_bloom)
+               cs->sync.read_img_def_gen = 0;
+            if (likely(!desc->push_dirty)) {
+               cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
+               cs->sync.read_img_sets_scanned |= (uint16_t)to_scan;
             }
          }
-         const uint64_t prev_bloom = cs->sync.read_img_bloom;
-         cs->sync.read_img_bloom = prev_bloom | gfx_bloom;
-         if (cs->sync.read_img_bloom != prev_bloom)
-            cs->sync.read_img_def_gen = 0;
-         if (likely(!desc->push_dirty))
-            cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
    if (cmd->state.gfx.render.color_att_count == 0 ||
@@ -12368,8 +12455,13 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
    }
 
+   const uint32_t vs_img_sets =
+      hw_vs->info.img_read_sets_mask ? (uint32_t)hw_vs->info.img_read_sets_mask
+                                     : BITFIELD_MASK(HK_MAX_SETS);
    uint64_t draw_bloom = 0;
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+      if (!(vs_img_sets & BITFIELD_BIT(s)))
+         continue;
       if (desc->push_active & BITFIELD_BIT(s)) {
          if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
             hk_sync_vertex_images_readonly_dims(cmd, cs, vs_dims);

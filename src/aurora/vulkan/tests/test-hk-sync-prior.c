@@ -23375,6 +23375,222 @@ test_compute_ta_barriers(void)
    }
 }
 
+static void
+test_uab_set_mask_and_cdm_write_bloom_ta(void)
+{
+   const uint64_t bloom_a = UINT64_C(1) << 3;
+   const uint64_t bloom_b = UINT64_C(1) << 9;
+   const uint64_t bloom_c = UINT64_C(1) << 17;
+
+   struct hk_api_shader *vs_2d_set1 = test_api_shader(MESA_SHADER_VERTEX);
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_external_memory = true;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_images = true;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_external_images_only = true;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_img_dims = HK_IMG_DIM_2D;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask =
+      BITFIELD_BIT(1);
+
+   struct hk_api_shader *vs_2d_set0 = test_api_shader(MESA_SHADER_VERTEX);
+   vs_2d_set0->variants[HK_VS_VARIANT_HW].info =
+      vs_2d_set1->variants[HK_VS_VARIANT_HW].info;
+   vs_2d_set0->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask =
+      BITFIELD_BIT(0);
+
+   struct hk_api_shader *vs_2d_unknown = test_api_shader(MESA_SHADER_VERTEX);
+   vs_2d_unknown->variants[HK_VS_VARIANT_HW].info =
+      vs_2d_set1->variants[HK_VS_VARIANT_HW].info;
+   vs_2d_unknown->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask = 0;
+
+   struct hk_descriptor_set_layout uab_vs_layout = {
+      .has_uab_vs_images = true,
+   };
+   struct hk_descriptor_set_layout static_vs_layout = {
+      .has_uab_vs_images = false,
+   };
+   struct hk_descriptor_set set0_uab = {
+      .layout = &uab_vs_layout,
+      .vs_img_bloom = bloom_c,
+   };
+   struct hk_descriptor_set set1_static = {
+      .layout = &static_vs_layout,
+      .vs_img_bloom = bloom_a,
+   };
+
+   const VkMemoryBarrier2 mb_cs = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo dep_cs = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_cs,
+   };
+
+   /* 1. UAB Set 0 VS isolation via img_read_sets_mask (positive + negative). */
+   {
+      struct hk_cmd_buffer *c = timestamp_cmd(AGX_CHIP_G17S, true);
+      c->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      c->state.gfx.descriptors.sets[0] = &set0_uab;
+      c->state.gfx.descriptors.sets[1] = &set1_static;
+
+      struct hk_cs *r_ok = add_pass_dims(c, bloom_c, HK_IMG_DIM_2D);
+      c->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(c, r_ok);
+      T("VS img_read_sets_mask=BIT(1) ignores unrelated UAB Set 0",
+        r_ok->sync.vtx_images && !r_ok->sync.vtx_img_unsafe &&
+        r_ok->sync.vtx_img_bloom == bloom_a);
+
+      struct hk_cs *r_uab = add_pass_dims(c, bloom_c, HK_IMG_DIM_2D);
+      c->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set0;
+      hk_note_pre_raster_images(c, r_uab);
+      T("VS img_read_sets_mask=BIT(0) accessing UAB Set 0 fails closed",
+        r_uab->sync.vtx_images && r_uab->sync.vtx_img_unsafe);
+
+      struct hk_cs *r_unk = add_pass_dims(c, bloom_c, HK_IMG_DIM_2D);
+      c->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_unknown;
+      hk_note_pre_raster_images(c, r_unk);
+      T("VS img_read_sets_mask=0 with UAB Set 0 fails closed",
+        r_unk->sync.vtx_images && r_unk->sync.vtx_img_unsafe);
+   }
+
+   /* 2. Intra-CB 2D pure-opt-img CDM (bloom B) -> 2D VS (bloom A, UAB Set 0
+    *    bound & ignored) skips C1 in TA to land on buffer C0; FRAG keeps C1. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      cmd->state.gfx.descriptors.sets[0] = &set0_uab;
+      cmd->state.gfx.descriptors.sets[1] = &set1_static;
+
+      struct hk_cs *c0 = add(cmd, true);
+      c0->stats.cmds = 1;
+      struct hk_cs *c1 = add_pure_opt_img_cdm(cmd, HK_IMG_DIM_2D);
+      c1->sync.cdm_write_img_bloom = bloom_b;
+      hk_sync_pipeline_barrier_info(cmd, &dep_cs, true);
+      struct hk_cs *r1 = add_pass_dims(cmd, bloom_c, HK_IMG_DIM_2D);
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(cmd, r1);
+
+      T("intra-CB 2D VS (bloom A) skips 2D pure-opt-img CDM (bloom B) in TA",
+        submit(q, cmd) && r1->sync.resolved.ta_split &&
+        c0->sync.resolved.index == 1 && c1->sync.resolved.index == 2 &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r1->sync.resolved.barrier[HK_SYNC_CDM] == 2);
+   }
+
+   /* 3. Cross-submit 2D pure-opt-img CDM (bloom B) -> 2D VS (bloom A) skips
+    *    CDM 1 in TA (prior_ta=0, prior=1), stays sound with 3d_2d_compat=1,
+    *    and fails closed on overlapping bloom, unknown/UINT64_MAX write bloom,
+    *    stale image_va_alias_gen, and vtx_img_unsafe. */
+   {
+      struct hk_queue *qx = new_queue(true);
+      struct hk_cmd_buffer *sc = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(sc);
+      struct hk_cs *c1 = add_pure_opt_img_cdm(sc, HK_IMG_DIM_2D);
+      c1->sync.cdm_write_img_bloom = bloom_b;
+      T("cross-submit 2D pure-opt-img CDM (bloom B) resolves", submit(qx, sc));
+
+      struct hk_cmd_buffer *sr = timestamp_cmd(AGX_CHIP_G17S, true);
+      sr->vk.base.device = &dev->vk;
+      sr->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      sr->state.gfx.descriptors.sets[0] = &set0_uab;
+      sr->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sr, &dep_cs, true);
+      struct hk_cs *rx = add_pass_dims(sr, bloom_c, HK_IMG_DIM_2D);
+      sr->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(sr, rx);
+
+      T("cross-submit 2D VS (bloom A) skips 2D pure-opt-img CDM (bloom B) in TA",
+        submit(qx, sr) && rx->sync.resolved.ta_split &&
+        rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        rx->sync.resolved.prior[HK_SYNC_CDM] == 1);
+
+      /* Same-VkImage bloom stays sound even under live_3d_image_2d_view_compat. */
+      dev->live_3d_image_2d_view_compat = 1;
+      T("cross-submit 2D bloom skip stays sound with live_3d_image_2d_view_compat",
+        submit(qx, sr) && rx->sync.resolved.ta_split &&
+        rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        rx->sync.resolved.prior[HK_SYNC_CDM] == 1);
+      dev->live_3d_image_2d_view_compat = 0;
+
+      /* Negative: bumping image_va_alias_gen invalidates recent_cdm bloom. */
+      dev->image_va_alias_gen = 1;
+      T("stale write_img_alias_gen fails closed for CDM write-bloom TA skip",
+        submit(qx, sr) && rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+      dev->image_va_alias_gen = 0;
+
+      /* Negative: overlapping bloom (A vs A) MUST wait in TA. */
+      struct hk_queue *qo = new_queue(true);
+      struct hk_cmd_buffer *sco = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *devo = hk_cmd_buffer_device(sco);
+      struct hk_cs *co = add_pure_opt_img_cdm(sco, HK_IMG_DIM_2D);
+      co->sync.cdm_write_img_bloom = bloom_a;
+      T("overlapping CDM resolves", submit(qo, sco));
+      struct hk_cmd_buffer *sro = timestamp_cmd(AGX_CHIP_G17S, true);
+      sro->vk.base.device = &devo->vk;
+      sro->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(1);
+      sro->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sro, &dep_cs, true);
+      struct hk_cs *ro = add_pass_dims(sro, bloom_c, HK_IMG_DIM_2D);
+      sro->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(sro, ro);
+      T("overlapping 2D CDM write bloom (A) & 2D VS bloom (A) keeps TA wait",
+        submit(qo, sro) && ro->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Negative: UINT64_MAX CDM write bloom fails closed. */
+      struct hk_queue *qu = new_queue(true);
+      struct hk_cmd_buffer *scu = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *devu = hk_cmd_buffer_device(scu);
+      struct hk_cs *cu = add_pure_opt_img_cdm(scu, HK_IMG_DIM_2D);
+      cu->sync.cdm_write_img_bloom = UINT64_MAX;
+      T("UINT64_MAX CDM resolves", submit(qu, scu));
+      struct hk_cmd_buffer *sru = timestamp_cmd(AGX_CHIP_G17S, true);
+      sru->vk.base.device = &devu->vk;
+      sru->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(1);
+      sru->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sru, &dep_cs, true);
+      struct hk_cs *ru = add_pass_dims(sru, bloom_c, HK_IMG_DIM_2D);
+      sru->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(sru, ru);
+      T("UINT64_MAX CDM write bloom keeps TA wait",
+        submit(qu, sru) && ru->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Negative: vtx_img_unsafe (VS accesses UAB Set 0) fails closed. */
+      struct hk_cmd_buffer *sru_vs = timestamp_cmd(AGX_CHIP_G17S, true);
+      sru_vs->vk.base.device = &dev->vk;
+      sru_vs->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      sru_vs->state.gfx.descriptors.sets[0] = &set0_uab;
+      sru_vs->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sru_vs, &dep_cs, true);
+      struct hk_cs *ru_vs = add_pass_dims(sru_vs, bloom_c, HK_IMG_DIM_2D);
+      sru_vs->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set0;
+      hk_note_pre_raster_images(sru_vs, ru_vs);
+      T("vtx_img_unsafe fails closed against 2D pure-opt-img CDM bloom",
+        submit(qx, sru_vs) && ru_vs->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* 4. hk_sync_merge fails closed on unknown cdm_write_img_bloom (0). */
+   {
+      struct hk_cmd_buffer *cm = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_cs *a = add_pure_opt_img_cdm(cm, HK_IMG_DIM_2D);
+      a->sync.cdm_write_img_bloom = bloom_b;
+      struct hk_cs *b = add_pure_opt_img_cdm(cm, HK_IMG_DIM_2D);
+      b->sync.cdm_write_img_bloom = 0;
+      hk_sync_merge(cm, a, b);
+      list_del(&b->node);
+      T("hk_sync_merge poisons cdm_write_img_bloom to UINT64_MAX when unknown",
+        a->sync.cdm_write_img_bloom == UINT64_MAX);
+   }
+}
+
 int
 main(void)
 {
@@ -25468,6 +25684,7 @@ main(void)
    test_agx2_aurora_v2_overlap();
    test_general_cdm_ro_and_att_vdm_narrowing();
    test_compute_ta_barriers();
+   test_uab_set_mask_and_cdm_write_bloom_ta();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

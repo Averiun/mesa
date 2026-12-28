@@ -424,6 +424,15 @@ struct hk_shader_info {
    uint8_t reads_img_dims;
    uint8_t writes_img_dims;
 
+   /* Bitmasks of descriptor sets (bits 0..HK_MAX_SETS-1) accessed for non-buffer
+    * VkImage reads/accesses (img_read_sets_mask) and writes/atomics
+    * (img_write_sets_mask). Recorded before hk_nir_lower_descriptors_ex(); fails
+    * closed to BITFIELD_MASK(HK_MAX_SETS) on bindless/indirect/lowered-global
+    * image ops. Zero when reads_images/writes_images is true means unknown and
+    * is treated conservatively as BITFIELD_MASK(HK_MAX_SETS). */
+   uint16_t img_read_sets_mask;
+   uint16_t img_write_sets_mask;
+
    /* The shader reads or accesses a storage image descriptor (imageLoad /
     * imageStore / imageAtomic / memory-lowered coherent image op, excluding
     * sampled textures, input attachments, and pure size/sample queries). */
@@ -534,6 +543,8 @@ struct hk_local_read_shader_meta {
    bool writes_images;
    uint8_t reads_img_dims;
    uint8_t writes_img_dims;
+   uint16_t img_read_sets_mask;
+   uint16_t img_write_sets_mask;
    bool reads_storage_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
@@ -2762,6 +2773,8 @@ VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 bool hk_shader_reads_images(const nir_shader *nir);
 uint8_t hk_shader_reads_img_dims(const nir_shader *nir);
 uint8_t hk_shader_writes_img_dims(const nir_shader *nir);
+uint16_t hk_shader_img_read_sets_mask(const nir_shader *nir);
+uint16_t hk_shader_img_write_sets_mask(const nir_shader *nir);
 bool hk_shader_reads_buffer_memory(nir_shader *nir);
 bool hk_shader_writes_optimal_images_only(const nir_shader *nir);
 bool hk_shader_reads_texel_buffers(const nir_shader *nir);
