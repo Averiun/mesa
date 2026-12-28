@@ -21025,7 +21025,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         C->lod_mode == AGX_LOD_MODE_AUTO_LOD;
                      const bool c_m5_explicit_3d =
                         (ctx->stage == MESA_SHADER_FRAGMENT ||
-                         ctx->stage == MESA_SHADER_COMPUTE) &&
+                         ctx->stage == MESA_SHADER_COMPUTE ||
+                         ctx->stage == MESA_SHADER_VERTEX) &&
                         !ctx->key->dev.emit_agx3d &&
                         agx3_m5_banked_explicit_3d(C);
                      const bool c_m5_banked_3d =
@@ -21048,18 +21049,25 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      const bool c_m5_banked_2d_grad =
                         m5_pub && !c_vertex_explicit_lod &&
                         agx3_m5_banked_2d_grad(C);
+                     const bool c_level_word = agx3_sample_has_level_word(
+                        enc, ctx->key->dev.emit_agx3d, C);
                      const bool c_relocatable =
                         !g18g_inline && c_slot != 0 &&
                         (c_m5_banked_3d || c_m5_banked_2d_grad ||
-                         c_relocatable_2d_array || C->dim == AGX_DIM_2D) &&
+                         c_relocatable_2d_array || C->dim == AGX_DIM_2D ||
+                         (enc == AGX_ISA_ENCODING_AGX3B &&
+                          C->dim == AGX_DIM_3D &&
+                          ctx->stage == MESA_SHADER_VERTEX &&
+                          ctx->key->g17p_uniform_dma &&
+                          C->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                          !c_level_word &&
+                          C->src[1].type == AGX_INDEX_IMMEDIATE)) &&
                         !C->query_lod && !(C->offset && !C->offset_xyz) &&
                         (c_m5_banked_3d || c_m5_banked_2d_grad ||
                          c_relocatable_2d_array ||
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
                          C->lod_mode == AGX_LOD_MODE_LOD_MIN);
-                     const bool c_level_word = agx3_sample_has_level_word(
-                        enc, ctx->key->dev.emit_agx3d, C);
                      const bool c_staged_scalar =
                         c_level_word ||
                         (C->lod_mode == AGX_LOD_MODE_LOD_MIN &&
