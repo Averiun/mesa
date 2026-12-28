@@ -447,6 +447,8 @@ hk_has_scratch_sized_array(nir_shader *nir)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_function_temp_variable(var, impl) {
+         if (glsl_type_contains_cmat(var->type))
+            continue;
          unsigned size, align;
          glsl_get_natural_size_align_bytes(var->type, &size, &align);
          if (size > AGX_SCRATCH_ARRAY_THRESHOLD_B)
