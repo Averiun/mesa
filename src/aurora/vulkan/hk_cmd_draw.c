@@ -15392,7 +15392,11 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
 
    /* Snapshot cleared+stored attachments of an empty whole-attachment render
     * pass before zeroing `render`, so non-deferred empty clear passes also
-    * feed downstream zclear/cclear load elision. */
+    * feed downstream zclear/cclear load elision. A layered pass clears and
+    * stores every layer of a depth or stencil view that has as many layers as
+    * the pass, and hk_zclear.c tracks each of them on its own. Colour is only
+    * tracked for passes with one layer. A pass with a view mask leaves the
+    * layers outside the mask alone, so it records nothing. */
    struct empty_color_clear {
       struct hk_image *image;
       uint32_t layer;
@@ -15404,7 +15408,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    struct empty_zs_clear {
       struct hk_image *image;
       VkImageAspectFlags aspect;
-      uint32_t layer;
+      uint32_t base_layer, layer_count;
       VkClearDepthStencilValue value;
       bool layout_hidden;
    } empty_zs_clears[2];
@@ -15413,12 +15417,14 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
        cs->g17p_pass_begins && cs->g17p_pass_ends && !cs->m5_continued_pass &&
        !cmd->in_meta && !cmd->state.conditional.active &&
        !cmd->state.coalescing_clear_vdm && !need_resolve && !had_aux_cs &&
-       render->cr.whole_attachments && render->cr.layers == 1 &&
-       !render->view_mask && render->tilebuffer.nr_samples == 1 &&
+       render->cr.whole_attachments && !render->view_mask &&
+       render->tilebuffer.nr_samples == 1 &&
        !(render->flags &
          (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) &&
        !vk_command_buffer_has_error(&cmd->vk)) {
-      for (unsigned i = 0; i < render->color_att_count; ++i) {
+      const unsigned color_count =
+         render->cr.layers == 1 ? render->color_att_count : 0;
+      for (unsigned i = 0; i < color_count; ++i) {
          const struct hk_attachment *att = &render->color_att[i];
          if (!att->clear || !att->iview ||
              att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
@@ -15443,13 +15449,14 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
           render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
           render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
           render->depth_att.iview->vk.base_mip_level == 0 &&
-          render->depth_att.iview->vk.layer_count == 1) {
+          render->depth_att.iview->vk.layer_count == render->cr.layers) {
          struct hk_image *img = container_of(render->depth_att.iview->vk.image,
                                              struct hk_image, vk);
          empty_zs_clears[empty_zs_clear_count++] = (struct empty_zs_clear){
             .image = img,
             .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
-            .layer = render->depth_att.iview->vk.base_array_layer,
+            .base_layer = render->depth_att.iview->vk.base_array_layer,
+            .layer_count = render->cr.layers,
             .value.depth = uif(render->depth_att.clear_colour[0]),
             .layout_hidden =
                hk_clear_layout_hides_storage(render->depth_att.layout),
@@ -15459,13 +15466,14 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
           render->stencil_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
           render->stencil_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
           render->stencil_att.iview->vk.base_mip_level == 0 &&
-          render->stencil_att.iview->vk.layer_count == 1) {
+          render->stencil_att.iview->vk.layer_count == render->cr.layers) {
          struct hk_image *img = container_of(
             render->stencil_att.iview->vk.image, struct hk_image, vk);
          empty_zs_clears[empty_zs_clear_count++] = (struct empty_zs_clear){
             .image = img,
             .aspect = VK_IMAGE_ASPECT_STENCIL_BIT,
-            .layer = render->stencil_att.iview->vk.base_array_layer,
+            .base_layer = render->stencil_att.iview->vk.base_array_layer,
+            .layer_count = render->cr.layers,
             .value.stencil = render->stencil_att.clear_colour[1],
             .layout_hidden =
                hk_clear_layout_hides_storage(render->stencil_att.layout),
@@ -15667,7 +15675,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       for (unsigned i = 0; i < empty_zs_clear_count; ++i) {
          hk_zclear_note_clear_aspect_ex(cmd, empty_zs_clears[i].image,
                                         empty_zs_clears[i].aspect,
-                                        empty_zs_clears[i].layer, 1,
+                                        empty_zs_clears[i].base_layer,
+                                        empty_zs_clears[i].layer_count,
                                         &empty_zs_clears[i].value, false,
                                         empty_zs_clears[i].layout_hidden,
                                         false, 0, false);
