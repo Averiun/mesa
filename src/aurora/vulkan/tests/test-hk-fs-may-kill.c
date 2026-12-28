@@ -2139,7 +2139,7 @@ check_cover_shadow_reclaim_and_retirement(struct hk_cmd_buffer *cmd)
     * cover_shadows while freeing nothing. */
    {
       const uint32_t copy_size = 128 * 1024;
-      const uint32_t charge = sizeof(struct hk_cover_shadow) + copy_size;
+      const uint32_t charge = HK_COVER_SHADOW_OVERHEAD + copy_size;
       const uint32_t large_limit = HK_COVER_DEVICE_BUDGET - 512 * 1024;
       uint8_t *src_bytes = calloc(1, copy_size);
       uint8_t other_hv_bytes[256] = {0};
@@ -2429,7 +2429,7 @@ check_cover_shadow_reclaim_and_retirement(struct hk_cmd_buffer *cmd)
             CHECK(sq->offset == 0 && sq->size == sizeof(quad72) &&
                   sq->quad_candidate && !sq->next);
             CHECK(dev->cover_shadow_bytes ==
-                  fill_count * charge + sizeof(struct hk_cover_shadow) +
+                  fill_count * charge + HK_COVER_SHADOW_OVERHEAD +
                      sizeof(quad72));
          } else {
             CHECK(dev->cover_shadow_bytes == fill_count * charge);
@@ -2479,7 +2479,7 @@ check_cover_shadow_reclaim_and_retirement(struct hk_cmd_buffer *cmd)
       };
       CHECK(sizeof(quad48) == 48);
       const uint32_t copy_size = 128 * 1024;
-      const uint32_t charge = sizeof(struct hk_cover_shadow) + copy_size;
+      const uint32_t charge = HK_COVER_SHADOW_OVERHEAD + copy_size;
       const uint32_t large_limit = HK_COVER_DEVICE_BUDGET - 512 * 1024;
       const unsigned fill_count = large_limit / charge;
       const unsigned filler_mems = (fill_count + 1) / 2;

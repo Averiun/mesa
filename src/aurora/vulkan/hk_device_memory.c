@@ -1540,12 +1540,11 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
    simple_mtx_lock(&mem->shader_reach.lock);
    /* The proof belongs to one upload, even if a later draw binds only a
     * subrange. A conflicting write may race publication of a pending copy. */
-   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      if (s->offset < offset + size && offset < s->offset + s->size) {
-         s->invalid = true;
-         if (!s->invalid_cause)
-            s->invalid_cause = HK_COVER_RETIRE_GPU_WRITE;
-      }
+   hk_cover_foreach_overlap_locked(s, mem, offset, offset + size) {
+      s->invalid = true;
+      if (!s->invalid_cause)
+         s->invalid_cause = HK_COVER_RETIRE_GPU_WRITE;
+      hk_cover_shadow_update_reclaim_locked(mem, s);
    }
    if (unlikely(mem->cover_notes)) {
       hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
