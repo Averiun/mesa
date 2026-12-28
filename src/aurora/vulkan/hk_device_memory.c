@@ -770,7 +770,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (!(flags & AGX_BO_SHAREABLE) && !wsi_alloc && dedicated_info &&
           dedicated_info->image != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
-         if (ded_img->vk.usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR)
+         if (ded_img->vk.usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                                  VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                                  VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR))
             flags |= AGX_BO_SHAREABLE;
       }
       /* A failed WSI export must not leave pinned backing in the BO cache.

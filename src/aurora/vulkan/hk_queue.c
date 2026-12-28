@@ -21273,7 +21273,7 @@ hk_queue_create(struct hk_device *dev,
    const bool is_video =
       !kick &&
       (pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
-       VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
+       (VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_VIDEO_DECODE_BIT_KHR)) != 0;
    if (is_video) {
       queue->is_video_encode = true;
       p_atomic_set(&queue->drm.id, UINT32_MAX);

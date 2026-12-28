@@ -2051,6 +2051,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_as_build_pending_clear(&cmd->as_build_pending);
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
+   hk_video_free_cmd_payloads(cmd);
    util_dynarray_clear(&cmd->video_ops);
    memset(&cmd->video, 0, sizeof(cmd->video));
 }
@@ -2098,6 +2099,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->oq_segments);
    util_dynarray_fini(&cmd->oq_merges);
    util_dynarray_fini(&cmd->oq_merged_available);
+   hk_video_free_cmd_payloads(cmd);
    util_dynarray_fini(&cmd->video_ops);
    hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
    vk_command_buffer_finish(&cmd->vk);

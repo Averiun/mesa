@@ -184,8 +184,12 @@ hk_files = files(
   'hk_tess_batch.h',
   'hk_video.c',
   'hk_video.h',
+  'hk_video_av1_fgs.c',
+  'hk_video_av1_fgs.h',
   'hk_video_v4l2.c',
   'hk_video_v4l2.h',
+  'hk_video_v4l2_dec.c',
+  'hk_video_v4l2_dec.h',
   'hk_wsi.c',
   'hk_wsi.h'
 )

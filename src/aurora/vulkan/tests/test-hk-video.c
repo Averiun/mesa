@@ -38,8 +38,10 @@
 #include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_query_pool.h"
+#include "aurora/vulkan/hk_video_av1_fgs.h"
 #include "aurora/vulkan/hk_video.h"
 #include "aurora/vulkan/hk_video_v4l2.h"
+#include "aurora/vulkan/hk_video_v4l2_dec.h"
 
 #include "util/macros.h"
 #include "vk_alloc.h"
@@ -1937,6 +1939,765 @@ test_e2e_encode_record_execute_and_queries(void)
    free(detached);
 }
 
+/* -------------------------------------------------------------------------
+ * H.264 encode and V4L2 Request API decode (H.264/HEVC/AV1/VP9) tests
+ * ------------------------------------------------------------------------- */
+
+static void
+test_h264_encode_caps_and_param_sets(void)
+{
+   /* Verify H.264 level mapping roundtrip. */
+   CHECK(hk_v4l2_h264_level_from_std(STD_VIDEO_H264_LEVEL_IDC_4_1) ==
+         V4L2_MPEG_VIDEO_H264_LEVEL_4_1);
+   CHECK(hk_v4l2_h264_level_to_std(V4L2_MPEG_VIDEO_H264_LEVEL_5_1) ==
+         STD_VIDEO_H264_LEVEL_IDC_5_1);
+   CHECK(hk_v4l2_h264_level_to_std(V4L2_MPEG_VIDEO_H264_LEVEL_5_2) ==
+         STD_VIDEO_H264_LEVEL_IDC_5_2);
+
+   struct hk_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev.video_encode.supported = true;
+   pdev.video_encode.has_nv12 = true;
+   pdev.video_encode.has_h264 = true;
+   pdev.video_encode.has_h264_constrained_baseline = true;
+   pdev.video_encode.has_h264_main = true;
+   pdev.video_encode.has_h264_high = true;
+   pdev.video_encode.h264_min_width = 320;
+   pdev.video_encode.h264_min_height = 240;
+   pdev.video_encode.h264_max_width = 4096;
+   pdev.video_encode.h264_max_height = 4096;
+   pdev.video_encode.h264_max_level_idc = STD_VIDEO_H264_LEVEL_IDC_5_2;
+   pdev.video_encode.h264_min_qp = 0;
+   pdev.video_encode.h264_max_qp = 51;
+   pdev.video_encode.has_vbr = true;
+   pdev.video_encode.max_bitrate = 100000000u;
+
+   VkVideoEncodeH264ProfileInfoKHR h264_prof = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR,
+      .stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH,
+   };
+   VkVideoProfileInfoKHR prof = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+      .pNext = &h264_prof,
+      .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR,
+      .chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+      .lumaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
+      .chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
+   };
+   CHECK(hk_video_validate_profile(&pdev, &prof) == VK_SUCCESS);
+
+   /* H.264 10-bit encode must be rejected. */
+   prof.lumaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+   prof.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+   CHECK(hk_video_validate_profile(&pdev, &prof) != VK_SUCCESS);
+   prof.lumaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+   prof.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+
+   VkVideoEncodeH264CapabilitiesKHR h264_caps = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR,
+   };
+   VkVideoEncodeCapabilitiesKHR enc_caps = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
+      .pNext = &h264_caps,
+   };
+   VkVideoCapabilitiesKHR caps = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
+      .pNext = &enc_caps,
+   };
+   CHECK(hk_GetPhysicalDeviceVideoCapabilitiesKHR(
+            hk_physical_device_to_handle(&pdev), &prof, &caps) == VK_SUCCESS);
+   CHECK(strcmp(caps.stdHeaderVersion.extensionName,
+                VK_STD_VULKAN_VIDEO_CODEC_H264_ENCODE_EXTENSION_NAME) == 0);
+   CHECK(h264_caps.maxLevelIdc == STD_VIDEO_H264_LEVEL_IDC_5_2);
+   CHECK(h264_caps.maxSliceCount == 1);
+
+   VkVideoEncodeH264QualityLevelPropertiesKHR h264_ql = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_QUALITY_LEVEL_PROPERTIES_KHR,
+   };
+   VkVideoEncodeQualityLevelPropertiesKHR ql = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_QUALITY_LEVEL_PROPERTIES_KHR,
+      .pNext = &h264_ql,
+   };
+   VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR ql_info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_QUALITY_LEVEL_INFO_KHR,
+      .pVideoProfile = &prof,
+      .qualityLevel = 0,
+   };
+   CHECK(hk_GetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR(
+            hk_physical_device_to_handle(&pdev), &ql_info, &ql) == VK_SUCCESS);
+   CHECK(h264_ql.preferredConsecutiveBFrameCount == 0);
+   CHECK(h264_ql.preferredStdEntropyCodingModeFlag == VK_TRUE);
+}
+
+struct mock_dec_state {
+   bool present;
+   bool has_requests;
+   uint32_t out_pixfmt;
+   bool saw_10bit_presize;
+   struct v4l2_ctrl_hevc_scaling_matrix last_hevc_sm;
+   bool saw_hevc_sm;
+   struct v4l2_ctrl_h264_scaling_matrix last_h264_sm;
+   bool saw_h264_sm;
+   struct v4l2_ctrl_h264_decode_params last_h264_dp;
+   bool saw_h264_dp;
+   struct v4l2_ctrl_av1_frame last_av1_fr;
+   bool saw_av1_fr;
+   bool inject_dqbuf_cap_error;
+   uint8_t *out_mem[4];
+   uint8_t *cap_mem[24];
+   uint32_t last_cap_idx;
+   uint64_t last_out_ts_ns;
+   uint32_t last_ctrl_ids[8];
+   unsigned last_ctrl_count;
+   int next_fd;
+   int video_fd;
+   int media_fd;
+   int req_fds[4];
+};
+
+static int
+mock_dec_enum_devices(void *ctx, char paths[][HK_V4L2_PATH_MAX],
+                      unsigned max_paths)
+{
+   struct mock_dec_state *st = ctx;
+   if (!st->present || max_paths == 0)
+      return 0;
+   snprintf(paths[0], HK_V4L2_PATH_MAX, "/dev/video13");
+   return 1;
+}
+
+static int
+mock_dec_open(void *ctx, const char *path, int flags)
+{
+   (void)flags;
+   struct mock_dec_state *st = ctx;
+   if (strcmp(path, "/dev/video13") == 0) {
+      st->video_fd = 100;
+      return st->video_fd;
+   }
+   if (strcmp(path, "/dev/media0") == 0) {
+      st->media_fd = 101;
+      return st->media_fd;
+   }
+   return -1;
+}
+
+static int
+mock_dec_close(void *ctx, int fd)
+{
+   (void)ctx;
+   (void)fd;
+   return 0;
+}
+
+static void *
+mock_dec_mmap(void *ctx, void *addr, size_t length, int prot, int flags,
+              int fd, off_t offset)
+{
+   (void)addr;
+   (void)prot;
+   (void)flags;
+   (void)fd;
+   struct mock_dec_state *st = ctx;
+   uint32_t is_cap = (uint32_t)(offset >> 24);
+   uint32_t idx = (uint32_t)((offset >> 16) & 0xffu);
+   uint8_t *p = calloc(1, length);
+   if (is_cap)
+      st->cap_mem[idx] = p;
+   else
+      st->out_mem[idx] = p;
+   return p;
+}
+
+static int
+mock_dec_munmap(void *ctx, void *addr, size_t length)
+{
+   (void)ctx;
+   (void)length;
+   free(addr);
+   return 0;
+}
+
+static int
+mock_dec_poll(void *ctx, struct pollfd *fds, nfds_t nfds, int timeout_ms)
+{
+   (void)ctx;
+   (void)timeout_ms;
+   if (nfds > 0)
+      fds[0].revents = POLLPRI;
+   return 1;
+}
+
+static int
+mock_dec_ioctl(void *ctx, int fd, unsigned long req, void *arg)
+{
+   struct mock_dec_state *st = ctx;
+   if (fd == st->media_fd) {
+      if (req == MEDIA_IOC_DEVICE_INFO) {
+         struct media_device_info *mi = arg;
+         snprintf(mi->bus_info, sizeof(mi->bus_info), "platform:mock-avd");
+         return 0;
+      }
+      if (req == MEDIA_IOC_REQUEST_ALLOC) {
+         int *rfd = arg;
+         *rfd = st->next_fd++;
+         return 0;
+      }
+      return 0;
+   }
+   if (fd >= 200) {
+      /* Request fd ioctls (QUEUE / REINIT). */
+      return 0;
+   }
+   switch (req) {
+   case VIDIOC_QUERYCAP: {
+      struct v4l2_capability *vc = arg;
+      vc->capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_M2M_MPLANE |
+                         V4L2_CAP_STREAMING;
+      vc->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
+      snprintf((char *)vc->driver, sizeof(vc->driver), "mock-avd");
+      snprintf((char *)vc->card, sizeof(vc->card), "mock-avd");
+      snprintf((char *)vc->bus_info, sizeof(vc->bus_info), "platform:mock-avd");
+      return 0;
+   }
+   case VIDIOC_CREATE_BUFS: {
+      struct v4l2_create_buffers *cb = arg;
+      cb->capabilities = st->has_requests ? V4L2_BUF_CAP_SUPPORTS_REQUESTS : 0;
+      return 0;
+   }
+   case VIDIOC_ENUM_FMT: {
+      struct v4l2_fmtdesc *f = arg;
+      if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+         const uint32_t fmts[4] = {
+            V4L2_PIX_FMT_H264_SLICE,
+            V4L2_PIX_FMT_HEVC_SLICE,
+            V4L2_PIX_FMT_AV1_FRAME,
+            V4L2_PIX_FMT_VP9_FRAME,
+         };
+         if (f->index >= 4) {
+            errno = EINVAL;
+            return -1;
+         }
+         f->pixelformat = fmts[f->index];
+         return 0;
+      }
+      if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+         if (f->index == 0) {
+            f->pixelformat = V4L2_PIX_FMT_NV12;
+            return 0;
+         }
+         if (f->index == 1 && st->saw_10bit_presize) {
+            f->pixelformat = V4L2_PIX_FMT_P010;
+            return 0;
+         }
+         errno = EINVAL;
+         return -1;
+      }
+      errno = EINVAL;
+      return -1;
+   }
+   case VIDIOC_ENUM_FRAMESIZES: {
+      struct v4l2_frmsizeenum *fs = arg;
+      fs->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
+      fs->stepwise.min_width = 16;
+      fs->stepwise.min_height = 16;
+      fs->stepwise.max_width = 4096;
+      fs->stepwise.max_height = 4096;
+      fs->stepwise.step_width = 1;
+      fs->stepwise.step_height = 1;
+      return 0;
+   }
+   case VIDIOC_QUERY_EXT_CTRL: {
+      struct v4l2_query_ext_ctrl *q = arg;
+      if (q->id == V4L2_CID_STATELESS_H264_DECODE_MODE) {
+         q->minimum = 0;
+         q->maximum = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED;
+         q->default_value = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED;
+         return 0;
+      }
+      if (q->id == V4L2_CID_STATELESS_H264_START_CODE) {
+         q->minimum = 0;
+         q->maximum = V4L2_STATELESS_H264_START_CODE_ANNEX_B;
+         q->default_value = V4L2_STATELESS_H264_START_CODE_ANNEX_B;
+         return 0;
+      }
+      if (q->id == V4L2_CID_STATELESS_HEVC_DECODE_MODE) {
+         q->minimum = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED;
+         q->maximum = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED;
+         q->default_value = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED;
+         return 0;
+      }
+      if (q->id == V4L2_CID_STATELESS_HEVC_START_CODE) {
+         q->minimum = 0;
+         q->maximum = 0;
+         q->default_value = V4L2_STATELESS_HEVC_START_CODE_NONE;
+         return 0;
+      }
+      if (q->id == V4L2_CID_STATELESS_HEVC_SLICE_PARAMS) {
+         q->dims[0] = 600;
+         return 0;
+      }
+      if (q->id == V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS) {
+         q->dims[0] = 256;
+         return 0;
+      }
+      if (q->id == V4L2_CID_MPEG_VIDEO_VP9_PROFILE) {
+         q->minimum = 0;
+         q->maximum = 2;
+         return 0;
+      }
+      if (q->id == V4L2_CID_STATELESS_VP9_COMPRESSED_HDR ||
+          q->id == V4L2_CID_STATELESS_AV1_FILM_GRAIN) {
+         return 0;
+      }
+      errno = EINVAL;
+      return -1;
+   }
+   case VIDIOC_S_FMT: {
+      struct v4l2_format *fmt = arg;
+      if (fmt->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+         st->out_pixfmt = fmt->fmt.pix_mp.pixelformat;
+         return 0;
+      }
+      if (fmt->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+         uint32_t bpp = fmt->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
+         fmt->fmt.pix_mp.plane_fmt[0].bytesperline = fmt->fmt.pix_mp.width * bpp;
+         fmt->fmt.pix_mp.num_planes = 1;
+         return 0;
+      }
+      return 0;
+   }
+   case VIDIOC_S_EXT_CTRLS: {
+      struct v4l2_ext_controls *ext = arg;
+      st->last_ctrl_count = ext->count < 8 ? ext->count : 8;
+      for (unsigned i = 0; i < ext->count; i++) {
+         const struct v4l2_ext_control *c = &ext->controls[i];
+         if (i < 8)
+            st->last_ctrl_ids[i] = c->id;
+         if (c->id == V4L2_CID_STATELESS_HEVC_SPS) {
+            const struct v4l2_ctrl_hevc_sps *s = c->ptr;
+            if (s->bit_depth_luma_minus8 == 2)
+               st->saw_10bit_presize = true;
+         } else if (c->id == V4L2_CID_STATELESS_AV1_SEQUENCE) {
+            const struct v4l2_ctrl_av1_sequence *s = c->ptr;
+            if (s->bit_depth == 10)
+               st->saw_10bit_presize = true;
+         } else if (c->id == V4L2_CID_STATELESS_VP9_FRAME) {
+            const struct v4l2_ctrl_vp9_frame *f = c->ptr;
+            if (f->bit_depth == 10)
+               st->saw_10bit_presize = true;
+         } else if (c->id == V4L2_CID_STATELESS_HEVC_SCALING_MATRIX) {
+            memcpy(&st->last_hevc_sm, c->ptr, sizeof(st->last_hevc_sm));
+            st->saw_hevc_sm = true;
+         } else if (c->id == V4L2_CID_STATELESS_H264_SCALING_MATRIX) {
+            memcpy(&st->last_h264_sm, c->ptr, sizeof(st->last_h264_sm));
+            st->saw_h264_sm = true;
+         } else if (c->id == V4L2_CID_STATELESS_H264_DECODE_PARAMS) {
+            memcpy(&st->last_h264_dp, c->ptr, sizeof(st->last_h264_dp));
+            st->saw_h264_dp = true;
+         } else if (c->id == V4L2_CID_STATELESS_AV1_FRAME) {
+            memcpy(&st->last_av1_fr, c->ptr, sizeof(st->last_av1_fr));
+            st->saw_av1_fr = true;
+         }
+      }
+      return 0;
+   }
+   case VIDIOC_REQBUFS:
+      return 0;
+   case VIDIOC_QUERYBUF: {
+      struct v4l2_buffer *vb = arg;
+      bool is_cap = vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+      vb->m.planes[0].length = is_cap ? (128 * 128 * 4) : (2u * 1024u * 1024u);
+      vb->m.planes[0].m.mem_offset =
+         ((uint32_t)is_cap << 24) | ((vb->index & 0xffu) << 16);
+      return 0;
+   }
+   case VIDIOC_QBUF: {
+      struct v4l2_buffer *vb = arg;
+      if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+         st->last_cap_idx = vb->index;
+      else
+         st->last_out_ts_ns = (uint64_t)vb->timestamp.tv_sec * 1000000000ull +
+                              (uint64_t)vb->timestamp.tv_usec * 1000ull;
+      return 0;
+   }
+   case VIDIOC_DQBUF: {
+      struct v4l2_buffer *vb = arg;
+      if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+         vb->index = st->last_cap_idx;
+         vb->flags = st->inject_dqbuf_cap_error ? V4L2_BUF_FLAG_ERROR : 0;
+      } else {
+         vb->index = 0;
+         vb->flags = 0;
+      }
+      return 0;
+   }
+   case VIDIOC_STREAMON:
+   case VIDIOC_STREAMOFF:
+      return 0;
+   default:
+      errno = EINVAL;
+      return -1;
+   }
+}
+
+static void
+test_v4l2_dec_probe_and_all_codecs(void)
+{
+   struct mock_dec_state st;
+   memset(&st, 0, sizeof(st));
+   st.next_fd = 200;
+
+   struct hk_v4l2_ops ops = {
+      .ctx = &st,
+      .open = mock_dec_open,
+      .close = mock_dec_close,
+      .ioctl = mock_dec_ioctl,
+      .mmap = mock_dec_mmap,
+      .munmap = mock_dec_munmap,
+      .poll = mock_dec_poll,
+      .enum_devices = mock_dec_enum_devices,
+   };
+
+   struct hk_video_decode_caps dcaps;
+   /* Fail closed when absent. */
+   CHECK(!hk_video_v4l2_dec_probe(&ops, &dcaps));
+   CHECK(!dcaps.supported);
+
+   /* Fail closed without V4L2_BUF_CAP_SUPPORTS_REQUESTS. */
+   st.present = true;
+   st.has_requests = false;
+   CHECK(!hk_video_v4l2_dec_probe(&ops, &dcaps));
+   CHECK(!dcaps.supported);
+
+   /* Succeed with all 4 codecs + 10-bit P010 detected. */
+   st.has_requests = true;
+   CHECK(hk_video_v4l2_dec_probe(&ops, &dcaps));
+   CHECK(dcaps.supported);
+   CHECK(dcaps.h264.supported);
+   CHECK(dcaps.hevc.supported && dcaps.hevc.has_10bit);
+   CHECK(dcaps.av1.supported && dcaps.av1.has_10bit);
+   CHECK(dcaps.vp9.supported && dcaps.vp9.has_10bit);
+   CHECK(dcaps.has_av1_film_grain);
+   CHECK(dcaps.has_vp9_compressed_hdr);
+   CHECK(strcmp(dcaps.media_path, "/dev/media0") == 0);
+
+   /* Exercise DPB binding and HEVC diagonal->raster scaling list conversion. */
+   struct hk_v4l2_dec_session sess;
+   hk_v4l2_dec_init(&sess, &ops);
+
+   StdVideoH265SequenceParameterSet sps;
+   StdVideoH265PictureParameterSet pps;
+   StdVideoH265ScalingLists sm;
+   StdVideoDecodeH265PictureInfo pic;
+   memset(&sps, 0, sizeof(sps));
+   memset(&pps, 0, sizeof(pps));
+   memset(&sm, 0, sizeof(sm));
+   memset(&pic, 0, sizeof(pic));
+   sps.pic_width_in_luma_samples = 64;
+   sps.pic_height_in_luma_samples = 64;
+   sps.chroma_format_idc = STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
+   /* Put sentinel at diagonal index 2 -> must land at raster index 1 (row 0, col 1). */
+   sm.ScalingList4x4[0][2] = 42;
+   sm.ScalingList8x8[0][2] = 77;
+
+   /* Minimal valid Annex-B IDR_N_LP slice NAL (I-slice, slice_qp_delta=0, stop bit). */
+   const uint8_t hevc_idr[] = { 0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x80 };
+   const uint32_t hevc_offs[1] = { 0 };
+   struct hk_v4l2_dec_frame_out out_f;
+   CHECK(hk_v4l2_dec_decode_hevc(&sess, &dcaps, &sps, &pps, &sm, &pic,
+                                 hevc_offs, 1, NULL, 0, 3, 64, 64, false, 8,
+                                 hevc_idr, sizeof(hevc_idr), &out_f) == 0);
+   CHECK(st.saw_hevc_sm);
+   CHECK(st.last_hevc_sm.scaling_list_4x4[0][1] == 42);
+   CHECK(st.last_hevc_sm.scaling_list_8x8[0][1] == 77);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 3) == out_f.cap_timestamp);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 3) != 0);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 7) == 0);
+
+   /* Verify H.264, AV1, and VP9 decode submission through mock backend. */
+   StdVideoH264SequenceParameterSet h264_sps;
+   StdVideoH264PictureParameterSet h264_pps;
+   StdVideoDecodeH264PictureInfo h264_pic;
+   memset(&h264_sps, 0, sizeof(h264_sps));
+   memset(&h264_pps, 0, sizeof(h264_pps));
+   memset(&h264_pic, 0, sizeof(h264_pic));
+   const uint8_t h264_idr[] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x80, 0x40 };
+   const uint32_t h264_offs[1] = { 0 };
+   CHECK(hk_v4l2_dec_decode_h264(&sess, &dcaps, &h264_sps, &h264_pps, NULL,
+                                 &h264_pic, h264_offs, 1, NULL, 0, 1, 64, 64,
+                                 false, 8, h264_idr, sizeof(h264_idr),
+                                 &out_f) == 0);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 1) == out_f.cap_timestamp);
+
+   StdVideoAV1SequenceHeader av1_seq;
+   StdVideoDecodeAV1PictureInfo av1_pic;
+   memset(&av1_seq, 0, sizeof(av1_seq));
+   memset(&av1_pic, 0, sizeof(av1_pic));
+   int32_t av1_refs[STD_VIDEO_AV1_REFS_PER_FRAME] = { -1, -1, -1, -1, -1, -1, -1 };
+   const uint8_t av1_bs[16] = { 0 };
+   const uint32_t av1_toffs[1] = { 0 }, av1_tsizes[1] = { 8 };
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                av1_toffs, av1_tsizes, 1, NULL, 0, 2, 64, 64,
+                                false, 8, av1_bs, sizeof(av1_bs), &out_f) == 0);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 2) == out_f.cap_timestamp);
+
+   StdVideoDecodeVP9PictureInfo vp9_pic;
+   memset(&vp9_pic, 0, sizeof(vp9_pic));
+   int32_t vp9_refs[STD_VIDEO_VP9_REFS_PER_FRAME] = { -1, -1, -1 };
+   const uint8_t vp9_bs[16] = { 0 };
+   CHECK(hk_v4l2_dec_decode_vp9(&sess, &dcaps, &vp9_pic, vp9_refs, 0, 4, 8,
+                                NULL, 0, 4, 64, 64, false, 8, vp9_bs,
+                                sizeof(vp9_bs), &out_f) == 0);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 4) == out_f.cap_timestamp);
+
+   hk_v4l2_dec_finish(&sess);
+   CHECK(hk_v4l2_dec_dpb_timestamp(&sess, 4) == 0);
+}
+
+static void
+test_v4l2_dec_fixes(void)
+{
+   struct mock_dec_state st;
+   memset(&st, 0, sizeof(st));
+   st.present = true;
+   st.has_requests = true;
+   st.next_fd = 200;
+
+   struct hk_v4l2_ops ops = {
+      .ctx = &st,
+      .open = mock_dec_open,
+      .close = mock_dec_close,
+      .ioctl = mock_dec_ioctl,
+      .mmap = mock_dec_mmap,
+      .munmap = mock_dec_munmap,
+      .poll = mock_dec_poll,
+      .enum_devices = mock_dec_enum_devices,
+   };
+
+   struct hk_video_decode_caps dcaps;
+   CHECK(hk_video_v4l2_dec_probe(&ops, &dcaps));
+
+   struct hk_v4l2_dec_session sess;
+   hk_v4l2_dec_init(&sess, &ops);
+   struct hk_v4l2_dec_frame_out out_f;
+
+   /* 1. H.264 scaling list zig-zag -> raster conversion. */
+   StdVideoH264SequenceParameterSet h264_sps;
+   StdVideoH264PictureParameterSet h264_pps;
+   StdVideoH264ScalingLists h264_sm;
+   StdVideoDecodeH264PictureInfo h264_pic;
+   memset(&h264_sps, 0, sizeof(h264_sps));
+   memset(&h264_pps, 0, sizeof(h264_pps));
+   memset(&h264_sm, 0, sizeof(h264_sm));
+   memset(&h264_pic, 0, sizeof(h264_pic));
+   h264_sps.flags.frame_mbs_only_flag = 1;
+   h264_sm.ScalingList4x4[0][2] = 33; /* zig-zag 2 -> raster 4 */
+   h264_sm.ScalingList4x4[0][3] = 44; /* zig-zag 3 -> raster 8 */
+   h264_sm.ScalingList8x8[0][2] = 55; /* zig-zag 2 -> raster 8 */
+   h264_sm.ScalingList8x8[0][3] = 66; /* zig-zag 3 -> raster 16 */
+
+   /* 2. Non-IDR I-frame must NOT set V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC. */
+   h264_pic.flags.is_intra = 1;
+   const uint8_t h264_non_idr_i[] = { 0x00, 0x00, 0x00, 0x01, 0x41, 0xb8, 0x00 };
+   const uint32_t offs[1] = { 0 };
+   CHECK(hk_v4l2_dec_decode_h264(&sess, &dcaps, &h264_sps, &h264_pps, &h264_sm,
+                                 &h264_pic, offs, 1, NULL, 0, 0, 64, 64,
+                                 false, 8, h264_non_idr_i,
+                                 sizeof(h264_non_idr_i), &out_f) == 0);
+   CHECK(st.saw_h264_sm);
+   CHECK(st.last_h264_sm.scaling_list_4x4[0][4] == 33);
+   CHECK(st.last_h264_sm.scaling_list_4x4[0][8] == 44);
+   CHECK(st.last_h264_sm.scaling_list_8x8[0][8] == 55);
+   CHECK(st.last_h264_sm.scaling_list_8x8[0][16] == 66);
+   CHECK(st.saw_h264_dp);
+   CHECK(!(st.last_h264_dp.flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC));
+
+   /* IDR slice MUST set V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC. */
+   st.saw_h264_dp = false;
+   const uint8_t h264_idr[] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8, 0x40 };
+   CHECK(hk_v4l2_dec_decode_h264(&sess, &dcaps, &h264_sps, &h264_pps, &h264_sm,
+                                 &h264_pic, offs, 1, NULL, 0, 1, 64, 64,
+                                 false, 8, h264_idr, sizeof(h264_idr),
+                                 &out_f) == 0);
+   CHECK(st.saw_h264_dp);
+   CHECK((st.last_h264_dp.flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC) != 0);
+
+   /* 3. AV1 loop restoration size/shifts and superres downscaled width. */
+   StdVideoAV1SequenceHeader av1_seq;
+   StdVideoAV1LoopRestoration av1_lr;
+   StdVideoDecodeAV1PictureInfo av1_pic;
+   memset(&av1_seq, 0, sizeof(av1_seq));
+   memset(&av1_lr, 0, sizeof(av1_lr));
+   memset(&av1_pic, 0, sizeof(av1_pic));
+   av1_lr.FrameRestorationType[0] = STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_WIENER;
+   av1_lr.FrameRestorationType[1] = STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_WIENER;
+   av1_lr.FrameRestorationType[2] = STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_WIENER;
+   av1_lr.LoopRestorationSize[0] = 2; /* 128 */
+   av1_lr.LoopRestorationSize[1] = 1; /* 64 */
+   av1_lr.LoopRestorationSize[2] = 1; /* 64 */
+   av1_pic.pLoopRestoration = &av1_lr;
+   av1_pic.flags.use_superres = 1;
+   av1_pic.coded_denom = 3; /* denom = 12 */
+   int32_t av1_refs[STD_VIDEO_AV1_REFS_PER_FRAME] = { -1, -1, -1, -1, -1, -1, -1 };
+   const uint8_t av1_bs[16] = { 0 };
+   const uint32_t av1_toffs[1] = { 0 }, av1_tsizes[1] = { 8 };
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                av1_toffs, av1_tsizes, 1, NULL, 0, 2, 640, 360,
+                                false, 8, av1_bs, sizeof(av1_bs), &out_f) == 0);
+   CHECK(st.saw_av1_fr);
+   CHECK(st.last_av1_fr.upscaled_width == 640);
+   CHECK(st.last_av1_fr.frame_width_minus_1 == 426);
+   CHECK(st.last_av1_fr.loop_restoration.loop_restoration_size[0] == 128);
+   CHECK(st.last_av1_fr.loop_restoration.loop_restoration_size[1] == 64);
+   CHECK(st.last_av1_fr.loop_restoration.loop_restoration_size[2] == 64);
+   CHECK(st.last_av1_fr.loop_restoration.lr_unit_shift == 1);
+   CHECK(st.last_av1_fr.loop_restoration.lr_uv_shift == 1);
+   CHECK(st.last_av1_fr.loop_restoration.flags &
+         V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR);
+   CHECK(st.last_av1_fr.loop_restoration.flags &
+         V4L2_AV1_LOOP_RESTORATION_FLAG_USES_CHROMA_LR);
+
+   /* 4. hk_v4l2_dec_submit() resets session on V4L2_BUF_FLAG_ERROR. */
+   CHECK(sess.configured && sess.streaming);
+   st.inject_dqbuf_cap_error = true;
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                av1_toffs, av1_tsizes, 1, NULL, 0, 3, 640, 360,
+                                false, 8, av1_bs, sizeof(av1_bs), &out_f) == -EIO);
+   CHECK(!sess.configured && !sess.streaming);
+
+   hk_v4l2_dec_finish(&sess);
+}
+
+static void
+test_av1_dpb_and_fgs(void)
+{
+   /* 1. AV1 8-slot DPB tracking (refresh_frame_flags -> ref_frame_idx). */
+   struct mock_dec_state st;
+   memset(&st, 0, sizeof(st));
+   st.present = true;
+   st.has_requests = true;
+   st.next_fd = 200;
+
+   struct hk_v4l2_ops ops = {
+      .ctx = &st,
+      .open = mock_dec_open,
+      .close = mock_dec_close,
+      .ioctl = mock_dec_ioctl,
+      .mmap = mock_dec_mmap,
+      .munmap = mock_dec_munmap,
+      .poll = mock_dec_poll,
+      .enum_devices = mock_dec_enum_devices,
+   };
+
+   struct hk_video_decode_caps dcaps;
+   CHECK(hk_video_v4l2_dec_probe(&ops, &dcaps));
+
+   struct hk_v4l2_dec_session sess;
+   hk_v4l2_dec_init(&sess, &ops);
+   struct hk_v4l2_dec_frame_out out_f;
+
+   StdVideoAV1SequenceHeader av1_seq;
+   StdVideoDecodeAV1PictureInfo av1_pic;
+   memset(&av1_seq, 0, sizeof(av1_seq));
+   memset(&av1_pic, 0, sizeof(av1_pic));
+   const uint8_t av1_bs[16] = { 0 };
+   const uint32_t av1_toffs[1] = { 0 }, av1_tsizes[1] = { 8 };
+   int32_t av1_refs[STD_VIDEO_AV1_REFS_PER_FRAME] = { -1, -1, -1, -1, -1, -1, -1 };
+
+   /* Frame 0: key frame refreshing all 8 slots into DPB slot 0. */
+   av1_pic.frame_type = STD_VIDEO_AV1_FRAME_TYPE_KEY;
+   av1_pic.refresh_frame_flags = 0xff;
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                av1_toffs, av1_tsizes, 1, NULL, 0, 0, 64, 64,
+                                false, 8, av1_bs, sizeof(av1_bs), &out_f) == 0);
+
+   /* Frame 1: inter frame refreshing only bitstream slot 2 (0x04) into DPB slot 1. */
+   av1_pic.frame_type = STD_VIDEO_AV1_FRAME_TYPE_INTER;
+   av1_pic.refresh_frame_flags = 0x04;
+   av1_refs[0] = 0;
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                av1_toffs, av1_tsizes, 1, NULL, 0, 1, 64, 64,
+                                false, 8, av1_bs, sizeof(av1_bs), &out_f) == 0);
+
+   /* Frame 2: ref_name_slots[4] = DPB slot 1 -> must map to ref_frame_idx[4] == 2. */
+   av1_pic.refresh_frame_flags = 0x08;
+   av1_pic.primary_ref_frame = 4;
+   av1_refs[4] = 1;
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                av1_toffs, av1_tsizes, 1, NULL, 0, 2, 64, 64,
+                                false, 8, av1_bs, sizeof(av1_bs), &out_f) == 0);
+   CHECK(st.last_av1_fr.ref_frame_idx[4] == 2);
+   CHECK(st.last_av1_fr.reference_frame_ts[2] != 0);
+   hk_v4l2_dec_finish(&sess);
+
+   /* 2. AV1 Film Grain Synthesis (8-bit NV12 and 10-bit P010). */
+   StdVideoAV1FilmGrain fg;
+   memset(&fg, 0, sizeof(fg));
+   fg.flags.overlap_flag = 1;
+   fg.flags.clip_to_restricted_range = 1;
+   fg.grain_seed = 1234;
+   fg.grain_scaling_minus_8 = 0;
+   fg.ar_coeff_lag = 0;
+   fg.ar_coeff_shift_minus_6 = 0;
+   fg.grain_scale_shift = 0;
+   fg.num_y_points = 2;
+   fg.point_y_value[0] = 0;
+   fg.point_y_scaling[0] = 64;
+   fg.point_y_value[1] = 255;
+   fg.point_y_scaling[1] = 64;
+   fg.num_cb_points = 2;
+   fg.point_cb_value[0] = 0;
+   fg.point_cb_scaling[0] = 32;
+   fg.point_cb_value[1] = 255;
+   fg.point_cb_scaling[1] = 32;
+   fg.cb_mult = 128;
+   fg.cb_luma_mult = 192;
+   fg.cb_offset = 256;
+
+   const uint32_t w = 64, h = 64;
+   /* 8-bit NV12 */
+   uint8_t src_y8[64 * 64], dst_y8[64 * 64];
+   uint8_t src_uv8[64 * 32], dst_uv8[64 * 32];
+   memset(src_y8, 128, sizeof(src_y8));
+   memset(src_uv8, 128, sizeof(src_uv8));
+   memset(dst_y8, 0, sizeof(dst_y8));
+   memset(dst_uv8, 0, sizeof(dst_uv8));
+   hk_av1_apply_film_grain(&fg, w, h, false,
+                           src_y8, w, src_uv8, w,
+                           dst_y8, w, dst_uv8, w);
+   bool src_clean8 = true, diff8 = false, range_ok8 = true;
+   for (uint32_t i = 0; i < w * h; i++) {
+      if (src_y8[i] != 128) src_clean8 = false;
+      if (dst_y8[i] != 128) diff8 = true;
+      if (dst_y8[i] < 16 || dst_y8[i] > 235) range_ok8 = false;
+   }
+   CHECK(src_clean8 && diff8 && range_ok8);
+
+   /* 10-bit P010 */
+   uint16_t src_y10[64 * 64], dst_y10[64 * 64];
+   uint16_t src_uv10[64 * 32], dst_uv10[64 * 32];
+   for (uint32_t i = 0; i < w * h; i++) src_y10[i] = 512u << 6;
+   for (uint32_t i = 0; i < w * 32; i++) src_uv10[i] = 512u << 6;
+   memset(dst_y10, 0, sizeof(dst_y10));
+   memset(dst_uv10, 0, sizeof(dst_uv10));
+   hk_av1_apply_film_grain(&fg, w, h, true,
+                           (const uint8_t *)src_y10, w * 2,
+                           (const uint8_t *)src_uv10, w * 2,
+                           (uint8_t *)dst_y10, w * 2,
+                           (uint8_t *)dst_uv10, w * 2);
+   bool src_clean10 = true, diff10 = false, range_ok10 = true, low6_zero = true;
+   for (uint32_t i = 0; i < w * h; i++) {
+      if (src_y10[i] != (512u << 6)) src_clean10 = false;
+      if (dst_y10[i] != (512u << 6)) diff10 = true;
+      uint16_t s = dst_y10[i] >> 6;
+      if (s < (16u << 2) || s > (235u << 2)) range_ok10 = false;
+      if (dst_y10[i] & 0x3fu) low6_zero = false;
+   }
+   CHECK(src_clean10 && diff10 && range_ok10 && low6_zero);
+}
+
 int
 main(void)
 {
@@ -1944,6 +2705,10 @@ main(void)
    test_h265_caps_formats_quality_and_param_sets();
    test_v4l2_controls_rc_qp_and_eopnotsupp();
    test_e2e_encode_record_execute_and_queries();
+   test_h264_encode_caps_and_param_sets();
+   test_v4l2_dec_probe_and_all_codecs();
+   test_v4l2_dec_fixes();
+   test_av1_dpb_and_fgs();
    printf("PASS hk_video_test\n");
    return 0;
 }
