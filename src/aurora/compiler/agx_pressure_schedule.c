@@ -11532,19 +11532,25 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                               remat_size16[dv] = is_remat ? 0 : ra_size16[dv];
                         }
                      }
-                     signed prog_remat_peak = 0;
-                     agx_foreach_block(ctx, block) {
-                        if (block->index >= nr_blocks)
-                           continue;
-                        prog_remat_peak = MAX2(
-                           prog_remat_peak,
-                           ilp_block_ra_demand_live(ctx, block, remat_size16,
-                                                    cb_live));
-                     }
                      const signed remat_slack =
                         4 + (signed)MAX2(2u, agx_reserved_registers(ctx));
-                     ra_remat_already_reaches =
-                        prog_remat_peak + remat_slack <= raw_target;
+                     /* Since remat_size16[v] <= ra_size16[v], a block's remat
+                      * peak cannot exceed its RA peak; only test blocks that
+                      * could push prog_remat_peak + remat_slack above
+                      * raw_target. */
+                     ra_remat_already_reaches = true;
+                     agx_foreach_block(ctx, block) {
+                        if (block->index >= nr_blocks ||
+                            ra_peaks[block->index] + remat_slack <= raw_target)
+                           continue;
+                        if (ilp_block_ra_demand_live(ctx, block, remat_size16,
+                                                     cb_live) +
+                               remat_slack >
+                            raw_target) {
+                           ra_remat_already_reaches = false;
+                           break;
+                        }
+                     }
                   }
                   if (remat_size16 != stack_remat_size16)
                      free(remat_size16);
