@@ -1293,22 +1293,38 @@ hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_add_lazy_twin_site(cmd, site);
 }
 
+#define HK_LAZY_TWIN_RESET_TRIM_BYTES (128u * 1024u)
+
+static inline void
+hk_dynarray_clear_or_trim(struct util_dynarray *arr, unsigned max_cap_B)
+{
+   if (arr->capacity > max_cap_B)
+      util_dynarray_fini(arr);
+   else
+      util_dynarray_clear(arr);
+}
+
 void
 hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   util_dynarray_clear(&cmd->lazy_twin_sites);
+   hk_dynarray_clear_or_trim(&cmd->lazy_twin_sites,
+                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
    if (cmd->lazy_twin_refs.size) {
       util_dynarray_foreach(&cmd->lazy_twin_refs, struct hk_lazy_twin_ref *, ref)
          hk_lazy_twin_ref_unref(*ref);
-      util_dynarray_clear(&cmd->lazy_twin_refs);
       memset(cmd->lazy_twin_held, 0, sizeof(cmd->lazy_twin_held));
    }
-   util_dynarray_clear(&cmd->lazy_twin_border_uab_sets);
-   util_dynarray_clear(&cmd->lazy_twin_minmax_uab_sets);
+   hk_dynarray_clear_or_trim(&cmd->lazy_twin_refs,
+                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
+   hk_dynarray_clear_or_trim(&cmd->lazy_twin_border_uab_sets,
+                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
+   hk_dynarray_clear_or_trim(&cmd->lazy_twin_minmax_uab_sets,
+                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
    util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bo)
       agx_bo_unreference(&dev->dev, *bo);
-   util_dynarray_clear(&cmd->lazy_twin_bos);
+   hk_dynarray_clear_or_trim(&cmd->lazy_twin_bos,
+                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
    cmd->lazy_twin_needs_border = false;
    cmd->lazy_twin_needs_minmax = false;
    cmd->lazy_twin_lod_bias_mask = 0;
