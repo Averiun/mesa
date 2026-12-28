@@ -618,10 +618,11 @@ static void check_copy(VkAccelerationStructureKHR src,
    assert(launch_count == 3);
    assert(launches[0].idx == LIBAGX_GEN1_AS_COPY && launches[0].barrier == chain);
    assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE && launches[1].barrier == chain);
-   /* Whatever uses the copy relies on the flush of its last launch. */
+   /* Final launch ends with AGX_BARRIER_NONE (matching M5); as_build_recording
+    * arms cdm_stream_has_as_build for subsequent traversal consumers. */
    assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-          launches[2].barrier == AGX_BARRIER_ALL);
-   /* Without a rebase, that is the copy itself. */
+          launches[2].barrier == AGX_BARRIER_NONE);
+   /* Without a rebase, the copy itself is the final launch. */
    const VkCopyAccelerationStructureInfoKHR same = {
       .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
       .src = src, .dst = src, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
@@ -631,7 +632,7 @@ static void check_copy(VkAccelerationStructureKHR src,
    assert(!vk_command_buffer_has_error(&cmd->vk));
    assert(launch_count == 1);
    assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
-          launches[0].barrier == AGX_BARRIER_ALL);
+          launches[0].barrier == AGX_BARRIER_NONE);
    /* So may a deserialization. Its mode is wrong here, to record nothing. */
    const VkCopyMemoryToAccelerationStructureInfoKHR load = {
       .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR,
