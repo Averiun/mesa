@@ -299,7 +299,9 @@ bool agx_nir_lower_global_atomic64_ex(struct nir_shader *s,
                                       uint32_t lock_table_root_offset,
                                       bool native_minmax64);
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
+bool agx_nir_opt_open_coded_fminmax_sz(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
+bool agx_nir_opt_fmulz_guards_early(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);
 bool agx_nir_opt_abs_minmax_compare(struct nir_shader *s);
 bool agx_nir_opt_factor_offset_minmax(struct nir_shader *s);
