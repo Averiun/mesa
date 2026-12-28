@@ -1868,6 +1868,215 @@ check_payloads(void)
    /* An index could mean any word of the payload, or of the frame. */
    check_payload(true, false, false, false, 0x3fc, 0xff);
    check_payload(false, true, false, false, 0x3ff, 0xff);
+
+   /* Dynamic frame-local array read in closest-hit MUST NOT poison
+    * callee_reads (both bounded and unbounded local indices). */
+   for (unsigned bounded = 0; bounded < 2; ++bounded) {
+      nir_builder raygen = begin(MESA_SHADER_RAYGEN);
+      store_words(&raygen, false, 0, 4);
+      store_words(&raygen, false, 4, 4);
+      store_words(&raygen, false, 8, 2);
+      emit_plain_trace(&raygen, nir_imm_int(&raygen, 2 * 4));
+      use_words(&raygen, false, 4, 0x1);
+
+      nir_builder hit = begin(MESA_SHADER_CLOSEST_HIT);
+      use_words(&hit, true, 0, 0x2);
+      store_words(&hit, true, 0, 4);
+      store_words(&hit, true, 4, 4);
+      nir_def *idx = nir_load_primitive_id(&hit);
+      if (bounded)
+         idx = nir_iand_imm(&hit, idx, 3);
+      nir_def *off = nir_iadd_imm(&hit, nir_ishl_imm(&hit, idx, 2), 32);
+      nir_def *v = nir_load_scratch(&hit, 1, 32, off, .align_mul = 4);
+      nir_store_global(&hit, v, nir_imm_int64(&hit, 64), .align_mul = 4);
+
+      struct hk_rt_payload_use *use = calloc(1, sizeof(*use));
+      CHECK(use);
+      hk_rt_payload_gather(raygen.shader, use);
+      hk_rt_payload_gather(hit.shader, use);
+      CHECK(BITSET_TEST(use->callee_reads, 1));
+      CHECK(!BITSET_TEST(use->callee_reads, 0));
+      CHECK(!BITSET_TEST(use->callee_reads, 2));
+      CHECK(!use->callee_read_beyond);
+      CHECK(!use->callee_write_beyond);
+      hk_rt_payload_remove_dead_stores(raygen.shader, use);
+      hk_rt_payload_remove_dead_stores(hit.shader, use);
+      CHECK(stored_words(raygen.shader) == 0x018);
+      CHECK(stored_words(hit.shader) == 0x06);
+
+      free(use);
+      ralloc_free(raygen.shader);
+      ralloc_free(hit.shader);
+   }
+
+   /* Bounded local array in raygen at words 0..1 MUST NOT poison caller_reads
+    * or callee_reads, and unbounded local array in raygen MUST NOT poison
+    * callee_reads. */
+   {
+      nir_builder raygen = begin(MESA_SHADER_RAYGEN);
+      store_words(&raygen, false, 0, 4);
+      store_words(&raygen, false, 4, 4);
+      store_words(&raygen, false, 8, 2);
+      emit_plain_trace(&raygen, nir_imm_int(&raygen, 2 * 4));
+      use_words(&raygen, false, 4, 0x1);
+      nir_def *idx = nir_iand_imm(
+         &raygen, nir_channel(&raygen, nir_load_ray_launch_id(&raygen), 0), 1);
+      nir_def *v = nir_load_scratch(&raygen, 1, 32,
+                                    nir_ishl_imm(&raygen, idx, 2), .align_mul = 4);
+      nir_store_global(&raygen, v, nir_imm_int64(&raygen, 64), .align_mul = 4);
+
+      nir_builder hit = begin(MESA_SHADER_CLOSEST_HIT);
+      use_words(&hit, true, 0, 0x2);
+      store_words(&hit, true, 0, 4);
+      store_words(&hit, true, 4, 4);
+
+      struct hk_rt_payload_use *use = calloc(1, sizeof(*use));
+      CHECK(use);
+      hk_rt_payload_gather(raygen.shader, use);
+      hk_rt_payload_gather(hit.shader, use);
+      CHECK(BITSET_TEST(use->callee_reads, 1));
+      CHECK(!BITSET_TEST(use->callee_reads, 0));
+      CHECK(BITSET_TEST(use->caller_reads, 2));
+      CHECK(!BITSET_TEST(use->caller_reads, 0));
+      hk_rt_payload_remove_dead_stores(raygen.shader, use);
+      hk_rt_payload_remove_dead_stores(hit.shader, use);
+      /* Words 0..1 kept for bounded local array; words 3..4 kept for payload. */
+      CHECK(stored_words(raygen.shader) == 0x01b);
+      CHECK(stored_words(hit.shader) == 0x06);
+
+      free(use);
+      ralloc_free(raygen.shader);
+      ralloc_free(hit.shader);
+   }
+
+   /* Bounded dynamic payload read & write in closest-hit marks ONLY the
+    * addressed words and records callee_dyn_writes without setting *_beyond. */
+   {
+      nir_builder hit = begin(MESA_SHADER_CLOSEST_HIT);
+      nir_def *idx = nir_iand_imm(&hit, nir_load_primitive_id(&hit), 1);
+      nir_def *off = nir_iadd(
+         &hit, nir_load_shader_call_data_offset_lvp(&hit),
+         nir_iadd_imm(&hit, nir_ishl_imm(&hit, idx, 2), 8));
+      nir_def *v = nir_load_scratch(&hit, 1, 32, off, .align_mul = 4);
+      nir_store_scratch(&hit, nir_iadd_imm(&hit, v, 1), off, .align_mul = 4,
+                        .write_mask = 0x1);
+
+      struct hk_rt_payload_use *use = calloc(1, sizeof(*use));
+      CHECK(use);
+      hk_rt_payload_gather(hit.shader, use);
+      CHECK(!use->callee_read_beyond && !use->callee_write_beyond);
+      CHECK(!BITSET_TEST(use->callee_reads, 0) &&
+            !BITSET_TEST(use->callee_reads, 1));
+      CHECK(BITSET_TEST(use->callee_reads, 2) &&
+            BITSET_TEST(use->callee_reads, 3));
+      CHECK(!BITSET_TEST(use->callee_reads, 4));
+      CHECK(BITSET_TEST(use->callee_writes, 2) &&
+            BITSET_TEST(use->callee_writes, 3));
+      CHECK(BITSET_TEST(use->callee_dyn_writes, 2) &&
+            BITSET_TEST(use->callee_dyn_writes, 3));
+      CHECK(!BITSET_TEST(use->callee_writes, 0) &&
+            !BITSET_TEST(use->callee_writes, 4));
+      free(use);
+      ralloc_free(hit.shader);
+   }
+
+   /* Escaping load_shader_call_data_offset_lvp stored as data into scratch
+    * fails closed: unknown classification preserves all stores. */
+   {
+      nir_builder hit = begin(MESA_SHADER_CLOSEST_HIT);
+      nir_store_scratch(&hit, nir_load_shader_call_data_offset_lvp(&hit),
+                        nir_imm_int(&hit, 32), .align_mul = 4, .write_mask = 0x1);
+      nir_def *reloaded = nir_load_scratch(&hit, 1, 32, nir_imm_int(&hit, 32),
+                                           .align_mul = 4);
+      nir_def *v = nir_load_scratch(&hit, 1, 32, reloaded, .align_mul = 4);
+      nir_store_global(&hit, v, nir_imm_int64(&hit, 64), .align_mul = 4);
+
+      struct hk_rt_payload_use *use = calloc(1, sizeof(*use));
+      CHECK(use);
+      hk_rt_payload_gather(hit.shader, use);
+      CHECK(use->callee_read_beyond);
+      CHECK(BITSET_TEST(use->callee_reads, 0) &&
+            BITSET_TEST(use->callee_reads, 7));
+      CHECK(!hk_rt_stage_barycentrics_only(hit.shader, HK_RAY_HIT_ATTRIBS_SIZE));
+      free(use);
+      ralloc_free(hit.shader);
+   }
+
+   /* Shared-site liveness: read-only input (word 0), conditional output
+    * (word 1), unused dead word (word 2), trailing raygen local (words 4..7). */
+   {
+      nir_builder raygen = begin(MESA_SHADER_RAYGEN);
+      store_words(&raygen, false, 0, 4);
+      store_words(&raygen, false, 4, 4);
+      emit_plain_trace(&raygen, nir_imm_int(&raygen, 0));
+      use_words(&raygen, false, 0, 0x2); /* reads word 1 */
+      use_words(&raygen, false, 4, 0xf); /* reads trailing locals 4..7 */
+
+      nir_builder hit = begin(MESA_SHADER_CLOSEST_HIT);
+      use_words(&hit, true, 0, 0x1);    /* reads payload word 0 only */
+      store_words(&hit, true, 1, 2);    /* writes payload words 1..2 (2 dead) */
+
+      struct hk_rt_payload_use *use = calloc(1, sizeof(*use));
+      struct hk_rt_shared_site_liveness *live = calloc(1, sizeof(*live));
+      CHECK(use && live);
+      hk_rt_payload_gather(raygen.shader, use);
+      hk_rt_payload_gather(hit.shader, use);
+      hk_rt_payload_shared_site_liveness(raygen.shader, use, live);
+      CHECK(live->valid);
+      CHECK(live->window_words == 2); /* word 2 dead, words 4..7 trailing */
+      CHECK(BITSET_TEST(use->callee_reads, 0));
+      CHECK(!BITSET_TEST(use->callee_writes, 0));
+      CHECK(!BITSET_TEST(use->callee_reads, 1));
+      CHECK(BITSET_TEST(use->callee_writes, 1));
+      CHECK(BITSET_TEST(live->raygen_reads, 1));
+      CHECK(!BITSET_TEST(live->raygen_reads, 2));
+      free(live);
+      free(use);
+      ralloc_free(raygen.shader);
+      ralloc_free(hit.shader);
+   }
+
+   /* hk_rt_stage_barycentrics_only(): accepts [0, 8) aligned 32-bit loads +
+    * payload ops + bounded >=32 local arrays; rejects >=8 attrib, stores,
+    * 16-bit attrib loads, and dynamic [0, 8) loads. */
+   {
+      nir_builder ok = begin(MESA_SHADER_CLOSEST_HIT);
+      nir_def *bary = nir_load_scratch(&ok, 2, 32, nir_imm_int(&ok, 0),
+                                       .align_mul = 8);
+      nir_def *idx = nir_iand_imm(&ok, nir_load_primitive_id(&ok), 3);
+      nir_def *loc = nir_load_scratch(
+         &ok, 1, 32, nir_iadd_imm(&ok, nir_ishl_imm(&ok, idx, 2), 32),
+         .align_mul = 4);
+      nir_store_scratch(&ok, nir_iadd(&ok, nir_channel(&ok, bary, 0), loc),
+                        nir_load_shader_call_data_offset_lvp(&ok),
+                        .align_mul = 4, .write_mask = 0x1);
+      CHECK(hk_rt_stage_barycentrics_only(ok.shader, HK_RAY_HIT_ATTRIBS_SIZE));
+      ralloc_free(ok.shader);
+
+      for (unsigned bad = 0; bad < 4; ++bad) {
+         nir_builder s = begin(MESA_SHADER_CLOSEST_HIT);
+         if (bad == 0) {
+            nir_def *v = nir_load_scratch(&s, 1, 32, nir_imm_int(&s, 8),
+                                          .align_mul = 4);
+            nir_store_global(&s, v, nir_imm_int64(&s, 64), .align_mul = 4);
+         } else if (bad == 1) {
+            nir_store_scratch(&s, nir_imm_int(&s, 1), nir_imm_int(&s, 0),
+                              .align_mul = 4, .write_mask = 0x1);
+         } else if (bad == 2) {
+            nir_def *v = nir_load_scratch(&s, 1, 16, nir_imm_int(&s, 0),
+                                          .align_mul = 2);
+            nir_store_global(&s, nir_u2u32(&s, v), nir_imm_int64(&s, 64),
+                             .align_mul = 4);
+         } else {
+            nir_def *idx = nir_iand_imm(&s, nir_load_primitive_id(&s), 1);
+            nir_def *v = nir_load_scratch(&s, 1, 32, nir_ishl_imm(&s, idx, 2),
+                                          .align_mul = 4);
+            nir_store_global(&s, v, nir_imm_int64(&s, 64), .align_mul = 4);
+         }
+         CHECK(!hk_rt_stage_barycentrics_only(s.shader, HK_RAY_HIT_ATTRIBS_SIZE));
+         ralloc_free(s.shader);
+      }
+   }
 }
 
 static void
