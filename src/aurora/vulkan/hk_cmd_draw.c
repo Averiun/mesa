@@ -8897,6 +8897,44 @@ hk_m5_superset_upgrade_head_pass(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* Whether a NONE/NONE colour attachment in the next render pass instance is
+ * guaranteed unreadable within that instance via input attachments or
+ * undeclared feedback loops.
+ *
+ * In dynamic rendering, reading an attachment written earlier in the same
+ * instance via VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT requires
+ * dynamicRenderingLocalRead (while feedback loops are declared via
+ * ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT or VkAttachmentFeedbackLoopInfoEXT,
+ * rejected by hk_pass_merge_color_att_unaccessed()).
+ *
+ * In a legacy VkRenderPass lowered through vk_common_CmdBeginRenderPass2(), a
+ * subpass can read its own colour attachment via a subpass self-dependency
+ * even when dynamicRenderingLocalRead is disabled, and the common runtime does
+ * not forward VkAttachmentFeedbackLoopInfoEXT for unifiedImageLayouts. */
+static bool
+hk_m5_pass_merge_allow_color_unbind(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (cmd->vk.render_pass) {
+      const struct vk_render_pass *pass = cmd->vk.render_pass;
+      if (cmd->vk.subpass_idx >= pass->subpass_count)
+         return false;
+      if (pass->subpasses[cmd->vk.subpass_idx].input_count > 0)
+         return false;
+      for (uint32_t d = 0; d < pass->dependency_count; ++d) {
+         const struct vk_subpass_dependency *dep = &pass->dependencies[d];
+         if (dep->src_subpass == cmd->vk.subpass_idx &&
+             dep->dst_subpass == cmd->vk.subpass_idx)
+            return false;
+      }
+      if (dev->vk.enabled_features.unifiedImageLayouts &&
+          dev->vk.enabled_features.attachmentFeedbackLoopLayout)
+         return false;
+      return true;
+   }
+   return !dev->vk.enabled_features.dynamicRenderingLocalRead;
+}
+
 static bool
 hk_m5_pass_merge_begin_full(struct hk_cmd_buffer *cmd,
                             const VkRenderingInfo *info,
@@ -8911,6 +8949,10 @@ hk_m5_pass_merge_begin_full(struct hk_cmd_buffer *cmd,
    const char *why = NULL;
 
    m->valid = false;
+
+   struct hk_pass_merge_accessed accessed;
+   info = hk_pass_merge_accessed_info(
+      info, hk_m5_pass_merge_allow_color_unbind(cmd), &accessed);
 
    /* Nothing was recorded or ordered since the instance ended: its stream is
     * still the latest, untouched, no stream was created, the open compute

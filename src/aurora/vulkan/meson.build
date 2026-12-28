@@ -3845,6 +3845,31 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_pass_merge_unaccessed_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_write1' : ['-S', 'frag', '-DFRAG_WRITE1=1'],
+    'frag_write_red' : ['-S', 'frag', '-DFRAG_WRITE_RED=1'],
+    'frag_local_read' : ['-S', 'frag', '-DFRAG_LOCAL_READ=1'],
+  }
+    hk_vulkan_pass_merge_unaccessed_spv += custom_target(
+      'hk_vulkan_pass_merge_unaccessed_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_pass_merge_unaccessed.glsl',
+      output : 'hk_vulkan_pass_merge_unaccessed_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_pass_merge_unaccessed = executable(
+    'hk-vulkan-pass-merge-unaccessed',
+    files('tests/hk_vulkan_pass_merge_unaccessed.c'),
+    hk_vulkan_pass_merge_unaccessed_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_gpl_dup_zs_input_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
