@@ -372,8 +372,11 @@ hk_dec_find_media_path(const struct hk_v4l2_ops *ops, const char *bus_info,
 
       struct media_device_info minfo;
       memset(&minfo, 0, sizeof(minfo));
-      bool match = hk_dec_xioctl(ops, mfd, MEDIA_IOC_DEVICE_INFO, &minfo) == 0 &&
-                   strcmp((const char *)minfo.bus_info, bus_info) == 0;
+      size_t bus_len = strlen(bus_info);
+      bool match =
+         hk_dec_xioctl(ops, mfd, MEDIA_IOC_DEVICE_INFO, &minfo) == 0 &&
+         bus_len == strnlen((const char *)minfo.bus_info, sizeof(minfo.bus_info)) &&
+         strncmp((const char *)minfo.bus_info, bus_info, sizeof(minfo.bus_info)) == 0;
       ops->close(ops->ctx, mfd);
       if (match) {
          snprintf(out_path, HK_V4L2_PATH_MAX, "%s", path);

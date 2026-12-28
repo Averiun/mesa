@@ -1284,15 +1284,17 @@ hk_v4l2_enc_encode_dmabuf(struct hk_v4l2_enc_session *sess,
    const uint32_t ch = align(sess->active_cfg.height, HK_V4L2_CODED_ALIGN);
    for (uint32_t p = 0; p < frame->num_planes; p++) {
       uint32_t plane_rows = p == 0 ? ch : ch / 2u;
-      uint32_t required = sess->out_strides[p] * plane_rows;
+      uint64_t required = (uint64_t)sess->out_strides[p] * plane_rows;
       if (sess->out_sizeimage[p] > required)
          required = sess->out_sizeimage[p];
-      if ((uint64_t)frame->offsets[p] + required > frame->lengths[p])
+      if (required > UINT32_MAX ||
+          (uint64_t)frame->offsets[p] + required > frame->lengths[p] ||
+          (uint64_t)frame->offsets[p] + required > UINT32_MAX)
          return -EINVAL;
 
       out_planes[p].m.fd = frame->fds[p];
       out_planes[p].data_offset = frame->offsets[p];
-      out_planes[p].bytesused = frame->offsets[p] + required;
+      out_planes[p].bytesused = (uint32_t)((uint64_t)frame->offsets[p] + required);
       out_planes[p].length = frame->lengths[p];
    }
 

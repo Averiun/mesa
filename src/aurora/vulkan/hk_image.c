@@ -1217,6 +1217,8 @@ hk_GetPhysicalDeviceImageFormatProperties2(
          vk_find_struct_const(pImageFormatInfo->pNext,
                               VIDEO_PROFILE_LIST_INFO_KHR);
       if (profile_list && profile_list->profileCount > 0) {
+         if (!profile_list->pProfiles)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
          const VkVideoComponentBitDepthFlagsKHR fmt_depth =
             pImageFormatInfo->format ==
                VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
