@@ -132,10 +132,13 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
     * faults midway through a draw. These BOs are recycled by the command pool,
     * so populate and initialize their shared mappings once at creation;
     * subsequent command buffers reuse already-resident pages without adding
-    * per-draw work. */
+    * per-draw work. Root descriptor BOs are always cleaned across [0, used) at
+    * command-buffer publication before submission and never overread past used,
+    * so leave newly zeroed root pages warm in CPU cache rather than flushing
+    * and evicting 128 KiB right before recording writes into them. */
    if (agx_chip_agx3_path(dev->dev.chip)) {
       memset(bo->map, 0, bo->bo->size);
-      if (flags & AGX_BO_WRITEBACK)
+      if ((flags & AGX_BO_WRITEBACK) && type != HK_CMD_BO_ROOT)
          util_flush_inval_range(bo->map, bo->bo->size);
    }
 

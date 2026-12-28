@@ -16858,7 +16858,8 @@ hk_nir_constant_offset(nir_scalar s, unsigned depth, uint64_t *value)
  * read any byte. */
 static uint8_t
 hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
-                      uint64_t *push_reads, bool *cs_reads_group_count)
+                      uint64_t *push_reads, bool *cs_reads_group_count,
+                      bool *reads_uvs_index)
 {
    const uint8_t any = HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT |
                        HK_ROOT_READS_DYNAMIC_BUFFERS | HK_ROOT_READS_PUSH;
@@ -16866,6 +16867,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
        nir_src_use_instr(use)->type != nir_instr_type_alu) {
       *push_reads = UINT64_MAX;
       *cs_reads_group_count = true;
+      *reads_uvs_index = true;
       return any;
    }
 
@@ -16873,6 +16875,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
    if (add->op != nir_op_iadd) {
       *push_reads = UINT64_MAX;
       *cs_reads_group_count = true;
+      *reads_uvs_index = true;
       return any;
    }
 
@@ -16883,6 +16886,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
                                8, &offset)) {
       *push_reads = UINT64_MAX;
       *cs_reads_group_count = true;
+      *reads_uvs_index = true;
       return any;
    }
 
@@ -16901,6 +16905,10 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
    const uint64_t cs_gc_end =
       cs_gc_start +
       sizeof(((struct hk_root_descriptor_table *)0)->cs.group_count_addr);
+   const uint64_t uvs_idx_start = hk_root_descriptor_offset(draw.uvs_index);
+   const uint64_t uvs_idx_end =
+      uvs_idx_start +
+      sizeof(((struct hk_root_descriptor_table *)0)->draw.uvs_index);
 
    uint8_t reads = 0;
    nir_foreach_use_including_if(load_use, &add->def) {
@@ -16908,6 +16916,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
           nir_src_use_instr(load_use)->type != nir_instr_type_intrinsic) {
          *push_reads = UINT64_MAX;
          *cs_reads_group_count = true;
+         *reads_uvs_index = true;
          return any;
       }
 
@@ -16918,6 +16927,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
           load_use != &load->src[0]) {
          *push_reads = UINT64_MAX;
          *cs_reads_group_count = true;
+         *reads_uvs_index = true;
          return any;
       }
 
@@ -16925,9 +16935,13 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
          offset + load->def.num_components * load->def.bit_size / 8;
       if (offset < cs_gc_end && end > cs_gc_start)
          *cs_reads_group_count = true;
+      if (offset < uvs_idx_end && end > uvs_idx_start)
+         *reads_uvs_index = true;
       uint8_t span_reads = hk_root_reads_of(offset, end);
-      if (span_reads & HK_ROOT_READS_ADDRESS)
+      if (span_reads & HK_ROOT_READS_ADDRESS) {
          *cs_reads_group_count = true;
+         *reads_uvs_index = true;
+      }
       if (span_reads & HK_ROOT_READS_PUSH) {
          const uint64_t lo = MAX2(offset, push_start);
          const uint64_t hi = MIN2(end, push_end);
@@ -16957,13 +16971,15 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
 /* hk_shader_info::agx3_root_reads, agx3_dynbuf_reads and agx3_push_read_dwords,
  * gathered where hk_nir_uses_root() is. */
 static uint8_t
-hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
-                  uint64_t *push_reads_out, bool *cs_reads_group_count_out)
+hk_nir_root_reads_ex(const nir_shader *nir, uint64_t *dynbuf_reads_out,
+                     uint64_t *push_reads_out, bool *cs_reads_group_count_out,
+                     bool *reads_uvs_index_out)
 {
    uint8_t reads = 0;
    uint64_t dynbuf_reads = 0;
    uint64_t push_reads = 0;
    bool cs_reads_group_count = false;
+   bool reads_uvs_index = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -16975,7 +16991,8 @@ hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
             nir_foreach_use_including_if(use,
                                          &nir_instr_as_intrinsic(instr)->def)
                reads |= hk_nir_root_use_reads(use, &dynbuf_reads, &push_reads,
-                                              &cs_reads_group_count);
+                                              &cs_reads_group_count,
+                                              &reads_uvs_index);
          }
       }
    }
@@ -16984,7 +17001,17 @@ hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
    *push_reads_out = push_reads;
    if (cs_reads_group_count_out)
       *cs_reads_group_count_out = cs_reads_group_count;
+   if (reads_uvs_index_out)
+      *reads_uvs_index_out = reads_uvs_index;
    return reads;
+}
+
+static uint8_t
+hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
+                  uint64_t *push_reads_out, bool *cs_reads_group_count_out)
+{
+   return hk_nir_root_reads_ex(nir, dynbuf_reads_out, push_reads_out,
+                               cs_reads_group_count_out, NULL);
 }
 
 /* The layer and viewport index each occupy a 16-bit half of the shared UVS
@@ -20906,14 +20933,17 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    bool wg_coalesce_cand = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       bool cs_reads_group_count = true;
+      bool reads_uvs_index = true;
       shader->info.agx3_uses_root = hk_nir_uses_root(nir);
       shader->info.agx3_root_reads =
-         hk_nir_root_reads(nir, &shader->info.agx3_dynbuf_reads,
-                           &shader->info.agx3_push_read_dwords,
-                           &cs_reads_group_count);
+         hk_nir_root_reads_ex(nir, &shader->info.agx3_dynbuf_reads,
+                              &shader->info.agx3_push_read_dwords,
+                              &cs_reads_group_count, &reads_uvs_index);
       if (sw_stage == MESA_SHADER_COMPUTE &&
           nir->info.stage == MESA_SHADER_COMPUTE && !cs_reads_group_count)
          shader->info.agx3_root_reads |= HK_ROOT_PROVEN_CS_NO_GROUP_COUNT;
+      if (sw_stage != MESA_SHADER_COMPUTE && !reads_uvs_index)
+         shader->info.agx3_root_reads |= HK_ROOT_PROVEN_NO_UVS_INDEX;
       if (sw_stage == MESA_SHADER_FRAGMENT &&
           nir->info.stage == MESA_SHADER_FRAGMENT)
          shader->info.agx3_root_spans =
@@ -22635,9 +22665,13 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
     * (see hk_g17p_local_read_inline_epilog_part()). */
    NIR_PASS(_, nir, hk_lower_uvs_index_local_read);
    meta.agx3_uses_root = hk_nir_uses_root(nir);
+   bool reads_uvs_index = true;
    meta.agx3_root_reads =
-      hk_nir_root_reads(nir, &meta.agx3_dynbuf_reads,
-                        &meta.agx3_push_read_dwords, NULL);
+      hk_nir_root_reads_ex(nir, &meta.agx3_dynbuf_reads,
+                           &meta.agx3_push_read_dwords, NULL,
+                           &reads_uvs_index);
+   if (!reads_uvs_index)
+      meta.agx3_root_reads |= HK_ROOT_PROVEN_NO_UVS_INDEX;
 
    struct hk_uniform_layout layout = {.root = root};
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniforms,
@@ -37029,9 +37063,17 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    VkResult result = hk_deserialize_api_shader_cached(
       vk_dev, blob, binary_version, pAllocator, shader_out);
    if (result == VK_SUCCESS) {
+      struct hk_api_shader *obj =
+         container_of(*shader_out, struct hk_api_shader, vk);
+      /* Warm-cache pipelines deserialized from VkPipelineCache or the Mesa
+       * disk cache still need their prolog/epilog linked for the pipeline's
+       * output/vertex state; queue prelinking on the pipeline-creation thread
+       * so the first draw does not stall the recording thread. */
+      if (obj->vk.stage == MESA_SHADER_VERTEX ||
+          obj->vk.stage == MESA_SHADER_FRAGMENT)
+         p_atomic_set(&obj->prelink_pending, 1);
       hk_twin_prebuild_add(
-         container_of(vk_dev, struct hk_device, vk),
-         container_of(*shader_out, struct hk_api_shader, vk), pAllocator);
+         container_of(vk_dev, struct hk_device, vk), obj, pAllocator);
    }
    return result;
 }
@@ -38260,8 +38302,9 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
    if (!need_vs && !need_fs && !replay_fs)
       return;
 
-   if ((vk_graphics_pipeline_create_flags(info) &
-        VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+   const VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(info);
+   if ((flags & (VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR |
+                 VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) ||
        vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR))
       return;
 

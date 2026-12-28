@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "aurora/lib/agx_bo.h"
@@ -423,8 +424,11 @@ test_set_guards_events_duplicates_and_sparse(void)
    hk_zclear_resolve_mode(&f.dev, ok, 2, false);
    assert(!pass.zclear.depth.start_from_value);
 
-   /* Large batch (> 16 CBs) duplicate detection via pointer set. */
-   struct hk_cmd_buffer extra[18];
+   /* Large batch (> 16 CBs) duplicate detection via pointer set. Heap-allocate
+    * extra[] because sizeof(struct hk_cmd_buffer) is ~400 KiB and 21 command
+    * buffers on the stack would exceed the default 8 MiB stack limit. */
+   struct hk_cmd_buffer *extra = calloc(18, sizeof(*extra));
+   assert(extra != NULL);
    struct vk_command_buffer *large[20];
    large[0] = &cb0.vk;
    large[1] = &cb1.vk;
@@ -438,6 +442,7 @@ test_set_guards_events_duplicates_and_sparse(void)
    large[19] = &cb1.vk;
    hk_zclear_resolve_mode(&f.dev, large, 20, true);
    assert(!pass.zclear.depth.start_from_value);
+   free(extra);
 
    hk_zclear_resolve_mode(&f.dev, ok, 2, true);
    assert(pass.zclear.depth.start_from_value);

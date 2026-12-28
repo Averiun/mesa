@@ -513,6 +513,11 @@ enum hk_root_reads {
     * (and HK_ROOT_READS_ADDRESS is clear), so direct zero-base dispatches need
     * not upload or dirty cs.group_count_addr when the grid changes. */
    HK_ROOT_PROVEN_CS_NO_GROUP_COUNT = BITFIELD_BIT(5),
+   /* Graphics-only positive proof (inverted polarity so older cached binaries
+    * default to 0 = conservative): no root load can reach draw.uvs_index[]
+    * (and HK_ROOT_READS_ADDRESS is clear), so hk_flush_shaders() need not copy
+    * or dirty root.draw.uvs_index[] while all active stages carry this bit. */
+   HK_ROOT_PROVEN_NO_UVS_INDEX = BITFIELD_BIT(6),
 };
 
 /* Every root byte a draw may republish without the fragment stage observing
@@ -997,6 +1002,7 @@ struct hk_descriptor_state {
    uint32_t uploaded_root_hash;
    bool uploaded_root_hash_valid;
    uint8_t root_history_count;
+   uint16_t root_history_miss_streak;
    uint8_t root_history_order[HK_ROOT_UPLOAD_HISTORY_SLOTS];
    struct hk_root_upload_history_entry
       root_history[HK_ROOT_UPLOAD_HISTORY_SLOTS];
@@ -1215,6 +1221,7 @@ hk_descriptor_state_invalidate_uploaded_root(struct hk_descriptor_state *desc)
    desc->uploaded_root_hash = 0;
    desc->uploaded_root_hash_valid = false;
    desc->root_history_count = 0;
+   desc->root_history_miss_streak = 0;
 }
 
 static inline void
@@ -2063,6 +2070,36 @@ hk_ioto_launch_slot_index(const struct hk_linked_shader *linked,
  * uploads the root. */
 #define HK_FS_ROOT_COPY_MAX_B 512
 
+/* Compact 4-way set-associative per-stage cache of recently published Ioto
+ * programs (<= 16 ranges per entry). Keyed by (linked, loader, range addresses)
+ * so cycling > 8 pipelines (up to 32 per stage) reuses CB-owned programs even
+ * when direct-mapped g17p_launch[] slots collide, without thrashing the 7-entry
+ * shared history ring. Guarded by g17p_ioto_prog_cache_gen[] (O(1) reset). */
+#define HK_IOTO_PROG_CACHE_SETS       8u
+#define HK_IOTO_PROG_CACHE_WAYS       4u
+#define HK_IOTO_PROG_CACHE_SLOTS      (HK_IOTO_PROG_CACHE_SETS * HK_IOTO_PROG_CACHE_WAYS)
+#define HK_IOTO_PROG_CACHE_MAX_RANGES 16u
+
+static inline unsigned
+hk_ioto_prog_cache_set_index(const struct hk_linked_shader *linked)
+{
+   static_assert((HK_IOTO_PROG_CACHE_SETS & (HK_IOTO_PROG_CACHE_SETS - 1)) == 0,
+                 "HK_IOTO_PROG_CACHE_SETS must be a power of two");
+   return (unsigned)(((uint64_t)(uintptr_t)linked *
+                      UINT64_C(0x9e3779b97f4a7c15)) >>
+                     61) &
+          (HK_IOTO_PROG_CACHE_SETS - 1u);
+}
+
+struct hk_ioto_prog_cache_entry {
+   const struct hk_linked_shader *linked;
+   const struct hk_ioto_gfx_loader *loader;
+   uint64_t program;
+   uint64_t addrs[HK_IOTO_PROG_CACHE_MAX_RANGES];
+   uint32_t gen;
+   uint8_t count;
+};
+
 struct hk_ioto_launch {
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
@@ -2357,12 +2394,15 @@ struct hk_agx3_direct_draw_fast {
    uint8_t arm_state;
    uint8_t wasted_arms;
    uint8_t arm_backoff;
+   uint8_t bypass_fail_streak;
+   uint8_t bypass_fail_mask;
    bool valid;
    bool indexed;
    bool restart_enable;
    bool emit_restart_record;
    bool is_native_agx3;
    bool is_agx3d;
+   bool m5_ordered;
    bool desc_rebind_ready;
    /* The vertex program template and everything that
     * hk_agx3_push_bypass_ioto_prepare() writes are still to be made, by the
@@ -2416,10 +2456,17 @@ struct hk_agx3_direct_draw_fast {
  * set if a workload nests deeper. */
 #define HK_MAX_ACTIVE_OCCLUSION_QUERIES 16
 
-#define HK_FAST_LINK_RECENT_MAX 4
+#define HK_FAST_LINK_RECENT_MAX    4
+#define HK_FAST_LINK_CACHE_SLOTS   64u
+#define HK_VARYING_LINK_CACHE_SLOTS 64u
 struct hk_fast_link_recent_entry {
    struct hk_shader *shader;
    struct hk_linked_shader *linked;
+};
+struct hk_fast_link_cache_entry {
+   struct hk_shader *shader;
+   struct hk_linked_shader *linked;
+   uint32_t gen;
 };
 
 struct hk_graphics_state {
@@ -2674,6 +2721,7 @@ struct hk_graphics_state {
    const struct hk_shader *linked_varyings_vs;
    uint64_t linked_varyings_flat;
    uint64_t linked_varyings_linear;
+   bool uvs_index_root_synced;
 
    uint32_t linked_dirty;
    struct hk_linked_shader *linked[MESA_SHADER_STAGES];
@@ -2696,6 +2744,9 @@ struct hk_graphics_state {
     * BO remain command-buffer-owned. Submission never mutates or consults this
     * cache. */
    struct hk_graphics_ioto_cache_entry g17p_ioto[3];
+   uint32_t g17p_ioto_prog_cache_gen[2];
+   struct hk_ioto_prog_cache_entry
+      g17p_ioto_prog_cache[2][HK_IOTO_PROG_CACHE_SLOTS];
    uint64_t g17p_launch_valid_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
    uint64_t g17p_smooth_memo_valid_mask;
@@ -2828,6 +2879,8 @@ struct hk_graphics_state {
       struct hk_shader *shader;
       struct hk_fast_link_key_vs key;
       struct hk_fast_link_recent_entry recent[HK_FAST_LINK_RECENT_MAX];
+      struct hk_fast_link_cache_entry cache[HK_FAST_LINK_CACHE_SLOTS];
+      uint32_t cache_gen;
       uint8_t recent_count;
       bool valid;
    } fast_link_vs;
@@ -2835,7 +2888,9 @@ struct hk_graphics_state {
       struct hk_shader *shader;
       struct hk_fast_link_key_fs key;
       struct hk_fast_link_recent_entry recent[HK_FAST_LINK_RECENT_MAX];
+      struct hk_fast_link_cache_entry cache[HK_FAST_LINK_CACHE_SLOTS];
       uint64_t desc_gen;
+      uint32_t cache_gen;
       uint8_t recent_count;
       bool valid;
       /* Colour attachments the linked fragment program writes (including any
@@ -2852,6 +2907,21 @@ struct hk_graphics_state {
       /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
       uint64_t zero_flat;
    } fast_link_fs;
+
+   /* Per-command-buffer 64-entry direct-mapped cache of hk_link_varyings()
+    * results (varying table uploads stay live for the full command buffer).
+    * Guarded by varying_link_cache_gen (bumped on reset/invalidation). */
+   uint32_t varying_link_cache_gen;
+   struct {
+      const struct hk_shader *hw_vs;
+      const struct hk_linked_shader *linked_fs;
+      uint64_t flat;
+      uint64_t linear;
+      uint64_t varyings;
+      uint32_t gen;
+      uint8_t provoking;
+      bool generate_primitive_id;
+   } varying_link_cache[HK_VARYING_LINK_CACHE_SLOTS];
 
 #define HK_AGX3_SETS_SLICE_CACHE_SLOTS 8u
    /* 8-entry deduplication ring for narrow [root, sets[]] header slices
@@ -2966,6 +3036,54 @@ struct hk_graphics_state {
     * field above it out of the cache lines and load offsets it had. */
    struct hk_agx3_direct_draw_fast direct_draw_fast;
 };
+
+static inline void
+hk_gfx_invalidate_ioto_prog_cache_stage(struct hk_graphics_state *gfx,
+                                        unsigned stage)
+{
+   assert(stage < ARRAY_SIZE(gfx->g17p_ioto_prog_cache_gen));
+   if (++gfx->g17p_ioto_prog_cache_gen[stage] == 0) {
+      for (unsigned i = 0; i < HK_IOTO_PROG_CACHE_SLOTS; ++i)
+         gfx->g17p_ioto_prog_cache[stage][i].gen = 0;
+      gfx->g17p_ioto_prog_cache_gen[stage] = 1;
+   }
+}
+
+static inline void
+hk_gfx_invalidate_ioto_prog_cache(struct hk_graphics_state *gfx)
+{
+   for (unsigned stage = 0; stage < ARRAY_SIZE(gfx->g17p_ioto_prog_cache_gen);
+        ++stage)
+      hk_gfx_invalidate_ioto_prog_cache_stage(gfx, stage);
+}
+
+static inline void
+hk_gfx_invalidate_link_caches(struct hk_graphics_state *gfx)
+{
+   gfx->fast_link_vs.valid = false;
+   gfx->fast_link_vs.recent_count = 0;
+   if (++gfx->fast_link_vs.cache_gen == 0) {
+      for (unsigned i = 0; i < HK_FAST_LINK_CACHE_SLOTS; ++i)
+         gfx->fast_link_vs.cache[i].gen = 0;
+      gfx->fast_link_vs.cache_gen = 1;
+   }
+
+   gfx->fast_link_fs.valid = false;
+   gfx->fast_link_fs.recent_count = 0;
+   gfx->fast_link_fs.color_written = 0;
+   gfx->fast_link_fs.app_color_written = 0;
+   if (++gfx->fast_link_fs.cache_gen == 0) {
+      for (unsigned i = 0; i < HK_FAST_LINK_CACHE_SLOTS; ++i)
+         gfx->fast_link_fs.cache[i].gen = 0;
+      gfx->fast_link_fs.cache_gen = 1;
+   }
+
+   if (++gfx->varying_link_cache_gen == 0) {
+      for (unsigned i = 0; i < HK_VARYING_LINK_CACHE_SLOTS; ++i)
+         gfx->varying_link_cache[i].gen = 0;
+      gfx->varying_link_cache_gen = 1;
+   }
+}
 
 static inline bool
 hk_ioto_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
@@ -4612,7 +4730,10 @@ struct hk_cs {
    bool pass_merge_buf_reads_unsafe;
    bool pass_merge_buf_memo_valid;
    bool pass_merge_buf_memo_indexed;
+   uint16_t pass_merge_buf_memo_dynbuf_valid_mask;
    uint64_t pass_merge_buf_memo_desc_gen;
+   uint64_t pass_merge_buf_memo_non_dynbuf_gen;
+   uint64_t pass_merge_buf_memo_dynbuf_mask;
    uint64_t pass_merge_buf_memo_vb_gen;
    uint64_t pass_merge_buf_memo_ib_addr;
    uint64_t pass_merge_buf_memo_ib_range;
@@ -10061,18 +10182,39 @@ hk_ppp_record_cache_insert(struct hk_cmd_buffer *cmd, const void *bytes,
       cmd, hk_ppp_record_cache_slot(bytes, length), bytes, length, gpu_addr);
 }
 
+/* Hash and compare only the non-program, non-padding payload of
+ * agx_ppp_hal300_graphics_fields ([varying_table .. _pad)). */
+#define HK_M5_PPP_PACK_KEY_OFFSET                                              \
+   offsetof(struct agx_ppp_hal300_graphics_fields, varying_table)
+#define HK_M5_PPP_PACK_KEY_SIZE                                                \
+   (offsetof(struct agx_ppp_hal300_graphics_fields, _pad) -                    \
+    HK_M5_PPP_PACK_KEY_OFFSET)
+
 static inline uint32_t
-hk_m5_ppp_pack_memo_hash(const struct agx_ppp_hal300_graphics_fields *key)
+hk_m5_ppp_pack_memo_hash(const struct agx_ppp_hal300_graphics_fields *fields)
 {
-   const uint8_t *p = (const uint8_t *)key;
+   static_assert(
+      offsetof(struct agx_ppp_hal300_graphics_fields, fragment_program) == 0,
+      "fragment_program must precede the hashed key payload");
+   static_assert(HK_M5_PPP_PACK_KEY_OFFSET == sizeof(uint64_t),
+                 "varying_table must immediately follow fragment_program");
+   static_assert(
+      offsetof(struct agx_ppp_hal300_graphics_fields, _pad) +
+            sizeof(((struct agx_ppp_hal300_graphics_fields *)0)->_pad) ==
+         sizeof(struct agx_ppp_hal300_graphics_fields),
+      "agx_ppp_hal300_graphics_fields must have no trailing unnamed padding");
+   static_assert(HK_M5_PPP_PACK_KEY_SIZE == 132u,
+                 "agx_ppp_hal300_graphics_fields must have zero internal holes");
+
+   const uint8_t *p = (const uint8_t *)fields + HK_M5_PPP_PACK_KEY_OFFSET;
    uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
    size_t i = 0;
-   for (; i + 8u <= sizeof(*key); i += 8u) {
+   for (; i + 8u <= HK_M5_PPP_PACK_KEY_SIZE; i += 8u) {
       uint64_t w;
       memcpy(&w, p + i, sizeof(w));
       h = (h ^ w) * UINT64_C(0xbf58476d1ce4e5b9);
    }
-   for (; i < sizeof(*key); ++i)
+   for (; i < HK_M5_PPP_PACK_KEY_SIZE; ++i)
       h = (h ^ p[i]) * UINT64_C(0xbf58476d1ce4e5b9);
    h ^= h >> 32;
    return (uint32_t)h;
@@ -10087,12 +10229,15 @@ hk_m5_ppp_pack_memo_slot(uint32_t hash)
 static inline const struct hk_m5_ppp_pack_memo_entry *
 hk_m5_ppp_pack_memo_lookup_entry(
    const struct hk_cmd_buffer *cmd,
-   const struct agx_ppp_hal300_graphics_fields *key, uint32_t hash)
+   const struct agx_ppp_hal300_graphics_fields *fields, uint32_t hash)
 {
    const unsigned slot = hk_m5_ppp_pack_memo_slot(hash);
    if (cmd->m5_ppp_pack_memo_valid & BITFIELD64_BIT(slot)) {
       const struct hk_m5_ppp_pack_memo_entry *e = &cmd->m5_ppp_pack_memo[slot];
-      if (e->hash == hash && memcmp(&e->fields, key, sizeof(*key)) == 0)
+      if (e->hash == hash &&
+          memcmp((const uint8_t *)&e->fields + HK_M5_PPP_PACK_KEY_OFFSET,
+                 (const uint8_t *)fields + HK_M5_PPP_PACK_KEY_OFFSET,
+                 HK_M5_PPP_PACK_KEY_SIZE) == 0)
          return e;
    }
    return NULL;
@@ -10102,12 +10247,9 @@ static inline const struct agx_ppp_hal300_graphics_core *
 hk_m5_ppp_pack_memo_lookup(const struct hk_cmd_buffer *cmd,
                            const struct agx_ppp_hal300_graphics_fields *fields)
 {
-   struct agx_ppp_hal300_graphics_fields key;
-   memcpy(&key, fields, sizeof(key));
-   key.fragment_program = 0;
-   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(fields);
    const struct hk_m5_ppp_pack_memo_entry *e =
-      hk_m5_ppp_pack_memo_lookup_entry(cmd, &key, hash);
+      hk_m5_ppp_pack_memo_lookup_entry(cmd, fields, hash);
    if (e && e->fragment_program == fields->fragment_program)
       return &e->state;
    return NULL;
@@ -10116,14 +10258,15 @@ hk_m5_ppp_pack_memo_lookup(const struct hk_cmd_buffer *cmd,
 static inline void
 hk_m5_ppp_pack_memo_insert_keyed(
    struct hk_cmd_buffer *cmd,
-   const struct agx_ppp_hal300_graphics_fields *key, uint32_t hash,
+   const struct agx_ppp_hal300_graphics_fields *fields, uint32_t hash,
    uint64_t fragment_program, const struct agx_ppp_hal300_graphics_core *state)
 {
    const unsigned slot = hk_m5_ppp_pack_memo_slot(hash);
    struct hk_m5_ppp_pack_memo_entry *e = &cmd->m5_ppp_pack_memo[slot];
    e->hash = hash;
    e->fragment_program = fragment_program;
-   memcpy(&e->fields, key, sizeof(e->fields));
+   e->fields = *fields;
+   e->fields.fragment_program = 0;
    e->state = *state;
    cmd->m5_ppp_pack_memo_valid |= BITFIELD64_BIT(slot);
 }
@@ -10133,11 +10276,8 @@ hk_m5_ppp_pack_memo_insert(struct hk_cmd_buffer *cmd,
                            const struct agx_ppp_hal300_graphics_fields *fields,
                            const struct agx_ppp_hal300_graphics_core *state)
 {
-   struct agx_ppp_hal300_graphics_fields key;
-   memcpy(&key, fields, sizeof(key));
-   key.fragment_program = 0;
-   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
-   hk_m5_ppp_pack_memo_insert_keyed(cmd, &key, hash, fields->fragment_program,
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(fields);
+   hk_m5_ppp_pack_memo_insert_keyed(cmd, fields, hash, fields->fragment_program,
                                     state);
 }
 
@@ -10151,12 +10291,9 @@ hk_m5_ppp_pack_memo_get_or_pack_ptr(
    const struct agx_ppp_hal300_graphics_fields *fields,
    struct agx_ppp_hal300_graphics_core *scratch)
 {
-   struct agx_ppp_hal300_graphics_fields key;
-   memcpy(&key, fields, sizeof(key));
-   key.fragment_program = 0;
-   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(fields);
    const struct hk_m5_ppp_pack_memo_entry *e =
-      hk_m5_ppp_pack_memo_lookup_entry(cmd, &key, hash);
+      hk_m5_ppp_pack_memo_lookup_entry(cmd, fields, hash);
    if (likely(e != NULL)) {
       if (likely(e->fragment_program == fields->fragment_program))
          return &e->state;
@@ -10169,7 +10306,7 @@ hk_m5_ppp_pack_memo_get_or_pack_ptr(
 
    if (unlikely(!agx_ppp_hal300_graphics_core_pack(chip, fields, scratch)))
       return NULL;
-   hk_m5_ppp_pack_memo_insert_keyed(cmd, &key, hash, fields->fragment_program,
+   hk_m5_ppp_pack_memo_insert_keyed(cmd, fields, hash, fields->fragment_program,
                                     scratch);
    return scratch;
 }
