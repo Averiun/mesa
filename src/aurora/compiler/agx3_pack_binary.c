@@ -7763,12 +7763,14 @@ agx3_translate_local(enum agx_isa_encoding enc, const agx_instr *I,
    const agx_index base = I->src[is_store ? 1 : 0];
    if (base.size != AGX_SIZE_16 || base.memory || base.abs || base.neg)
       return false;
-   if (base.type == AGX_INDEX_IMMEDIATE && base.value <= 255) {
+   const unsigned max_imm_base =
+      enc == AGX_ISA_ENCODING_AGX3B ? 32767u : 255u;
+   if (base.type == AGX_INDEX_IMMEDIATE && base.value <= max_imm_base) {
       /* An immediate base is a constant byte offset folded off the address
-       * by agx_nir_lower_shared_element_index(): it travels in the
-       * instruction's immediate byte-offset field (f71, witnessed in Apple's
-       * CmAntiFirefly ldtg at 16/32/48/64 next to a register base) and the
-       * workgroup-relative base stays zero.
+       * by agx_nir_opt_shared_byte_offsets_limit(): it travels in the
+       * instruction's immediate byte-offset field (f71, 16-bit on AGX3B's
+       * fixed 14-byte ldtg/sttg form; capped at 255 on AGX3C to stay on the
+       * compact 8/10-byte forms) and the workgroup-relative base stays zero.
        */
       d->base_kind = AGX3_LOCAL_BASE_IMMEDIATE;
       d->byte_offset = base.value;
