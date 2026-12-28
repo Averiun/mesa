@@ -3277,6 +3277,12 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
          hk_sync_merge(cmd, last, cs);
          if (!hk_cs_merge_cdm(last, cs))
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         last->att_only_expose_mark =
+            MAX2(last->att_only_expose_mark, cs->att_only_expose_mark);
+         last->att_only_expose_gen =
+            MAX2(last->att_only_expose_gen, cs->att_only_expose_gen);
+         last->zclear_unknown_gen =
+            MAX2(last->zclear_unknown_gen, cs->zclear_unknown_gen);
          last->cdm_barrier_split |= cs->cdm_barrier_split;
          list_del(&cs->node);
          hk_cs_recycle_for_cmd(cmd, cs);

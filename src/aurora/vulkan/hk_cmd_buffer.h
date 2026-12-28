@@ -8498,6 +8498,22 @@ hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)
    if (!z->enabled)
       return;
    z->wrote_unknown_gen++;
+   /* Advance zclear_unknown_gen on any open compute stream at the tail or
+    * directly ahead of the open render pass so submit-time dead-clear VDM
+    * selection sees unknown writes before any following consumer VDM. */
+   struct hk_cs *open_cs[3] = {
+      cmd->current_cs.cs,
+      cmd->current_cs.pre_gfx,
+      cmd->current_cs.post_gfx,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(open_cs); ++i) {
+      struct hk_cs *s = open_cs[i];
+      if (s && s->node.next &&
+          (s->node.next == &cmd->control_streams ||
+           (cmd->current_cs.gfx && s->node.next == &cmd->current_cs.gfx->node)))
+         s->zclear_unknown_gen =
+            MAX2(s->zclear_unknown_gen, z->wrote_unknown_gen);
+   }
    /* Unknown pre-graphics work runs ahead of the open render pass: do not
     * let that pass skip its depth/stencil or colour load. */
    if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx) {

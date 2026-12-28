@@ -492,6 +492,47 @@ hk_cclear_clear_hidden_range(struct hk_cmd_buffer *cmd, uint64_t lo,
    }
 }
 
+static bool
+hk_cclear_image_skip_exposure(const struct hk_image *image)
+{
+   if (!image)
+      return false;
+
+   /* Sparse, disjoint, AX03, swapchain, linear, and external images can never
+    * be tracked by layout_hidden or dead_clear (hk_cclear_image_is_non_aliased
+    * rejects them), and any bind overlapping a tracked image's VkDeviceMemory
+    * already poisons has_va_alias + increments dev->image_va_alias_gen (and
+    * sparse binds additionally set mem->has_sparse_binding and guard via
+    * clear_bindings_ready). */
+   if (image->disjoint || image->swapchain_memory || image->ax03 ||
+       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       image->vk.external_handle_types != 0 ||
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return true;
+
+   /* Properties below are immutable once hk_sync_note_image_bind() completes
+    * (happens-before any command referencing this image):
+    *  - an image already aliased or ineligible at its own bind time cannot be
+    *    tracked, and its bind already bumped image_va_alias_gen for any prior
+    *    overlapping tracked image;
+    *  - a non-aliased image without attachment usage cannot be cleared/loaded
+    *    as a render-pass attachment, and cannot alias any tracked attachment. */
+   if (image->va_bind_checked) {
+      if (!image->va_bind_tracked || image->bound_va_aliased)
+         return true;
+      const VkImageUsageFlags usage =
+         image->vk.usage | image->vk.stencil_usage;
+      if (usage != 0 &&
+          !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+         return true;
+   }
+
+   return false;
+}
+
 void
 hk_cclear_note_image_exposed(struct hk_cmd_buffer *cmd,
                              const struct hk_image *image)
@@ -504,12 +545,12 @@ hk_cclear_note_image_exposed(struct hk_cmd_buffer *cmd,
       return;
    }
 
+   if (hk_cclear_image_skip_exposure(image))
+      return;
+
    uint64_t lo = 0, hi = 0;
    hk_image_va_range(image, &lo, &hi);
-   if (lo >= hi || image->disjoint || image->ax03 ||
-       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-                                  VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))) {
+   if (lo >= hi) {
       c->expose_all = true;
       c->att_only_expose_all_gen++;
       hk_cclear_clear_all_hidden(cmd);
@@ -530,16 +571,38 @@ hk_cclear_note_image_non_att_use(struct hk_cmd_buffer *cmd,
       c->att_only_expose_all_gen++;
       return;
    }
+   if (hk_cclear_image_skip_exposure(image))
+      return;
    uint64_t lo = 0, hi = 0;
    hk_image_va_range(image, &lo, &hi);
-   if (lo >= hi || image->disjoint || image->ax03 ||
-       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-                                  VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))) {
+   if (lo >= hi) {
       c->att_only_expose_all_gen++;
       return;
    }
    hk_cclear_record_att_only_expose_range(c, lo, hi);
+}
+
+void
+hk_cclear_note_va_non_att_use(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              uint64_t lo, uint64_t hi)
+{
+   struct hk_cclear_state *c = &cmd->cclear;
+   if (lo >= hi)
+      c->att_only_expose_all_gen++;
+   else
+      hk_cclear_record_att_only_expose_range(c, lo, hi);
+
+   /* If the emitting CDM stream already sits at the tail or directly ahead of
+    * an open render pass (e.g. pre_gfx storage decompress), advance its
+    * watermark so dead-clear selection sees this touch ahead of that pass. */
+   if (cs && cs->node.next &&
+       (cs->node.next == &cmd->control_streams ||
+        (cmd->current_cs.gfx && cs->node.next == &cmd->current_cs.gfx->node))) {
+      cs->att_only_expose_mark =
+         MAX2(cs->att_only_expose_mark, c->att_only_expose_count);
+      cs->att_only_expose_gen =
+         MAX2(cs->att_only_expose_gen, c->att_only_expose_all_gen);
+   }
 }
 
 void
@@ -560,8 +623,18 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
          return;
       }
       VK_FROM_HANDLE(hk_buffer, buf, b->buffer);
-      if ((buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
-          buf->va != NULL || buf->raw_addr_wrapper ||
+      /* Every real bound buffer went through hk_sync_note_buffer_va_bind()
+       * (setting va_bind_checked), and sparse buffers poison backing memory in
+       * vkQueueBindSparse() + clear_bindings_ready. None of them can overlap
+       * any non-aliased tracked image without setting has_va_alias = 1 and
+       * bumping dev->image_va_alias_gen, nor can a buffer barrier transition
+       * an image layout. */
+      if (buf->va_bind_checked ||
+          (buf->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                                   VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                                   VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)))
+         continue;
+      if (buf->va != NULL || buf->raw_addr_wrapper ||
           !buf->vk.device_address || b->offset > buf->vk.size) {
          c->expose_all = true;
          c->att_only_expose_all_gen++;
@@ -596,14 +669,11 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
          return;
       }
       VK_FROM_HANDLE(hk_image, b_img, b->image);
+      if (hk_cclear_image_skip_exposure(b_img))
+         continue;
       uint64_t ilo = 0, ihi = 0;
       hk_image_va_range(b_img, &ilo, &ihi);
-      const bool unknown_va =
-         ilo >= ihi || b_img->disjoint || b_img->ax03 ||
-         (b_img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-                                    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT));
-      if (unknown_va) {
+      if (ilo >= ihi) {
          c->expose_all = true;
          c->att_only_expose_all_gen++;
          hk_cclear_clear_all_hidden(cmd);
@@ -650,7 +720,12 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
             !hk_clear_layout_att_only(b->newLayout, hit_aspects);
 
          struct hk_attachment_spans spans;
-         if (b_mips > 0 && b_layers > 0 &&
+         const bool whole_plane =
+            b->subresourceRange.baseMipLevel == 0 &&
+            b_mips >= b_img->vk.mip_levels &&
+            b->subresourceRange.baseArrayLayer == 0 &&
+            b_layers >= b_img->vk.array_layers;
+         if (!whole_plane && b_mips > 0 && b_layers > 0 &&
              hk_attachment_plane_spans(&plane->layout, plo,
                                        b->subresourceRange.baseMipLevel, b_mips,
                                        b->subresourceRange.baseArrayLayer,

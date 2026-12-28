@@ -283,6 +283,8 @@ void hk_cclear_note_image_exposed(struct hk_cmd_buffer *cmd,
                                   const struct hk_image *image);
 void hk_cclear_note_image_non_att_use(struct hk_cmd_buffer *cmd,
                                       const struct hk_image *image);
+void hk_cclear_note_va_non_att_use(struct hk_cmd_buffer *cmd,
+                                   struct hk_cs *cs, uint64_t lo, uint64_t hi);
 struct hk_dead_clear_info *hk_dead_clear_add(struct hk_cmd_buffer *cmd);
 bool hk_dead_clear_plane_init_color(const struct hk_device *dev,
                                     const struct hk_image *image,

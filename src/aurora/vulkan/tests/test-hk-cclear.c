@@ -1376,6 +1376,117 @@ test_layout_hidden_storage_image(void)
    submit(1);
    assert(!starts(0) && cb[0].pass.miss &&
           !strcmp(cb[0].pass.miss, "reachable"));
+
+   /* (k) Barriers on sparse images, non-attachment images, sparse buffers, and
+    * >64 va_bind_checked disjoint buffers (including capture-replay buf->va)
+    * must NOT expose layout_hidden or cause cstart_miss="reachable"; an actual
+    * overlapping hk_sync_note_buffer_va_bind() still invalidates via
+    * dev.image_va_alias_gen. */
+   setup_hidden_storage_clear(0, 0, true);
+   simple_mtx_init(&dev.image_va_binds_lock, mtx_plain);
+   rb_tree_init(&mem.image_va_binds);
+   rb_tree_init(&mem.buffer_va_binds);
+   img[0].vk.usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+   hk_sync_note_image_bind(&dev, &img[0], &mem);
+   /* Re-establish clear after bind so alias_gen matches. */
+   hk_cclear_fills_begin(&cb[0].cmd);
+   write_image(0, 0);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           true, false, 0, false);
+   hk_cclear_fills_end(&cb[0].cmd);
+
+   img[1].vk.usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   hk_sync_note_image_bind(&dev, &img[1], &mem);
+
+   struct hk_image sp_img = img[2];
+   sp_img.vk.create_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+   sp_img.planes[0].addr = 0;
+
+   struct hk_buffer disjoint_buf = {
+      .vk = {
+         .base.type = VK_OBJECT_TYPE_BUFFER,
+         .device_address = mem_va.addr + 3 * SIZE_B,
+         .size = SIZE_B,
+      },
+   };
+   hk_sync_note_buffer_va_bind(&dev, &disjoint_buf, &mem, 3 * SIZE_B);
+   assert(disjoint_buf.va_bind_checked);
+
+   struct hk_buffer sp_buf = {
+      .vk = {
+         .base.type = VK_OBJECT_TYPE_BUFFER,
+         .create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+         .size = SIZE_B,
+      },
+   };
+
+   {
+      const VkImageMemoryBarrier2 ibars[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = hk_image_to_handle(&sp_img),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = hk_image_to_handle(&img[1]),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         },
+      };
+      const VkBufferMemoryBarrier2 bbars[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .buffer = hk_buffer_to_handle(&sp_buf),
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .buffer = hk_buffer_to_handle(&disjoint_buf),
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+         },
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 2,
+         .pImageMemoryBarriers = ibars,
+         .bufferMemoryBarrierCount = 2,
+         .pBufferMemoryBarriers = bbars,
+      };
+      for (unsigned k = 0; k < 80; ++k)
+         hk_cclear_note_barrier(&cb[1].cmd, &dep);
+      hk_cclear_note_image_exposed(&cb[1].cmd, &sp_img);
+      hk_cclear_note_image_exposed(&cb[1].cmd, &img[1]);
+      assert(!cb[1].cmd.cclear.expose_all);
+      assert(cb[1].cmd.cclear.expose_range_count == 0);
+   }
+   hk_zclear_write_shader(&cb[1].cmd);
+   assert(pass(1, 0) == 1);
+   submit(2);
+   assert(starts(1) == 1 && !cb[1].pass.miss && cb[1].pass.chosen_hidden);
+
+   /* Binding an overlapping buffer on mem must bump image_va_alias_gen and
+    * reject layout_hidden ("reachable") at submit! */
+   struct hk_buffer alias_buf = {
+      .vk = {
+         .base.type = VK_OBJECT_TYPE_BUFFER,
+         .device_address = img[0].planes[0].addr,
+         .size = SIZE_B,
+      },
+   };
+   hk_sync_note_buffer_va_bind(&dev, &alias_buf, &mem, 0);
+   assert(img[0].has_va_alias == 1);
+   submit(2);
+   assert(!starts(1) && cb[1].pass.miss &&
+          !strcmp(cb[1].pass.miss, "reachable"));
 }
 
 static void

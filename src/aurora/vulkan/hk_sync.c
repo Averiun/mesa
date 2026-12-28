@@ -3806,6 +3806,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
          image->va_bind_mem = NULL;
       }
       image->va_bind_tracked = false;
+      image->va_bind_checked = true;
+      image->bound_va_aliased = true;
       __atomic_store_n(&image->has_va_alias, 1, __ATOMIC_RELEASE);
       __atomic_store_n(&image->has_buf_va_alias, 1, __ATOMIC_RELEASE);
    } else {
@@ -3855,6 +3857,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       __atomic_store_n(&image->has_buf_va_alias, buf_overlaps ? 1 : 0,
                        __ATOMIC_RELEASE);
       image->va_bind_tracked = true;
+      image->va_bind_checked = true;
+      image->bound_va_aliased = overlaps;
       image->va_bind_node.interval = units;
       uinterval_tree_insert(&mem->image_va_binds, &image->va_bind_node);
       p_atomic_set(&mem->has_image_va_binds, true);
@@ -3904,6 +3908,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
          poison_buf_all = true;
       }
       buffer->va_bind_tracked = false;
+      buffer->va_bind_checked = true;
    } else if (mem->image_va_binds_all_aliased) {
       /* Buffer is not inserted into buffer_va_binds once image_va_binds is
        * poisoned: fall back to memory-wide buffer aliasing for tracked images. */
@@ -3912,6 +3917,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
          poison_buf_all = true;
       }
       buffer->va_bind_tracked = false;
+      buffer->va_bind_checked = true;
    } else {
       const struct uinterval units = hk_va_bind_units(lo, hi);
       uinterval_tree_foreach(struct hk_image, img, units, &mem->image_va_binds,
@@ -3935,6 +3941,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       buffer->va_bind_hi = hi;
       buffer->va_bind_mem = mem;
       buffer->va_bind_tracked = true;
+      buffer->va_bind_checked = true;
       buffer->va_bind_node.interval = units;
       uinterval_tree_insert(&mem->buffer_va_binds, &buffer->va_bind_node);
       p_atomic_set(&mem->has_buffer_va_binds, true);
@@ -15645,7 +15652,7 @@ sync_vdm_dep_off(uint16_t barrier, uint64_t prior, uint64_t base_vdm,
 
 static inline void
 sync_remap_vdm_ref_strip_full(uint16_t *barrier, uint64_t *prior,
-                              uint64_t base_vdm,
+                              uint64_t base_vdm, uint64_t older_vdm,
                               const struct hk_sync_vdm_remap *map,
                               uint32_t max_old_vdm)
 {
@@ -15655,7 +15662,11 @@ sync_remap_vdm_ref_strip_full(uint16_t *barrier, uint64_t *prior,
       if (mapped > 0) {
          *barrier = (uint16_t)mapped;
       } else {
-         *prior = MAX2(*prior, map[*barrier].prior);
+         /* Waiting on an in-submission VDM implicitly covered every earlier
+          * submission's VDM (<= base_vdm), so resolve_submit_ex() may have
+          * collapsed a dependency on an unretired prior-submit VDM onto this
+          * barrier even if the stripped VDM itself waited on nothing. */
+         *prior = MAX2(*prior, older_vdm);
          *barrier = DRM_ASAHI_BARRIER_NONE;
       }
    } else if (*prior > base_vdm) {
@@ -15665,13 +15676,13 @@ sync_remap_vdm_ref_strip_full(uint16_t *barrier, uint64_t *prior,
       if (mapped > 0)
          *prior = base_vdm + mapped;
       else
-         *prior = map[off].prior;
+         *prior = older_vdm;
    }
 }
 
 static inline void
 sync_remap_vdm_ord_pair_strip(uint64_t *vdm_ord, uint64_t *cdm_ord,
-                              uint64_t base_vdm,
+                              uint64_t base_vdm, uint64_t zero_fallback,
                               const struct hk_sync_vdm_remap *map,
                               uint32_t max_old_vdm)
 {
@@ -15681,7 +15692,8 @@ sync_remap_vdm_ord_pair_strip(uint64_t *vdm_ord, uint64_t *cdm_ord,
          if (cdm_ord && map[off].cdm > *cdm_ord)
             *cdm_ord = map[off].cdm;
          const uint32_t mapped = map[off].index;
-         *vdm_ord = mapped > 0 ? base_vdm + mapped : map[off].prior;
+         *vdm_ord = mapped > 0 ? base_vdm + mapped
+                               : MAX2(map[off].prior, zero_fallback);
       }
    }
 }
@@ -15700,6 +15712,8 @@ hk_sync_strip_dead_clear_vdms(
 
    const uint64_t base_vdm = prior_base[HK_SYNC_VDM];
    const uint64_t base_cdm = prior_base[HK_SYNC_CDM];
+   const uint64_t older_vdm =
+      base_vdm > q->retired_ord[HK_SYNC_VDM] ? base_vdm : 0;
 
    uint32_t old_vdm = 0;
    uint32_t new_vdm = 0;
@@ -15733,7 +15747,7 @@ hk_sync_strip_dead_clear_vdms(
             }
             sync_remap_vdm_ref_strip_full(&sync->barrier[HK_SYNC_VDM],
                                           &sync->prior[HK_SYNC_VDM], base_vdm,
-                                          vdm_map, old_vdm);
+                                          older_vdm, vdm_map, old_vdm);
             if (cs->type == HK_CS_VDM) {
                if (sync->ta_split) {
                   const uint32_t ta_off = sync_vdm_dep_off(
@@ -15746,7 +15760,8 @@ hk_sync_strip_dead_clear_vdms(
                   }
                   sync_remap_vdm_ref_strip_full(&sync->barrier_ta[HK_SYNC_VDM],
                                                 &sync->prior_ta[HK_SYNC_VDM],
-                                                base_vdm, vdm_map, old_vdm);
+                                                base_vdm, older_vdm, vdm_map,
+                                                old_vdm);
                   if (cs->m5_vertex_tps) {
                      sync->barrier_ta[HK_SYNC_VDM] =
                         sync->barrier[HK_SYNC_VDM];
@@ -15777,7 +15792,8 @@ hk_sync_strip_dead_clear_vdms(
                sync->prior_ta[HK_SYNC_CDM] = sync->prior[HK_SYNC_CDM];
                sync_remap_vdm_ref_strip_full(&sync->barrier_ta[HK_SYNC_VDM],
                                              &sync->prior_ta[HK_SYNC_VDM],
-                                             base_vdm, vdm_map, old_vdm);
+                                             base_vdm, older_vdm, vdm_map,
+                                             old_vdm);
                const uint64_t fs_vdm = sync_resolved_abs_dep(
                   base_vdm, sync->barrier[HK_SYNC_VDM],
                   sync->prior[HK_SYNC_VDM]);
@@ -15842,25 +15858,25 @@ hk_sync_strip_dead_clear_vdms(
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          sync_remap_vdm_ord_pair_strip(&q->last_absolute[k][HK_SYNC_VDM],
                                        &q->last_absolute[k][HK_SYNC_CDM],
-                                       base_vdm, vdm_map, old_vdm);
+                                       base_vdm, 0, vdm_map, old_vdm);
          sync_remap_vdm_ord_pair_strip(&q->tail[k][HK_SYNC_VDM],
                                        &q->tail[k][HK_SYNC_CDM], base_vdm,
-                                       vdm_map, old_vdm);
+                                       older_vdm, vdm_map, old_vdm);
       }
       sync_remap_vdm_ord_pair_strip(&q->tail_vtx_indirect[HK_SYNC_VDM],
                                     &q->tail_vtx_indirect[HK_SYNC_CDM],
-                                    base_vdm, vdm_map, old_vdm);
+                                    base_vdm, older_vdm, vdm_map, old_vdm);
       sync_remap_vdm_ord_pair_strip(&q->tail_buf_mem_linear_img[HK_SYNC_VDM],
                                     &q->tail_buf_mem_linear_img[HK_SYNC_CDM],
-                                    base_vdm, vdm_map, old_vdm);
+                                    base_vdm, older_vdm, vdm_map, old_vdm);
       sync_remap_vdm_ord_pair_strip(
          &q->tail_cdm_vdm_ta,
          &q->tail[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM], base_vdm,
-         vdm_map, old_vdm);
+         older_vdm, vdm_map, old_vdm);
       for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
          sync_remap_vdm_ord_pair_strip(&q->last_heap_slot[hs][HK_SYNC_VDM],
                                        &q->last_heap_slot[hs][HK_SYNC_CDM],
-                                       base_vdm, vdm_map, old_vdm);
+                                       base_vdm, 0, vdm_map, old_vdm);
       }
 
       const uint32_t ring_count = q->recent_vdm_att_count;
@@ -15891,7 +15907,25 @@ hk_sync_strip_dead_clear_vdms(
          }
       }
       sync_remap_vdm_ord_pair_strip(&q->recent_vdm_att_evicted, NULL, base_vdm,
-                                    vdm_map, old_vdm);
+                                    0, vdm_map, old_vdm);
+
+      const uint32_t cdm_ring_count = q->recent_cdm_count;
+      const uint32_t cdm_ring_start =
+         (q->recent_cdm_next + HK_SYNC_RECENT_CDM - cdm_ring_count) %
+         HK_SYNC_RECENT_CDM;
+      for (uint32_t k = 0; k < cdm_ring_count; ++k) {
+         const uint32_t slot = (cdm_ring_start + k) % HK_SYNC_RECENT_CDM;
+         struct hk_sync_cdm_rec *e = &q->recent_cdm[slot];
+         if (e->vdm_wait > base_vdm) {
+            uint64_t mapped_vdm = e->vdm_wait;
+            sync_remap_vdm_ord_pair_strip(&mapped_vdm, NULL, base_vdm,
+                                          older_vdm, vdm_map, old_vdm);
+            if (mapped_vdm != e->vdm_wait) {
+               undo_save_cdm(q, slot);
+               e->vdm_wait = mapped_vdm;
+            }
+         }
+      }
 
       if (pre_vdm) {
          const uint64_t ret_vdm = q->retired_ord[HK_SYNC_VDM];

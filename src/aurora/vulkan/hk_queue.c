@@ -2303,7 +2303,6 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
    const uint64_t alias_gen =
       __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
    const bool has_frag_atts = agx_uses_fragment_attachments(&dev->dev);
-   const bool has_comp_atts = agx_chip_uses_attachment_hints(dev->dev.chip);
    const bool has_split_empty_tiles =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) != 0;
 
@@ -2358,23 +2357,31 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
             continue;
 
          if (cs->type == HK_CS_CDM) {
-            if (active_count > 0) {
-               if (has_comp_atts && !cs->compute_attachments.complete) {
-                  active_count = 0;
-               } else if (cs->compute_attachments.count > 0) {
-                  for (unsigned ci = active_count; ci-- > 0;) {
-                     const struct hk_dead_clear_cand *c = &active[ci];
-                     bool hit = false;
-                     u_foreach_bit(pi, c->remaining_mask) {
-                        if (hk_dead_clear_att_set_overlaps_plane(
-                               &cs->compute_attachments, &c->dc->planes[pi])) {
-                           hit = true;
-                           break;
-                        }
+            /* Normal CDM streams leave compute_attachments.complete == false
+             * because compute_attachments only collects firmware attachment
+             * hints for known meta destinations. Every active dead-clear plane
+             * is proven non-aliased (alias_gen == dev->image_va_alias_gen and
+             * hk_dead_clear_plane_recorded()) and still in an attachment-only
+             * layout (no intervening layout transition or non-attachment image
+             * use in att_only_expose_ranges / att_only_expose_gen /
+             * zclear_unknown_gen), so no application compute/RT/DGC shader or
+             * buffer/AS/query transfer can legally access it. Driver CDM paths
+             * that touch attachment-only images (fs2cs, transfers/clears,
+             * storage decompress) explicitly record non-attachment image uses;
+             * keep compute_attachments overlap checks as defense-in-depth. */
+            if (active_count > 0 && cs->compute_attachments.count > 0) {
+               for (unsigned ci = active_count; ci-- > 0;) {
+                  const struct hk_dead_clear_cand *c = &active[ci];
+                  bool hit = false;
+                  u_foreach_bit(pi, c->remaining_mask) {
+                     if (hk_dead_clear_att_set_overlaps_plane(
+                            &cs->compute_attachments, &c->dc->planes[pi])) {
+                        hit = true;
+                        break;
                      }
-                     if (hit)
-                        hk_dead_clear_cand_drop(active, &active_count, ci);
                   }
+                  if (hit)
+                     hk_dead_clear_cand_drop(active, &active_count, ci);
                }
             }
             continue;

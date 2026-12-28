@@ -259,6 +259,11 @@ struct hk_image {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
+   /* True once hk_sync_note_image_bind() has run for this image. */
+   bool va_bind_checked;
+   /* True if this image was already aliased or ineligible during its own
+    * hk_sync_note_image_bind() (immutable after bind, race-free to read). */
+   bool bound_va_aliased;
    uint8_t has_va_alias;
    uint8_t has_buf_va_alias;
 };
