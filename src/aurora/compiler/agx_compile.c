@@ -24754,8 +24754,11 @@ struct agx_pre_ilp_snapshot {
    bool keep_schedules;
    unsigned sched_next_evict;
 
-   /* Scheduled programs derived from ctx, which owns them. */
-   struct agx_sched_snapshot sched[AGX_SCHED_SNAPSHOTS];
+   /* AGX_SCHED_SNAPSHOTS scheduled programs derived from ctx, which owns them
+    * and this array. Kept off the stack: several snapshots are live at once
+    * in agx_compile_function_core, and each slot copies the shader info and
+    * key, too much for the small stacks of some GL client threads. */
+   struct agx_sched_snapshot *sched;
 };
 
 struct agx_pack_gate {
@@ -25213,7 +25216,10 @@ static const struct agx_sched_snapshot *
 agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(snap->sched); ++i) {
+   if (!snap->sched)
+      return NULL;
+
+   for (unsigned i = 0; i < AGX_SCHED_SNAPSHOTS; ++i) {
       if (snap->sched[i].ctx &&
           !memcmp(&snap->sched[i].params, params, sizeof(*params)))
          return &snap->sched[i];
@@ -25227,15 +25233,18 @@ agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params,
                         const agx_context *ctx, nir_shader *nir)
 {
+   if (!snap->sched)
+      return;
+
    struct agx_sched_snapshot *slot = NULL;
-   for (unsigned i = 0; i < ARRAY_SIZE(snap->sched); ++i) {
+   for (unsigned i = 0; i < AGX_SCHED_SNAPSHOTS; ++i) {
       if (!snap->sched[i].ctx) {
          slot = &snap->sched[i];
          break;
       }
    }
    if (!slot) {
-      const unsigned idx = 1u + (snap->sched_next_evict % (ARRAY_SIZE(snap->sched) - 1u));
+      const unsigned idx = 1u + (snap->sched_next_evict % (AGX_SCHED_SNAPSHOTS - 1u));
       snap->sched_next_evict++;
       slot = &snap->sched[idx];
    }
@@ -25919,11 +25928,13 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
 
    if (can_use_snap && !snap->ctx && !occupancy_remat_cap && !ra_budget_cut &&
        !force_spill_pcopy_prefix) {
-      memset(snap->sched, 0, sizeof(snap->sched));
+      snap->sched = NULL;
       snap->ctx = agx_clone_pre_ilp_ctx(ctx, nir, NULL, NULL);
       if (snap->ctx) {
          snap->out = *out;
          snap->key = *key;
+         snap->sched = rzalloc_array(snap->ctx, struct agx_sched_snapshot,
+                                     AGX_SCHED_SNAPSHOTS);
       }
    }
 
