@@ -4127,6 +4127,7 @@ hk_render_pack_pre_cs_coalesce(
             merged.uses_sampler_heap |= s->uses_sampler_heap;
             merged.m5_matrix_ops |= s->m5_matrix_ops;
             merged.pre_gfx_writes_preamble |= s->pre_gfx_writes_preamble;
+            merged.pre_gfx_needs_end_flush |= s->pre_gfx_needs_end_flush;
             const unsigned att_count =
                MIN2(s->compute_attachments.count,
                     HK_DRM_MAX_FRAGMENT_ATTACHMENTS);

@@ -3536,6 +3536,12 @@ enum hk_pre_gfx_overlap_class {
     * hk_begin_rendering() (disjointness verified via hk_storage_batch;
     * disabled under hk_cmd_alias_scope()). */
    HK_PRE_GFX_OVERLAP_DECOMP,
+   /* DGC preparation helpers (libagx_dgc_select_actions,
+    * libagx_dgc_patch_roots_batch, libagx_build_dgc_vdm_batch,
+    * libagx_patch_vdm_indirect_count_batch): mutually disjoint while
+    * dgc_prep_recording is active; materialized before any non-DGC consumer or
+    * stream close. */
+   HK_PRE_GFX_OVERLAP_DGC_PREP,
 };
 
 struct hk_cs {
@@ -3839,6 +3845,12 @@ struct hk_cs {
    /* The vertex stages read the hoisted preamble after this stream. */
    bool pre_gfx_writes_preamble;
 
+   /* Single-die coherent AGX3B/C: one or more pre-graphics internal helpers
+    * ran with weak ordering (AGX_BARRIER_NONE | AGX_PREGFX) instead of
+    * mid-stream strong flushes, so hk_cdm_finish_stream() must emit a single
+    * visibility flush before VDM/TA/3D consumes their outputs. */
+   bool pre_gfx_needs_end_flush;
+
    /* Patch sites recorded in this stream (hk_cmd_buffer::alias_sites),
     * which a merge moves with its bytes. */
    uint32_t alias_sites;
@@ -3879,6 +3891,10 @@ struct hk_cs {
     * AGX_BARRIER_OVERLAP precompiled launch, allowing consecutive disjoint
     * launches (such as batched query resets) to overlap. */
    void *overlap_precomp_end;
+   /* AGX3 CDM: weak_barrier_end when that barrier ends a non-redirected,
+    * non-sparse vkCmdCopyQueryPoolResults() launch, allowing back-to-back
+    * query copies in the same stream to share one leading visibility flush. */
+   void *query_copy_end;
 
    /* The word in front of start is a flush (hk_device::cdm_host_write_flush).
     * A submission that may need it starts the stream there instead of at addr
@@ -5031,6 +5047,7 @@ hk_cs_is_pure_query_reset(const struct hk_cs *cs)
 {
    return cs->type == HK_CS_CDM && cs->query_access &&
           !cs->query_reset_pending && !cs->pre_gfx_writes_preamble &&
+          !cs->pre_gfx_needs_end_flush &&
           cs->stats.calls == 0 && cs->stats.cmds > 0 &&
           cs->stats.query_reset_dispatches == cs->stats.cmds &&
           cs->stats.query_reset_queries > 0;
@@ -5475,6 +5492,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      a->query_copy_end = NULL;
       if (a->current == a->memory_flush_end)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
@@ -5534,6 +5552,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      a->query_copy_end = NULL;
       if (a->current == a->memory_flush_end)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
@@ -5826,6 +5845,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_api_src_access |= b->anatomy_api_src_access;
    a->anatomy_api_dst_access |= b->anatomy_api_dst_access;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
+   a->pre_gfx_needs_end_flush |= b->pre_gfx_needs_end_flush;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    a->reads_ro_shadow |= b->reads_ro_shadow;
    a->robust_index_only &= b->robust_index_only;
@@ -7480,6 +7500,8 @@ hk_cmd_pre_gfx_overlap_class(const struct hk_cmd_buffer *cmd)
       return cmd->state.pre_gfx_overlap_class;
    if (cmd->state.robust_index_recording || cmd->state.indirect_vdm_recording)
       return HK_PRE_GFX_OVERLAP_VDM;
+   if (cmd->state.dgc_prep_recording)
+      return HK_PRE_GFX_OVERLAP_DGC_PREP;
    return HK_PRE_GFX_OVERLAP_NONE;
 }
 
@@ -12681,6 +12703,10 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->pending_indirect_arg_flush = false;
    cs->pending_memory_read_flush = false;
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+   cs->query_copy_end = NULL;
+   if (!cmd->vk.base.device ||
+       !hk_cdm_visible_completion(hk_cmd_buffer_device(cmd)))
+      cs->pre_gfx_needs_end_flush = false;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {
       cs->memory_flush_end = cs->current;

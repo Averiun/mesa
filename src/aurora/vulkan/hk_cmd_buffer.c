@@ -16532,7 +16532,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
           ((overlap && cs == cmd->current_cs.pre_gfx &&
             cmd->state.pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE) ||
            cs->pending_dgc_prep_flush || cs->pending_indirect_vdm_flush ||
-           cs->pending_robust_index_flush ||
+           cs->pending_robust_index_flush || cs->pre_gfx_needs_end_flush ||
            cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE));
       const bool appended = indirect
          ? (ind_local
@@ -16564,6 +16564,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end =
          (overlap && !will_seal) ? after_launch : NULL;
+      cs->query_copy_end = NULL;
       if (overlap && !will_seal && cs == cmd->current_cs.pre_gfx &&
           cmd->state.pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE) {
          cs->pending_pre_gfx_overlap_class = cmd->state.pre_gfx_overlap_class;
@@ -16572,6 +16573,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          cs->pending_indirect_vdm_flush = false;
          cs->pending_robust_index_flush = false;
          cs->pending_opt_img_alias_flush = false;
+         cs->pre_gfx_needs_end_flush = false;
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       }
       if (flush_mem) {
