@@ -7249,6 +7249,10 @@ struct hk_cmd_buffer {
 
    /* Owned BOs and retained references needed by recorded commands. */
    struct util_dynarray large_bos;
+   /* Large allocations from the command pool (hk_cmd_pool_alloc_large_bo()),
+    * each referenced only by this recording. They return to the pool with
+    * its other command memory when the recording is reset or freed. */
+   struct util_dynarray pool_large_bos;
    /* Direct-mapped temporal cache avoids rescanning large_bos for the linked
     * vertex/fragment shader, setup and rodata BOs repeated by every draw. */
    struct agx_bo *recent_retained_bos[16];
