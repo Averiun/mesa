@@ -796,7 +796,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          flags |= AGX_BO_GPU_CACHED;
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
-      if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
+      if ((mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) ||
+          hk_physical_device_instance(pdev)->drirc.debug.zero_vram)
          flags |= AGX_BO_ZERO_ON_REUSE;
 
       /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
