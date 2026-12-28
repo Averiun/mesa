@@ -823,11 +823,10 @@ restore_block_order(agx_block *block, agx_instr *const *arr, unsigned n)
 static void
 clear_block_live(BITSET_WORD *live, const agx_block *block, unsigned alloc)
 {
-   /* This scratch set is empty on entry to each block walk. For the
-    * sets of up to 1 KiB, reset it without revisiting all the
-    * instructions and live-out values. Keep sparse clears for large shaders.
-    */
-   if (alloc <= 8192) {
+   /* This scratch set is empty on entry to each block walk. For sets up to
+    * 16 KiB (131072 SSA values), a contiguous memset is orders of magnitude
+    * faster than walking the sparse red-black tree and block instructions. */
+   if (alloc <= 131072) {
       memset(live, 0, BITSET_BYTES(alloc));
       return;
    }
@@ -2171,6 +2170,12 @@ agx_pressure_schedule(agx_context *ctx)
       util_dynarray_fini(&dag_state.touched_writes);
    free(dag_state.last_write);
    ralloc_free(memctx);
+}
+
+void
+agx_ilp_schedule(agx_context *ctx)
+{
+   agx_ilp_schedule_ex(ctx, false);
 }
 
 /*
@@ -6016,11 +6021,12 @@ ilp_schedule_agx3_frag_dense_sample_block(
 }
 
 void
-agx_ilp_schedule(agx_context *ctx)
+agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
 {
    const unsigned alu_latency = AGX_ILP_ALU_LATENCY;
 
-   agx_compute_liveness(ctx);
+   if (!live_sets_valid)
+      agx_compute_liveness(ctx);
    void *memctx = ralloc_context(ctx);
    struct sched_dag_state dag_state = {0};
 
@@ -11087,7 +11093,7 @@ done:
 }
 
 bool
-agx_remat_high_pressure_chains(agx_context *ctx)
+agx_remat_high_pressure_chains_ex(agx_context *ctx, bool live_sets_valid)
 {
    if (ctx->out)
       ctx->out->remat_readonly_local_loads = 0;
@@ -11181,7 +11187,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       free(pre_use_count);
    }
 
-   agx_compute_liveness(ctx);
+   if (!live_sets_valid || progress)
+      agx_compute_liveness(ctx);
 
    const unsigned orig_alloc = ctx->alloc;
    uint8_t *size16 = calloc(orig_alloc, sizeof(*size16));
@@ -11707,19 +11714,25 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                               remat_size16[dv] = is_remat ? 0 : ra_size16[dv];
                         }
                      }
-                     signed prog_remat_peak = 0;
-                     agx_foreach_block(ctx, block) {
-                        if (block->index >= nr_blocks)
-                           continue;
-                        prog_remat_peak = MAX2(
-                           prog_remat_peak,
-                           ilp_block_ra_demand_live(ctx, block, remat_size16,
-                                                    cb_live));
-                     }
                      const signed remat_slack =
                         4 + (signed)MAX2(2u, agx_reserved_registers(ctx));
-                     ra_remat_already_reaches =
-                        prog_remat_peak + remat_slack <= raw_target;
+                     /* Since remat_size16[v] <= ra_size16[v], a block's remat
+                      * peak cannot exceed its RA peak; only test blocks that
+                      * could push prog_remat_peak + remat_slack above
+                      * raw_target. */
+                     ra_remat_already_reaches = true;
+                     agx_foreach_block(ctx, block) {
+                        if (block->index >= nr_blocks ||
+                            ra_peaks[block->index] + remat_slack <= raw_target)
+                           continue;
+                        if (ilp_block_ra_demand_live(ctx, block, remat_size16,
+                                                     cb_live) +
+                               remat_slack >
+                            raw_target) {
+                           ra_remat_already_reaches = false;
+                           break;
+                        }
+                     }
                   }
                   if (remat_size16 != stack_remat_size16)
                      free(remat_size16);
@@ -12267,6 +12280,12 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    free(live);
    free(pinned_out);
    return progress;
+}
+
+bool
+agx_remat_high_pressure_chains(agx_context *ctx)
+{
+   return agx_remat_high_pressure_chains_ex(ctx, false);
 }
 
 static bool

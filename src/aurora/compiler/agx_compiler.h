@@ -1181,6 +1181,13 @@ typedef struct {
    /* Register allocation found no legal placement for a constrained value
     * (agx_register_allocate.c); the compile is refused after agx_ra(). */
    bool ra_failed;
+   /* Set by agx_ra_impl() when an early monotonic pack_gate check proves the
+    * current trial cannot be accepted and no ra_failed fallback can apply. */
+   bool ra_gate_rejected;
+   unsigned ra_gate_max_gprs;
+   unsigned ra_gate_min_threads;
+   bool ra_gate_require_zero_spills;
+   bool ra_gate_allow_192_cut;
    /* Set alongside ra_failed when RA_MEM (spill slots) itself ran out.
     * Retrying with a smaller GPR budget cannot help and only increases spill
     * pressure. */
@@ -1880,8 +1887,11 @@ const agx_instr *agx3_m5_next_grad_sample(enum agx_isa_encoding enc,
                                           bool allow_disjoint_imgw,
                                           bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_fuse_fma_texture_publications_ex(agx_context *ctx,
+                                           bool *liveness_valid);
 bool agx3_cleanup_single_use_texture_publications(agx_context *ctx);
 bool agx3_fuse_inline_staging(agx_context *ctx);
+bool agx3_fuse_inline_staging_ex(agx_context *ctx, bool *liveness_valid);
 bool agx3_sink_inline_staging_producers(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_shrink_pixel_locks(agx_context *ctx);
@@ -1909,6 +1919,7 @@ unsigned agx_licm_demand_bound(agx_context *ctx, unsigned demand,
 bool agx_opt_sink_immediates(agx_context *ctx);
 void agx_opt_cse_bounded(agx_context *ctx);
 bool agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand);
+bool agx_opt_cse_bounded_cap_with_liveness(agx_context *ctx, unsigned max_demand);
 bool agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I);
 bool agx_has_uniform_store(const agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);
@@ -1966,6 +1977,7 @@ bool agx3_schedule_filter_taps(agx_context *ctx);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 bool agx3c_private_tex_coords(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+void agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid);
 struct agx_sample_overlap_stats {
    uint32_t nonloop_overlaps;
    uint32_t nonloop_issue_dist;
@@ -2122,6 +2134,7 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 }
 
 bool agx_remat_high_pressure_chains(agx_context *ctx);
+bool agx_remat_high_pressure_chains_ex(agx_context *ctx, bool live_sets_valid);
 unsigned agx_spill_saving_wait_slack(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
@@ -2166,6 +2179,7 @@ void agx_spill_sink_fills(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
+void agx_ra_with_liveness(agx_context *ctx, bool liveness_valid);
 bool agx_sampled_cap_spills_excessive(const agx_context *ctx);
 bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned align, unsigned minimum, unsigned limit,
@@ -2487,6 +2501,10 @@ bool agx_nir_opt_preamble_capped(nir_shader *s, unsigned *sizes, bool g17p,
                                  bool agx3c, bool agx3d, bool soft_fault,
                                  unsigned max_general_uniforms,
                                  const nir_opt_peephole_select_options *flatten);
+bool agx_nir_opt_preamble_capped_ex(
+   nir_shader *s, unsigned *sizes, bool g17p, bool agx3c, bool agx3d,
+   bool soft_fault, unsigned max_general_uniforms,
+   const nir_opt_peephole_select_options *flatten, bool *exceeded_480_out);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
 bool agx_nir_cancel_preamble_fneg(nir_shader *s, unsigned reserved);
 bool agx_nir_remove_unused_preamble_exports(nir_shader *s, unsigned reserved);
