@@ -4211,7 +4211,8 @@ hk_note_initial_transition(struct hk_cmd_buffer *cmd,
       hk_g17p_storage_cmd_note_initial_transition(
          cmd, img, att->iview->vk.base_mip_level,
          att->iview->vk.base_array_layer, layers, att->layout);
-      if (!hk_clear_layout_hides_storage(att->layout))
+      if (!hk_cclear_image_layout_hides_storage(img, img->vk.usage,
+                                                att->layout))
          hk_cclear_note_image_exposed(cmd, img);
       else if (!hk_clear_layout_att_only(att->layout, img->vk.aspects))
          hk_cclear_note_image_non_att_use(cmd, img);
@@ -15285,6 +15286,14 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       }
    }
 
+   /* An empty pass can itself take a previous clear as a load-op clear.
+    * Require the replacement to have retained its whole clear render, with
+    * all stores accounted for by hk_try_defer_empty_render_clears(). */
+   const bool lazy_clear_replacement =
+      cs && render->lazy_clears.count && !had_aux_cdm &&
+      cs->cr.process_empty_tiles && hk_dead_clear_cs_eligible(cs) &&
+      hk_deferred_clears_owned_by_vdm(cmd, cs);
+
    /* If this single-stream pass absorbed kept clear-only VDM or isolated lazy
     * CDM clear stream(s) under VK_IMAGE_LAYOUT_GENERAL or a non-attachment
     * barrier, drop those earlier clear stream(s) now that the pass ended
@@ -15294,7 +15303,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
        render->lazy_clears.count > 0 &&
        !vk_command_buffer_has_error(&cmd->vk) && !need_resolve &&
        !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
-       cs->stats.cmds > 0 &&
+       (cs->stats.cmds > 0 || lazy_clear_replacement) &&
        cmd->sync.next_seq == render->lazy_clear_pass_next_seq &&
        !(cs->sync.kind & HK_SYNC_GFX_MEM) && !cs->m5_shader_writes_memory &&
        !render->barrier_shader_writes &&
@@ -15311,6 +15320,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          for (unsigned i = render->lazy_clears.count; i-- > 0;) {
             struct hk_cs *lazy_cs = render->lazy_clears.vdms[i];
             if (!lazy_cs || lazy_cs == cs ||
+                (lazy_clear_replacement &&
+                 !hk_dead_clear_cs_eligible(lazy_cs)) ||
                 lazy_cs == cmd->current_cs.cs ||
                 lazy_cs == cmd->current_cs.pre_gfx ||
                 lazy_cs == cmd->current_cs.post_gfx ||
@@ -15330,6 +15341,13 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             if (lazy_cs->type == HK_CS_VDM)
                hk_sync_apply_dep(cmd, cs, lazy_cs->sync.dep_ta);
             hk_drop_deferred_clear_vdm(cmd, lazy_cs);
+         }
+         /* A later flush may replace this VDM with a fill. Keep the
+          * dependencies inherited from the absorbed clears in that case. */
+         if (lazy_clear_replacement) {
+            for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i)
+               memcpy(cmd->state.deferred_clear[i].gfx_dep, cs->sync.dep,
+                      sizeof(cs->sync.dep));
          }
       }
    }
@@ -15456,6 +15474,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       enum pipe_format format;
       VkClearColorValue value;
       bool layout_hidden;
+      uint8_t sync_reach;
    } empty_color_clears[HK_MAX_RTS];
    unsigned empty_color_clear_count = 0;
    struct empty_zs_clear {
@@ -15464,6 +15483,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       uint32_t base_layer, layer_count;
       VkClearDepthStencilValue value;
       bool layout_hidden;
+      uint8_t sync_reach;
    } empty_zs_clears[2];
    unsigned empty_zs_clear_count = 0;
    if (cmd->zclear.enabled && cs && cs->stats.cmds == 0 &&
@@ -15489,13 +15509,19 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             container_of(att->iview->vk.image, struct hk_image, vk);
          VkClearColorValue cv;
          memcpy(cv.uint32, att->clear_colour, sizeof(cv.uint32));
+         const bool layout_hidden = hk_cclear_image_layout_hides_storage(
+            img, img->vk.usage, att->layout);
          empty_color_clears[empty_color_clear_count++] =
             (struct empty_color_clear){
                .image = img,
                .layer = att->iview->vk.base_array_layer,
                .format = hk_format_to_pipe_format(att->vk_format),
                .value = cv,
-               .layout_hidden = hk_clear_layout_hides_storage(att->layout),
+               .layout_hidden = layout_hidden,
+               .sync_reach =
+                  (!layout_hidden && att->layout == VK_IMAGE_LAYOUT_GENERAL)
+                     ? HK_CSYNC_COLOR
+                     : 0,
             };
       }
       if (render->depth_att.clear && render->depth_att.iview &&
@@ -15505,14 +15531,20 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
           render->depth_att.iview->vk.layer_count == render->cr.layers) {
          struct hk_image *img = container_of(render->depth_att.iview->vk.image,
                                              struct hk_image, vk);
+         const bool layout_hidden = hk_cclear_image_layout_hides_storage(
+            img, img->vk.usage, render->depth_att.layout);
          empty_zs_clears[empty_zs_clear_count++] = (struct empty_zs_clear){
             .image = img,
             .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
             .base_layer = render->depth_att.iview->vk.base_array_layer,
             .layer_count = render->cr.layers,
             .value.depth = uif(render->depth_att.clear_colour[0]),
-            .layout_hidden =
-               hk_clear_layout_hides_storage(render->depth_att.layout),
+            .layout_hidden = layout_hidden,
+            .sync_reach =
+               (!layout_hidden &&
+                render->depth_att.layout == VK_IMAGE_LAYOUT_GENERAL)
+                  ? (HK_CSYNC_EARLY_Z | HK_CSYNC_LATE_Z)
+                  : 0,
          };
       }
       if (render->stencil_att.clear && render->stencil_att.iview &&
@@ -15522,14 +15554,20 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
           render->stencil_att.iview->vk.layer_count == render->cr.layers) {
          struct hk_image *img = container_of(
             render->stencil_att.iview->vk.image, struct hk_image, vk);
+         const bool layout_hidden = hk_cclear_image_layout_hides_storage(
+            img, img->vk.usage, render->stencil_att.layout);
          empty_zs_clears[empty_zs_clear_count++] = (struct empty_zs_clear){
             .image = img,
             .aspect = VK_IMAGE_ASPECT_STENCIL_BIT,
             .base_layer = render->stencil_att.iview->vk.base_array_layer,
             .layer_count = render->cr.layers,
             .value.stencil = render->stencil_att.clear_colour[1],
-            .layout_hidden =
-               hk_clear_layout_hides_storage(render->stencil_att.layout),
+            .layout_hidden = layout_hidden,
+            .sync_reach =
+               (!layout_hidden &&
+                render->stencil_att.layout == VK_IMAGE_LAYOUT_GENERAL)
+                  ? (HK_CSYNC_EARLY_Z | HK_CSYNC_LATE_Z)
+                  : 0,
          };
       }
    }
@@ -15557,13 +15595,16 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          if (!att->iview || (cs->render_pack_elided & BITFIELD_BIT(i)) ||
              att->store_op != VK_ATTACHMENT_STORE_OP_STORE)
             continue;
+         const bool att_only =
+            hk_clear_layout_att_only(att->layout, VK_IMAGE_ASPECT_COLOR_BIT);
+         const bool general =
+            !att_only && att->layout == VK_IMAGE_LAYOUT_GENERAL;
          if (!att->clear || att->resolve_mode != VK_RESOLVE_MODE_NONE ||
              att->iview->vk.base_mip_level != 0 ||
              att->iview->vk.layer_count != 1 ||
              att->iview->vk.extent.width != render->area.extent.width ||
              att->iview->vk.extent.height != render->area.extent.height ||
-             !hk_clear_layout_att_only(att->layout,
-                                       VK_IMAGE_ASPECT_COLOR_BIT) ||
+             (!att_only && !general) ||
              dead_clear_plane_count >= HK_DEAD_CLEAR_MAX_PLANES) {
             ok = false;
             break;
@@ -15572,17 +15613,26 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             container_of(att->iview->vk.image, struct hk_image, vk);
          VkClearColorValue cv;
          memcpy(cv.uint32, att->clear_colour, sizeof(cv.uint32));
+         struct hk_dead_clear_plane *dp =
+            &dead_clear_planes[dead_clear_plane_count];
          if (!hk_dead_clear_plane_init_color(
                 dev, img, att->iview->vk.base_array_layer,
-                hk_format_to_pipe_format(att->vk_format), &cv, 0, false,
-                &dead_clear_planes[dead_clear_plane_count])) {
+                hk_format_to_pipe_format(att->vk_format), &cv, 0, false, dp)) {
             ok = false;
             break;
          }
+         dp->general_layout = general;
+         dp->storage_capable =
+            img->vk.usage == 0 ||
+            (img->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
          dead_clear_plane_count++;
       }
       if (ok && zc.z_store) {
          const struct hk_attachment *att = &render->depth_att;
+         const bool att_only =
+            hk_clear_layout_att_only(att->layout, VK_IMAGE_ASPECT_DEPTH_BIT);
+         const bool general =
+            !att_only && att->layout == VK_IMAGE_LAYOUT_GENERAL;
          if (!att->clear || !att->iview ||
              att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
              att->resolve_mode != VK_RESOLVE_MODE_NONE ||
@@ -15590,8 +15640,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
              att->iview->vk.layer_count != 1 ||
              att->iview->vk.extent.width != render->area.extent.width ||
              att->iview->vk.extent.height != render->area.extent.height ||
-             !hk_clear_layout_att_only(att->layout,
-                                       VK_IMAGE_ASPECT_DEPTH_BIT) ||
+             (!att_only && !general) ||
              dead_clear_plane_count >= HK_DEAD_CLEAR_MAX_PLANES) {
             ok = false;
          } else {
@@ -15600,17 +15649,27 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             const VkClearDepthStencilValue ds = {
                .depth = uif(att->clear_colour[0]),
             };
+            struct hk_dead_clear_plane *dp =
+               &dead_clear_planes[dead_clear_plane_count];
             if (!hk_dead_clear_plane_init_zs(
                    dev, img, VK_IMAGE_ASPECT_DEPTH_BIT,
-                   att->iview->vk.base_array_layer, &ds, 0, false,
-                   &dead_clear_planes[dead_clear_plane_count]))
+                   att->iview->vk.base_array_layer, &ds, 0, false, dp)) {
                ok = false;
-            else
+            } else {
+               dp->general_layout = general;
+               dp->storage_capable =
+                  img->vk.usage == 0 ||
+                  (img->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
                dead_clear_plane_count++;
+            }
          }
       }
       if (ok && zc.s_store) {
          const struct hk_attachment *att = &render->stencil_att;
+         const bool att_only =
+            hk_clear_layout_att_only(att->layout, VK_IMAGE_ASPECT_STENCIL_BIT);
+         const bool general =
+            !att_only && att->layout == VK_IMAGE_LAYOUT_GENERAL;
          if (!att->clear || !att->iview ||
              att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
              att->resolve_mode != VK_RESOLVE_MODE_NONE ||
@@ -15618,8 +15677,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
              att->iview->vk.layer_count != 1 ||
              att->iview->vk.extent.width != render->area.extent.width ||
              att->iview->vk.extent.height != render->area.extent.height ||
-             !hk_clear_layout_att_only(att->layout,
-                                       VK_IMAGE_ASPECT_STENCIL_BIT) ||
+             (!att_only && !general) ||
              dead_clear_plane_count >= HK_DEAD_CLEAR_MAX_PLANES) {
             ok = false;
          } else {
@@ -15628,13 +15686,19 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             const VkClearDepthStencilValue ds = {
                .stencil = att->clear_colour[1],
             };
+            struct hk_dead_clear_plane *dp =
+               &dead_clear_planes[dead_clear_plane_count];
             if (!hk_dead_clear_plane_init_zs(
                    dev, img, VK_IMAGE_ASPECT_STENCIL_BIT,
-                   att->iview->vk.base_array_layer, &ds, 0, false,
-                   &dead_clear_planes[dead_clear_plane_count]))
+                   att->iview->vk.base_array_layer, &ds, 0, false, dp)) {
                ok = false;
-            else
+            } else {
+               dp->general_layout = general;
+               dp->storage_capable =
+                  img->vk.usage == 0 ||
+                  (img->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
                dead_clear_plane_count++;
+            }
          }
       }
       if (ok && dead_clear_plane_count > 0)
@@ -15709,7 +15773,10 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          dc->plane_count = dead_clear_plane_count;
          dc->att_only_expose_mark = cmd->cclear.att_only_expose_count;
          dc->att_only_expose_gen = cmd->cclear.att_only_expose_all_gen;
+         dc->sync_event_mark = cmd->cclear.sync_event_count;
+         dc->sync_event_overflow_gen = cmd->cclear.sync_event_overflow_gen;
          dc->zclear_unknown_gen = cmd->zclear.wrote_unknown_gen;
+         hk_cclear_advance_watermarks(&cmd->cclear);
          memcpy(dc->planes, dead_clear_planes,
                 dead_clear_plane_count * sizeof(dead_clear_planes[0]));
          cs->dead_clear = dc;
@@ -15718,21 +15785,23 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    if (cs_alive && !cs_owns_deferred &&
        (empty_color_clear_count || empty_zs_clear_count)) {
       for (unsigned i = 0; i < empty_color_clear_count; ++i) {
-         hk_cclear_note_clear_layer_ex(cmd, empty_color_clears[i].image,
-                                       empty_color_clears[i].layer,
-                                       empty_color_clears[i].format,
-                                       &empty_color_clears[i].value, false,
-                                       empty_color_clears[i].layout_hidden,
-                                       false, 0, false);
+         hk_cclear_note_clear_layer_sync(cmd, empty_color_clears[i].image,
+                                         empty_color_clears[i].layer,
+                                         empty_color_clears[i].format,
+                                         &empty_color_clears[i].value, false,
+                                         empty_color_clears[i].layout_hidden,
+                                         empty_color_clears[i].sync_reach, false,
+                                         0, false);
       }
       for (unsigned i = 0; i < empty_zs_clear_count; ++i) {
-         hk_zclear_note_clear_aspect_ex(cmd, empty_zs_clears[i].image,
-                                        empty_zs_clears[i].aspect,
-                                        empty_zs_clears[i].base_layer,
-                                        empty_zs_clears[i].layer_count,
-                                        &empty_zs_clears[i].value, false,
-                                        empty_zs_clears[i].layout_hidden,
-                                        false, 0, false);
+         hk_zclear_note_clear_aspect_sync(cmd, empty_zs_clears[i].image,
+                                          empty_zs_clears[i].aspect,
+                                          empty_zs_clears[i].base_layer,
+                                          empty_zs_clears[i].layer_count,
+                                          &empty_zs_clears[i].value, false,
+                                          empty_zs_clears[i].layout_hidden,
+                                          empty_zs_clears[i].sync_reach, false,
+                                          0, false);
       }
    }
    const bool cs_kept_deferred =

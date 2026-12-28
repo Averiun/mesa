@@ -1540,8 +1540,11 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
    /* The proof belongs to one upload, even if a later draw binds only a
     * subrange. A conflicting write may race publication of a pending copy. */
    for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      if (s->offset < offset + size && offset < s->offset + s->size)
+      if (s->offset < offset + size && offset < s->offset + s->size) {
          s->invalid = true;
+         if (!s->invalid_cause)
+            s->invalid_cause = HK_COVER_RETIRE_GPU_WRITE;
+      }
    }
    if (unlikely(mem->cover_notes)) {
       hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
@@ -1650,8 +1653,10 @@ hk_cover_retired_lower_bound(const struct hk_cover_retired_range *ranges,
 }
 
 bool
-hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
-                                   uint64_t offset, uint64_t size)
+hk_cover_retired_range_note_locked_ex(struct hk_device_memory *mem,
+                                      uint64_t offset, uint64_t size,
+                                      enum hk_cover_retire_reason reason,
+                                      bool priority)
 {
    if (!size || offset > UINT64_MAX - size)
       return true;
@@ -1678,12 +1683,121 @@ hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
       } else {
          memmove(ranges + first + 1, ranges + end,
                  (count - end) * sizeof(*ranges));
-         util_dynarray_resize(retired, struct hk_cover_retired_range, n);
+         if (!util_dynarray_resize(retired, struct hk_cover_retired_range, n))
+            return false;
          ranges = retired->data;
       }
    }
    ranges[first] = (struct hk_cover_retired_range){lo, hi};
+
+   if (reason < HK_COVER_RETIRE_COUNT)
+      mem->cover_retire_reason_counts[reason]++;
+   if (unlikely(mem->cover_notes)) {
+      const uint64_t rlo = offset, rhi = offset + size;
+      const uint32_t orig_sz = size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
+      const uint8_t prio =
+         priority ? 2u
+         : (reason != HK_COVER_RETIRE_BO_ENTRIES &&
+            reason != HK_COVER_RETIRE_BO_BYTES)
+            ? 1u
+            : 0u;
+      int slot = -1;
+      for (unsigned i = 0; i < mem->cover_retire_log_count; ++i) {
+         struct hk_cover_retire_note *e = &mem->cover_retire_log[i];
+         if (e->lo == rlo && e->hi == rhi) {
+            e->reason = reason;
+            e->orig_size = orig_sz;
+            if (prio > e->priority)
+               e->priority = prio;
+            return true;
+         }
+         if (!prio && !e->priority && e->reason == reason &&
+             e->lo <= rhi && rlo <= e->hi) {
+            e->lo = MIN2(e->lo, rlo);
+            e->hi = MAX2(e->hi, rhi);
+            e->orig_size = orig_sz;
+            return true;
+         }
+      }
+      if (mem->cover_retire_log_count < HK_COVER_RETIRE_LOG_MAX) {
+         slot = (int)mem->cover_retire_log_count++;
+      } else {
+         for (uint8_t target_p = 0; target_p <= prio && slot < 0; ++target_p) {
+            if (target_p == prio && prio == 0) {
+               /* Level-0 bulk churn only replaces other level-0 entries. */
+            }
+            for (unsigned k = 0; k < HK_COVER_RETIRE_LOG_MAX; ++k) {
+               unsigned idx =
+                  (mem->cover_retire_log_cursor + k) % HK_COVER_RETIRE_LOG_MAX;
+               if (mem->cover_retire_log[idx].priority == target_p) {
+                  slot = (int)idx;
+                  mem->cover_retire_log_cursor =
+                     (idx + 1) % HK_COVER_RETIRE_LOG_MAX;
+                  break;
+               }
+            }
+         }
+      }
+      if (slot >= 0) {
+         mem->cover_retire_log[slot] = (struct hk_cover_retire_note){
+            .lo = rlo, .hi = rhi, .orig_size = orig_sz,
+            .reason = reason, .priority = prio,
+         };
+      }
+   }
    return true;
+}
+
+bool
+hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
+                                   uint64_t offset, uint64_t size)
+{
+   return hk_cover_retired_range_note_locked_ex(
+      mem, offset, size, HK_COVER_RETIRE_UNKNOWN, false);
+}
+
+enum hk_cover_retire_reason
+hk_cover_retired_range_reason_locked(const struct hk_device_memory *mem,
+                                     uint64_t offset, uint64_t size,
+                                     uint64_t *orig_off_out,
+                                     uint32_t *orig_sz_out)
+{
+   if (orig_off_out)
+      *orig_off_out = 0;
+   if (orig_sz_out)
+      *orig_sz_out = 0;
+   if (!size || offset > UINT64_MAX - size)
+      return HK_COVER_RETIRE_UNKNOWN;
+   const uint64_t lo = offset, hi = offset + size;
+   int best = -1;
+   uint64_t best_span = UINT64_MAX;
+   for (unsigned i = 0; i < mem->cover_retire_log_count; ++i) {
+      const struct hk_cover_retire_note *e = &mem->cover_retire_log[i];
+      if (e->lo < hi && lo < e->hi) {
+         const uint64_t span = e->hi - e->lo;
+         if (span < best_span) {
+            best = (int)i;
+            best_span = span;
+         }
+      }
+   }
+   if (best >= 0) {
+      const struct hk_cover_retire_note *e = &mem->cover_retire_log[best];
+      if (orig_off_out)
+         *orig_off_out = e->lo;
+      if (orig_sz_out)
+         *orig_sz_out = e->orig_size;
+      return (enum hk_cover_retire_reason)e->reason;
+   }
+   enum hk_cover_retire_reason dom = HK_COVER_RETIRE_UNKNOWN;
+   uint32_t dom_count = 0;
+   for (unsigned r = 1; r < HK_COVER_RETIRE_COUNT; ++r) {
+      if (mem->cover_retire_reason_counts[r] > dom_count) {
+         dom_count = mem->cover_retire_reason_counts[r];
+         dom = (enum hk_cover_retire_reason)r;
+      }
+   }
+   return dom;
 }
 
 bool

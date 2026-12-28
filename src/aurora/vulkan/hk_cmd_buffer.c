@@ -17591,17 +17591,24 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
    hk_sync_pass_fill(cmd, view->vk.image, view->vk.base_mip_level,
                      fill_layer0, fill_layer1);
    const bool layout_hidden =
-      !cmd->in_meta && hk_clear_layout_hides_storage(att->layout);
+      !cmd->in_meta &&
+      hk_cclear_image_layout_hides_storage(image, image->vk.usage, att->layout);
    const enum pipe_format clear_fmt = vk_format_to_pipe_format(format);
    hk_clear_image_ex(cmd, image, clear_fmt, att->clear_colour, &range,
                      false /* partially clear 3D */, layout_hidden);
    if (!zs && skip_unstored && att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
        range.baseMipLevel == 0 && layer_count == 1 &&
        !vk_command_buffer_has_error(&cmd->vk)) {
-      hk_cclear_note_clear_layer_ex(cmd, image, range.baseArrayLayer,
-                                    clear_fmt,
-                                    (const VkClearColorValue *)att->clear_colour,
-                                    false, layout_hidden, false, 0, false);
+      const uint8_t clear_sync_reach =
+         (!cmd->in_meta && !layout_hidden &&
+          att->layout == VK_IMAGE_LAYOUT_GENERAL)
+            ? HK_CSYNC_COLOR
+            : 0;
+      hk_cclear_note_clear_layer_sync(cmd, image, range.baseArrayLayer,
+                                      clear_fmt,
+                                      (const VkClearColorValue *)att->clear_colour,
+                                      false, layout_hidden, clear_sync_reach,
+                                      false, 0, false);
    }
 }
 
@@ -17733,6 +17740,27 @@ hk_deferred_clear_vdm_in_use(const struct hk_cmd_buffer *cmd,
    return false;
 }
 
+static void
+hk_cmd_buffer_forget_vdm_vtx_dim_fallback(struct hk_cmd_buffer *cmd,
+                                          struct hk_cs *vdm_cs)
+{
+   if (vdm_cs->type != HK_CS_VDM)
+      return;
+   struct hk_cs *prev = NULL;
+   for (struct list_head *n = vdm_cs->node.prev; n != &cmd->control_streams;
+        n = n->prev) {
+      struct hk_cs *it = list_entry(n, struct hk_cs, node);
+      if (it->type == HK_CS_VDM) {
+         prev = it;
+         break;
+      }
+   }
+   list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+      if (it->sync.vtx_dim_vdm_fallback == vdm_cs)
+         it->sync.vtx_dim_vdm_fallback = prev;
+   }
+}
+
 void
 hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs)
 {
@@ -17781,6 +17809,7 @@ hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs)
       }
    }
 
+   hk_cmd_buffer_forget_vdm_vtx_dim_fallback(cmd, vdm_cs);
    hk_sync_forget_stream(cmd, vdm_cs);
    list_del(&vdm_cs->node);
    hk_cs_recycle_for_cmd(cmd, vdm_cs);
@@ -17798,8 +17827,14 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
-       render->view_mask || render->layer_count != 1 ||
+   /* A render that would otherwise become a fill can defer that fill too.
+    * Only do this for a complete, single-sample, side-effect-free pass. */
+   if (cmd->in_meta || render->view_mask || render->layer_count != 1 ||
+       (!keep_vdm && (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                      cs->sync.kind != HK_SYNC_GFX ||
+                      !hk_dead_clear_cs_eligible(cs) ||
+                      cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx ||
+                      cmd->state.conditional.active)) ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
        hk_sync_xfer_pending(&cmd->sync))
@@ -17822,6 +17857,8 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       VkClearValue value;
       bool layout_hidden;
       bool att_layout_only;
+      bool general_layout;
+      uint8_t sync_reach;
    } cands[HK_MAX_RTS + 1];
    unsigned cand_count = 0;
 
@@ -17870,6 +17907,16 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       VkClearValue val = {0};
       memcpy(val.color.uint32, att->clear_colour, sizeof(val.color.uint32));
+      const bool layout_hidden =
+         !cmd->in_meta &&
+         hk_cclear_image_layout_hides_storage(image, image->vk.usage,
+                                              att->layout);
+      const bool att_only =
+         !cmd->in_meta &&
+         hk_deferred_clear_layout_att_only(att->layout,
+                                           VK_IMAGE_ASPECT_COLOR_BIT);
+      const bool general =
+         !cmd->in_meta && !att_only && att->layout == VK_IMAGE_LAYOUT_GENERAL;
       cands[cand_count++] = (struct empty_clear_cand){
          .image = image,
          .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -17877,12 +17924,10 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .base_array_layer = view->vk.base_array_layer,
          .format = att->vk_format,
          .value = val,
-         .layout_hidden =
-            !cmd->in_meta && hk_clear_layout_hides_storage(att->layout),
-         .att_layout_only =
-            !cmd->in_meta &&
-            hk_deferred_clear_layout_att_only(att->layout,
-                                              VK_IMAGE_ASPECT_COLOR_BIT),
+         .layout_hidden = layout_hidden,
+         .att_layout_only = att_only,
+         .general_layout = general,
+         .sync_reach = general ? HK_CSYNC_COLOR : 0,
       };
    }
 
@@ -17948,20 +17993,27 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          val.depthStencil.stencil = render->stencil_att.clear_colour[1];
       bool ds_layout_hidden = !cmd->in_meta;
       bool ds_att_only = !cmd->in_meta;
+      bool ds_general_all = !cmd->in_meta;
       if (has_z) {
-         ds_layout_hidden &=
-            hk_clear_layout_hides_storage(render->depth_att.layout);
+         ds_layout_hidden &= hk_cclear_image_layout_hides_storage(
+            image, image->vk.usage, render->depth_att.layout);
          ds_att_only &= hk_deferred_clear_layout_att_only(
             render->depth_att.layout, VK_IMAGE_ASPECT_DEPTH_BIT);
+         ds_general_all &=
+            render->depth_att.layout == VK_IMAGE_LAYOUT_GENERAL;
       }
       if (has_s) {
-         ds_layout_hidden &=
-            hk_clear_layout_hides_storage(render->stencil_att.layout);
+         ds_layout_hidden &= hk_cclear_image_layout_hides_storage(
+            image, image->vk.usage, render->stencil_att.layout);
          ds_att_only &= hk_deferred_clear_layout_att_only(
             render->stencil_att.layout, VK_IMAGE_ASPECT_STENCIL_BIT);
+         ds_general_all &=
+            render->stencil_att.layout == VK_IMAGE_LAYOUT_GENERAL;
       }
-      if (image->plane_count == 1 && aspects != image->vk.aspects)
+      if (image->plane_count == 1 && aspects != image->vk.aspects) {
          ds_att_only = false;
+         ds_general_all = false;
+      }
       cands[cand_count++] = (struct empty_clear_cand){
          .image = image,
          .aspects = aspects,
@@ -17971,6 +18023,11 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .value = val,
          .layout_hidden = ds_layout_hidden,
          .att_layout_only = ds_att_only,
+         .general_layout = !ds_att_only && ds_general_all,
+         .sync_reach =
+            (!ds_att_only && ds_general_all)
+               ? (HK_CSYNC_EARLY_Z | HK_CSYNC_LATE_Z)
+               : 0,
       };
    }
 
@@ -17979,6 +18036,13 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
 
    for (unsigned i = 0; i < cand_count; ++i) {
+      /* Without a VDM at the original position, require a tracked binding
+       * that cannot be accessed through an alias. */
+      if (!keep_vdm &&
+          (!hk_deferred_clear_image_is_non_aliased(cands[i].image) ||
+           (cands[i].image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)))
+         return false;
+
       for (unsigned j = i + 1; j < cand_count; ++j) {
          if (cands[i].image == cands[j].image ||
              hk_images_va_overlap_exact(cands[i].image, cands[j].image))
@@ -18016,6 +18080,18 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          &cands[i].value, 1, &range, true, true, cands[i].layout_hidden,
          cands[i].att_layout_only, saved_dep, keep_vdm ? cs : NULL);
       assert(ok);
+      struct hk_deferred_clear *slot =
+         &cmd->state.deferred_clear[cmd->state.deferred_clear_count - 1];
+      slot->general_layout = cands[i].general_layout;
+      slot->sync_reach = cands[i].sync_reach;
+      if (!slot->cclear_alias_gen_valid &&
+          (slot->general_layout || slot->sync_reach != 0) &&
+          cmd->vk.base.device) {
+         slot->cclear_alias_gen =
+            __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+         slot->cclear_alias_gen_valid =
+            hk_deferred_clear_image_is_non_aliased(cands[i].image);
+      }
    }
 
    return true;
@@ -18025,11 +18101,31 @@ static void
 hk_drop_empty_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   struct hk_cs *keep_cdm)
 {
+   hk_cmd_buffer_forget_vdm_vtx_dim_fallback(cmd, cs);
    hk_sync_forget_stream(cmd, cs);
    if (keep_cdm && !cs->g17p_pass_ends && cmd->sync.in_pass)
       hk_sync_note_pass_pre_gfx_wait(cmd, keep_cdm);
    list_del(&cs->node);
    hk_cs_recycle_for_cmd(cmd, cs);
+}
+
+static bool
+hk_empty_attachment_has_output(const struct hk_attachment *att)
+{
+   return att->resolve_mode != VK_RESOLVE_MODE_NONE ||
+          (att->iview && att->clear &&
+           att->store_op == VK_ATTACHMENT_STORE_OP_STORE);
+}
+
+static bool
+hk_empty_render_has_output(const struct hk_rendering_state *render)
+{
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      if (hk_empty_attachment_has_output(&render->color_att[i]))
+         return true;
+   }
+   return hk_empty_attachment_has_output(&render->depth_att) ||
+          hk_empty_attachment_has_output(&render->stencil_att);
 }
 
 bool
@@ -18044,6 +18140,21 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    const bool continuation = cmd->sync.pass_vdm != cs;
    if (continuation && !agx_chip_agx3_path(dev->dev.chip))
       return false;
+
+   /* A load followed by an unchanged store (or discard) needs neither a
+    * render nor a replacement fill. In particular, don't end an independent
+    * open compute stream to start a batch of zero fills. */
+   if (!continuation && !cmd->in_meta && !cmd->sync.in_pass_marker_cs &&
+       !cmd->state.oq_pending_render && !cmd->state.conditional.active &&
+       !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
+       !(render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                          VK_RENDERING_RESUMING_BIT)) &&
+       !render->agx2_resolve_mask && !render->g17p_direct_color_resolve &&
+       !cs->cr.process_empty_tiles && hk_dead_clear_cs_eligible(cs) &&
+       !hk_empty_render_has_output(render)) {
+      hk_drop_empty_vdm(cmd, cs, NULL);
+      return true;
+   }
 
    /* Two reasons to keep the graphics representation on AGX3 rather than
     * replace it with the image clears below.
@@ -18233,7 +18344,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 }
 
 /*
- * Deferred whole-image clears (native AGX3).
+ * Deferred whole-image clears.
  *
  * A vkCmdClearColorImage or vkCmdClearDepthStencilImage of a whole
  * single-level, single-layer attachment image is a compute job: a fill of
@@ -18321,7 +18432,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
       allow_subresource ? (aspects != 0 && (aspects & ~valid_aspects) == 0)
                         : (aspects == valid_aspects);
 
-   return agx_chip_agx3_path(dev->dev.chip) && !cmd->in_meta &&
+   return !cmd->in_meta &&
           cmd->vk.pool->queue_family_index < pdev->queue_family_count &&
           (pdev->queue_families[cmd->vk.pool->queue_family_index].queue_flags &
            VK_QUEUE_GRAPHICS_BIT) &&
@@ -18536,6 +18647,11 @@ hk_defer_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   uint32_t range_count, const VkImageSubresourceRange *ranges,
                   bool layout_hidden)
 {
+   /* Keep the existing transfer lowering. Render clears have their own
+    * graphics dependency snapshot and fill fallback on all generations. */
+   if (!agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
+      return false;
+
    if (!hk_defer_clear_internal(cmd, image, aspects, VK_FORMAT_UNDEFINED, value,
                                 range_count, ranges, false, true,
                                 layout_hidden, false, NULL, NULL))
@@ -18733,22 +18849,37 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      if ((b->dstStageMask & ~local_att_stages) ||
-          (b->dstAccessMask & ~local_att_access)) {
-         for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
-            struct hk_deferred_clear *e = &cmd->state.deferred_clear[k];
-            if (e->att_layout_only &&
-                hk_deferred_clear_image_is_non_aliased(e->image))
-               continue;
-            e->non_att_visible = true;
-            marked = true;
-         }
-         break;
+      const uint8_t b_src = hk_csync_src_stages(b->srcStageMask);
+      const uint8_t b_dst = hk_csync_dst_stages(b->dstStageMask);
+      const bool non_local = (b->dstStageMask & ~local_att_stages) != 0 ||
+                             (b->dstAccessMask & ~local_att_access) != 0;
+      for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
+         struct hk_deferred_clear *e = &cmd->state.deferred_clear[k];
+         const bool hit_sync = (e->sync_reach & b_src) != 0;
+         if (hit_sync)
+            e->sync_reach |= b_dst;
+         if (!non_local)
+            continue;
+         if (e->att_layout_only &&
+             hk_deferred_clear_image_is_non_aliased(e->image))
+            continue;
+         if (e->general_layout && e->sync_reach != 0 &&
+             hk_deferred_clear_image_is_non_aliased(e->image) && !hit_sync)
+            continue;
+         e->general_layout = false;
+         e->non_att_visible = true;
+         marked = true;
       }
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      const uint8_t b_src = hk_csync_src_stages(b->srcStageMask);
+      const uint8_t b_dst = hk_csync_dst_stages(b->dstStageMask);
+      for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
+         if (cmd->state.deferred_clear[k].sync_reach & b_src)
+            cmd->state.deferred_clear[k].sync_reach |= b_dst;
+      }
       if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           (b->dstStageMask & ~local_att_stages) ||
           (b->dstAccessMask & ~local_att_access)) {
@@ -18758,6 +18889,7 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                cmd->state.deferred_clear[k].non_att_visible = true;
                cmd->state.deferred_clear[k].layout_hidden = false;
                cmd->state.deferred_clear[k].att_layout_only = false;
+               cmd->state.deferred_clear[k].general_layout = false;
                marked = true;
             }
          }
@@ -18771,15 +18903,25 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
             cmd->state.deferred_clear[k].non_att_visible = true;
             cmd->state.deferred_clear[k].layout_hidden = false;
             cmd->state.deferred_clear[k].att_layout_only = false;
+            cmd->state.deferred_clear[k].general_layout = false;
+            cmd->state.deferred_clear[k].sync_reach = HK_CSYNC_ALL;
          }
          return true;
       }
       VK_FROM_HANDLE(vk_image, b_vk, b->image);
       const struct hk_image *b_img = container_of(b_vk, struct hk_image, vk);
+      const uint8_t b_src = hk_csync_src_stages(b->srcStageMask);
+      const uint8_t b_dst = hk_csync_dst_stages(b->dstStageMask);
+      for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
+         if (cmd->state.deferred_clear[k].sync_reach & b_src)
+            cmd->state.deferred_clear[k].sync_reach |= b_dst;
+      }
       const bool non_local = (b->dstStageMask & ~local_att_stages) != 0 ||
                              (b->dstAccessMask & ~local_att_access) != 0;
       const bool layout_exposed =
-         !hk_clear_layout_hides_storage(b->newLayout);
+         hk_deferred_clear_image_is_non_aliased(b_img)
+            ? !hk_clear_usage_layout_hides_storage(b_img->vk.usage, b->newLayout)
+            : !hk_clear_layout_hides_storage(b->newLayout);
       const uint32_t b_mips =
          vk_image_subresource_level_count(&b_img->vk, &b->subresourceRange);
       const uint32_t b_layers =
@@ -18812,7 +18954,10 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                   e->layout_hidden = false;
                if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex) {
                   e->att_layout_only = false;
+                  e->general_layout = false;
                } else if (b->oldLayout != b->newLayout) {
+                  if (b->newLayout != VK_IMAGE_LAYOUT_GENERAL)
+                     e->general_layout = false;
                   if (!hk_deferred_clear_layout_att_only(b->newLayout,
                                                          hit_aspects)) {
                      e->att_layout_only = false;
@@ -18824,6 +18969,7 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                              (d_img->plane_count > 1 ||
                               e->aspects == d_img->vk.aspects)) {
                      e->att_layout_only = true;
+                     e->general_layout = false;
                   }
                }
             }
@@ -18836,13 +18982,16 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                   !hk_deferred_clear_layout_att_only(b->newLayout,
                                                      hit_aspects)))) {
                e->non_att_visible = true;
-               if (mip_overlaps && layer_overlaps)
+               if (mip_overlaps && layer_overlaps) {
                   e->att_layout_only = false;
+                  e->general_layout = false;
+               }
                marked = true;
             }
          } else if (hk_images_va_overlap_exact(d_img, b_img)) {
             e->layout_hidden = false;
             e->att_layout_only = false;
+            e->general_layout = false;
             if (non_local || b->oldLayout != b->newLayout ||
                 b->srcQueueFamilyIndex != b->dstQueueFamilyIndex) {
                e->non_att_visible = true;
@@ -19738,6 +19887,8 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
 
    const uint8_t old_expose_mark = old_vdms[0]->att_only_expose_mark;
    const uint32_t old_expose_gen = old_vdms[0]->att_only_expose_gen;
+   const uint8_t old_sync_mark = old_vdms[0]->sync_event_mark;
+   const uint32_t old_sync_gen = old_vdms[0]->sync_event_overflow_gen;
    const uint32_t old_unknown_gen = old_vdms[0]->zclear_unknown_gen;
 
    hk_sync_replace_vdm_run(cmd, old_vdms, old_count, new_vdms, batch_count,
@@ -19754,6 +19905,8 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
       const struct hk_clear_vdm_batch *batch = &batches[b];
       new_vdms[b]->att_only_expose_mark = old_expose_mark;
       new_vdms[b]->att_only_expose_gen = old_expose_gen;
+      new_vdms[b]->sync_event_mark = old_sync_mark;
+      new_vdms[b]->sync_event_overflow_gen = old_sync_gen;
       new_vdms[b]->zclear_unknown_gen = old_unknown_gen;
       if (cmd->zclear.enabled && !vk_command_buffer_has_error(&cmd->vk) &&
           hk_dead_clear_cs_eligible(new_vdms[b])) {
@@ -19765,9 +19918,9 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
             const VkFormat view_fmt =
                e->format != VK_FORMAT_UNDEFINED ? e->format
                                                 : e->image->vk.format;
-            if (!e->att_layout_only || e->non_att_visible ||
-                e->zclear_tainted || e->base_mip_level != 0 ||
-                !e->cclear_alias_gen_valid ||
+            if (!(e->att_layout_only || e->general_layout) ||
+                e->non_att_visible || e->zclear_tainted ||
+                e->base_mip_level != 0 || !e->cclear_alias_gen_valid ||
                 e->image->vk.extent.width != batch->width ||
                 e->image->vk.extent.height != batch->height ||
                 plane_count >= HK_DEAD_CLEAR_MAX_PLANES ||
@@ -19778,13 +19931,18 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                ok = false;
                break;
             }
+            planes[plane_count].general_layout =
+               !e->att_layout_only && e->general_layout;
+            planes[plane_count].storage_capable =
+               e->image->vk.usage == 0 ||
+               (e->image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
             plane_count++;
          }
          if (ok && batch->depth_idx >= 0) {
             const struct hk_deferred_clear *e = &entries[batch->depth_idx];
-            if (!e->att_layout_only || e->non_att_visible ||
-                e->zclear_tainted || e->base_mip_level != 0 ||
-                !e->cclear_alias_gen_valid ||
+            if (!(e->att_layout_only || e->general_layout) ||
+                e->non_att_visible || e->zclear_tainted ||
+                e->base_mip_level != 0 || !e->cclear_alias_gen_valid ||
                 e->image->vk.extent.width != batch->width ||
                 e->image->vk.extent.height != batch->height ||
                 plane_count >= HK_DEAD_CLEAR_MAX_PLANES ||
@@ -19794,14 +19952,19 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                    e->cclear_alias_gen, true, &planes[plane_count])) {
                ok = false;
             } else {
+               planes[plane_count].general_layout =
+                  !e->att_layout_only && e->general_layout;
+               planes[plane_count].storage_capable =
+                  e->image->vk.usage == 0 ||
+                  (e->image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
                plane_count++;
             }
          }
          if (ok && batch->stencil_idx >= 0) {
             const struct hk_deferred_clear *e = &entries[batch->stencil_idx];
-            if (!e->att_layout_only || e->non_att_visible ||
-                e->zclear_tainted || e->base_mip_level != 0 ||
-                !e->cclear_alias_gen_valid ||
+            if (!(e->att_layout_only || e->general_layout) ||
+                e->non_att_visible || e->zclear_tainted ||
+                e->base_mip_level != 0 || !e->cclear_alias_gen_valid ||
                 e->image->vk.extent.width != batch->width ||
                 e->image->vk.extent.height != batch->height ||
                 plane_count >= HK_DEAD_CLEAR_MAX_PLANES ||
@@ -19811,6 +19974,11 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                    e->cclear_alias_gen, true, &planes[plane_count])) {
                ok = false;
             } else {
+               planes[plane_count].general_layout =
+                  !e->att_layout_only && e->general_layout;
+               planes[plane_count].storage_capable =
+                  e->image->vk.usage == 0 ||
+                  (e->image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
                plane_count++;
             }
          }
@@ -19820,6 +19988,9 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                dc->plane_count = plane_count;
                dc->att_only_expose_mark = new_vdms[b]->att_only_expose_mark;
                dc->att_only_expose_gen = new_vdms[b]->att_only_expose_gen;
+               dc->sync_event_mark = new_vdms[b]->sync_event_mark;
+               dc->sync_event_overflow_gen =
+                  new_vdms[b]->sync_event_overflow_gen;
                dc->zclear_unknown_gen = new_vdms[b]->zclear_unknown_gen;
                memcpy(dc->planes, planes, plane_count * sizeof(planes[0]));
                new_vdms[b]->dead_clear = dc;
@@ -20035,27 +20206,26 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
          if (!e->zclear_tainted && e->base_mip_level == 0 &&
              !vk_command_buffer_has_error(&cmd->vk)) {
             if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
-               hk_cclear_note_clear_layer_ex(cmd, e->image, e->base_array_layer,
-                                             clear_fmt, &e->value.color,
-                                             e->cclear_exposed,
-                                             e->layout_hidden,
-                                             e->cclear_hidden_shader,
-                                             e->cclear_alias_gen,
-                                             e->cclear_alias_gen_valid);
+               hk_cclear_note_clear_layer_sync(
+                  cmd, e->image, e->base_array_layer, clear_fmt,
+                  &e->value.color, e->cclear_exposed, e->layout_hidden,
+                  e->sync_reach, e->cclear_hidden_shader, e->cclear_alias_gen,
+                  e->cclear_alias_gen_valid);
             } else {
-               hk_zclear_note_clear_aspect_ex(
+               hk_zclear_note_clear_aspect_sync(
                   cmd, e->image, e->aspects, e->base_array_layer, 1,
                   &e->value.depthStencil, e->zclear_exposed, e->layout_hidden,
-                  e->zclear_hidden_shader, e->cclear_alias_gen,
+                  e->sync_reach, e->zclear_hidden_shader, e->cclear_alias_gen,
                   e->cclear_alias_gen_valid);
             }
          } else {
             hk_cclear_note_clear(cmd, e->image, PIPE_FORMAT_NONE, NULL, false);
          }
-         /* If this kept clear VDM was exposed outside attachment-only layouts,
-          * marked non-attachment visible, or tainted before flush, disallow
-          * submit-time dead-clear VDM stripping on it. */
-         if (!e->att_layout_only || e->non_att_visible || e->zclear_tainted)
+         /* If this kept clear VDM was exposed outside attachment/tracked
+          * GENERAL layouts, marked non-attachment visible, or tainted before
+          * flush, disallow submit-time dead-clear VDM stripping on it. */
+         if (!(e->att_layout_only || e->general_layout) || e->non_att_visible ||
+             e->zclear_tainted)
             e->vdm_cs->dead_clear = NULL;
          if (!coalesced && !cmd->state.deferred_clear_flushing_at_end)
             hk_queue_evicted_deferred_clear(cmd, e);
@@ -20147,17 +20317,18 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       if (!e->zclear_tainted && e->base_mip_level == 0 &&
           !vk_command_buffer_has_error(&cmd->vk)) {
          if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
-            hk_cclear_note_clear_layer_ex(cmd, e->image, e->base_array_layer,
-                                          clear_fmt, &e->value.color,
-                                          e->cclear_exposed, e->layout_hidden,
-                                          e->cclear_hidden_shader,
-                                          e->cclear_alias_gen,
-                                          e->cclear_alias_gen_valid);
+            hk_cclear_note_clear_layer_sync(cmd, e->image, e->base_array_layer,
+                                            clear_fmt, &e->value.color,
+                                            e->cclear_exposed, e->layout_hidden,
+                                            e->sync_reach,
+                                            e->cclear_hidden_shader,
+                                            e->cclear_alias_gen,
+                                            e->cclear_alias_gen_valid);
          } else {
-            hk_zclear_note_clear_aspect_ex(
+            hk_zclear_note_clear_aspect_sync(
                cmd, e->image, e->aspects, e->base_array_layer, 1,
                &e->value.depthStencil, e->zclear_exposed, e->layout_hidden,
-               e->zclear_hidden_shader, e->cclear_alias_gen,
+               e->sync_reach, e->zclear_hidden_shader, e->cclear_alias_gen,
                e->cclear_alias_gen_valid);
          }
       }
