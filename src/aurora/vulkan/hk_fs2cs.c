@@ -541,6 +541,7 @@ fs2cs_restore_gfx_desc_snap(struct hk_graphics_state *gfx,
    gfx->shaders_dirty |=
       BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
    gfx->linked_varyings_vs = NULL;
+   gfx->uvs_index_root_synced = false;
 }
 
 static bool
