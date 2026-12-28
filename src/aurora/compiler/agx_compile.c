@@ -4505,18 +4505,11 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_sample_mask_agx: {
       assert(stage == MESA_SHADER_FRAGMENT);
       /* TARGET selects the samples whose coverage or Z/S tests may change.
-       * An empty target has no effect, including after per-sample lowering.
-       * Do not send this identity through the legacy SAMPLE_MASK encoder. */
-      if (b->shader->key->dev.emit_agx3d &&
-          (b->shader->key->fs.nr_samples == 2 ||
-           b->shader->key->fs.nr_samples == 4) &&
-          nir_src_is_const(instr->src[0]) &&
-          nir_src_as_uint(instr->src[0]) == 0)
-         return NULL;
-
-      if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !agx_is_agx3d(&b->shader->key->dev) &&
-          b->shader->key->fs.nr_samples > 1 &&
+       * An empty target has no effect, including after per-sample lowering,
+       * and MOVMSK has no immediate form for it: G17P refused the
+       * sample_mask(0, 0) that ends a discarding explicit-early fragment
+       * whose discards folded away (PengVIn). */
+      if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
           nir_src_is_const(instr->src[0]) &&
           !(nir_src_as_uint(instr->src[0]) & 255))
          return NULL;
@@ -25347,12 +25340,9 @@ agx_nir_interlock_needs_class1(const nir_shader *nir,
             break;
          case nir_intrinsic_sample_mask_agx: {
             if (nir_src_is_const(intr->src[0]) &&
-                nir_src_as_uint(intr->src[0]) == 0)
-               break;
-            if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                !agx_is_agx3d(&key->dev) && key->fs.nr_samples > 1 &&
-                nir_src_is_const(intr->src[0]) &&
-                !(nir_src_as_uint(intr->src[0]) & 255))
+                (nir_src_as_uint(intr->src[0]) == 0 ||
+                 (agx_isa_is_agx3(key->dev.encoding) &&
+                  !(nir_src_as_uint(intr->src[0]) & 255))))
                break;
             const bool force_tests =
                key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
