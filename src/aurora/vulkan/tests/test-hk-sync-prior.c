@@ -23196,6 +23196,183 @@ test_compute_ta_barriers(void)
            c2c->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
            c2c->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
    }
+
+   /* 9. stamp_covered() must include req_cdm_vdm_ta: render -> independent
+    * compute dispatch w/ timestamp -> VERTEX_SHADER -> COMPUTE_SHADER barrier
+    * -> timestamp must NOT fold onto the earlier compute stream that does not
+    * wait on the render (both with and without COMPUTE_TA_BARRIERS, and in
+    * both host-alias and stamp-copy modes). */
+   {
+      struct agx_bo dummy_bo = {0};
+      uint64_t dummy_pool[4] = {0};
+      const struct agx_timestamp_req ts1 = {
+         .handle = 1,
+         .addr = 0x10000,
+         .offset_B = 0,
+         .pool_bo = &dummy_bo,
+         .pool_map = dummy_pool,
+      };
+      const struct agx_timestamp_req ts2 = {
+         .handle = 1,
+         .addr = 0x10008,
+         .offset_B = 8,
+         .pool_bo = &dummy_bo,
+         .pool_map = dummy_pool,
+      };
+
+      for (unsigned ta_barriers = 0; ta_barriers < 2; ++ta_barriers) {
+         for (unsigned host_alias = 0; host_alias < 2; ++host_alias) {
+            struct hk_queue *q = new_ta_queue(true, ta_barriers != 0);
+            struct hk_cmd_buffer *cb = timestamp_cmd(AGX_CHIP_G17S, true);
+            struct hk_device *dev = hk_cmd_buffer_device(cb);
+            if (ta_barriers)
+               dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS;
+            if (host_alias) {
+               dev->dev.params.features |=
+                  DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+               dev->ts_alias_pack_enabled = true;
+            }
+
+            /* Leading ALL_COMMANDS -> COMPUTE_SHADER barrier before R1 gives
+             * the independent compute stream full prior-stream coverage once
+             * stamped without adding graphics-only req[] bits, while leaving
+             * dep[VDM].cut == NULL so stamp_covered() relies on
+             * req_for_kinds(HK_SYNC_STAMP) seeing req_cdm_vdm_ta. */
+            mem_bar_ta(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+            struct hk_cs *r1 = add_render_ta(cb, true, true, false);
+            struct hk_cs *c1 = add(cb, true);
+            c1->stats.cmds = 1;
+            cb->current_cs.cs = c1;
+            hk_sync_write_timestamp(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                    ts1);
+            T("stamp_covered setup: ts1 closes independent C1 without waiting on R1",
+              !cb->current_cs.cs && c1->timestamp.end.handle == ts1.handle &&
+                 c1->timestamp.end.offset_B == ts1.offset_B &&
+                 c1->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+            mem_bar_ta(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+            hk_sync_write_timestamp(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                    ts2);
+
+            struct hk_cs *tail =
+               list_last_entry(&cb->control_streams, struct hk_cs, node);
+            T("stamp_covered does not fold post-VS->CS timestamp onto independent C1",
+              tail != c1 && tail->type == HK_CS_CDM &&
+                 (tail->sync.kind & HK_SYNC_STAMP) &&
+                 tail->timestamp.end.handle == ts2.handle &&
+                 tail->timestamp.end.offset_B == ts2.offset_B &&
+                 hk_cs_end_alias_count(c1) == 0 &&
+                 cb->sync.stamp_copy_count == 0 &&
+                 tail->sync.dep[HK_SYNC_VDM].cut == r1);
+            T("post-VS->CS timestamp carrier resolves VDM barrier on R1 while C1 stays un-stalled",
+              submit(q, cb) &&
+                 c1->sync.resolved.barrier[HK_SYNC_VDM] ==
+                    DRM_ASAHI_BARRIER_NONE &&
+                 tail->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+                 tail->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+         }
+      }
+   }
+
+   /* 10. hk_sync_pre_gfx_wait_all() must include req_cdm_vdm_ta VDM cut and
+    * cross-CB prior after a VERTEX_SHADER -> COMPUTE_SHADER barrier. */
+   for (unsigned ta_barriers = 0; ta_barriers < 2; ++ta_barriers) {
+      struct hk_queue *q = new_ta_queue(true, ta_barriers != 0);
+      struct hk_cmd_buffer *cb = new_cmd();
+      struct hk_cs *r1 = add_render_ta(cb, true, true, false);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      hk_sync_begin_rendering(cb, false);
+      struct hk_cs *pre = add_slot(cb, &cb->current_cs.pre_gfx, true);
+      hk_sync_pre_gfx_wait_all(cb, pre);
+      struct hk_cs *r2 = add_slot(cb, &cb->current_cs.gfx, false);
+      cb->current_cs.pre_gfx = NULL;
+      cb->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cb, false);
+      T("hk_sync_pre_gfx_wait_all keeps VS->CS VDM cut on R1",
+        pre->sync.dep[HK_SYNC_VDM].cut == r1 && submit(q, cb) &&
+           pre->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           pre->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           r2->sync.resolved.barrier[HK_SYNC_CDM] == pre->sync.resolved.index);
+
+      struct hk_queue *qx = new_ta_queue(true, ta_barriers != 0);
+      struct hk_cmd_buffer *s1 = new_cmd();
+      add_render_ta(s1, true, true, false);
+      T("hk_sync_pre_gfx_wait_all cross-CB producer submits", submit(qx, s1));
+      struct hk_cmd_buffer *s2 = new_cmd();
+      mem_bar_ta(s2, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      hk_sync_begin_rendering(s2, false);
+      struct hk_cs *pre2 = add_slot(s2, &s2->current_cs.pre_gfx, true);
+      hk_sync_pre_gfx_wait_all(s2, pre2);
+      add_slot(s2, &s2->current_cs.gfx, false);
+      s2->current_cs.pre_gfx = NULL;
+      s2->current_cs.gfx = NULL;
+      hk_sync_end_rendering(s2, false);
+      T("hk_sync_pre_gfx_wait_all keeps VS->CS cross-CB VDM prior",
+        pre2->sync.dep[HK_SYNC_VDM].prior != 0 && submit(qx, s2) &&
+           pre2->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           pre2->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* 11. g17p_storage_decomp_recording pre-gfx wait-all path must include
+    * req_cdm_vdm_ta VDM cut and cross-CB prior after a VERTEX_SHADER ->
+    * COMPUTE_SHADER barrier. */
+   for (unsigned ta_barriers = 0; ta_barriers < 2; ++ta_barriers) {
+      struct hk_queue *q = new_ta_queue(true, ta_barriers != 0);
+      struct hk_cmd_buffer *cb = new_cmd();
+      struct hk_cs *r1 = add_render_ta(cb, true, true, false);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      hk_sync_begin_rendering(cb, false);
+      cb->state.g17p_storage_decomp_recording = true;
+      struct hk_cs *pre = add_slot(cb, &cb->current_cs.pre_gfx, true);
+      cb->state.g17p_storage_decomp_recording = false;
+      struct hk_cs *r2 = add_slot(cb, &cb->current_cs.gfx, false);
+      cb->current_cs.pre_gfx = NULL;
+      cb->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cb, false);
+      T("g17p_storage_decomp_recording pre-gfx keeps VS->CS VDM cut on R1",
+        pre->sync.dep[HK_SYNC_VDM].cut == r1 && submit(q, cb) &&
+           pre->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           pre->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           r2->sync.resolved.barrier[HK_SYNC_CDM] == pre->sync.resolved.index);
+
+      struct hk_queue *qx = new_ta_queue(true, ta_barriers != 0);
+      struct hk_cmd_buffer *s1 = new_cmd();
+      add_render_ta(s1, true, true, false);
+      T("g17p_storage_decomp_recording cross-CB producer submits",
+        submit(qx, s1));
+      struct hk_cmd_buffer *s2 = new_cmd();
+      mem_bar_ta(s2, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      hk_sync_begin_rendering(s2, false);
+      s2->state.g17p_storage_decomp_recording = true;
+      struct hk_cs *pre2 = add_slot(s2, &s2->current_cs.pre_gfx, true);
+      s2->state.g17p_storage_decomp_recording = false;
+      add_slot(s2, &s2->current_cs.gfx, false);
+      s2->current_cs.pre_gfx = NULL;
+      s2->current_cs.gfx = NULL;
+      hk_sync_end_rendering(s2, false);
+      T("g17p_storage_decomp_recording pre-gfx keeps VS->CS cross-CB VDM prior",
+        pre2->sync.dep[HK_SYNC_VDM].prior != 0 && submit(qx, s2) &&
+           pre2->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           pre2->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+   }
 }
 
 int

@@ -220,6 +220,9 @@ req_for_kinds(const struct hk_cmd_buffer *cmd, uint16_t kinds,
    req_collect_mask(cmd, full_kinds(kinds), dep);
    if (kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET))
       dep_add_deferred(cmd, dep);
+   if ((kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET)) ||
+       (kinds & HK_SYNC_ALL) == HK_SYNC_ALL)
+      dep_max(&dep[HK_SYNC_VDM], &cmd->sync.req_cdm_vdm_ta);
 }
 
 /* The requirement on the next stream of exactly the given destination
