@@ -396,6 +396,7 @@ struct hk_rt_shader_state {
    nir_variable *primitive_id;
    nir_variable *geometry_id_and_flags;
    nir_variable *hit_kind;
+   nir_variable *barycentrics;
    nir_variable *sbt_index;
 
    nir_variable *shader_record_ptr;
@@ -497,6 +498,10 @@ struct hk_rt_compiler {
    bool has_chit;
    bool has_miss;
    bool used_single_hit;
+   bool barycentrics_in_var;
+
+   struct hk_rt_payload_use *payload_use;
+   struct hk_rt_shared_site_liveness *shared_liveness;
 
    struct {
       uint32_t miss_index;
@@ -520,6 +525,9 @@ struct hk_rt_compiler {
    struct hk_rt_callable_context **callable_contexts;
    /* Megakernel variables backed by a descriptor binding (hk_rt_binding_var). */
    struct set *binding_vars;
+   /* Functions (any-hit and entry closest-hit) whose [0, 8) hit attributes live
+    * in state->barycentrics rather than scratch. */
+   struct set *barycentrics_functions;
    /* Per-stage constant_data base offsets (stored as offset + 1) and merged
     * slices for content deduplication across stages and split parts. */
    struct hash_table *stage_const_offsets;
@@ -587,6 +595,8 @@ hk_ray_tracing_state_init(nir_shader *nir, struct hk_rt_compiler *compiler)
    VAR(primitive_id, glsl_uint_type(), "primitive_id");
    VAR(geometry_id_and_flags, glsl_uint_type(), "geometry_id_and_flags");
    VAR(hit_kind, glsl_uint_type(), "hit_kind");
+   if (compiler->barycentrics_in_var)
+      VAR(barycentrics, glsl_vec_type(2), "barycentrics");
    VAR(sbt_index, glsl_uint_type(), "sbt_index");
 
    VAR(shader_record_ptr, glsl_uint64_t_type(), "shader_record_ptr");
@@ -715,6 +725,89 @@ hk_rt_pipeline_uses_tri_pos(const struct hk_ray_tracing_pipeline *pipeline)
       }
    }
    return false;
+}
+
+/* Pure-triangle pipelines whose any-hit and closest-hit stages only read
+ * constant aligned 32-bit hit attributes in [0, 8) (triangle barycentrics) can
+ * keep barycentrics in a shader_temp variable instead of writing and reloading
+ * them through scratch memory on every hit. */
+static bool
+hk_rt_pipeline_barycentrics_in_var(
+   const struct hk_ray_tracing_pipeline *pipeline)
+{
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   bool ok = true;
+
+   for (uint32_t i = 0; i < pipeline->group_count && ok; ++i) {
+      const struct hk_ray_tracing_group *g = &pipeline->groups[i];
+      if (g->isec_index != VK_SHADER_UNUSED_KHR) {
+         ok = false;
+         break;
+      }
+      const uint32_t indices[] = {g->recursive_index, g->ahit_index};
+      for (unsigned j = 0; j < ARRAY_SIZE(indices); ++j) {
+         if (indices[j] == VK_SHADER_UNUSED_KHR)
+            continue;
+         struct hk_rt_stage_nir *s = pipeline->stages[indices[j]];
+         if (!s || s->noop || !s->nir)
+            continue;
+         if (s->nir->info.stage != MESA_SHADER_ANY_HIT &&
+             s->nir->info.stage != MESA_SHADER_CLOSEST_HIT)
+            continue;
+         if (_mesa_set_search(seen, s->nir))
+            continue;
+         _mesa_set_add(seen, s->nir);
+         if (!hk_rt_stage_barycentrics_only(s->nir, HK_RAY_HIT_ATTRIBS_SIZE)) {
+            ok = false;
+            break;
+         }
+      }
+   }
+
+   _mesa_set_destroy(seen, NULL);
+   return ok;
+}
+
+/* Gather payload word liveness once per kernel across only the reachable
+ * stages (this raygen group plus hit/miss/callable groups in the pipeline). */
+static void
+hk_rt_gather_kernel_payload_use(struct hk_rt_compiler *compiler,
+                                const struct hk_ray_tracing_group *raygen_group,
+                                void *mem_ctx)
+{
+   struct hk_ray_tracing_pipeline *pipeline = compiler->pipeline;
+   struct hk_rt_payload_use *use = rzalloc(mem_ctx, struct hk_rt_payload_use);
+   struct set *seen = _mesa_pointer_set_create(NULL);
+
+   if (raygen_group && raygen_group->recursive_index != VK_SHADER_UNUSED_KHR) {
+      struct hk_rt_stage_nir *s =
+         pipeline->stages[raygen_group->recursive_index];
+      if (s && !s->noop && s->nir) {
+         _mesa_set_add(seen, s->nir);
+         hk_rt_payload_gather(s->nir, use);
+      }
+   }
+
+   for (uint32_t i = 0; i < pipeline->group_count; ++i) {
+      const struct hk_ray_tracing_group *g = &pipeline->groups[i];
+      const uint32_t indices[] = {g->recursive_index, g->ahit_index};
+      for (unsigned j = 0; j < ARRAY_SIZE(indices); ++j) {
+         if (indices[j] == VK_SHADER_UNUSED_KHR)
+            continue;
+         struct hk_rt_stage_nir *s = pipeline->stages[indices[j]];
+         if (!s || s->noop || !s->nir)
+            continue;
+         if (raygen_group && s->nir->info.stage == MESA_SHADER_RAYGEN)
+            continue;
+         if (_mesa_set_search(seen, s->nir))
+            continue;
+         _mesa_set_add(seen, s->nir);
+         hk_rt_payload_gather(s->nir, use);
+      }
+   }
+
+   _mesa_set_destroy(seen, NULL);
+   compiler->payload_use = use;
 }
 
 static struct hk_sbt_entry
@@ -1118,16 +1211,30 @@ hk_rt_call_function(nir_builder *b, struct hk_rt_compiler *compiler,
 
       ralloc_free(var_remap);
 
+      struct hash_entry *part =
+         _mesa_hash_table_search(compiler->callable_parts, stage);
+      if (!part && compiler->payload_use) {
+         hk_rt_payload_remove_dead_stores_impl(copy, stage->info.stage,
+                                               compiler->payload_use);
+      }
+
       _mesa_hash_table_insert(compiler->functions[depth],
                               ralloc_memdup(compiler->functions[depth], &key,
                                             sizeof(key)), function);
       _mesa_hash_table_insert(compiler->function_depths, function,
                              (void *)(uintptr_t)depth);
-      struct hash_entry *part =
-         _mesa_hash_table_search(compiler->callable_parts, stage);
       if (part)
          _mesa_hash_table_insert(compiler->callable_functions, function,
                                 part->data);
+      if (compiler->barycentrics_in_var) {
+         const struct hk_rt_callable_part *cpart = part ? part->data : NULL;
+         const bool is_bary_entry =
+            stage->info.stage == MESA_SHADER_ANY_HIT ||
+            (stage->info.stage == MESA_SHADER_CLOSEST_HIT &&
+             (!cpart || cpart->pc < cpart->resume_base));
+         if (is_bary_entry)
+            _mesa_set_add(compiler->barycentrics_functions, function);
+      }
    }
 
    nir_build_call(b, function, 0, NULL);
@@ -1823,8 +1930,8 @@ hk_rt_emit_call(nir_builder *b, struct hk_rt_compiler *compiler,
 /* Preserve invocation state across nested calls. SSA/DCE eliminates fields
  * that the caller never reads after the return; no fixed spill frame is added. */
 struct hk_rt_saved_state {
-   nir_variable *vars[29];
-   nir_def *values[29];
+   nir_variable *vars[32];
+   nir_def *values[32];
    unsigned count;
 };
 
@@ -1850,6 +1957,7 @@ hk_rt_save_state(nir_builder *b, struct hk_rt_shader_state *state)
       state->primitive_id,
       state->geometry_id_and_flags,
       state->hit_kind,
+      state->barycentrics,
       state->sbt_index,
       state->shader_record_ptr,
       state->stack_ptr,
@@ -2410,9 +2518,10 @@ hk_handle_triangle_intersection(nir_builder *b,
    nir_store_var(b, state->accept, nir_imm_true(b), 0x1);
    nir_store_var(b, state->terminate, ray_flags->terminate_on_first_hit, 0x1);
 
-   /* The hit attribute lives at the top of the caller's frame, which is where
-    * an any-hit shader's hitAttributeEXT deref was rewritten to point. */
-   nir_def *barycentrics_offset = nir_load_var(b, state->stack_ptr);
+   /* The hit attribute lives at the top of the caller's frame unless
+    * barycentrics are kept directly in a shader_temp variable. */
+   nir_def *barycentrics_offset =
+      state->barycentrics ? NULL : nir_load_var(b, state->stack_ptr);
 
    nir_def *prev_tmax = nir_load_var(b, state->tmax);
    nir_def *prev_instance_addr = nir_load_var(b, state->instance_addr);
@@ -2421,7 +2530,8 @@ hk_handle_triangle_intersection(nir_builder *b,
       nir_load_var(b, state->geometry_id_and_flags);
    nir_def *prev_hit_kind = nir_load_var(b, state->hit_kind);
    nir_def *prev_barycentrics =
-      nir_load_scratch(b, 2, 32, barycentrics_offset);
+      state->barycentrics ? nir_load_var(b, state->barycentrics)
+                          : nir_load_scratch(b, 2, 32, barycentrics_offset);
 
    nir_store_var(b, state->tmax, intersection->t, 0x1);
    nir_store_var(b, state->instance_addr,
@@ -2441,7 +2551,10 @@ hk_handle_triangle_intersection(nir_builder *b,
                     0x1);
    }
 
-   nir_store_scratch(b, intersection->barycentrics, barycentrics_offset);
+   if (state->barycentrics)
+      nir_store_var(b, state->barycentrics, intersection->barycentrics, 0x3);
+   else
+      nir_store_scratch(b, intersection->barycentrics, barycentrics_offset);
 
    nir_def *sbt_index =
       hk_hit_sbt_index(b, state, intersection->base.geometry_id_and_flags);
@@ -2474,7 +2587,10 @@ hk_handle_triangle_intersection(nir_builder *b,
       nir_store_var(b, state->geometry_id_and_flags,
                     prev_geometry_id_and_flags, 0x1);
       nir_store_var(b, state->hit_kind, prev_hit_kind, 0x1);
-      nir_store_scratch(b, prev_barycentrics, barycentrics_offset);
+      if (state->barycentrics)
+         nir_store_var(b, state->barycentrics, prev_barycentrics, 0x3);
+      else
+         nir_store_scratch(b, prev_barycentrics, barycentrics_offset);
       if (state->primitive_addr)
          nir_store_var(b, state->primitive_addr, prev_primitive_addr, 0x1);
    }
@@ -2790,8 +2906,11 @@ hk_rt_native_load_hit_fields(nir_builder *b, struct hk_rt_compiler *compiler,
       if (load_fields & HK_RT_HIT_FIELD_BARYCENTRICS) {
          nir_def *bary = nir_rq_load(b, 2, 32, q, .committed = committed,
             .ray_query_value = nir_ray_query_value_intersection_barycentrics);
-         nir_store_scratch(b, bary, nir_load_var(b, state->stack_ptr),
-                           .align_mul = 8, .write_mask = 3);
+         if (state->barycentrics)
+            nir_store_var(b, state->barycentrics, bary, 0x3);
+         else
+            nir_store_scratch(b, bary, nir_load_var(b, state->stack_ptr),
+                              .align_mul = 8, .write_mask = 3);
       }
       if (state->tri_pos[0] && (load_fields & HK_RT_HIT_FIELD_TRI_POS)) {
          for (unsigned col = 0; col < 3; ++col) {
@@ -3761,11 +3880,21 @@ hk_hit_object_trace(nir_builder *b, struct hk_rt_compiler *compiler,
    hk_hobj_store(b, hobj, HK_HOBJ_BVH_BASE, accel_struct);
    hk_hobj_store(b, hobj, HK_HOBJ_PRIMITIVE_ADDR, state->primitive_addr ?
                  nir_load_var(b, state->primitive_addr) : nir_imm_int64(b, 0));
-   nir_def *frame = nir_load_var(b, state->stack_ptr);
-   for (unsigned i = 0; i < HK_HOBJ_ATTRIBUTE_WORDS; ++i) {
-      nir_def *word = nir_load_scratch(b, 1, 32, nir_iadd_imm(b, frame, 4 * i),
-                                       .align_mul = 4);
-      nir_store_deref(b, hk_hobj_attribute(b, hobj, i), word, 0x1);
+   if (state->barycentrics) {
+      nir_def *bary = nir_load_var(b, state->barycentrics);
+      for (unsigned i = 0; i < 2; ++i)
+         nir_store_deref(b, hk_hobj_attribute(b, hobj, i),
+                         nir_channel(b, bary, i), 0x1);
+      for (unsigned i = 2; i < HK_HOBJ_ATTRIBUTE_WORDS; ++i)
+         nir_store_deref(b, hk_hobj_attribute(b, hobj, i),
+                         nir_imm_int(b, 0), 0x1);
+   } else {
+      nir_def *frame = nir_load_var(b, state->stack_ptr);
+      for (unsigned i = 0; i < HK_HOBJ_ATTRIBUTE_WORDS; ++i) {
+         nir_def *word = nir_load_scratch(b, 1, 32, nir_iadd_imm(b, frame, 4 * i),
+                                          .align_mul = 4);
+         nir_store_deref(b, hk_hobj_attribute(b, hobj, i), word, 0x1);
+      }
    }
    if (compiler->native_agx) {
       assert(native_query);
@@ -3852,11 +3981,17 @@ hk_hit_object_execute(nir_builder *b, struct hk_rt_compiler *compiler,
                           hk_hobj_load(b, hobj, HK_HOBJ_TRI_POS_0 + col), 0x7);
       }
       nir_store_var(b, state->traversal.hit, nir_ieq_imm(b, kind, HK_HOBJ_HIT), 0x1);
-      nir_def *frame = nir_load_var(b, state->stack_ptr);
-      for (unsigned i = 0; i < HK_HOBJ_ATTRIBUTE_WORDS; ++i) {
-         nir_store_scratch(b, nir_load_deref(b, hk_hobj_attribute(b, hobj, i)),
-                           nir_iadd_imm(b, frame, 4 * i), .align_mul = 4,
-                           .write_mask = 0x1);
+      if (state->barycentrics) {
+         nir_def *b0 = nir_load_deref(b, hk_hobj_attribute(b, hobj, 0));
+         nir_def *b1 = nir_load_deref(b, hk_hobj_attribute(b, hobj, 1));
+         nir_store_var(b, state->barycentrics, nir_vec2(b, b0, b1), 0x3);
+      } else {
+         nir_def *frame = nir_load_var(b, state->stack_ptr);
+         for (unsigned i = 0; i < HK_HOBJ_ATTRIBUTE_WORDS; ++i) {
+            nir_store_scratch(b, nir_load_deref(b, hk_hobj_attribute(b, hobj, i)),
+                              nir_iadd_imm(b, frame, 4 * i), .align_mul = 4,
+                              .write_mask = 0x1);
+         }
       }
       hk_rt_dispatch_hit_or_miss(b, compiler, flags, sbt_index);
    }
@@ -4124,6 +4259,28 @@ hk_rt_cont_hoist_builtin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* Hoist constant triangle hit-attribute loads ([0, 8)) to a closest-hit
+ * stage's entry block before nir_lower_shader_calls().  Part 0 then reads
+ * state->barycentrics directly in registers, and any resume part that uses
+ * barycentrics after a nested trace automatically reloads the spilled SSA
+ * value from its continuation frame (>= HK_RAY_HIT_ATTRIBS_SIZE). */
+static bool
+hk_rt_cont_hoist_barycentrics(nir_builder *b, nir_intrinsic_instr *intr,
+                              void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_scratch ||
+       !nir_src_is_const(intr->src[0]))
+      return false;
+   const uint32_t off = nir_src_as_uint(intr->src[0]);
+   if (off >= HK_RAY_HIT_ATTRIBS_SIZE)
+      return false;
+   b->cursor = nir_before_impl(b->impl);
+   nir_def *imm = nir_imm_int(b, off);
+   nir_src_rewrite(&intr->src[0], imm);
+   nir_instr_move(nir_after_def(imm), &intr->instr);
+   return true;
+}
+
 static bool
 hk_rt_cont_splits(const nir_shader *stage)
 {
@@ -4257,14 +4414,6 @@ hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx,
    unsigned next_pc = HK_RT_CONT_PC_FIRST_PART, object = 0;
    unsigned next_leaf = HK_RT_CONT_PC_FIRST_LEAF;
 
-   struct hk_rt_payload_use *payloads = rzalloc(ctx, struct hk_rt_payload_use);
-   for (unsigned i = 0; i < pipeline->stage_count; ++i) {
-      nir_shader *stage = pipeline->stages[i]->nir;
-      if (!only_raygen || stage->info.stage != MESA_SHADER_RAYGEN ||
-          stage == only_raygen)
-         hk_rt_payload_gather(stage, payloads);
-   }
-
    for (unsigned i = 0; i < pipeline->stage_count; ++i) {
       nir_shader *stage = pipeline->stages[i]->nir;
       const uint32_t own = stage->scratch_size;
@@ -4284,10 +4433,18 @@ hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx,
 
       nir_shader *entry = nir_shader_clone(ctx, stage);
       /* The stack is in memory, where nothing else finds these stores. */
-      if (hk_rt_payload_remove_dead_stores(entry, payloads))
+      if (hk_rt_payload_remove_dead_stores(entry, compiler->payload_use))
          NIR_PASS(_, entry, nir_opt_dce);
       NIR_PASS(_, entry, nir_shader_intrinsics_pass, hk_rt_cont_hoist_builtin,
                nir_metadata_control_flow, &compiler->native_agx);
+      if (compiler->barycentrics_in_var &&
+          stage->info.stage == MESA_SHADER_CLOSEST_HIT) {
+         entry->scratch_size = MAX2(entry->scratch_size,
+                                    HK_RAY_HIT_ATTRIBS_SIZE);
+         NIR_PASS(_, entry, nir_shader_intrinsics_pass,
+                  hk_rt_cont_hoist_barycentrics, nir_metadata_control_flow,
+                  NULL);
+      }
       nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(entry)) {
          if (var->data.ray_query || var->data.hit_object)
             var->name = ralloc_asprintf(entry, "hk.cont.object%u", object++);
@@ -4992,6 +5149,66 @@ hk_rt_scan_trace_sites(nir_shader *raygen, uint64_t ahit_instrs,
  * raygen and its callees keep their frames, so scratch offsets stay constant
  * and the payload and hit attributes still end up in registers.
  */
+/* Whether word `w` of a trace payload at raygen byte offset `payload` must be
+ * copied into (`to_window = true`) or back from (`to_window = false`) the
+ * shared-site payload window. */
+static bool
+hk_rt_shared_site_word_needed(const struct hk_rt_payload_use *use,
+                              const struct hk_rt_shared_site_liveness *liveness,
+                              uint32_t payload, uint32_t w, bool to_window)
+{
+   if (!use || !liveness || !liveness->valid)
+      return true;
+   if (w >= liveness->window_words || (payload & 3))
+      return false;
+
+   const uint32_t frame_w = payload / 4 + w;
+   const bool raygen_reads =
+      frame_w >= HK_RT_FRAME_WORDS || BITSET_TEST(liveness->raygen_reads, frame_w);
+   const bool need_back = BITSET_TEST(use->callee_writes, w) && raygen_reads;
+   return to_window ? (BITSET_TEST(use->callee_reads, w) || need_back)
+                    : need_back;
+}
+
+static uint32_t
+hk_rt_shared_site_copy_limit_words(
+   const struct hk_rt_shared_site_liveness *liveness, uint32_t payload,
+   uint32_t raygen_locals)
+{
+   if (payload >= raygen_locals)
+      return 0;
+   uint32_t limit = (raygen_locals - payload) / 4;
+   if (liveness && liveness->valid)
+      limit = MIN2(limit, liveness->window_words);
+   return limit;
+}
+
+static uint32_t
+hk_rt_shared_site_copy_ops(const struct hk_rt_payload_use *use,
+                           const struct hk_rt_shared_site_liveness *liveness,
+                           uint32_t payload, uint32_t raygen_locals,
+                           bool to_window)
+{
+   const uint32_t limit =
+      hk_rt_shared_site_copy_limit_words(liveness, payload, raygen_locals);
+   uint32_t ops = 0;
+   for (uint32_t w = 0; w < limit;) {
+      if (!hk_rt_shared_site_word_needed(use, liveness, payload, w,
+                                         to_window)) {
+         ++w;
+         continue;
+      }
+      uint32_t count = 1;
+      while (count < 4 && w + count < limit &&
+             hk_rt_shared_site_word_needed(use, liveness, payload, w + count,
+                                           to_window))
+         ++count;
+      ++ops;
+      w += count;
+   }
+   return ops;
+}
+
 static bool
 hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
                         const struct hk_ray_tracing_group *raygen_group)
@@ -5051,6 +5268,13 @@ hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
       _mesa_hash_table_create(ctx, _mesa_hash_string, _mesa_key_string_equal);
 
    nir_shader *entry = nir_shader_clone(ctx, raygen);
+   if (compiler->payload_use &&
+       hk_rt_payload_remove_dead_stores(entry, compiler->payload_use))
+      NIR_PASS(_, entry, nir_opt_dce);
+   struct hk_rt_shared_site_liveness *liveness =
+      rzalloc(ctx, struct hk_rt_shared_site_liveness);
+   hk_rt_payload_shared_site_liveness(entry, compiler->payload_use, liveness);
+
    NIR_PASS(_, entry, nir_shader_intrinsics_pass, hk_rt_cont_hoist_builtin,
             nir_metadata_control_flow, &compiler->native_agx);
    unsigned object = 0;
@@ -5068,29 +5292,12 @@ hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
    uint32_t count = 0;
    nir_lower_shader_calls(entry, &options, &resumes, &count, ctx);
 
-   /* Each part repeats all of raygen that may run after its trace. With traces
-    * in a loop, that can be more code than the callees save. If inlining is
-    * too long anyway, the choice is between these parts and continuations,
-    * which have the same parts and need a stack in memory. */
-   uint64_t parts = hk_rt_stage_instrs(entry);
-   for (unsigned j = 0; j < count; ++j)
-      parts += hk_rt_stage_instrs(resumes[j]);
-   if (!(args.constant & BITFIELD_BIT(10))) {
-      /* Around each trace, hk_rt_shared_site_copy_payload() copies the locals
-       * from the payload on, one word at a time with four instructions. */
-      parts += (uint64_t)count * 2 *
-               (raygen->scratch_size - MIN2(min_payload, raygen->scratch_size));
-   }
-   inlined += hk_rt_stage_instrs(raygen);
-   if (inlined <= HK_RT_MAX_INLINED_INSTRS &&
-       !hk_rt_shared_site_pays(inlined, parts + shared)) {
+   struct util_dynarray site_payloads;
+   util_dynarray_init(&site_payloads, ctx);
+   if (!util_dynarray_resize_zero(&site_payloads, uint32_t, count)) {
       ralloc_free(ctx);
       return false;
    }
-
-   util_dynarray_init(&compiler->site_payloads, ctx);
-   if (!util_dynarray_resize_zero(&compiler->site_payloads, uint32_t, count))
-      return false;
    for (unsigned j = 0; j <= count; ++j) {
       nir_foreach_block(block, nir_shader_get_entrypoint(j ? resumes[j - 1] : entry)) {
          nir_foreach_instr(instr, block) {
@@ -5099,13 +5306,45 @@ hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic != nir_intrinsic_rt_trace_ray)
                continue;
-            if (!nir_src_is_const(intr->src[10]))
+            if (!nir_src_is_const(intr->src[10])) {
+               ralloc_free(ctx);
                return false;
-            *util_dynarray_element(&compiler->site_payloads, uint32_t,
+            }
+            *util_dynarray_element(&site_payloads, uint32_t,
                                    nir_intrinsic_call_idx(intr)) =
                nir_src_as_uint(intr->src[10]);
          }
       }
+   }
+
+   /* Each part repeats all of raygen that may run after its trace. With traces
+    * in a loop, that can be more code than the callees save. If inlining is
+    * too long anyway, the choice is between these parts and continuations,
+    * which have the same parts and need a stack in memory. */
+   const uint32_t raygen_locals = ALIGN_POT(raygen->scratch_size, 4);
+   uint64_t parts = hk_rt_stage_instrs(entry);
+   for (unsigned j = 0; j < count; ++j)
+      parts += hk_rt_stage_instrs(resumes[j]);
+   if (!(args.constant & BITFIELD_BIT(10))) {
+      /* Around each trace, hk_rt_shared_site_copy_payload() copies only live
+       * payload words in contiguous runs of up to four dwords (four
+       * instructions per vector copy). */
+      for (unsigned j = 0; j < count; ++j) {
+         const uint32_t payload =
+            *util_dynarray_element(&site_payloads, uint32_t, j);
+         parts += 4 * (uint64_t)hk_rt_shared_site_copy_ops(
+                         compiler->payload_use, liveness, payload,
+                         raygen_locals, true);
+         parts += 4 * (uint64_t)hk_rt_shared_site_copy_ops(
+                         compiler->payload_use, liveness, payload,
+                         raygen_locals, false);
+      }
+   }
+   inlined += hk_rt_stage_instrs(raygen);
+   if (inlined <= HK_RT_MAX_INLINED_INSTRS &&
+       !hk_rt_shared_site_pays(inlined, parts + shared)) {
+      ralloc_free(ctx);
+      return false;
    }
 
    uint32_t frame = 0;
@@ -5117,8 +5356,10 @@ hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
          .nir = j ? resumes[j - 1] : entry,
          .context = ctx, .pc = j, .resume_base = 1,
       };
-      if (!hk_rt_cont_objects_local(part->nir, part->pc, objects))
+      if (!hk_rt_cont_objects_local(part->nir, part->pc, objects)) {
+         ralloc_free(ctx);
          return false;
+      }
       part->nir->scratch_size = frame;
       util_dynarray_append(&ctx->parts, part);
       _mesa_hash_table_insert(compiler->callable_parts, part->nir, part);
@@ -5130,24 +5371,29 @@ hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
       MAX3(ALIGN_POT(frames.intersection, 16) + frames.any_hit,
            frames.closest_hit, frames.miss), 16);
    compiler->callee_base = ALIGN_POT(frame, 16);
-   compiler->raygen_locals = ALIGN_POT(raygen->scratch_size, 4);
+   compiler->raygen_locals = raygen_locals;
    uint32_t window = 0;
    if (args.constant & BITFIELD_BIT(10)) {
       /* All payloads are in one place: use them there. */
       compiler->payload_window = min_payload - compiler->callee_base;
    } else {
       compiler->payload_window = leaf;
-      window = ALIGN_POT(compiler->raygen_locals -
-                         MIN2(min_payload, compiler->raygen_locals), 16);
+      uint32_t window_bytes =
+         compiler->raygen_locals - MIN2(min_payload, compiler->raygen_locals);
+      if (liveness->valid)
+         window_bytes = MIN2(window_bytes, liveness->window_words * 4);
+      window = ALIGN_POT(window_bytes, 16);
    }
    compiler->shared_stack_size = compiler->callee_base + leaf + window;
    compiler->site_args = args;
+   compiler->site_payloads = site_payloads;
+   compiler->shared_liveness = liveness;
    compiler->cont = ctx;
    return true;
 }
 
-/* Copy the locals from the payload on between raygen's frame and the window
- * that callees see.  What else moves along is unchanged. */
+/* Copy only the live payload words between raygen's frame and the window that
+ * callees see, vectorizing contiguous runs up to four dwords. */
 static void
 hk_rt_shared_site_copy_payload(nir_builder *b, struct hk_rt_compiler *compiler,
                                uint32_t payload, bool to_window)
@@ -5155,15 +5401,35 @@ hk_rt_shared_site_copy_payload(nir_builder *b, struct hk_rt_compiler *compiler,
    if (compiler->site_args.constant & BITFIELD_BIT(10))
       return;
 
+   const uint32_t limit = hk_rt_shared_site_copy_limit_words(
+      compiler->shared_liveness, payload, compiler->raygen_locals);
    nir_def *callee = nir_load_var(b, compiler->state.stack_ptr);
-   for (uint32_t off = payload; off < compiler->raygen_locals; off += 4) {
+   for (uint32_t w = 0; w < limit;) {
+      if (!hk_rt_shared_site_word_needed(compiler->payload_use,
+                                         compiler->shared_liveness, payload, w,
+                                         to_window)) {
+         ++w;
+         continue;
+      }
+      uint32_t count = 1;
+      while (count < 4 && w + count < limit &&
+             hk_rt_shared_site_word_needed(compiler->payload_use,
+                                           compiler->shared_liveness, payload,
+                                           w + count, to_window))
+         ++count;
+
+      const uint32_t off = payload + w * 4;
       nir_def *own = nir_iadd_imm(b, callee,
                                   (int32_t)(off - compiler->callee_base));
-      nir_def *window = nir_iadd_imm(
-         b, callee, compiler->payload_window + off - payload);
+      nir_def *window =
+         nir_iadd_imm(b, callee, compiler->payload_window + w * 4);
       nir_store_scratch(
-         b, nir_load_scratch(b, 1, 32, to_window ? own : window, .align_mul = 4),
-         to_window ? window : own, .align_mul = 4, .write_mask = 0x1);
+         b,
+         nir_load_scratch(b, count, 32, to_window ? own : window,
+                          .align_mul = 4),
+         to_window ? window : own, .align_mul = 4,
+         .write_mask = BITFIELD_MASK(count));
+      w += count;
    }
 }
 
@@ -5557,8 +5823,30 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       break;
 
    /* Ray tracing stack lowering: every stage's scratch access is relative to
-    * its own frame. */
+    * its own frame, except pure-triangle barycentrics held in a shader_temp. */
    case nir_intrinsic_load_scratch:
+      if (state->barycentrics &&
+          _mesa_set_search(compiler->barycentrics_functions,
+                           b->impl->function) &&
+          nir_src_is_const(intr->src[0])) {
+         const uint32_t off = nir_src_as_uint(intr->src[0]);
+         if (off < HK_RAY_HIT_ATTRIBS_SIZE) {
+            const uint32_t bytes =
+               (intr->def.bit_size / 8) * intr->def.num_components;
+            assert(intr->def.bit_size == 32 && (off & 3) == 0 &&
+                   off + bytes <= 8);
+            nir_def *bary = nir_load_var(b, state->barycentrics);
+            const unsigned base = off / 4;
+            if (intr->def.num_components == 2) {
+               assert(base == 0);
+               def = bary;
+            } else {
+               assert(intr->def.num_components == 1);
+               def = nir_channel(b, bary, base);
+            }
+            break;
+         }
+      }
       nir_src_rewrite(&intr->src[0],
                       nir_iadd(b, hk_rt_frame(b, compiler), intr->src[0].ssa));
       return true;
@@ -6770,6 +7058,7 @@ hk_compile_rt_kernel_as(
                                       MESA_SHADER_CLOSEST_HIT),
       .has_miss = hk_rt_pipeline_runs(pipeline, HK_RT_GROUP_RECURSIVE,
                                       MESA_SHADER_MISS),
+      .barycentrics_in_var = hk_rt_pipeline_barycentrics_in_var(pipeline),
       .max_depth = hk_rt_reachable_depth(
          pipeline, create_info->maxPipelineRayRecursionDepth),
    };
@@ -6788,8 +7077,10 @@ hk_compile_rt_kernel_as(
    compiler.callable_contexts = rzalloc_array(b->shader,
       struct hk_rt_callable_context *, compiler.max_depth + 1);
    compiler.binding_vars = _mesa_pointer_set_create(b->shader);
+   compiler.barycentrics_functions = _mesa_pointer_set_create(b->shader);
    compiler.stage_const_offsets = _mesa_pointer_hash_table_create(b->shader);
    util_dynarray_init(&compiler.const_slices, b->shader);
+   hk_rt_gather_kernel_payload_use(&compiler, raygen_group, b->shader);
 
    /* Deeper pipelines, and those whose inlined megakernel would copy 64-bit
     * float code, run as continuations unless a ray query or hit object lives
@@ -7134,6 +7425,7 @@ hk_compile_rt_kernel_as(
       _mesa_hash_table_destroy(compiler.function_depths, NULL);
       _mesa_hash_table_destroy(compiler.callable_parts, NULL);
       _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+      _mesa_set_destroy(compiler.barycentrics_functions, NULL);
       _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
       util_dynarray_fini(&compiler.const_slices);
       ralloc_free(b->shader);
@@ -7188,6 +7480,7 @@ hk_compile_rt_kernel_as(
    _mesa_hash_table_destroy(compiler.function_depths, NULL);
    _mesa_hash_table_destroy(compiler.callable_parts, NULL);
    _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+   _mesa_set_destroy(compiler.barycentrics_functions, NULL);
    _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
    util_dynarray_fini(&compiler.const_slices);
 
