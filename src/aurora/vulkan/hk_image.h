@@ -200,6 +200,13 @@ struct hk_image {
     * passes and sampled reads stay compressed; storage descriptors pack
     * uncompressed and decompress lazily on barrier/storage-shader use. */
    bool g17p_storage_decomp;
+   /* The vk_zero_vram option is on. */
+   bool zero_vram;
+   /* vk_zero_vram: a transition of a private color attachment out of
+    * VK_IMAGE_LAYOUT_UNDEFINED is one out of
+    * VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT, which writes nothing on Gen10. Not
+    * for g17p_storage_decomp, whose reset keeps the old body. */
+   bool undefined_reads_zero;
    /* Atomic count of live entries for this image in dev_st->mem_binds. */
    uint32_t g17p_storage_mem_bind_count;
    uint32_t g17p_storage_dev_dirty;

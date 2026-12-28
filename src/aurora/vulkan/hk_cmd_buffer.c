@@ -4524,6 +4524,17 @@ hk_image_range_has_compressed_level(const struct hk_image *image,
    return false;
 }
 
+/* Use the zero-initialized path to set up compression metadata. */
+static VkImageLayout
+hk_image_barrier_old_layout(const struct hk_image *image,
+                            const VkImageMemoryBarrier2 *bar)
+{
+   return image->undefined_reads_zero &&
+                bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
+             ? VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
+             : bar->oldLayout;
+}
+
 /* Whether an image barrier requires compression metadata initialization on
  * this queue:
  *
@@ -4545,16 +4556,17 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
       return false;
 
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   const VkImageLayout old_layout = hk_image_barrier_old_layout(image, bar);
    bool needs_init = false;
 
-   if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+   if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED &&
        bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
       if ((image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
           image->planes[0].layout.compressed &&
           !hk_chip_supports_compressed_storage_pbe(chip)) {
          needs_init = true;
       }
-   } else if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+   } else if (old_layout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
               bar->newLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
               bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
       if (!hk_chip_zeroed_compression_reads_zero(chip) &&
@@ -4701,8 +4713,10 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
        * it in a fragment shader after a barrier whose only destination
        * stage is the compute shader). Order every later command after the
        * solid-zero metadata, as if the barrier named ALL_COMMANDS. */
+      VK_FROM_HANDLE(hk_image, image, bar->image);
       VkImageMemoryBarrier2 b = *bar;
-      if (b.oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+      if (hk_image_barrier_old_layout(image, bar) ==
+          VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
          b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
       after_indirect |= brl_sync_transition_kinds(
@@ -4881,8 +4895,8 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
-      const bool zero_init =
-         bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
+      const bool zero_init = hk_image_barrier_old_layout(image, bar) ==
+                             VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
       const bool tracked = brl_discard_init_can_overlap_clear(
          cmd, &batch, image, &bar->subresourceRange, zero_init);
       if (zero_init) {

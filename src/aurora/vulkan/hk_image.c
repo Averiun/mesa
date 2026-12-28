@@ -1920,6 +1920,8 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
       vk_find_struct_const(pCreateInfo->pNext,
                            IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   image->zero_vram = hk_physical_device_instance(hk_device_physical(dev))
+                         ->drirc.debug.zero_vram;
 
    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -2203,6 +2205,13 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       if (!image->disjoint)
          implicit_plane_cursor_B = MAX2(implicit_plane_cursor_B, plane_end_B);
    }
+
+   image->undefined_reads_zero =
+      image->zero_vram &&
+      (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+      image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+      !image->vk.external_handle_types && !image->swapchain_memory &&
+      image->planes[0].layout.compressed && !image->g17p_storage_decomp;
 
    return VK_SUCCESS;
 }
