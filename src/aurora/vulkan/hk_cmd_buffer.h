@@ -3773,6 +3773,11 @@ struct hk_cs {
     * render-pass entry, fs2cs join, or a barrier that chains from
     * pending_gfx_chain back to CDM/indirect/host. */
    bool pending_gfx_visibility_flush;
+   /* AGX3 CDM: set alongside pending_gfx_visibility_flush when the deferred
+    * barrier came strictly from optimal-image COLOR_ATT -> graphics shader
+    * read barriers on an FS2CS stream, so disjoint FS2CS passes can check
+    * pending_img_flush_bloom instead of flushing unconditionally. */
+   bool pending_gfx_vis_images_only;
    /* AGX3 CDM: set alongside pending_gfx_visibility_flush when alias_scope was
     * true at the deferred barrier, so the eventual flush keeps memory scope
     * even if live aliases drop before stream close. */
@@ -5659,6 +5664,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_image_write_flush = false;
       a->pending_img_flush_bloom = 0;
       a->pending_gfx_visibility_flush = false;
+      a->pending_gfx_vis_images_only = false;
       a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
@@ -5723,6 +5729,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_image_write_flush = false;
       a->pending_img_flush_bloom = 0;
       a->pending_gfx_visibility_flush = false;
+      a->pending_gfx_vis_images_only = false;
       a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
@@ -7924,6 +7931,8 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
          : 0;
    uint64_t access_bloom = 0;
    uint64_t write_bloom = 0;
+   const struct hk_device *dev =
+      hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
    uint32_t active_sets =
       (desc->bound_sets_mask | desc->push_active) & (read_sets | write_sets);
    u_foreach_bit(idx, active_sets) {
@@ -7942,6 +7951,21 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
             if (want_write)
                write_bloom = UINT64_MAX;
             continue;
+         }
+         const uint64_t alias_state = push->cs_img_alias_state;
+         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen,
+                                   __ATOMIC_ACQUIRE)) {
+               if (want_read)
+                  access_bloom = UINT64_MAX;
+               if (want_write)
+                  write_bloom = UINT64_MAX;
+               continue;
+            }
+            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                         alias_state - 1);
          }
          if (want_read) {
             if (push->cs_img_unsafe)
@@ -7963,6 +7987,22 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
             if (want_write)
                write_bloom = UINT64_MAX;
             continue;
+         }
+         const uint64_t alias_state =
+            __atomic_load_n(&set->cs_img_alias_state, __ATOMIC_ACQUIRE);
+         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen,
+                                   __ATOMIC_ACQUIRE)) {
+               if (want_read)
+                  access_bloom = UINT64_MAX;
+               if (want_write)
+                  write_bloom = UINT64_MAX;
+               continue;
+            }
+            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                         alias_state - 1);
          }
          if (want_read) {
             if (__atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
@@ -12269,21 +12309,53 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                : (needed_sets & ~(uint32_t)cs->sync.read_img_sets_scanned);
          if (to_scan) {
             uint64_t gfx_bloom = 0;
+            const struct hk_device *dev = hk_cmd_buffer_device(cmd);
             uint32_t active_sets =
                (desc->bound_sets_mask | desc->push_active) & to_scan;
             u_foreach_bit(s, active_sets) {
                if (desc->push_active & BITFIELD_BIT(s)) {
-                  if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+                  const struct hk_push_descriptor_set *push = desc->push[s];
+                  if (!push) {
                      gfx_bloom = UINT64_MAX;
                      break;
                   }
-                  gfx_bloom |= desc->push[s]->gfx_img_bloom;
+                  if (push->gfx_img_unsafe) {
+                     const uint64_t alias_state = push->gfx_img_alias_state;
+                     if (push->gfx_img_alias_unsafe ||
+                         alias_state == HK_VS_IMG_ALIAS_NONE ||
+                         alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                         (alias_state - 1) !=
+                            __atomic_load_n(&dev->image_va_alias_gen,
+                                            __ATOMIC_ACQUIRE)) {
+                        gfx_bloom = UINT64_MAX;
+                        break;
+                     }
+                     hk_sync_note_alias_att_bloom(cmd, alias_state - 1);
+                     gfx_bloom |= push->gfx_img_alias_bloom;
+                  }
+                  gfx_bloom |= push->gfx_img_bloom;
                } else {
                   const struct hk_descriptor_set *set = desc->sets[s];
-                  if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-                      __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                  if (!set || !set->layout || set->layout->has_uab_gfx_images) {
                      gfx_bloom = UINT64_MAX;
                      break;
+                  }
+                  if (__atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                     const uint64_t alias_state = __atomic_load_n(
+                        &set->gfx_img_alias_state, __ATOMIC_ACQUIRE);
+                     if (__atomic_load_n(&set->gfx_img_alias_unsafe,
+                                         __ATOMIC_RELAXED) ||
+                         alias_state == HK_VS_IMG_ALIAS_NONE ||
+                         alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                         (alias_state - 1) !=
+                            __atomic_load_n(&dev->image_va_alias_gen,
+                                            __ATOMIC_ACQUIRE)) {
+                        gfx_bloom = UINT64_MAX;
+                        break;
+                     }
+                     hk_sync_note_alias_att_bloom(cmd, alias_state - 1);
+                     gfx_bloom |= __atomic_load_n(&set->gfx_img_alias_bloom,
+                                                  __ATOMIC_RELAXED);
                   }
                   gfx_bloom |=
                      __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);

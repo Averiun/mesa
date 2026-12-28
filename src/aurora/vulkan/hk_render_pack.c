@@ -1514,6 +1514,8 @@ hk_render_pack_vdm_stream_refusal(const struct hk_cmd_buffer *cmd,
       return "acceleration structure";
    if (cs->sync.brl_transition)
       return "layout transition";
+   if (cs->sync.cdm_ro_fallback.cut || cs->sync.cdm_ro_fallback.prior)
+      return "cdm ro fallback";
    return NULL;
 }
 
@@ -3632,6 +3634,18 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
                                     dst->sync.dep_cdm_vdm_ta.cut->sync.kind,
                                     UINT64_MAX);
             dst->sync.dep_cdm_vdm_ta.cut = NULL;
+         }
+      }
+      if (dst->sync.cdm_ro_fallback.cut) {
+         struct hk_cs *mapped = find_slice_copy(
+            dst->sync.cdm_ro_fallback.cut, first_orig, last_orig, cs_storage);
+         if (mapped) {
+            dst->sync.cdm_ro_fallback.cut = mapped;
+         } else {
+            hk_sync_dep_merge_prior(&dst->sync.cdm_ro_fallback,
+                                    dst->sync.cdm_ro_fallback.cut->sync.kind,
+                                    UINT64_MAX);
+            dst->sync.cdm_ro_fallback.cut = NULL;
          }
       }
 

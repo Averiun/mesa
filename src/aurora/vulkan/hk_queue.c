@@ -8722,6 +8722,17 @@ hk_queue_materialize_ts_aliases(
                   dst_cs->sync.skip_fallback[sq], old_map, new_map, cb_streams);
             }
          }
+         if (dst_cs->sync.cdm_ro_fallback.cut) {
+            struct hk_cs *car = hk_ts_mat_last_carrier_up_to(
+               dst_cs->sync.cdm_ro_fallback.cut, old_map, car_prefix,
+               cb_streams);
+            dst_cs->sync.cdm_ro_fallback.cut = hk_ts_mat_remap_cs(
+               dst_cs->sync.cdm_ro_fallback.cut, old_map, new_map, cb_streams);
+            if (car) {
+               dst_cs->sync.cdm_ro_fallback.cut = hk_sync_later(
+                  dst_cs->sync.cdm_ro_fallback.cut, car);
+            }
+         }
          if (dst_cs->sync.dep_cdm_vdm_ta.cut) {
             struct hk_cs *car = hk_ts_mat_last_carrier_up_to(
                dst_cs->sync.dep_cdm_vdm_ta.cut, old_map, car_prefix,

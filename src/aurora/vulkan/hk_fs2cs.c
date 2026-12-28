@@ -836,8 +836,10 @@ fs2cs_pass_writes_read_image(const struct hk_sync_state *st,
  * the caller then sets pending_att_flush again after the launch, unless the
  * launch flushed the stream. */
 bool
-hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
-                         struct hk_cs *open_cs, bool overlaps_open_cs)
+hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
+                               const struct hk_cs *vdm_cs,
+                               struct hk_cs *open_cs, bool overlaps_open_cs,
+                               uint64_t read_bloom, uint64_t write_bloom)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -891,9 +893,23 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       return att_deferred;
    }
 
+   const uint64_t eff_pending_bloom =
+      open_cs->pending_img_flush_bloom ? open_cs->pending_img_flush_bloom
+                                       : UINT64_MAX;
+   const uint64_t pass_access_bloom =
+      read_bloom | (write_bloom ? write_bloom : UINT64_MAX);
+   const bool pending_bloom_overlaps =
+      alias_scope || open_cs->pending_gfx_visibility_alias ||
+      open_cs->has_unflushed_sparse_xfer_dst || open_cs->unflushed_avail ||
+      (eff_pending_bloom & pass_access_bloom) != 0;
+   const bool gfx_vis_needs_flush =
+      open_cs->pending_gfx_visibility_flush &&
+      (!open_cs->pending_gfx_vis_images_only || pending_bloom_overlaps);
+   const bool img_write_needs_flush =
+      open_cs->pending_image_write_flush && pending_bloom_overlaps;
+
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
-       open_cs->pending_gfx_visibility_flush ||
-       open_cs->pending_image_write_flush ||
+       gfx_vis_needs_flush || img_write_needs_flush ||
        (open_cs->pending_xfer_visibility_flush &&
         open_cs->has_unflushed_sparse_xfer_dst) ||
        (open_cs->pending_att_flush && !att_deferred)) {
@@ -918,6 +934,7 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
             cmd, open_cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
       open_cs->pending_att_flush = false;
       open_cs->pending_gfx_visibility_flush = false;
+      open_cs->pending_gfx_vis_images_only = false;
       open_cs->pending_gfx_visibility_alias = false;
       open_cs->pending_image_write_flush = false;
       open_cs->pending_img_flush_bloom = 0;
@@ -926,6 +943,14 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
 
    open_cs->pending_att_flush = false;
    return att_deferred;
+}
+
+bool
+hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
+                         struct hk_cs *open_cs, bool overlaps_open_cs)
+{
+   return hk_fs2cs_order_in_stream_bloom(cmd, vdm_cs, open_cs, overlaps_open_cs,
+                                         UINT64_MAX, UINT64_MAX);
 }
 
 static bool
@@ -2764,20 +2789,55 @@ hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
    }
 
    uint64_t gfx_bloom = 0;
+   const struct hk_device *dev =
+      hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
    uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
    u_foreach_bit(s, active_sets) {
       if (desc->push_active & BITFIELD_BIT(s)) {
-         if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (!push) {
             gfx_bloom = UINT64_MAX;
             break;
          }
-         gfx_bloom |= desc->push[s]->gfx_img_bloom;
+         if (push->gfx_img_unsafe) {
+            const uint64_t alias_state = push->gfx_img_alias_state;
+            if (push->gfx_img_alias_unsafe ||
+                alias_state == HK_VS_IMG_ALIAS_NONE ||
+                alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen,
+                                   __ATOMIC_ACQUIRE)) {
+               gfx_bloom = UINT64_MAX;
+               break;
+            }
+            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                         alias_state - 1);
+            gfx_bloom |= push->gfx_img_alias_bloom;
+         }
+         gfx_bloom |= push->gfx_img_bloom;
       } else {
          const struct hk_descriptor_set *set = desc->sets[s];
-         if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-             __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+         if (!set || !set->layout || set->layout->has_uab_gfx_images) {
             gfx_bloom = UINT64_MAX;
             break;
+         }
+         if (__atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+            const uint64_t alias_state =
+               __atomic_load_n(&set->gfx_img_alias_state, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&set->gfx_img_alias_unsafe,
+                                __ATOMIC_RELAXED) ||
+                alias_state == HK_VS_IMG_ALIAS_NONE ||
+                alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen,
+                                   __ATOMIC_ACQUIRE)) {
+               gfx_bloom = UINT64_MAX;
+               break;
+            }
+            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                         alias_state - 1);
+            gfx_bloom |=
+               __atomic_load_n(&set->gfx_img_alias_bloom, __ATOMIC_RELAXED);
          }
          gfx_bloom |= __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
       }
@@ -3802,19 +3862,32 @@ fs2cs_dispatch_prepared(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!reset_ok)
       return false;
 
+   uint64_t dispatch_read_bloom = p->read_bloom;
+   if (p->uses_stencil || (p->cdm_ro_stages && dispatch_read_bloom == 0) ||
+       p->fs2cs_cs->info.reads_texel_buffers ||
+       p->fs2cs_cs->info.writes_texel_buffers ||
+       cmd->state.gfx.descriptors.buffer_active != 0)
+      dispatch_read_bloom = UINT64_MAX;
+   cmd->state.fs2cs.dispatch_read_bloom = dispatch_read_bloom;
+   cmd->state.fs2cs.has_dispatch_read_bloom = true;
+
+   bool ok;
    if (agx2) {
-      return hk_fs2cs_dispatch_agx2(cmd, cs, p->fs2cs_cs, p->root_alloc.gpu,
-                                    p->tiles_x, p->tiles_y, p->wg_sz,
-                                    dispatch_record_out);
-   }
-   if (agx_chip_hal300_path(dev->dev.chip)) {
-      return hk_fs2cs_dispatch_m5(cmd, cs, p->fs2cs_cs, &p->root_copy,
+      ok = hk_fs2cs_dispatch_agx2(cmd, cs, p->fs2cs_cs, p->root_alloc.gpu,
+                                  p->tiles_x, p->tiles_y, p->wg_sz,
+                                  dispatch_record_out);
+   } else if (agx_chip_hal300_path(dev->dev.chip)) {
+      ok = hk_fs2cs_dispatch_m5(cmd, cs, p->fs2cs_cs, &p->root_copy,
+                                p->root_alloc.gpu, p->tiles_x, p->tiles_y,
+                                p->wg_sz, dispatch_record_out);
+   } else {
+      ok = hk_fs2cs_dispatch_g17p(cmd, cs, p->fs2cs_cs, &p->root_copy,
                                   p->root_alloc.gpu, p->tiles_x, p->tiles_y,
                                   p->wg_sz, dispatch_record_out);
    }
-   return hk_fs2cs_dispatch_g17p(cmd, cs, p->fs2cs_cs, &p->root_copy,
-                                 p->root_alloc.gpu, p->tiles_x, p->tiles_y,
-                                 p->wg_sz, dispatch_record_out);
+   cmd->state.fs2cs.has_dispatch_read_bloom = false;
+   cmd->state.fs2cs.dispatch_read_bloom = 0;
+   return ok;
 }
 
 bool
@@ -3930,8 +4003,24 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
        * this pass overlaps an attachment already written by open_cs, or when
        * an internal hk_sync_barrier() cut on open_cs bypassed
        * hk_CmdPipelineBarrier2() (leaving app_dispatch_end armed). */
-      const bool att_deferred =
-         hk_fs2cs_order_in_stream(cmd, vdm_cs, open_cs, overlaps_open_cs);
+      uint64_t pass_read_bloom =
+         (any_uses_stencil || (cdm_ro_stages && read_bloom == 0) ||
+          gfx->descriptors.buffer_active != 0)
+            ? UINT64_MAX
+            : read_bloom;
+      uint64_t pass_write_bloom = hk_fs2cs_color_att_write_bloom(cmd);
+      for (uint32_t d = 0; d < draw_count; ++d) {
+         if ((prep[d].cdm_ro_stages && prep[d].read_bloom == 0) ||
+             prep[d].fs2cs_cs->info.reads_texel_buffers ||
+             prep[d].fs2cs_cs->info.writes_texel_buffers) {
+            pass_read_bloom = UINT64_MAX;
+            if (prep[d].fs2cs_cs->info.writes_texel_buffers)
+               pass_write_bloom = UINT64_MAX;
+         }
+      }
+      const bool att_deferred = hk_fs2cs_order_in_stream_bloom(
+         cmd, vdm_cs, open_cs, overlaps_open_cs, pass_read_bloom,
+         pass_write_bloom);
       const void *const last_flush = open_cs->strong_flush_end;
 
       bool dispatched = true;

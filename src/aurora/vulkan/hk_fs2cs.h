@@ -439,6 +439,11 @@ struct hk_fs2cs_pending {
    VkClearRect carried_clear_rect;
    int32_t carried_clear_x0, carried_clear_y0;
    int32_t carried_clear_x1, carried_clear_y1;
+   /* Transient read-image bloom passed from fs2cs_dispatch_prepared() into
+    * hk_fs2cs_dispatch_m5()/hk_fs2cs_dispatch_g17p() without changing their
+    * ABI (which unit tests wrap via -Wl,--wrap=). */
+   uint64_t dispatch_read_bloom;
+   bool has_dispatch_read_bloom;
 };
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
@@ -843,6 +848,11 @@ bool hk_fs2cs_hold_barrier(struct hk_cmd_buffer *cmd,
 void hk_fs2cs_release_end_slow(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *next,
                                bool compute_follows);
+bool hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
+                                    const struct hk_cs *vdm_cs,
+                                    struct hk_cs *open_cs,
+                                    bool overlaps_open_cs, uint64_t read_bloom,
+                                    uint64_t write_bloom);
 bool hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd,
                               const struct hk_cs *vdm_cs,
                               struct hk_cs *open_cs, bool overlaps_open_cs);

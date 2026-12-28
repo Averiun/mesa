@@ -1047,6 +1047,10 @@ struct hk_sync_stream {
     * render started, applied retroactively if an in-pass query/timestamp
     * requires execution ordering. */
    struct hk_cs *att_barrier_fallback;
+   /* Deferred compute -> graphics read-only image barrier watermark saved when
+    * this render started so submit-time alias_att_bloom_stale degrades
+    * tracked-ALIAS_BIT cdm_ro_img_barriers[] safely to full waits. */
+   struct hk_sync_dep cdm_ro_fallback;
    /* hk_sync_state::barrier_skip when this graphics stream was created or last
     * continued (hk_sync_merge_rendering()): the stream waits for the part of
     * it that its attachments conflict with, and for all of it once it writes
