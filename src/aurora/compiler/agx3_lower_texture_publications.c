@@ -2398,7 +2398,7 @@ agx3_cleanup_single_use_texture_publications(agx_context *ctx)
 }
 
 bool
-agx3_fuse_fma_texture_publications(agx_context *ctx)
+agx3_fuse_fma_texture_publications_ex(agx_context *ctx, bool *liveness_valid)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    if ((enc != AGX_ISA_ENCODING_AGX3B &&
@@ -2574,7 +2574,11 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          continue;
 
       if (!measured) {
-         agx_compute_liveness(ctx);
+         if (!liveness_valid || !*liveness_valid) {
+            agx_compute_liveness(ctx);
+            if (liveness_valid)
+               *liveness_valid = true;
+         }
          agx_demand_info_init(&demand_info, ctx, false);
          agx_foreach_block(ctx, block) {
             demand = MAX2(demand, agx_calc_block_register_demand(ctx, block,
@@ -2659,7 +2663,11 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       }
       }
    }
-   progress |= cleanup_single_use_texture_publications(ctx, false);
+   if (cleanup_single_use_texture_publications(ctx, false)) {
+      progress = true;
+      if (liveness_valid)
+         *liveness_valid = false;
+   }
 
    if (measured)
       agx_demand_info_fini(&demand_info);
@@ -2670,6 +2678,12 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
    if (defs != stack_defs)
       free(defs);
    return progress;
+}
+
+bool
+agx3_fuse_fma_texture_publications(agx_context *ctx)
+{
+   return agx3_fuse_fma_texture_publications_ex(ctx, NULL);
 }
 
 static bool
@@ -2808,7 +2822,7 @@ inline_staging_consumer(const agx_context *ctx, const agx_instr *I)
  * the intermediate GPR and the staging COPY without allocating an extra
  * publication resource or scoreboard slot. */
 bool
-agx3_fuse_inline_staging(agx_context *ctx)
+agx3_fuse_inline_staging_ex(agx_context *ctx, bool *liveness_valid)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
@@ -3067,7 +3081,11 @@ agx3_fuse_inline_staging(agx_context *ctx)
             continue;
 
          if (!measured) {
-            agx_compute_liveness(ctx);
+            if (!liveness_valid || !*liveness_valid) {
+               agx_compute_liveness(ctx);
+               if (liveness_valid)
+                  *liveness_valid = true;
+            }
             agx_demand_info_init(&demand_info, ctx, false);
             agx_foreach_block(ctx, block) {
                demand = MAX2(demand,
@@ -3359,6 +3377,12 @@ agx3_fuse_inline_staging(agx_context *ctx)
    if (defs != stack_defs)
       free(defs);
    return progress;
+}
+
+bool
+agx3_fuse_inline_staging(agx_context *ctx)
+{
+   return agx3_fuse_inline_staging_ex(ctx, NULL);
 }
 
 /* Post-RA, agx_spill may rematerialize a bindless handle load or insert
