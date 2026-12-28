@@ -10097,16 +10097,17 @@ remat_readonly_local_loads(agx_context *ctx, signed target, agx_block **hot,
             agx_block *U = blk_by_idx[bi];
             if (!U)
                continue;
-            bool phi_use = false;
+            bool preload_use = false;
             int32_t first_pos = -1;
             int32_t upos = 0;
             agx_foreach_instr_in_block(U, UI) {
-               if (UI->op == AGX_OPCODE_PHI) {
+               if (agx_opcodes_info[UI->op].schedule_class ==
+                   AGX_SCHEDULE_CLASS_PRELOAD) {
                   agx_foreach_ssa_src(UI, s) {
                      const unsigned sv = UI->src[s].value;
                      for (unsigned j = 0; j < cand.nr_chans; ++j) {
                         if (sv == cand.chans[j])
-                           phi_use = true;
+                           preload_use = true;
                      }
                   }
                } else {
@@ -10124,7 +10125,7 @@ remat_readonly_local_loads(agx_context *ctx, signed target, agx_block **hot,
                }
                upos++;
             }
-            if (phi_use) {
+            if (preload_use) {
                ok = false;
                break;
             }
@@ -10236,7 +10237,8 @@ remat_readonly_local_loads(agx_context *ctx, signed target, agx_block **hot,
             bool used_chan[4] = {false};
 
             agx_foreach_instr_in_block(U, UI) {
-               if (UI->op == AGX_OPCODE_PHI)
+               if (agx_opcodes_info[UI->op].schedule_class ==
+                   AGX_SCHEDULE_CLASS_PRELOAD)
                   continue;
                agx_foreach_ssa_src(UI, s) {
                   const unsigned sv = UI->src[s].value;
@@ -10261,7 +10263,11 @@ remat_readonly_local_loads(agx_context *ctx, signed target, agx_block **hot,
                while (lead < 6u && ins_pt->link.prev != &U->instructions) {
                   agx_instr *prev =
                      list_entry(ins_pt->link.prev, agx_instr, link);
-                  if (prev->op == AGX_OPCODE_PHI ||
+                  const enum agx_schedule_class psc =
+                     agx_opcodes_info[prev->op].schedule_class;
+                  if (psc == AGX_SCHEDULE_CLASS_PRELOAD ||
+                      psc == AGX_SCHEDULE_CLASS_INVALID ||
+                      prev->op == AGX_OPCODE_BEGIN_CF ||
                       instr_after_logical_end(prev) ||
                       instr_may_modify_or_sync_local_mem(prev))
                      break;
@@ -10305,7 +10311,8 @@ remat_readonly_local_loads(agx_context *ctx, signed target, agx_block **hot,
             }
 
             agx_foreach_instr_in_block(U, UI) {
-               if (UI->op == AGX_OPCODE_PHI)
+               if (agx_opcodes_info[UI->op].schedule_class ==
+                   AGX_SCHEDULE_CLASS_PRELOAD)
                   continue;
                agx_foreach_ssa_src(UI, s) {
                   const unsigned sv = UI->src[s].value;

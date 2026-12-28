@@ -1119,4 +1119,219 @@ TEST(RematHighPressureChains, ReadonlyLocalLoadRejectsAtomicSharedLoadFromNir)
    }
 }
 
+TEST(RematHighPressureChains, ReadonlyLocalLoadDoesNotHoistBeforeElse)
+{
+   /* Direct IR regression: when a consumer of a read-only local_load sits
+    * within the 6-instruction backward lead window of an else-arm entry
+    * (ELSE_FCMP / ELSE_ICMP), the cloned local_load and split must stay
+    * strictly after the else-entry instruction so agx_validate() passes and
+    * the load runs only after else-arm lanes are enabled. */
+   for (bool use_fcmp : {true, false}) {
+      SCOPED_TRACE(use_fcmp ? "else_fcmp" : "else_icmp");
+      void *mem = ralloc_context(NULL);
+      agx_builder *tb = agx_test_builder(mem);
+      agx_context *ctx = tb->shader;
+      struct agx_shader_key key = {};
+      struct agx_shader_info info = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G15S;
+      ctx->key = &key;
+      ctx->out = &info;
+      ctx->stage = MESA_SHADER_COMPUTE;
+      ctx->occupancy_remat_cap = 104;
+
+      agx_block *b_def = agx_start_block(ctx);
+      agx_block *b_hot = agx_test_block(ctx);
+      agx_block *b_else = agx_test_block(ctx);
+      agx_block *b_merge = agx_test_block(ctx);
+      agx_block_add_successor(b_def, b_hot);
+      agx_block_add_successor(b_def, b_else);
+      agx_block_add_successor(b_hot, b_else);
+      agx_block_add_successor(b_else, b_merge);
+
+      agx_builder db = agx_init_builder(ctx, agx_after_block(b_def));
+      agx_index base = agx_preload(&db, agx_register(0, AGX_SIZE_64));
+      agx_index off = agx_preload(&db, agx_register(4, AGX_SIZE_16));
+      agx_index seed = agx_preload(&db, agx_register(6, AGX_SIZE_32));
+      agx_local_store(&db, seed, off, agx_immediate(0), AGX_FORMAT_I32, 0x1);
+      agx_threadgroup_barrier(&db);
+
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_local_load_to(&db, v, off, agx_immediate(0), AGX_FORMAT_I32, 0xf);
+      agx_instr *sp = agx_split(&db, 4, v);
+      agx_index c[4];
+      for (unsigned j = 0; j < 4; ++j) {
+         c[j] = agx_temp(ctx, AGX_SIZE_32);
+         sp->dest[j] = c[j];
+      }
+      agx_index early = agx_fadd(&db, seed, c[0]);
+      agx_if_icmp(&db, early, agx_zero(), 1, AGX_ICOND_UEQ, false, b_else);
+
+      agx_builder hb = agx_init_builder(ctx, agx_after_block(b_hot));
+      agx_index acc = emit_load_burst(&hb, base, early, 54);
+      agx_device_store(&hb, acc, base, agx_immediate(252), AGX_FORMAT_I32, 1, 0,
+                       false);
+
+      agx_builder eb = agx_init_builder(ctx, agx_after_block(b_else));
+      agx_instr *else_cf =
+         use_fcmp ? agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1,
+                                  AGX_FCOND_EQ, false, b_merge)
+                  : agx_else_icmp(&eb, agx_zero(), agx_zero(), 1,
+                                  AGX_ICOND_UEQ, false, b_merge);
+      agx_index pad0 = agx_fadd(&eb, early, seed);
+      agx_index pad1 = agx_fadd(&eb, pad0, seed);
+      agx_instr *first_use =
+         agx_fadd_to(&eb, agx_temp(ctx, AGX_SIZE_32), pad1, c[1]);
+      agx_index out = agx_fadd(&eb, first_use->dest[0], c[2]);
+      out = agx_fadd(&eb, out, c[3]);
+      agx_device_store(&eb, out, base, agx_immediate(256), AGX_FORMAT_I32, 1, 0,
+                       false);
+
+      agx_builder mb = agx_init_builder(ctx, agx_after_block(b_merge));
+      agx_pop_exec(&mb, 1);
+      agx_stop(&mb);
+
+      agx_validate(ctx, "before readonly local_load else remat");
+      EXPECT_TRUE(agx_remat_high_pressure_chains(ctx));
+      agx_validate(ctx, "after readonly local_load else remat");
+
+      EXPECT_EQ(count_local_loads_in_block(b_def), 1u);
+      EXPECT_EQ(count_local_loads_in_block(b_else), 1u);
+      EXPECT_EQ(info.remat_readonly_local_loads, 1u);
+      EXPECT_EQ(agx_first_instr(b_else), else_cf);
+
+      int else_pos = -1, load_pos = -1, split_pos = -1, use_pos = -1;
+      int pos = 0;
+      agx_foreach_instr_in_block(b_else, I) {
+         if (I == else_cf)
+            else_pos = pos;
+         else if (I->op == AGX_OPCODE_LOCAL_LOAD && load_pos < 0)
+            load_pos = pos;
+         else if (I->op == AGX_OPCODE_SPLIT && split_pos < 0)
+            split_pos = pos;
+         else if (I == first_use)
+            use_pos = pos;
+         pos++;
+      }
+      EXPECT_EQ(else_pos, 0);
+      EXPECT_GT(load_pos, else_pos);
+      EXPECT_GT(split_pos, load_pos);
+      EXPECT_LT(split_pos, use_pos);
+
+      ralloc_free(mem);
+   }
+}
+
+TEST(RematHighPressureChains, ReadonlyLocalLoadElseBlockFromNir)
+{
+   /* End-to-end NIR compute shader on AGX3 targets (G15S / G17S / G18G):
+    * load a vec4 from shared memory, use channel 0 before a high-pressure
+    * block, and consume channels 1..3 near the top of a downstream else-arm
+    * so v.yzw is live-through the high-pressure block and the cloned
+    * local_load + split must land strictly after else_fcmp with agx_validate()
+    * enabled. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE((unsigned)chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "readonly-local-load-else");
+      b.shader->info.shared_size = 256;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_def *off = nir_ishl_imm(&b, nir_iand_imm(&b, lid, 3), 4);
+      nir_def *v =
+         nir_load_shared(&b, 4, 32, off, .base = 0, .align_mul = 16);
+      nir_def *early = nir_iadd(&b, lid, nir_channel(&b, v, 0));
+      nir_def *cond = nir_ine_imm(&b, early, 0x7fffffff);
+
+      nir_def *hot_sum = early;
+      nir_if *nif = nir_push_if(&b, cond);
+      {
+         constexpr unsigned NV = 11;
+         constexpr unsigned NS = 2;
+         nir_def *vloads[NV];
+         nir_def *sloads[NS];
+         nir_def *row =
+            nir_iadd(&b, base, nir_u2u64(&b, nir_imul_imm(&b, lid, 256)));
+         for (unsigned i = 0; i < NV; ++i) {
+            nir_def *a = nir_iadd_imm(&b, row, (uint64_t)i * 16);
+            vloads[i] = nir_load_global(&b, 4, 32, a, .align_mul = 16);
+         }
+         for (unsigned i = 0; i < NS; ++i) {
+            nir_def *a =
+               nir_iadd_imm(&b, row, (uint64_t)NV * 16 + (uint64_t)i * 4);
+            sloads[i] = nir_load_global(&b, 1, 32, a, .align_mul = 4);
+         }
+         nir_def *p1 = nir_imm_float(&b, 0.0f);
+         for (unsigned i = 0; i < NV; ++i) {
+            nir_def *xy = nir_fadd(&b, nir_channel(&b, vloads[i], 0),
+                                   nir_channel(&b, vloads[i], 1));
+            nir_def *zw = nir_fadd(&b, nir_channel(&b, vloads[i], 2),
+                                   nir_channel(&b, vloads[i], 3));
+            p1 = nir_fadd(&b, p1, nir_fadd(&b, xy, zw));
+         }
+         for (unsigned i = 0; i < NS; ++i)
+            p1 = nir_fadd(&b, p1, sloads[i]);
+         nir_def *p2 = p1;
+         for (unsigned i = 0; i < NV; ++i) {
+            nir_def *m = nir_fmax(&b, vloads[i], p1);
+            nir_def *xy = nir_fadd(&b, nir_channel(&b, m, 0),
+                                   nir_channel(&b, m, 1));
+            nir_def *zw = nir_fadd(&b, nir_channel(&b, m, 2),
+                                   nir_channel(&b, m, 3));
+            p2 = nir_fadd(&b, p2, nir_fadd(&b, xy, zw));
+         }
+         for (unsigned i = 0; i < NS; ++i)
+            p2 = nir_fadd(&b, p2, nir_fmax(&b, sloads[i], p1));
+         hot_sum = nir_iadd(&b, early, nir_f2u32(&b, p2));
+      }
+      nir_pop_if(&b, nif);
+      nir_def *merged = nir_if_phi(&b, hot_sum, early);
+
+      nir_def *cond2 = nir_ine_imm(&b, merged, 0x12345678);
+      nir_if *nif2 = nir_push_if(&b, cond2);
+      {
+         nir_store_global(&b, merged, nir_iadd_imm(&b, base, 508),
+                          .write_mask = 1, .align_mul = 4);
+      }
+      nir_push_else(&b, nif2);
+      {
+         nir_def *out = nir_iadd(&b, merged, nir_channel(&b, v, 1));
+         out = nir_iadd(&b, out, nir_channel(&b, v, 2));
+         out = nir_iadd(&b, out, nir_channel(&b, v, 3));
+         nir_store_global(&b, out, nir_iadd_imm(&b, base, 512), .write_mask = 1,
+                          .align_mul = 4);
+      }
+      nir_pop_if(&b, nif2);
+
+      agx_preprocess_nir_m5_chip(b.shader, chip);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      key.has_scratch = true;
+      struct agx_shader_part part = {};
+
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.remat_readonly_local_loads, 0u)
+         << "chip=" << (unsigned)chip << " nr_gprs=" << part.info.nr_gprs
+         << " shared_loads=" << part.info.shared_loads;
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */
