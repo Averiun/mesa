@@ -17378,10 +17378,47 @@ agx_nir_opt_shared_tile_bounds(nir_shader *nir)
    return progress;
 }
 
+static bool
+agx_lower_fminmax_with_fp_ctrl(nir_shader *nir, bool signed_zero_select,
+                               bool ftz_only)
+{
+   bool progress = false;
+   NIR_PASS(progress, nir, agx_nir_opt_open_coded_fminmax_sz);
+   NIR_PASS(progress, nir, nir_opt_fp_math_ctrl);
+   if (signed_zero_select)
+      NIR_PASS(progress, nir, agx_nir_lower_fminmax_signed_zero, ftz_only);
+   if (nir->options->lower_fminmax_signed_zero) {
+      bool has_sz_minmax = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if ((alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
+                   nir_alu_instr_is_signed_zero_preserve(alu)) {
+                  has_sz_minmax = true;
+                  break;
+               }
+            }
+            if (has_sz_minmax)
+               break;
+         }
+         if (has_sz_minmax)
+            break;
+      }
+      if (has_sz_minmax)
+         NIR_PASS(progress, nir, nir_lower_alu);
+   }
+   NIR_PASS(progress, nir, agx_nir_lower_fminmax, ftz_only);
+   return progress;
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool discard_word, bool m5,
-                 bool g18_scans, bool g18_ftz, bool checked_offsets,
+                 bool g18_scans, bool g18_ftz, bool signed_zero_select,
+                 bool checked_offsets,
                  uint16_t *preamble_size, uint8_t *ts_count, uint8_t *ss_count,
                  const struct agx_shader_key *dma_key,
                  struct agx_shader_info *dma_info,
@@ -17448,7 +17485,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          agx_factor_loop_mac(nir, g18_scans);
       }
       if (epilog_has_alu)
-         NIR_PASS(_, nir, agx_nir_lower_fminmax, agx3b || m5);
+         agx_lower_fminmax_with_fp_ctrl(nir, signed_zero_select, agx3b || m5);
       goto pre_preamble;
    }
 
@@ -18257,9 +18294,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
-    * should work on unlowered fmin/fmax.
+    * should work on unlowered fmin/fmax. Run nir_opt_fp_math_ctrl first so
+    * interstage/FS no_signed_zero and loop-unrolled defs drop signed-zero
+    * preservation before lowering.
     */
-   NIR_PASS(pre_fuse_dirty, nir, agx_nir_lower_fminmax, agx2 || agx3b || m5);
+   pre_fuse_dirty |= agx_lower_fminmax_with_fp_ctrl(nir, signed_zero_select,
+                                                    agx2 || agx3b || m5);
+
+   /* Fold redundant finite-partner / nonzero mulz zero guards before preamble
+    * formation hides operand definitions inside load_preamble, without
+    * splitting fmin_agx(fabs(a), fabs(b)) == 0.0 (which waits for post-CSE
+    * agx_nir_opt_fmulz_abs_min right before isel so split feq booleans stay
+    * fused into fcmpsel instead of extending live ranges). */
+   NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_fmulz_guards_early);
 
    /* The AGX3B fp32 ALU flushes denormal operands itself (measured on G17P),
     * so a shader's hand-written flush before such a reader is redundant. */
@@ -18711,7 +18758,8 @@ pre_preamble:
          NIR_PASS(_, nir, nir_opt_dce);
       }
    }
-   NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
+   late_progress |= agx_lower_fminmax_with_fp_ctrl(nir, signed_zero_select,
+                                                   agx2_late || agx3b || m5);
 
    /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
     * even on every generation, so shaders declaring RoundingModeRTZ(32) lower
@@ -27923,6 +27971,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
 
    NIR_PASS(_, nir, agx_nir_lower_f16dot2_fadd);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    if (!post_lower) {
       if (g17p || native_fragment_depth) {
          NIR_PASS(_, nir, nir_shader_alu_pass,
@@ -27936,13 +27985,15 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                      nir->info.float_controls_execution_mode, 32))
          NIR_PASS(_, nir, agx_nir_lower_g18_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
-      /* On the AGX3 paths (agx_chip_agx3_path()), defer
-       * agx_nir_lower_fminmax_signed_zero to agx_run_nir_prelude() (after I/O
-       * lowering, pipeline output no_signed_zero marking, and inter-stage
-       * varying linking) so shaders whose outputs cannot distinguish -0 from +0
-       * fold fmin/fmax into native fsat / fmin/fmax instead of fcmpsel. */
-      if (signed_zero_select)
-         NIR_PASS(_, nir, nir_opt_fp_math_ctrl);
+      /* Canonicalize vkd3d-proton open-coded signed-zero min/max idioms and
+       * drop redundant preserve_signed_zero flags before nir_lower_alu and
+       * the algebraic optimization loop. On signed_zero_select chips, keep
+       * surviving 32-bit signed-zero fmin/fmax unlowered until
+       * agx_optimize_nir so algebraic folding, varying linking, and loop
+       * unrolling see compact fmin/fmax ops. */
+      NIR_PASS(_, nir, agx_nir_opt_open_coded_fminmax_sz);
+      NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+      NIR_PASS(_, nir, nir_opt_fp_math_ctrl);
    }
    NIR_PASS(_, nir, nir_lower_alu);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
@@ -28014,6 +28065,42 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       NIR_PASS(_, nir, nir_opt_undef);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
+      /* Deduplicate identical scalar load_const instructions within each block
+       * (e.g. zero offsets emitted by nir_lower_io / hk_lower_nir) so the
+       * post-lower move pass matches the CSE'd constant layout. */
+      nir_foreach_function_impl(impl, nir) {
+         bool dedup = false;
+         nir_foreach_block(block, impl) {
+            nir_load_const_instr *seen[16];
+            unsigned num_seen = 0;
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_load_const)
+                  continue;
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               if (lc->def.num_components != 1)
+                  continue;
+               nir_load_const_instr *match = NULL;
+               for (unsigned i = 0; i < num_seen; i++) {
+                  if (seen[i]->def.bit_size == lc->def.bit_size &&
+                      nir_const_value_as_uint(seen[i]->value[0],
+                                              lc->def.bit_size) ==
+                         nir_const_value_as_uint(lc->value[0],
+                                                 lc->def.bit_size)) {
+                     match = seen[i];
+                     break;
+                  }
+               }
+               if (match) {
+                  nir_def_rewrite_uses(&lc->def, &match->def);
+                  nir_instr_remove(&lc->instr);
+                  dedup = true;
+               } else if (num_seen < ARRAY_SIZE(seen)) {
+                  seen[num_seen++] = lc;
+               }
+            }
+         }
+         nir_progress(dedup, impl, nir_metadata_control_flow);
+      }
 #ifndef NDEBUG
       agx_assert_post_lower_invariants(nir, g17p, m5, g18g);
 #endif
@@ -38599,11 +38686,8 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
    nir->options = agx3_options;
 
    if (!pre_preamble_optimized) {
-      if (is_agx3) {
+      if (is_agx3)
          NIR_PASS(_, nir, nir_opt_fp_math_ctrl);
-         NIR_PASS(_, nir, agx_nir_lower_fminmax_signed_zero, true);
-         NIR_PASS(_, nir, nir_lower_alu);
-      }
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_printf_buffer,
                nir_metadata_control_flow, (void *)&key->dev);
 
@@ -39083,13 +39167,15 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       agx_is_agx3d(&key->dev) &&
       nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 32);
 
+   const bool signed_zero_select = is_agx3;
+
    unsigned coarse_main_instrs = 0;
    if (!post_opt_skip) {
       agx_optimize_nir(
          nir, key->dev.soft_fault, uniform_atomics,
          key->dev.encoding == AGX_ISA_ENCODING_AGX3B, discard_word,
          key->dev.encoding == AGX_ISA_ENCODING_AGX3C,
-         key->dev.emit_agx3d, g18_ftz, key->checked_offsets,
+         key->dev.emit_agx3d, g18_ftz, signed_zero_select, key->checked_offsets,
          form_preamble ? &info->push_count : NULL,
          (form_preamble && key->promote_textures) ? &info->texture_state_count
                                                  : NULL,
