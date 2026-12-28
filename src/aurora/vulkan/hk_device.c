@@ -1633,6 +1633,18 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_dispatch_table_from_entrypoints(
       &dev->cmd_dispatch, &vk_common_device_entrypoints, false);
 
+   /* A vk_cmd_enqueue trampoline calls cmd_dispatch on primaries: where that
+    * has no function, leave the entry point NULL, so vkGetDeviceProcAddr
+    * reports the hole instead of handing out a jump to address 0. Every
+    * other entry in dispatch_table is also in cmd_dispatch. */
+   PFN_vkVoidFunction *disp = (PFN_vkVoidFunction *)&dispatch_table;
+   const PFN_vkVoidFunction *cmd_disp =
+      (const PFN_vkVoidFunction *)&dev->cmd_dispatch;
+   for (unsigned i = 0; i < sizeof(dispatch_table) / sizeof(*disp); i++) {
+      if (!cmd_disp[i])
+         disp[i] = NULL;
+   }
+
    const uint64_t heap_capacity = pdev->mem_heaps[0].capacity;
    hk_code_heap_init(&dev->code_heap, heap_capacity);
    dev->dev.code_alloc = hk_code_alloc_linked;
