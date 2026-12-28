@@ -2035,11 +2035,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_USC, &cmd->uploader.usc.bos);
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_ROOT, &cmd->uploader.root.bos);
    hk_cmd_pool_free_large_bos(pool, &cmd->pool_large_bos);
-   list_for_each_entry_safe(struct hk_vdm_allocation, allocation,
-                            &cmd->vdm_allocations, link) {
-      list_del(&allocation->link);
-      hk_cmd_pool_free_vdm_span(pool, allocation);
-   }
+   hk_cmd_pool_free_vdm_span_list(pool, &cmd->vdm_allocations);
 
    list_for_each_entry_safe(struct hk_cs, it, &cmd->control_streams, node) {
       list_del(&it->node);

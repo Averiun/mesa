@@ -421,11 +421,15 @@ VkResult hk_cmd_pool_alloc_ioto_span_size(struct hk_cmd_pool *pool,
                                           struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
                                 struct hk_vdm_allocation *allocation);
+void hk_cmd_pool_free_ioto_span_list(struct hk_cmd_pool *pool,
+                                     struct list_head *spans);
 VkResult hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,
                                     uint64_t alignment, struct agx_ptr *ptr,
                                     struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
                                struct hk_vdm_allocation *allocation);
+void hk_cmd_pool_free_vdm_span_list(struct hk_cmd_pool *pool,
+                                    struct list_head *spans);
 void hk_cmd_gpu_begin(const struct hk_cmd_buffer *cmd,
                       struct hk_cmd_gpu_build *build);
 VkResult hk_cmd_gpu_alloc(struct hk_cmd_buffer *cmd,
@@ -438,6 +442,7 @@ void hk_cmd_gpu_abort(struct hk_cmd_buffer *cmd,
                       struct hk_cmd_gpu_build *build);
 void hk_device_free_span(struct hk_device *dev,
                          struct hk_vdm_allocation *allocation);
+void hk_device_free_span_list(struct hk_device *dev, struct list_head *spans);
 void hk_device_finish_vdm_slabs(struct hk_device *dev);
 void hk_device_init_cmd_bos(struct hk_device *dev);
 void hk_device_finish_cmd_bos(struct hk_device *dev);
