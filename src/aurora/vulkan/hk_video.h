@@ -139,6 +139,7 @@ struct hk_video_cmd {
          uint32_t quality_level;
       } control;
       struct {
+         VkVideoCodecOperationFlagBitsKHR op;
          struct hk_buffer *dst_buffer;
          uint64_t dst_offset;
          uint64_t dst_range;

@@ -1063,6 +1063,8 @@ static uint32_t
 hk_dec_build_ref_mask(const VkVideoReferenceSlotInfoKHR *ref_slots,
                       uint32_t ref_slot_count)
 {
+   if (!ref_slots)
+      return 0;
    uint32_t mask = 0;
    for (uint32_t i = 0; i < ref_slot_count; i++) {
       int32_t slot = ref_slots[i].slotIndex;
@@ -1600,6 +1602,8 @@ hk_v4l2_dec_decode_h264(
    if (pic->flags.complementary_field_pair)
       v_dp.flags |= V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC;
 
+   if (!ref_slots)
+      ref_slot_count = 0;
    uint32_t dpb_count = 0;
    for (uint32_t i = 0; i < ref_slot_count && dpb_count < 16u; i++) {
       const VkVideoDecodeH264DpbSlotInfoKHR *slot_info =
@@ -2264,6 +2268,8 @@ hk_v4l2_dec_decode_hevc(
    uint8_t dpb_index_of_slot[HK_V4L2_DEC_MAX_DPB_SLOTS];
    memset(dpb_index_of_slot, 0xff, sizeof(dpb_index_of_slot));
 
+   if (!ref_slots)
+      ref_slot_count = 0;
    uint32_t dpb_count = 0;
    for (uint32_t i = 0; i < ref_slot_count && dpb_count < 16u; i++) {
       int32_t slot = ref_slots[i].slotIndex;
@@ -2824,9 +2830,7 @@ hk_v4l2_dec_decode_av1(
    if (!tiles)
       return -ENOMEM;
 
-   uint32_t tcols = (pic->pTileInfo && pic->pTileInfo->TileCols)
-                       ? pic->pTileInfo->TileCols
-                       : 1u;
+   uint32_t tcols = v_fr.tile_info.tile_cols ? v_fr.tile_info.tile_cols : 1u;
    for (uint32_t i = 0; i < tile_count; i++) {
       tiles[i].tile_offset = tile_offsets[i];
       tiles[i].tile_size = tile_sizes[i];

@@ -3215,6 +3215,211 @@ test_v4l2_dec_cmd_validation(void)
 
    hk_cmd_buffer_ops.destroy(vk_cmd);
    hk_DestroyQueryPool(dev_h, qp_h, NULL);
+
+   /* Case D: hk_video_validate_profile() with NULL pNext on all 4 decode
+    * codecs must fail cleanly instead of crashing in vk_video_is_profile_supported(). */
+   const VkVideoCodecOperationFlagBitsKHR dec_ops[4] = {
+      VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+      VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
+      VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+      VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR,
+   };
+   for (unsigned i = 0; i < 4; i++) {
+      VkVideoProfileInfoKHR prof = {
+         .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+         .pNext = NULL,
+         .videoCodecOperation = dec_ops[i],
+         .chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+         .lumaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
+         .chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
+      };
+      CHECK(hk_video_validate_profile(&pdev, &prof) ==
+            VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR);
+   }
+
+   /* Case E: referenceSlotCount > 0 with pReferenceSlots == NULL must not crash. */
+   struct hk_v4l2_dec_session null_ref_sess;
+   hk_v4l2_dec_init(&null_ref_sess, &ops);
+   struct hk_v4l2_dec_frame_out out_f;
+   StdVideoH264SequenceParameterSet h264_sps;
+   StdVideoH264PictureParameterSet h264_pps;
+   StdVideoDecodeH264PictureInfo h264_pic;
+   memset(&h264_sps, 0, sizeof(h264_sps));
+   memset(&h264_pps, 0, sizeof(h264_pps));
+   memset(&h264_pic, 0, sizeof(h264_pic));
+   const uint8_t h264_bs[] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x80, 0x40 };
+   const uint32_t offs0[1] = { 0 };
+   CHECK(hk_v4l2_dec_decode_h264(&null_ref_sess, &pdev.video_decode,
+                                 &h264_sps, &h264_pps, NULL, &h264_pic,
+                                 offs0, 1, NULL, 4, 0, 64, 64, false, 8,
+                                 h264_bs, sizeof(h264_bs), &out_f) == 0);
+   StdVideoH265SequenceParameterSet hevc_sps;
+   StdVideoH265PictureParameterSet hevc_pps;
+   StdVideoDecodeH265PictureInfo hevc_pic;
+   memset(&hevc_sps, 0, sizeof(hevc_sps));
+   memset(&hevc_pps, 0, sizeof(hevc_pps));
+   memset(&hevc_pic, 0, sizeof(hevc_pic));
+   hevc_sps.pic_width_in_luma_samples = 64;
+   hevc_sps.pic_height_in_luma_samples = 64;
+   hevc_sps.chroma_format_idc = STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
+   const uint8_t hevc_bs[] = { 0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x80 };
+   CHECK(hk_v4l2_dec_decode_hevc(&null_ref_sess, &pdev.video_decode,
+                                 &hevc_sps, &hevc_pps, NULL, &hevc_pic,
+                                 offs0, 1, NULL, 4, 0, 64, 64, false, 8,
+                                 hevc_bs, sizeof(hevc_bs), &out_f) == 0);
+   hk_v4l2_dec_finish(&null_ref_sess);
+
+   /* Case F: inline query bounds / uint32_t wraparound, NULL pReferenceSlots
+    * in CmdDecodeVideoKHR, baseArrayLayer saturation, and encode union safety. */
+   VkQueryPoolCreateInfo qp2_ci = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR,
+      .queryCount = 4,
+   };
+   VkQueryPool qp2_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateQueryPool(dev_h, &qp2_ci, NULL, &qp2_h) == VK_SUCCESS);
+
+   struct hk_video_session hevc_enc_sess;
+   memset(&hevc_enc_sess, 0, sizeof(hevc_enc_sess));
+   hevc_enc_sess.vk.base.type = VK_OBJECT_TYPE_VIDEO_SESSION_KHR;
+   hevc_enc_sess.vk.base.device = &dev.vk;
+   hevc_enc_sess.vk.op = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+   hevc_enc_sess.is_decode = false;
+   simple_mtx_init(&hevc_enc_sess.lock, mtx_plain);
+   hk_v4l2_enc_init(&hevc_enc_sess.v4l2, &ops);
+
+   struct hk_image dst_img;
+   struct hk_image_view dst_view;
+   struct hk_device_memory dst_mem;
+   uint8_t *dst_raw = NULL;
+   init_mock_nv12_image(&dev, &dst_img, &dst_view, &dst_mem, &dst_raw,
+                        64, 64, AIL_TILING_LINEAR, 0, 0);
+   dst_view.vk.base_array_layer = 1; /* + UINT32_MAX must saturate, not wrap */
+
+   CHECK(hk_cmd_buffer_ops.create(&cpool->vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                  &vk_cmd) == VK_SUCCESS);
+   cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+   cmd_h = hk_cmd_buffer_to_handle(cmd);
+   CHECK(hk_BeginCommandBuffer(cmd_h, &bi) == VK_SUCCESS);
+   hk_CmdResetQueryPool(cmd_h, qp2_h, 0, 4);
+
+   hk_CmdBeginVideoCodingKHR(cmd_h, &vb_av1);
+   /* queryCount = UINT32_MAX -> dropped cleanly (query 0 stays NOT_READY). */
+   VkVideoInlineQueryInfoKHR iq_huge = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp2_h,
+      .firstQuery = 0,
+      .queryCount = UINT32_MAX,
+   };
+   av1_pinfo.pNext = &iq_huge;
+   dec0.srcBuffer = hk_buffer_to_handle(&src_buf);
+   dec0.srcBufferRange = 16;
+   dec0.referenceSlotCount = 4;
+   dec0.pReferenceSlots = NULL;
+   hk_CmdDecodeVideoKHR(cmd_h, &dec0);
+
+   /* firstQuery = UINT32_MAX, queryCount = 2 -> dropped (no wrap to query 0). */
+   VkVideoInlineQueryInfoKHR iq_wrap = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp2_h,
+      .firstQuery = UINT32_MAX,
+      .queryCount = 2,
+   };
+   av1_pinfo.pNext = &iq_wrap;
+   hk_CmdDecodeVideoKHR(cmd_h, &dec0);
+
+   /* baseArrayLayer = UINT32_MAX + view.base_array_layer = 1 -> ERROR_KHR (not 0). */
+   VkVideoInlineQueryInfoKHR iq_layer = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp2_h,
+      .firstQuery = 1,
+      .queryCount = 1,
+   };
+   av1_pinfo.pNext = &iq_layer;
+   dec0.dstPictureResource.imageViewBinding = hk_image_view_to_handle(&dst_view);
+   dec0.dstPictureResource.baseArrayLayer = UINT32_MAX;
+   hk_CmdDecodeVideoKHR(cmd_h, &dec0);
+
+   /* Decode session passed to CmdEncodeVideoKHR must be safely ignored. */
+   VkVideoEncodeInfoKHR enc_bad = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR,
+      .dstBuffer = hk_buffer_to_handle(&src_buf),
+      .dstBufferRange = 64,
+      .srcPictureResource = {
+         .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+         .codedExtent = { 64, 64 },
+         .imageViewBinding = hk_image_view_to_handle(&dst_view),
+      },
+   };
+   hk_CmdEncodeVideoKHR(cmd_h, &enc_bad);
+   hk_CmdEndVideoCodingKHR(cmd_h, NULL);
+
+   /* H.265 encode session + mismatched H.264 encode pNext & mismatched params. */
+   VkVideoBeginCodingInfoKHR vb_enc = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
+      .videoSession = hk_video_session_to_handle(&hevc_enc_sess),
+      .videoSessionParameters =
+         vk_video_session_parameters_to_handle(&bad_params),
+   };
+   hk_CmdBeginVideoCodingKHR(cmd_h, &vb_enc);
+   StdVideoEncodeH264PictureInfo h264_enc_std;
+   memset(&h264_enc_std, 0, sizeof(h264_enc_std));
+   VkVideoInlineQueryInfoKHR iq_enc0 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp2_h,
+      .firstQuery = 2,
+      .queryCount = 1,
+   };
+   VkVideoEncodeH264PictureInfoKHR h264_enc_pi = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PICTURE_INFO_KHR,
+      .pNext = &iq_enc0,
+      .pStdPictureInfo = &h264_enc_std,
+   };
+   enc_bad.pNext = &h264_enc_pi;
+   hk_CmdEncodeVideoKHR(cmd_h, &enc_bad);
+
+   /* H.265 encode session + matching H.265 pNext, but mismatched bad_params. */
+   StdVideoEncodeH265PictureInfo h265_enc_std;
+   memset(&h265_enc_std, 0, sizeof(h265_enc_std));
+   VkVideoInlineQueryInfoKHR iq_enc1 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp2_h,
+      .firstQuery = 3,
+      .queryCount = 1,
+   };
+   VkVideoEncodeH265PictureInfoKHR h265_enc_pi = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR,
+      .pNext = &iq_enc1,
+      .pStdPictureInfo = &h265_enc_std,
+   };
+   enc_bad.pNext = &h265_enc_pi;
+   hk_CmdEncodeVideoKHR(cmd_h, &enc_bad);
+   hk_CmdEndVideoCodingKHR(cmd_h, NULL);
+
+   CHECK(hk_EndCommandBuffer(cmd_h) == VK_SUCCESS);
+   CHECK(hk_video_execute_cmd_buffer(&dev, cmd) == VK_SUCCESS);
+
+   int32_t q0 = 99;
+   CHECK(hk_GetQueryPoolResults(dev_h, qp2_h, 0, 1, sizeof(q0), &q0,
+                                sizeof(q0),
+                                VK_QUERY_RESULT_WITH_STATUS_BIT_KHR) ==
+         VK_NOT_READY);
+   CHECK(q0 == VK_QUERY_RESULT_STATUS_NOT_READY_KHR);
+
+   int32_t q123[3] = { 0, 0, 0 };
+   CHECK(hk_GetQueryPoolResults(dev_h, qp2_h, 1, 3, sizeof(q123), q123,
+                                sizeof(q123[0]),
+                                VK_QUERY_RESULT_WITH_STATUS_BIT_KHR) ==
+         VK_SUCCESS);
+   CHECK(q123[0] == VK_QUERY_RESULT_STATUS_ERROR_KHR);
+   CHECK(q123[1] == VK_QUERY_RESULT_STATUS_ERROR_KHR);
+   CHECK(q123[2] == VK_QUERY_RESULT_STATUS_ERROR_KHR);
+
+   free(dst_raw);
+   hk_cmd_buffer_ops.destroy(vk_cmd);
+   hk_DestroyQueryPool(dev_h, qp2_h, NULL);
+   hk_v4l2_enc_finish(&hevc_enc_sess.v4l2);
+   simple_mtx_destroy(&hevc_enc_sess.lock);
    hk_DestroyCommandPool(dev_h, cpool_h, NULL);
    hk_v4l2_dec_finish(&h264_sess.v4l2_dec);
    hk_v4l2_dec_finish(&av1_sess.v4l2_dec);

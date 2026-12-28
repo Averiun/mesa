@@ -91,6 +91,13 @@ hk_video_is_decode_op(VkVideoCodecOperationFlagsKHR op)
           op == VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
 }
 
+static uint32_t
+hk_video_add_base_layer(uint32_t req_layer, uint32_t view_layer)
+{
+   return (view_layer > UINT32_MAX - req_layer) ? UINT32_MAX
+                                                : (req_layer + view_layer);
+}
+
 static VkResult
 hk_video_validate_decode_profile(const struct hk_physical_device *pdev,
                                   const VkVideoProfileInfoKHR *profile)
@@ -98,6 +105,48 @@ hk_video_validate_decode_profile(const struct hk_physical_device *pdev,
    const struct hk_video_decode_caps *dcaps = &pdev->video_decode;
    if (!dcaps->supported)
       return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+
+   const VkVideoDecodeH264ProfileInfoKHR *h264 = NULL;
+   const VkVideoDecodeH265ProfileInfoKHR *h265 = NULL;
+   const VkVideoDecodeAV1ProfileInfoKHR *av1 = NULL;
+   const VkVideoDecodeVP9ProfileInfoKHR *vp9 = NULL;
+
+   switch (profile->videoCodecOperation) {
+   case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+      if (!dcaps->h264.supported)
+         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+      h264 = vk_find_struct_const(profile->pNext,
+                                  VIDEO_DECODE_H264_PROFILE_INFO_KHR);
+      if (!h264)
+         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+      break;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+      if (!dcaps->hevc.supported)
+         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+      h265 = vk_find_struct_const(profile->pNext,
+                                  VIDEO_DECODE_H265_PROFILE_INFO_KHR);
+      if (!h265)
+         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+      break;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+      if (!dcaps->av1.supported)
+         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+      av1 = vk_find_struct_const(profile->pNext,
+                                 VIDEO_DECODE_AV1_PROFILE_INFO_KHR);
+      if (!av1)
+         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+      break;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
+      if (!dcaps->vp9.supported)
+         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+      vp9 = vk_find_struct_const(profile->pNext,
+                                 VIDEO_DECODE_VP9_PROFILE_INFO_KHR);
+      if (!vp9)
+         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+      break;
+   default:
+      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+   }
 
    VkResult res = vk_video_is_profile_supported(profile);
    if (res != VK_SUCCESS)
@@ -116,48 +165,21 @@ hk_video_validate_decode_profile(const struct hk_physical_device *pdev,
       return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
 
    switch (profile->videoCodecOperation) {
-   case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR: {
-      if (!dcaps->h264.supported)
-         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-      const VkVideoDecodeH264ProfileInfoKHR *h264 =
-         vk_find_struct_const(profile->pNext, VIDEO_DECODE_H264_PROFILE_INFO_KHR);
-      if (!h264)
-         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
       if (!is_8)
          return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
       return VK_SUCCESS;
-   }
-   case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR: {
-      if (!dcaps->hevc.supported)
-         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-      const VkVideoDecodeH265ProfileInfoKHR *h265 =
-         vk_find_struct_const(profile->pNext, VIDEO_DECODE_H265_PROFILE_INFO_KHR);
-      if (!h265)
-         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
       if (is_10 && !dcaps->hevc.has_10bit)
          return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
       return VK_SUCCESS;
-   }
-   case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR: {
-      if (!dcaps->av1.supported)
-         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-      const VkVideoDecodeAV1ProfileInfoKHR *av1 =
-         vk_find_struct_const(profile->pNext, VIDEO_DECODE_AV1_PROFILE_INFO_KHR);
-      if (!av1)
-         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
       if (av1->stdProfile != STD_VIDEO_AV1_PROFILE_MAIN)
          return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
       if (is_10 && !dcaps->av1.has_10bit)
          return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
       return VK_SUCCESS;
-   }
-   case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR: {
-      if (!dcaps->vp9.supported)
-         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-      const VkVideoDecodeVP9ProfileInfoKHR *vp9 =
-         vk_find_struct_const(profile->pNext, VIDEO_DECODE_VP9_PROFILE_INFO_KHR);
-      if (!vp9)
-         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+   case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
       if (vp9->stdProfile == STD_VIDEO_VP9_PROFILE_0) {
          return is_8 ? VK_SUCCESS : VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
       }
@@ -167,7 +189,6 @@ hk_video_validate_decode_profile(const struct hk_physical_device *pdev,
                    : VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
       }
       return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
-   }
    default:
       return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
    }
@@ -927,7 +948,9 @@ hk_GetEncodedVideoSessionParametersKHR(
 
          size_t sps_size = 0;
          char *dst = pData && remaining ? (char *)pData + total_size : NULL;
-         vk_video_encode_h264_sps(sps, dst ? remaining : 0, &sps_size, dst);
+         vk_video_encode_h264_sps(sps,
+                                  dst ? (uint32_t)MIN2(remaining, (size_t)UINT32_MAX) : 0u,
+                                  &sps_size, dst);
          remaining = remaining > sps_size ? remaining - sps_size : 0;
          total_size += sps_size;
          if (h264_fb)
@@ -944,7 +967,8 @@ hk_GetEncodedVideoSessionParametersKHR(
          char *dst = pData && remaining ? (char *)pData + total_size : NULL;
          const bool high_prof =
             params->h264_enc.profile_idc == STD_VIDEO_H264_PROFILE_IDC_HIGH;
-         vk_video_encode_h264_pps(pps, high_prof, dst ? remaining : 0,
+         vk_video_encode_h264_pps(pps, high_prof,
+                                  dst ? (uint32_t)MIN2(remaining, (size_t)UINT32_MAX) : 0u,
                                   &pps_size, dst);
          remaining = remaining > pps_size ? remaining - pps_size : 0;
          total_size += pps_size;
@@ -992,7 +1016,9 @@ hk_GetEncodedVideoSessionParametersKHR(
 
       size_t vps_size = 0;
       char *dst = pData && remaining ? (char *)pData + total_size : NULL;
-      vk_video_encode_h265_vps(vps, dst ? remaining : 0, &vps_size, dst);
+      vk_video_encode_h265_vps(vps,
+                               dst ? (uint32_t)MIN2(remaining, (size_t)UINT32_MAX) : 0u,
+                               &vps_size, dst);
       remaining = remaining > vps_size ? remaining - vps_size : 0;
       total_size += vps_size;
       if (h265_fb)
@@ -1007,7 +1033,9 @@ hk_GetEncodedVideoSessionParametersKHR(
 
       size_t sps_size = 0;
       char *dst = pData && remaining ? (char *)pData + total_size : NULL;
-      vk_video_encode_h265_sps(sps, dst ? remaining : 0, &sps_size, dst);
+      vk_video_encode_h265_sps(sps,
+                               dst ? (uint32_t)MIN2(remaining, (size_t)UINT32_MAX) : 0u,
+                               &sps_size, dst);
       remaining = remaining > sps_size ? remaining - sps_size : 0;
       total_size += sps_size;
       if (h265_fb)
@@ -1022,7 +1050,9 @@ hk_GetEncodedVideoSessionParametersKHR(
 
       size_t pps_size = 0;
       char *dst = pData && remaining ? (char *)pData + total_size : NULL;
-      vk_video_encode_h265_pps(pps, dst ? remaining : 0, &pps_size, dst);
+      vk_video_encode_h265_pps(pps,
+                               dst ? (uint32_t)MIN2(remaining, (size_t)UINT32_MAX) : 0u,
+                               &pps_size, dst);
       remaining = remaining > pps_size ? remaining - pps_size : 0;
       total_size += pps_size;
       if (h265_fb)
@@ -1178,6 +1208,13 @@ hk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
                      const VkVideoEncodeInfoKHR *pEncodeInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->video.session || cmd->video.session->is_decode) {
+      mesa_loge("Borealis vkCmdEncodeVideoKHR: missing or non-encode session");
+      return;
+   }
+   const VkVideoCodecOperationFlagBitsKHR sess_op =
+      (VkVideoCodecOperationFlagBitsKHR)cmd->video.session->vk.op;
+
    VK_FROM_HANDLE(hk_buffer, dst_buffer, pEncodeInfo->dstBuffer);
    VK_FROM_HANDLE(hk_image_view, src_view,
                   pEncodeInfo->srcPictureResource.imageViewBinding);
@@ -1188,6 +1225,7 @@ hk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
    struct hk_video_cmd op = {
       .type = HK_VIDEO_CMD_ENCODE,
       .encode = {
+         .op = 0,
          .dst_buffer = dst_buffer,
          .dst_offset = pEncodeInfo->dstBufferOffset,
          .dst_range = pEncodeInfo->dstBufferRange,
@@ -1195,51 +1233,70 @@ hk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
          .src_image = src_image,
          .coded_offset = pEncodeInfo->srcPictureResource.codedOffset,
          .coded_extent = pEncodeInfo->srcPictureResource.codedExtent,
-         .base_array_layer =
-            pEncodeInfo->srcPictureResource.baseArrayLayer +
-            (src_view ? src_view->vk.base_array_layer : 0),
+         .base_array_layer = hk_video_add_base_layer(
+            pEncodeInfo->srcPictureResource.baseArrayLayer,
+            src_view ? src_view->vk.base_array_layer : 0u),
          .pic_type = STD_VIDEO_H265_PICTURE_TYPE_P,
-         .query_pool = cmd->video.active_query_pool,
-         .query_index = cmd->video.active_query,
-         .query_count = cmd->video.active_query_pool ? 1u : 0u,
       },
    };
+   if (cmd->video.active_query_pool &&
+       cmd->video.active_query < cmd->video.active_query_pool->vk.query_count) {
+      op.encode.query_pool = cmd->video.active_query_pool;
+      op.encode.query_index = cmd->video.active_query;
+      op.encode.query_count = 1u;
+   }
 
    const VkVideoEncodeH264PictureInfoKHR *h264_pic =
       vk_find_struct_const(pEncodeInfo->pNext,
                            VIDEO_ENCODE_H264_PICTURE_INFO_KHR);
-   if (h264_pic) {
-      if (h264_pic->pStdPictureInfo) {
-         StdVideoH264PictureType pt = h264_pic->pStdPictureInfo->primary_pic_type;
-         op.encode.is_keyframe =
-            pt == STD_VIDEO_H264_PICTURE_TYPE_IDR ||
-            pt == STD_VIDEO_H264_PICTURE_TYPE_I;
-         op.encode.sps_id = h264_pic->pStdPictureInfo->seq_parameter_set_id;
-         op.encode.has_sps_id = true;
-      }
-      if (h264_pic->naluSliceEntryCount > 0 && h264_pic->pNaluSliceEntries) {
-         op.encode.slice_qp = h264_pic->pNaluSliceEntries[0].constantQp;
-         op.encode.has_slice_qp = true;
-      }
-   }
-
    const VkVideoEncodeH265PictureInfoKHR *h265_pic =
       vk_find_struct_const(pEncodeInfo->pNext,
                            VIDEO_ENCODE_H265_PICTURE_INFO_KHR);
-   if (h265_pic) {
-      if (h265_pic->pStdPictureInfo) {
-         op.encode.pic_type = h265_pic->pStdPictureInfo->pic_type;
-         op.encode.is_keyframe =
-            op.encode.pic_type == STD_VIDEO_H265_PICTURE_TYPE_IDR ||
-            op.encode.pic_type == STD_VIDEO_H265_PICTURE_TYPE_I;
-         op.encode.sps_id = h265_pic->pStdPictureInfo->pps_seq_parameter_set_id;
-         op.encode.has_sps_id = true;
+   const unsigned codec_pnext_count =
+      (h264_pic != NULL) + (h265_pic != NULL);
+
+   if (codec_pnext_count > 1) {
+      mesa_loge("Borealis vkCmdEncodeVideoKHR: multiple codec pNext structs for session op=0x%x",
+                sess_op);
+   } else if (sess_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR &&
+              !h265_pic) {
+      op.encode.op = sess_op;
+      if (h264_pic) {
+         if (h264_pic->pStdPictureInfo) {
+            StdVideoH264PictureType pt =
+               h264_pic->pStdPictureInfo->primary_pic_type;
+            op.encode.is_keyframe =
+               pt == STD_VIDEO_H264_PICTURE_TYPE_IDR ||
+               pt == STD_VIDEO_H264_PICTURE_TYPE_I;
+            op.encode.sps_id = h264_pic->pStdPictureInfo->seq_parameter_set_id;
+            op.encode.has_sps_id = true;
+         }
+         if (h264_pic->naluSliceEntryCount > 0 && h264_pic->pNaluSliceEntries) {
+            op.encode.slice_qp = h264_pic->pNaluSliceEntries[0].constantQp;
+            op.encode.has_slice_qp = true;
+         }
       }
-      if (h265_pic->naluSliceSegmentEntryCount > 0 &&
-          h265_pic->pNaluSliceSegmentEntries) {
-         op.encode.slice_qp = h265_pic->pNaluSliceSegmentEntries[0].constantQp;
-         op.encode.has_slice_qp = true;
+   } else if (sess_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR &&
+              !h264_pic) {
+      op.encode.op = sess_op;
+      if (h265_pic) {
+         if (h265_pic->pStdPictureInfo) {
+            op.encode.pic_type = h265_pic->pStdPictureInfo->pic_type;
+            op.encode.is_keyframe =
+               op.encode.pic_type == STD_VIDEO_H265_PICTURE_TYPE_IDR ||
+               op.encode.pic_type == STD_VIDEO_H265_PICTURE_TYPE_I;
+            op.encode.sps_id = h265_pic->pStdPictureInfo->pps_seq_parameter_set_id;
+            op.encode.has_sps_id = true;
+         }
+         if (h265_pic->naluSliceSegmentEntryCount > 0 &&
+             h265_pic->pNaluSliceSegmentEntries) {
+            op.encode.slice_qp = h265_pic->pNaluSliceSegmentEntries[0].constantQp;
+            op.encode.has_slice_qp = true;
+         }
       }
+   } else {
+      mesa_loge("Borealis vkCmdEncodeVideoKHR: mismatched codec pNext for session op=0x%x",
+                sess_op);
    }
 
    /* VK_KHR_video_maintenance1 inline query overrides begin/end query. */
@@ -1248,9 +1305,19 @@ hk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
    if (inline_q && inline_q->queryPool != VK_NULL_HANDLE &&
        inline_q->queryCount > 0) {
       VK_FROM_HANDLE(hk_query_pool, qpool, inline_q->queryPool);
-      op.encode.query_pool = qpool;
-      op.encode.query_index = inline_q->firstQuery;
-      op.encode.query_count = inline_q->queryCount;
+      if (inline_q->firstQuery < qpool->vk.query_count &&
+          inline_q->queryCount <= qpool->vk.query_count - inline_q->firstQuery) {
+         op.encode.query_pool = qpool;
+         op.encode.query_index = inline_q->firstQuery;
+         op.encode.query_count = inline_q->queryCount;
+      } else {
+         mesa_loge("Borealis vkCmdEncodeVideoKHR: inline query [%u, +%u) out of bounds (pool size %u)",
+                   inline_q->firstQuery, inline_q->queryCount,
+                   qpool->vk.query_count);
+         op.encode.query_pool = NULL;
+         op.encode.query_index = 0;
+         op.encode.query_count = 0;
+      }
    }
 
    hk_video_push_cmd(cmd, &op);
@@ -1284,8 +1351,9 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
                        : NULL;
          setup_offset = pr->codedOffset;
          setup_extent = pr->codedExtent;
-         setup_base_layer =
-            pr->baseArrayLayer + (setup_view ? setup_view->vk.base_array_layer : 0);
+         setup_base_layer = hk_video_add_base_layer(
+            pr->baseArrayLayer,
+            setup_view ? setup_view->vk.base_array_layer : 0u);
       }
    }
 
@@ -1303,7 +1371,9 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
    }
 
    uint32_t rcount =
-      MIN2(pDecodeInfo->referenceSlotCount, HK_V4L2_DEC_MAX_DPB_SLOTS);
+      pDecodeInfo->pReferenceSlots
+         ? MIN2(pDecodeInfo->referenceSlotCount, HK_V4L2_DEC_MAX_DPB_SLOTS)
+         : 0u;
    pl->ref_slot_count = rcount;
    for (uint32_t i = 0; i < rcount; i++) {
       pl->ref_slots[i].sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR;
@@ -1510,9 +1580,9 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
          .dst_image = dst_image,
          .dst_offset = pDecodeInfo->dstPictureResource.codedOffset,
          .dst_extent = pDecodeInfo->dstPictureResource.codedExtent,
-         .dst_base_layer =
-            pDecodeInfo->dstPictureResource.baseArrayLayer +
-            (dst_view ? dst_view->vk.base_array_layer : 0),
+         .dst_base_layer = hk_video_add_base_layer(
+            pDecodeInfo->dstPictureResource.baseArrayLayer,
+            dst_view ? dst_view->vk.base_array_layer : 0u),
          .setup_view = setup_view,
          .setup_image = setup_image,
          .setup_offset = setup_offset,
@@ -1520,20 +1590,33 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
          .setup_base_layer = setup_base_layer,
          .setup_slot = setup_slot,
          .payload = pl,
-         .query_pool = cmd->video.active_query_pool,
-         .query_index = cmd->video.active_query,
-         .query_count = cmd->video.active_query_pool ? 1u : 0u,
       },
    };
+   if (cmd->video.active_query_pool &&
+       cmd->video.active_query < cmd->video.active_query_pool->vk.query_count) {
+      op.decode.query_pool = cmd->video.active_query_pool;
+      op.decode.query_index = cmd->video.active_query;
+      op.decode.query_count = 1u;
+   }
 
    const VkVideoInlineQueryInfoKHR *inline_q =
       vk_find_struct_const(pDecodeInfo->pNext, VIDEO_INLINE_QUERY_INFO_KHR);
    if (inline_q && inline_q->queryPool != VK_NULL_HANDLE &&
        inline_q->queryCount > 0) {
       VK_FROM_HANDLE(hk_query_pool, qpool, inline_q->queryPool);
-      op.decode.query_pool = qpool;
-      op.decode.query_index = inline_q->firstQuery;
-      op.decode.query_count = inline_q->queryCount;
+      if (inline_q->firstQuery < qpool->vk.query_count &&
+          inline_q->queryCount <= qpool->vk.query_count - inline_q->firstQuery) {
+         op.decode.query_pool = qpool;
+         op.decode.query_index = inline_q->firstQuery;
+         op.decode.query_count = inline_q->queryCount;
+      } else {
+         mesa_loge("Borealis vkCmdDecodeVideoKHR: inline query [%u, +%u) out of bounds (pool size %u)",
+                   inline_q->firstQuery, inline_q->queryCount,
+                   qpool->vk.query_count);
+         op.decode.query_pool = NULL;
+         op.decode.query_index = 0;
+         op.decode.query_count = 0;
+      }
    }
 
    if (!hk_video_push_cmd(cmd, &op)) {
@@ -1846,7 +1929,8 @@ hk_video_build_v4l2_cfg(const struct hk_video_session *session,
       }
 
       StdVideoH264LevelIdc std_level = session->h264_level_idc;
-      if (op->encode.has_sps_id && params) {
+      if (op->encode.has_sps_id && params &&
+          params->op == session->vk.op) {
          const StdVideoH264SequenceParameterSet *sps =
             vk_video_find_h264_enc_std_sps(params, op->encode.sps_id);
          if (sps)
@@ -1863,7 +1947,8 @@ hk_video_build_v4l2_cfg(const struct hk_video_session *session,
             : V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
 
       StdVideoH265LevelIdc std_level = session->level_idc;
-      if (op->encode.has_sps_id && params) {
+      if (op->encode.has_sps_id && params &&
+          params->op == session->vk.op) {
          const StdVideoH265SequenceParameterSet *sps =
             vk_video_find_h265_enc_std_sps(params, op->encode.sps_id);
          if (sps && sps->pProfileTierLevel)
@@ -2056,9 +2141,24 @@ hk_video_exec_encode(struct hk_device *dev, struct hk_video_session *session,
    VkQueryResultStatusKHR qstatus = VK_QUERY_RESULT_STATUS_ERROR_KHR;
    uint32_t bytes_written = 0;
 
-   if (!session || !op->encode.dst_buffer || !op->encode.src_image ||
-       op->encode.src_image->plane_count < 2)
+   if (!session || session->is_decode ||
+       !op->encode.dst_buffer || !op->encode.src_image ||
+       op->encode.src_image->plane_count < 2) {
+      mesa_loge("Borealis video encode: missing/invalid session, destination buffer, or source image");
       goto write_query;
+   }
+   if (op->encode.op == 0 ||
+       op->encode.op != (VkVideoCodecOperationFlagBitsKHR)session->vk.op) {
+      mesa_loge("Borealis video encode: op mismatch (cmd=0x%x session=0x%x)",
+                op->encode.op, session->vk.op);
+      goto write_query;
+   }
+   if (params && (VkVideoCodecOperationFlagBitsKHR)params->op !=
+                    (VkVideoCodecOperationFlagBitsKHR)session->vk.op) {
+      mesa_loge("Borealis video encode: mismatched session parameters (params_op=0x%x session_op=0x%x)",
+                (unsigned)params->op, (unsigned)session->vk.op);
+      goto write_query;
+   }
 
    struct hk_buffer *dst_buf = op->encode.dst_buffer;
    struct hk_image *src_img = op->encode.src_image;
@@ -2153,7 +2253,10 @@ hk_video_exec_encode(struct hk_device *dev, struct hk_video_session *session,
    }
 
 write_query:
-   if (op->encode.query_pool && op->encode.query_count > 0) {
+   if (op->encode.query_pool && op->encode.query_count > 0 &&
+       op->encode.query_index < op->encode.query_pool->vk.query_count &&
+       op->encode.query_count <=
+          op->encode.query_pool->vk.query_count - op->encode.query_index) {
       for (uint32_t i = 0; i < op->encode.query_count; i++) {
          hk_video_query_write_result(op->encode.query_pool,
                                      op->encode.query_index + i, 0,
@@ -2524,7 +2627,10 @@ hk_video_exec_decode(struct hk_device *dev, struct hk_video_session *session,
    simple_mtx_unlock(&session->lock);
 
 write_query:
-   if (op->decode.query_pool && op->decode.query_count > 0) {
+   if (op->decode.query_pool && op->decode.query_count > 0 &&
+       op->decode.query_index < op->decode.query_pool->vk.query_count &&
+       op->decode.query_count <=
+          op->decode.query_pool->vk.query_count - op->decode.query_index) {
       for (uint32_t i = 0; i < op->decode.query_count; i++) {
          hk_video_query_write_result(op->decode.query_pool,
                                      op->decode.query_index + i, 0, 0, qstatus);
