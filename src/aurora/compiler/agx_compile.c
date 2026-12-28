@@ -34863,12 +34863,6 @@ agx2_occupancy_remat_better(const struct agx_shader_info *base,
    return true;
 }
 
-/* Each optional retry in agx_compile_function() compiles the whole function
- * again. Past this size one backend compile takes seconds, and a soft-fp64
- * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
- * the first program instead; a refused first compile still retries. */
-#define AGX_MAX_TRIAL_INSTRS 65536
-
 /* A fragment shader that compiles without spilling can only gain registers
  * from the retries in agx_compile_function(): each one aims for a higher
  * occupancy tier or a smaller register count. Past this size they cost far
@@ -39648,6 +39642,14 @@ agx_hash_backend_input(nir_shader *nir, const struct agx_shader_key *key,
    return ok;
 }
 
+static _Thread_local struct agx_outer_retry_counts *agx_outer_retry_counts_tls;
+
+void
+agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts)
+{
+   agx_outer_retry_counts_tls = counts;
+}
+
 /* If known_input is set and the backend would be handed that same input again,
  * set *same_input and return false without compiling. */
 static bool
@@ -39951,7 +39953,11 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
    /* When coarse UBO bounds whole-body splitting fired on a large shader
     * (> 1024 instructions), verify it did not regress occupancy, scratch size,
     * or spill count against the unsplit baseline. Resume from the
-    * pre_preamble snapshot so pre-preamble NIR optimization is not repeated. */
+    * pre_preamble snapshot so pre-preamble NIR optimization is not repeated.
+    * Intentionally exempt from AGX_MAX_TRIAL_INSTRS:
+    * agx_nir_opt_coarse_ubo_bounds_ex() already caps input size at
+    * COARSE_UBO_MAX_OVERFLOW_MAIN_INSTRS (6144 NIR ops), and this rollback
+    * guards against whole-body code duplication. */
    bool rolled_back_coarse = false;
    if (compare_coarse && !agx_compile_should_abort()) {
       nir_shader *coarse_nir = nir_shader_clone(NULL, active_pre_snap->nir);
@@ -40014,11 +40020,14 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
        preamble_exceeded_480 && active_pre_snap && active_pre_snap->valid &&
        ok && !agx_compile_should_abort() &&
        (!cprog_rejected || !*cprog_rejected) &&
+       out->info.stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
        out->info.push_count > 448u &&
        (out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0 ||
         agx_spill_ops(&out->info.stats) > 0)) {
       nir_shader *p480_nir = nir_shader_clone(NULL, active_pre_snap->nir);
       if (p480_nir) {
+         if (agx_outer_retry_counts_tls)
+            agx_outer_retry_counts_tls->preamble_480++;
          p480_nir->options = original_options;
          struct agx_shader_key base_key = saved_key;
          base_key.max_preamble_uniforms = 480u;
@@ -41604,6 +41613,22 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    return ok;
 }
 
+/* Optional whole-shader unroll and shifted-index retries repeat the entire NIR
+ * and backend pipeline. Past AGX_MAX_TRIAL_INSTRS, keep a valid first compile
+ * instead of multiplying multi-second compile times; a refused first compile
+ * still retries so narrower unroll factors can rescue it.
+ *
+ * Note: info->stats.instrs is the post-Compile-1 (post-unroll) main-program
+ * instruction count, so a shader just under the threshold can cross
+ * AGX_MAX_TRIAL_INSTRS due to factor-8 unrolling. */
+bool
+agx_unroll_trial_allowed(bool compiled, const struct agx_shader_info *info)
+{
+   if (!compiled)
+      return true;
+   return info && info->stats.instrs <= AGX_MAX_TRIAL_INSTRS;
+}
+
 /* When a narrower (or un-unrolled) AGX3B compile uses the same nr_gprs as the
  * wider unroll (same occupancy and Dynamic Caching register footprint), trading
  * away runtime loop unrolling only pays if it either eliminates RA spilling
@@ -41755,7 +41780,10 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
    /* Also when the wider unroll did not compile at all, or exceeded half the
     * AGX3B register file (try factor 4 before falling back to factor 1). */
-   if (widest > 4 && (first < full || agx3b_over_half)) {
+   if (widest > 4 && agx_unroll_trial_allowed(ok, &out->info) &&
+       (first < full || agx3b_over_half)) {
+      if (agx_outer_retry_counts_tls)
+         agx_outer_retry_counts_tls->unroll_factor4++;
       nir_shader *narrow_nir = nir_shader_clone(NULL, clone_src);
       struct agx_shader_part narrow = {0};
       struct blob narrow_blob;
@@ -41811,15 +41839,18 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
     * push live pressure into RA spilling (or fail to compile). Fall back to
     * compact (factor = 1) compilation when it improves register pressure or
     * reduces RA spills without regressing occupancy. */
+   const bool allow_compact_retry = agx_unroll_trial_allowed(ok, &out->info);
    const bool try_compact_agx3b =
-      !agx_compile_should_abort() &&
+      !agx_compile_should_abort() && allow_compact_retry &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
    const bool try_compact_agx3c =
-      !agx_compile_should_abort() &&
+      !agx_compile_should_abort() && allow_compact_retry &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && widest >= 2 &&
       (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0);
    if (try_compact_agx3b || try_compact_agx3c) {
+      if (agx_outer_retry_counts_tls)
+         agx_outer_retry_counts_tls->unroll_compact++;
       nir_shader *compact_nir =
          owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);
       owned_clone = NULL;
@@ -41930,7 +41961,9 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
       ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
 
    if (!cprog_rejected && !agx_compile_should_abort() && fired &&
-       first < full) {
+       agx_unroll_trial_allowed(ok, &out->info) && first < full) {
+      if (agx_outer_retry_counts_tls)
+         agx_outer_retry_counts_tls->shifted_index++;
       const struct agx_shader_key first_key = *key;
       struct agx_shader_part plain = {0};
       struct blob plain_blob;
