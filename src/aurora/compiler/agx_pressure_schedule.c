@@ -2300,6 +2300,40 @@ ilp_g18g_sample_relocatable(const agx_instr *I)
    }
 }
 
+static bool
+ilp_agx3b_is_bank0_grad_sample(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
+          !agx_texture_resource(I) && !I->agx3_tex_coords_staged &&
+          !I->agx3_inline_stage && !I->shadow && !I->sparse && !I->query_lod &&
+          I->gather == AGX_GATHER_NONE &&
+          (I->dim == AGX_DIM_2D ? (!I->offset || I->offset_xyz) : !I->offset) &&
+          I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
+          I->nr_srcs >= 6 && I->nr_dests >= 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL;
+}
+
+static bool
+ilp_agx3b_grad_samples_share_bank0(const agx_instr *a, const agx_instr *b)
+{
+   if (!ilp_agx3b_is_bank0_grad_sample(a) ||
+       !ilp_agx3b_is_bank0_grad_sample(b))
+      return false;
+   if (a->dim != b->dim || a->offset != b->offset ||
+       a->offset_xyz != b->offset_xyz || a->nr_srcs != b->nr_srcs ||
+       a->agx3_split_coords != b->agx3_split_coords)
+      return false;
+   if (!agx_is_equiv(a->src[0], b->src[0]) ||
+       !agx_is_equiv(a->src[1], b->src[1]))
+      return false;
+   if (a->nr_srcs >= 7 && !agx_is_equiv(a->src[6], b->src[6]))
+      return false;
+   if (a->nr_srcs >= 8 && !agx_is_equiv(a->src[7], b->src[7]))
+      return false;
+   return true;
+}
+
 /* A sample for the sample-issue schedule. AGX3 encodes a storage-image read as
  * the same native SMP as a texture fetch (Apple's texture.read), so it has
  * the same latency to hide and is batched the same way. */
@@ -3446,12 +3480,17 @@ agx_measure_sample_overlaps(const agx_context *ctx,
 
    agx_foreach_block(ctx, block) {
       const bool loop = block->index < nr_blocks && in_loop[block->index];
-      unsigned nsamples = 0, nmem = 0;
+      const bool track_agx3b_grad =
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+      unsigned nsamples = 0, nmem = 0, ngrad = 0;
       agx_foreach_instr_in_block(block, I) {
          if (instr_after_logical_end(I))
             break;
          if (ilp_is_sample(ctx, I)) {
             nsamples++;
+            nmem++;
+         } else if (track_agx3b_grad && ilp_agx3b_is_bank0_grad_sample(I)) {
+            ngrad++;
             nmem++;
          } else if (I->op == AGX_OPCODE_DEVICE_LOAD ||
                     I->op == AGX_OPCODE_LOCAL_LOAD) {
@@ -3468,6 +3507,16 @@ agx_measure_sample_overlaps(const agx_context *ctx,
       unsigned *s_issue = rzalloc_array(memctx, unsigned, MAX2(nsamples, 1));
       bool *m_consumed = rzalloc_array(memctx, bool, MAX2(nmem, 1));
       unsigned *m_issue = rzalloc_array(memctx, unsigned, MAX2(nmem, 1));
+      const agx_instr **g_instrs =
+         ngrad >= 2 ? rzalloc_array(memctx, const agx_instr *, ngrad) : NULL;
+      bool *g_consumed =
+         ngrad >= 2 ? rzalloc_array(memctx, bool, ngrad) : NULL;
+      int *grad_id =
+         ngrad >= 2 ? ralloc_array(memctx, int, MAX2(ctx->alloc, 1)) : NULL;
+      agx_instr **grad_collect =
+         ngrad >= 2
+            ? rzalloc_array(memctx, agx_instr *, MAX2(ctx->alloc, 1))
+            : NULL;
       if (!s_consumed || !s_issue || !m_consumed || !m_issue)
          continue;
 
@@ -3476,10 +3525,12 @@ agx_measure_sample_overlaps(const agx_context *ctx,
          mem_id[v] = -1;
          sample_collect[v] = NULL;
          mem_collect[v] = NULL;
+         if (grad_id)
+            grad_id[v] = -1;
       }
 
-      unsigned sid = 0, mid = 0;
-      unsigned s_in_flight = 0, m_in_flight = 0;
+      unsigned sid = 0, mid = 0, gid = 0;
+      unsigned s_in_flight = 0, m_in_flight = 0, g_in_flight = 0;
       unsigned pos = 0;
       agx_foreach_instr_in_block(block, I) {
          if (instr_after_logical_end(I))
@@ -3504,11 +3555,20 @@ agx_measure_sample_overlaps(const agx_context *ctx,
                   agx_foreach_ssa_dest(I, d)
                      mem_collect[I->dest[d].value] = mem_collect[sv];
                }
+               if (grad_id) {
+                  if (grad_id[sv] >= 0) {
+                     agx_foreach_ssa_dest(I, d)
+                        grad_id[I->dest[d].value] = grad_id[sv];
+                  } else if (grad_collect[sv]) {
+                     agx_foreach_ssa_dest(I, d)
+                        grad_collect[I->dest[d].value] = grad_collect[sv];
+                  }
+               }
             }
             continue;
          }
          if (I->op == AGX_OPCODE_COLLECT) {
-            bool from_s = false, from_m = false;
+            bool from_s = false, from_m = false, from_g = false;
             agx_foreach_ssa_src(I, si) {
                const unsigned sv = I->src[si].value;
                if (sv < ctx->alloc) {
@@ -3516,6 +3576,8 @@ agx_measure_sample_overlaps(const agx_context *ctx,
                      from_s = true;
                   if (mem_id[sv] >= 0 || mem_collect[sv])
                      from_m = true;
+                  if (grad_id && (grad_id[sv] >= 0 || grad_collect[sv]))
+                     from_g = true;
                }
             }
             if (from_s) {
@@ -3525,6 +3587,10 @@ agx_measure_sample_overlaps(const agx_context *ctx,
             if (from_m) {
                agx_foreach_ssa_dest(I, d)
                   mem_collect[I->dest[d].value] = I;
+            }
+            if (from_g) {
+               agx_foreach_ssa_dest(I, d)
+                  grad_collect[I->dest[d].value] = I;
             }
             continue;
          }
@@ -3543,6 +3609,11 @@ agx_measure_sample_overlaps(const agx_context *ctx,
                                            pos,
                                            loop ? &out->loop_mem_issue_dist
                                                 : &out->nonloop_mem_issue_dist);
+               if (grad_id) {
+                  ilp_mark_consumed_with_dist(sv, grad_id, grad_collect,
+                                              g_consumed, &g_in_flight, NULL,
+                                              pos, NULL);
+               }
             }
          }
 
@@ -3566,6 +3637,29 @@ agx_measure_sample_overlaps(const agx_context *ctx,
             }
             sid++;
             mid++;
+         } else if (grad_id && ilp_agx3b_is_bank0_grad_sample(I)) {
+            /* AGX3B LOD_GRAD samples share sampler staging bank 0, so only
+             * consecutive/in-flight samples with identical coords, layer, and
+             * gradients overlap via stage_cache without a bank-0 stall. */
+            unsigned matching_grads = 0;
+            for (unsigned gi = 0; gi < gid; ++gi) {
+               if (!g_consumed[gi] &&
+                   ilp_agx3b_grad_samples_share_bank0(g_instrs[gi], I))
+                  matching_grads++;
+            }
+            const uint32_t g_ov = MIN2(matching_grads, 8u);
+            if (!loop) {
+               out->nonloop_overlaps += g_ov;
+               out->nonloop_mem_overlaps += g_ov;
+            } else {
+               out->loop_overlaps += g_ov;
+               out->loop_mem_overlaps += g_ov;
+            }
+            g_instrs[gid] = I;
+            g_in_flight++;
+            agx_foreach_ssa_dest(I, d)
+               grad_id[I->dest[d].value] = (int)gid;
+            gid++;
          } else if (I->op == AGX_OPCODE_DEVICE_LOAD ||
                     I->op == AGX_OPCODE_LOCAL_LOAD) {
             const uint32_t m_ov = MIN2(m_in_flight, 8u);
@@ -9037,9 +9131,45 @@ agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B)
    return a_end <= b_start;
 }
 
+static unsigned
+agx_instr_dest_halves(const agx_instr *I)
+{
+   unsigned halves = 0;
+   agx_foreach_ssa_dest(I, d)
+      halves += agx_index_size_16(I->dest[d]);
+   return halves;
+}
+
+static bool
+agx3_device_load_disjoint(const agx_instr *A, const agx_instr *B)
+{
+   if (!agx_is_equiv(A->src[0], B->src[0]))
+      return false;
+
+   int64_t a_start, a_end, b_start, b_end;
+   unsigned a_shift, b_shift;
+   if (!agx3_device_load_byte_range(A, &a_start, &a_end, &a_shift) ||
+       !agx3_device_load_byte_range(B, &b_start, &b_end, &b_shift))
+      return false;
+
+   if (A->src[1].type != B->src[1].type)
+      return false;
+
+   if ((A->src[1].type == AGX_INDEX_NORMAL ||
+        A->src[1].type == AGX_INDEX_REGISTER) &&
+       (A->src[1].value != B->src[1].value ||
+        A->src[1].size != B->src[1].size ||
+        A->src[1].abs != B->src[1].abs ||
+        A->src[1].neg != B->src[1].neg ||
+        a_shift != b_shift))
+      return false;
+
+   return a_end <= b_start || b_end <= a_start;
+}
+
 static bool
 hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
-                bool keep_other_base_order)
+                bool keep_other_base_order, bool allow_narrow_cross_wide)
 {
    /* A barrier with global memory modes becomes memory_barrier followed by
     * threadgroup_barrier. The memory_barrier alone cannot order a load after
@@ -9062,11 +9192,22 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
     * into ascending), while higher/overlapping/incomparable loads stay behind.
     * Non-same-base loads also stay behind earlier loads so hoisting a sequence
     * of loads (e.g. separate bounds-checked pointers) preserves earliest-use
-    * issue order instead of reversing it. */
+    * issue order instead of reversing it.
+    *
+    * In narrow-first pass 0, narrow loads (<= 4 halves, e.g. bindless texture
+    * descriptors or index words) may cross wide (> 4-half) non-coherent loads
+    * when their addresses are distinct-base or disjoint, so texture fetches
+    * batch ahead of wide vector loads and kill shared coord/grad vectors early. */
    if (P->op == AGX_OPCODE_DEVICE_LOAD) {
       if (P->coherent)
          return false;
       if (agx3 && instr->op == AGX_OPCODE_DEVICE_LOAD) {
+         if (allow_narrow_cross_wide && agx_instr_dest_halves(P) > 4u &&
+             agx_instr_dest_halves(instr) <= 4u) {
+            if (!agx_is_equiv(P->src[0], instr->src[0]))
+               return true;
+            return agx3_device_load_disjoint(instr, P);
+         }
          if (agx_is_equiv(P->src[0], instr->src[0]))
             return agx3_device_load_strictly_below(instr, P);
          return !keep_other_base_order;
@@ -9218,6 +9359,311 @@ hoist_block_max_async_in_flight(agx_context *ctx, agx_block *block,
 #define AGX2_HOIST_MAX_ASYNC_IN_FLIGHT 8u
 #define AGX_HOIST_MAX_CHAIN            20u
 
+static bool
+agx3_instr_dest_in_bitset(const agx_instr *I, unsigned alloc,
+                          const BITSET_WORD *bs)
+{
+   agx_foreach_ssa_dest(I, d) {
+      if (I->dest[d].value < alloc && BITSET_TEST(bs, I->dest[d].value))
+         return true;
+   }
+   return false;
+}
+
+static void
+agx3_mark_instr_dests(const agx_instr *I, unsigned alloc, BITSET_WORD *bs)
+{
+   agx_foreach_ssa_dest(I, d) {
+      if (I->dest[d].value < alloc)
+         BITSET_SET(bs, I->dest[d].value);
+   }
+}
+
+static bool
+agx3_hoist_shared_grad_sample_groups(agx_context *ctx, agx_block *block,
+                                     const uint8_t *ra_size16, signed ra_cap,
+                                     signed orig_demand, signed prog_ra_peak,
+                                     unsigned hoist_window,
+                                     bool keep_other_base_order,
+                                     const bool *ssa_is_async,
+                                     unsigned block_async_cap, void *memctx)
+{
+   unsigned nr_ins = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      nr_ins++;
+   }
+   if (nr_ins < 4u)
+      return false;
+
+   agx_instr *ins_stack[256];
+   agx_instr **ins =
+      nr_ins <= ARRAY_SIZE(ins_stack)
+         ? ins_stack
+         : ralloc_array(memctx, agx_instr *, nr_ins);
+   int32_t *def_pos = ralloc_array(memctx, int32_t, ctx->alloc);
+   BITSET_WORD *grouped_def =
+      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(ctx->alloc, 1u)));
+   bool *in_union = rzalloc_array(memctx, bool, nr_ins);
+   bool *in_sib = rzalloc_array(memctx, bool, nr_ins);
+   unsigned *wl = ralloc_array(memctx, unsigned, nr_ins);
+   if (!ins || !def_pos || !grouped_def || !in_union || !in_sib || !wl)
+      return false;
+
+   /* Never raise demand above the shader's existing global peak on blocks
+    * already past ra_cap (peak blocks right on a register-tier edge cannot
+    * absorb +2/+4h without overflowing the tier, whereas a demand-neutral
+    * subset still overlaps samples inside the loop for free). Sub-peak blocks
+    * below prog_ra_peak may absorb up to +4h without raising global peak. */
+   const signed group_cap =
+      prog_ra_peak > ra_cap
+         ? MIN2(prog_ra_peak, MAX2(ra_cap, orig_demand + 4))
+         : ra_cap;
+   const unsigned scan_limit = hoist_window * 2u;
+   bool progress = false;
+
+   for (;;) {
+      for (unsigned v = 0; v < ctx->alloc; ++v)
+         def_pos[v] = -1;
+
+      unsigned idx = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         ins[idx] = I;
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            if (v < ctx->alloc)
+               def_pos[v] = (int32_t)idx;
+         }
+         idx++;
+      }
+      assert(idx == nr_ins);
+
+      bool moved_group = false;
+      for (unsigned a_pos = 0; a_pos < nr_ins && !moved_group; ++a_pos) {
+         agx_instr *A = ins[a_pos];
+         if (!ilp_agx3b_is_bank0_grad_sample(A) || A->coherent ||
+             agx3_instr_dest_in_bitset(A, ctx->alloc, grouped_def))
+            continue;
+
+         unsigned sib_pos[8];
+         unsigned nr_sibs = 0;
+         unsigned sib_slice_cnt[8];
+         unsigned *sib_slices[8];
+         memset(in_union, 0, nr_ins * sizeof(*in_union));
+
+         const unsigned end_pos = MIN2(nr_ins, a_pos + scan_limit + 1u);
+         for (unsigned s_pos = a_pos + 1u; s_pos < end_pos && nr_sibs < 8u;
+              ++s_pos) {
+            agx_instr *S = ins[s_pos];
+            if (S->op == AGX_OPCODE_THREADGROUP_BARRIER ||
+                S->op == AGX_OPCODE_MEMORY_BARRIER || S->coherent)
+               break;
+            if (agx3_instr_dest_in_bitset(S, ctx->alloc, grouped_def) ||
+                !ilp_agx3b_grad_samples_share_bank0(A, S))
+               continue;
+
+            /* Collect S's in-block backwards slice strictly after a_pos. */
+            memset(in_sib, 0, nr_ins * sizeof(*in_sib));
+            unsigned qh = 0, qt = 0;
+            bool slice_ok = true;
+            agx_foreach_ssa_src(S, s) {
+               const unsigned v = S->src[s].value;
+               if (v < ctx->alloc && def_pos[v] >= (int32_t)a_pos) {
+                  if (def_pos[v] == (int32_t)a_pos) {
+                     slice_ok = false;
+                     break;
+                  }
+                  const unsigned p = (unsigned)def_pos[v];
+                  if (!in_sib[p]) {
+                     in_sib[p] = true;
+                     wl[qt++] = p;
+                  }
+               }
+            }
+            while (slice_ok && qh < qt) {
+               const unsigned p = wl[qh++];
+               agx_instr *P = ins[p];
+               if (agx3_instr_dest_in_bitset(P, ctx->alloc, grouped_def) ||
+                   qt > 24u) {
+                  slice_ok = false;
+                  break;
+               }
+               const bool is_narrow_load =
+                  P->op == AGX_OPCODE_DEVICE_LOAD && !P->coherent &&
+                  agx_instr_dest_halves(P) <= 4u;
+               if (!is_narrow_load && !hoist_is_pure_addr_producer(P)) {
+                  slice_ok = false;
+                  break;
+               }
+               agx_foreach_ssa_src(P, s) {
+                  const unsigned v = P->src[s].value;
+                  if (v < ctx->alloc && def_pos[v] >= (int32_t)a_pos) {
+                     if (def_pos[v] == (int32_t)a_pos) {
+                        slice_ok = false;
+                        break;
+                     }
+                     const unsigned dp = (unsigned)def_pos[v];
+                     if (!in_sib[dp]) {
+                        in_sib[dp] = true;
+                        wl[qt++] = dp;
+                     }
+                  }
+               }
+            }
+            if (!slice_ok)
+               continue;
+
+            /* Verify every instruction in slice(S) and S itself can cross every
+             * non-moved instruction strictly between a_pos and its position. */
+            for (unsigned p = a_pos + 1u; p <= s_pos && slice_ok; ++p) {
+               if (p != s_pos && !in_sib[p])
+                  continue;
+               agx_instr *M = ins[p];
+               for (unsigned x = a_pos + 1u; x < p; ++x) {
+                  if (in_sib[x] || in_union[x])
+                     continue;
+                  bool x_is_prev_sib = false;
+                  for (unsigned si = 0; si < nr_sibs; ++si) {
+                     if (sib_pos[si] == x) {
+                        x_is_prev_sib = true;
+                        break;
+                     }
+                  }
+                  if (x_is_prev_sib)
+                     continue;
+                  if (!hoist_can_cross(ins[x], M, true, keep_other_base_order,
+                                       true)) {
+                     slice_ok = false;
+                     break;
+                  }
+               }
+            }
+            if (!slice_ok)
+               continue;
+
+            unsigned *slist = qt ? ralloc_array(memctx, unsigned, qt) : NULL;
+            if (qt && !slist)
+               return progress;
+            unsigned sc = 0;
+            for (unsigned p = a_pos + 1u; p < s_pos; ++p) {
+               if (in_sib[p]) {
+                  slist[sc++] = p;
+                  in_union[p] = true;
+               }
+            }
+            sib_pos[nr_sibs] = s_pos;
+            sib_slices[nr_sibs] = slist;
+            sib_slice_cnt[nr_sibs] = sc;
+            nr_sibs++;
+         }
+
+         if (!nr_sibs)
+            continue;
+
+         /* Try largest prefix k = nr_sibs .. 1 whose combined move stays within
+          * group_cap, placing each sibling's narrow descriptor slice right
+          * before that sibling immediately after A in original ascending order
+          * so shared-coord/grad samples issue back-to-back without stacking
+          * multiple sibling descriptors live across A. */
+         for (unsigned k = nr_sibs; k >= 1u; --k) {
+            memset(in_union, 0, nr_ins * sizeof(*in_union));
+            for (unsigned si = 0; si < k; ++si) {
+               for (unsigned ci = 0; ci < sib_slice_cnt[si]; ++ci)
+                  in_union[sib_slices[si][ci]] = true;
+            }
+
+            unsigned nr_move = 0;
+            for (unsigned p = a_pos + 1u; p < nr_ins; ++p) {
+               if (in_union[p])
+                  nr_move++;
+            }
+
+            /* Skip no-op when all moved instructions are already contiguous
+             * immediately after A. */
+            const unsigned total_moved = nr_move + k;
+            if (sib_pos[k - 1u] == a_pos + total_moved) {
+               agx3_mark_instr_dests(A, ctx->alloc, grouped_def);
+               for (unsigned si = 0; si < k; ++si)
+                  agx3_mark_instr_dests(ins[sib_pos[si]], ctx->alloc,
+                                        grouped_def);
+               break;
+            }
+
+            agx_instr **moved = ralloc_array(memctx, agx_instr *, total_moved);
+            struct list_head **orig_next =
+               ralloc_array(memctx, struct list_head *, total_moved);
+            if (!moved || !orig_next)
+               return progress;
+
+            /* Record in original ascending block order so moving preserves
+             * relative order among A, slices, and siblings (avoiding stacking
+             * multiple sibling descriptors live across A), and reversing
+             * restores the exact pre-move doubly linked list. */
+            unsigned mi = 0;
+            for (unsigned p = a_pos + 1u; p < nr_ins; ++p) {
+               bool is_sib = false;
+               for (unsigned si = 0; si < k; ++si) {
+                  if (sib_pos[si] == p) {
+                     is_sib = true;
+                     break;
+                  }
+               }
+               if (in_union[p] || is_sib) {
+                  moved[mi] = ins[p];
+                  orig_next[mi] = ins[p]->link.next;
+                  mi++;
+               }
+            }
+            assert(mi == total_moved);
+
+            /* Place each sibling's descriptor slice right before that sibling
+             * immediately after A, preserving original ascending order. */
+            struct list_head *insert_after = &A->link;
+            for (unsigned i = 0; i < total_moved; ++i) {
+               agx_instr *M = moved[i];
+               agx_remove_instruction(M);
+               list_add(&M->link, insert_after);
+               insert_after = &M->link;
+            }
+
+            const signed new_demand =
+               ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+            const bool async_ok =
+               !ssa_is_async ||
+               hoist_block_max_async_in_flight(ctx, block, ssa_is_async,
+                                               memctx) <= block_async_cap;
+            if (new_demand <= group_cap && async_ok) {
+               agx3_mark_instr_dests(A, ctx->alloc, grouped_def);
+               for (unsigned si = 0; si < k; ++si)
+                  agx3_mark_instr_dests(ins[sib_pos[si]], ctx->alloc,
+                                        grouped_def);
+               for (unsigned p = a_pos + 1u; p < nr_ins; ++p) {
+                  if (in_union[p])
+                     agx3_mark_instr_dests(ins[p], ctx->alloc, grouped_def);
+               }
+               progress = true;
+               moved_group = true;
+               break;
+            }
+
+            /* Restore exact pre-move order in reverse. */
+            for (int ri = (int)total_moved - 1; ri >= 0; --ri) {
+               agx_remove_instruction(moved[ri]);
+               list_addtail(&moved[ri]->link, orig_next[ri]);
+            }
+         }
+      }
+
+      if (!moved_group)
+         break;
+   }
+
+   return progress;
+}
+
 bool
 agx_hoist_loads(agx_context *ctx)
 {
@@ -9253,11 +9699,15 @@ agx_hoist_loads(agx_context *ctx)
    unsigned eff_hoist_ra_cap =
       ctx->m5_hoist_ra_cap ? ctx->m5_hoist_ra_cap : ctx->occupancy_remat_cap;
    bool subpeak_only_cap = false;
+   bool narrow_first_cap = false;
    if (eff_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER &&
        eff_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER_SAFE &&
-       (eff_hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY)) {
-      subpeak_only_cap = true;
-      eff_hoist_ra_cap &= ~AGX_HOIST_RA_CAP_SUBPEAK_ONLY;
+       (eff_hoist_ra_cap & AGX_HOIST_RA_CAP_FLAGS)) {
+      subpeak_only_cap =
+         (eff_hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
+      narrow_first_cap =
+         (eff_hoist_ra_cap & AGX_HOIST_RA_CAP_NARROW_FIRST) != 0;
+      eff_hoist_ra_cap &= ~AGX_HOIST_RA_CAP_FLAGS;
    }
    const bool use_ra_cap = eff_hoist_ra_cap != 0 && (agx3 || agx2);
    const bool nonloop_only =
@@ -9326,6 +9776,13 @@ agx_hoist_loads(agx_context *ctx)
                ra_cap = 0;
          } else {
             ra_cap = (signed)eff_hoist_ra_cap;
+            if (agx3 && hoist_tex) {
+               agx_foreach_block(ctx, block) {
+                  prog_ra_peak = MAX2(
+                     prog_ra_peak,
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx));
+               }
+            }
          }
       }
    }
@@ -9337,10 +9794,10 @@ agx_hoist_loads(agx_context *ctx)
           hoist_in_loop[block->index])
          continue;
       /* If the whole program fits, every original block already fits. */
+      signed orig_demand = 0;
       signed block_eff_cap = ra_cap;
       if (ra_size16 && (!prog_ra_peak || prog_ra_peak > ra_cap)) {
-         const signed orig_demand =
-            ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+         orig_demand = ilp_block_ra_demand(ctx, block, ra_size16, memctx);
          if (subpeak_only_cap && orig_demand > ra_cap)
             continue;
          block_eff_cap = MAX2(ra_cap, orig_demand);
@@ -9355,11 +9812,45 @@ agx_hoist_loads(agx_context *ctx)
          branch_cone_ssa && consumed_in_block &&
          agx3_block_has_load_dependent_if(ctx, block, branch_cone_ssa,
                                           consumed_in_block);
-      if (vtx_from_load) {
-         memset(vtx_from_load, 0,
-                BITSET_WORDS(ctx->alloc) * sizeof(BITSET_WORD));
+      if (ra_size16 && agx3 && hoist_tex && !block->no_hoist_tex) {
+         if (agx3_hoist_shared_grad_sample_groups(
+                ctx, block, ra_size16, ra_cap, orig_demand, prog_ra_peak,
+                hoist_window, keep_other_base_order, ssa_is_async,
+                block_async_cap, memctx)) {
+            moved = true;
+            ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, 1u);
+         }
       }
-      agx_foreach_instr_in_block_safe(block, I) {
+      const unsigned nr_passes = (narrow_first_cap && ra_size16) ? 2u : 1u;
+      for (unsigned hoist_pass = 0; hoist_pass < nr_passes; ++hoist_pass) {
+         const bool allow_narrow_cross_wide =
+            narrow_first_cap && ra_size16 && hoist_pass == 0;
+         if (narrow_first_cap && ra_size16) {
+            if (hoist_pass == 0) {
+               /* Pass 0: on blocks already above ra_cap, stop after the
+                * surgical shared-grad group pass so unrelated high-width
+                * sample/gradient chains do not inflate RA above the tier.
+                * Sub-peak blocks hoist narrow loads and texture reads first
+                * strictly within ra_cap before Pass 1 hoists wide loads. */
+               if (orig_demand > ra_cap)
+                  continue;
+               block_eff_cap = ra_cap;
+            } else {
+               /* Pass 1: strictly cap wide (> 4-half) vector loads at ra_cap
+                * so peak blocks do not overflow the tier with simultaneous
+                * 8-half vector loads. */
+               const signed cur_demand =
+                  ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+               if (cur_demand > ra_cap)
+                  continue;
+               block_eff_cap = ra_cap;
+            }
+         }
+         if (vtx_from_load) {
+            memset(vtx_from_load, 0,
+                   BITSET_WORDS(ctx->alloc) * sizeof(BITSET_WORD));
+         }
+         agx_foreach_instr_in_block_safe(block, I) {
          if (instr_after_logical_end(I))
             break;
 
@@ -9389,6 +9880,15 @@ agx_hoist_loads(agx_context *ctx)
          }
          if (!is_dev_load && !is_tex_load)
             continue;
+         if (narrow_first_cap && ra_size16) {
+            unsigned dest_halves = 0;
+            agx_foreach_ssa_dest(I, d)
+               dest_halves += agx_index_size_16(I->dest[d]);
+            const bool is_wide_dev = is_dev_load && dest_halves > 4u;
+            if ((hoist_pass == 0 && is_wide_dev) ||
+                (hoist_pass == 1 && !is_wide_dev))
+               continue;
+         }
          if (load_dep_if &&
              agx3_load_is_independent_live_out(I, branch_cone_ssa,
                                                consumed_in_block))
@@ -9446,7 +9946,8 @@ agx_hoist_loads(agx_context *ctx)
             const bool keep_order = keep_other_base_order || instr_from_load;
             bool can_cross_all = true;
             for (unsigned ci = 0; ci < chain_len; ++ci) {
-               if (!hoist_can_cross(P, chain[ci], agx3, keep_order)) {
+               if (!hoist_can_cross(P, chain[ci], agx3, keep_order,
+                                    allow_narrow_cross_wide)) {
                   can_cross_all = false;
                   break;
                }
@@ -9534,6 +10035,7 @@ agx_hoist_loads(agx_context *ctx)
                agx_remove_instruction(chain[ci]);
                list_addtail(&chain[ci]->link, &best_target->link);
             }
+         }
          }
       }
    }

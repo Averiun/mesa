@@ -32206,7 +32206,7 @@ agx_try_sampled_frag_cliff_ladder(
       const bool hoist_cap_subpeak_only =
          hoist_ra_cap != AGX_HOIST_RA_CAP_TIER &&
          hoist_ra_cap != AGX_HOIST_RA_CAP_TIER_SAFE &&
-         (hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
+         (hoist_ra_cap & AGX_HOIST_RA_CAP_FLAGS) != 0;
       const bool restore_hoist =
          (hoist_window < AGX_HOIST_WINDOW || hoist_cap_subpeak_only ||
           sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT) &&
@@ -35509,6 +35509,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             (agx3b_main
                 ? out->nr_gprs > 104
                 : (near_occ_cliff ||
+                   (nir->info.stage == MESA_SHADER_VERTEX &&
+                    out->nr_gprs > 104) ||
                    (nir->info.stage == MESA_SHADER_FRAGMENT &&
                     out->nr_gprs > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS) ||
                    (nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -35545,7 +35547,11 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          } else {
             /* Spilling AGX3C fragments with loops already have the outer
              * in-place aggressive_frag_sink retry in agx_compile_shader_nir(). */
-            if (!(m5_compute || m5_fragment) || !agx_nir_has_loop(nir) ||
+            const bool has_loop = agx_nir_has_loop(nir);
+            const bool vtx_multi_if =
+               m5_vertex && !is_spilling && impl->num_blocks >= 8;
+            if (!(m5_compute || m5_fragment || (m5_vertex && !is_spilling)) ||
+                (!has_loop && !vtx_multi_if) ||
                 (is_spilling && m5_fragment && !agx3b_main))
                continue;
          }
@@ -36059,7 +36065,14 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                      MAX2(carrier_slack,
                           (out->stats.native - info.stats.native) / 4u);
                }
+               const bool vtx_sink_ok =
+                  !(m5_vertex && pi == NIR_PRESSURE_SINK_LOOPS) ||
+                  (cand_threads > cur_threads &&
+                   info.loop_mem_overlaps >= out->loop_mem_overlaps &&
+                   info.nonloop_mem_overlaps * 2u >=
+                      out->nonloop_mem_overlaps);
                if (cand_clean && (loads_ok || split_loads_ok) &&
+                   vtx_sink_ok &&
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
                   if (cand_threads > cur_threads &&
@@ -37217,16 +37230,17 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* Trial-selected live-width load scheduling for M5 compute shaders with
-    * pure, non-coherent load blocks: compare the final post-hoist, post-RA,
-    * post-pack schedule at 32, 24, and 16 halves in flight, keeping a candidate
-    * strictly when occupancy improves (or spills drop) with zero new spills,
-    * zero extra waits/drains, zero extra loads, and zero lost independent
-    * load-stream overlaps. */
-   if (m5_compute && !agx3b_main && out->has_pure_load_block &&
+   /* Trial-selected live-width load scheduling for M5 compute/vertex shaders
+    * with pure, non-coherent load blocks: compare the final post-hoist,
+    * post-RA, post-pack schedule at 32, 24, and 16 halves in flight, keeping a
+    * candidate strictly when occupancy improves (or spills drop) with zero new
+    * spills, zero extra waits/drains, zero extra loads, and zero lost
+    * independent load-stream overlaps. */
+   if ((m5_compute || m5_vertex) && !agx3b_main && out->has_pure_load_block &&
        out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
       static const unsigned width_budgets[] = {32u, 24u, 16u};
-      for (unsigned step = 0; step < 2; ++step) {
+      const unsigned max_steps = m5_vertex ? 3u : 2u;
+      for (unsigned step = 0; step < max_steps; ++step) {
          const unsigned cur_gprs = out->nr_gprs;
          const unsigned cur_threads =
             agx_occupancy_for_register_count(cur_gprs).max_threads;
@@ -37427,22 +37441,26 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       const bool hoist_cap_tier =
          selected_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER ||
          selected_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE;
-      const bool hoist_cap_subpeak_only =
+      const bool hoist_cap_flagged =
          !hoist_cap_tier &&
-         (selected_hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
+         (selected_hoist_ra_cap & AGX_HOIST_RA_CAP_FLAGS) != 0;
       const unsigned raw_hoist_cap =
          hoist_cap_tier
             ? 0u
-            : (selected_hoist_ra_cap & ~AGX_HOIST_RA_CAP_SUBPEAK_ONLY);
+            : (selected_hoist_ra_cap & ~AGX_HOIST_RA_CAP_FLAGS);
       const bool needs_hoist_recovery =
          out->has_multi_mem_block && tier_limit > 24u &&
          (hoist_window < AGX_HOIST_WINDOW || hoist_cap_tier ||
-          hoist_cap_subpeak_only ||
+          hoist_cap_flagged ||
           (raw_hoist_cap > 0 && raw_hoist_cap + 4u < tier_limit) ||
           selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT);
       if (needs_hoist_recovery) {
          const unsigned safe_cap = tier_limit > 32u ? tier_limit - 8u : 24u;
          const unsigned tight_cap = tier_limit > 36u ? tier_limit - 12u : 24u;
+         const unsigned mid_narrow_cap =
+            tier_limit > 40u ? tier_limit - 16u : tight_cap;
+         const unsigned deep_narrow_cap =
+            tier_limit > 44u ? tier_limit - 20u : mid_narrow_cap;
          const unsigned deep_subpeak_cap =
             tier_limit > 56u ? tier_limit - 32u : safe_cap;
          const unsigned wider_subpeak_cap =
@@ -37468,12 +37486,30 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             {init_sched_mode, AGX_HOIST_WINDOW, tier_limit - 4u, false, false,
              false},
             {init_sched_mode, AGX_HOIST_WINDOW, tight_cap, false, true, false},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             safe_cap | AGX_HOIST_RA_CAP_NARROW_FIRST, false, true, false},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             mid_narrow_cap | AGX_HOIST_RA_CAP_NARROW_FIRST, false, true,
+             false},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             deep_narrow_cap | AGX_HOIST_RA_CAP_NARROW_FIRST, false, true,
+             false},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             deep_subpeak_cap | AGX_HOIST_RA_CAP_NARROW_FIRST, false, true,
+             false},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             wider_subpeak_cap | AGX_HOIST_RA_CAP_NARROW_FIRST, false, true,
+             false},
             {init_sched_mode, AGX_HOIST_WINDOW / 4u, safe_cap, false, true,
              false},
             {init_sched_mode, AGX_HOIST_WINDOW / 8u, safe_cap, false, true,
              true},
             {init_sched_mode, AGX_HOIST_WINDOW / 16u, safe_cap, false, true,
              true},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             safe_cap | AGX_HOIST_RA_CAP_NARROW_FIRST |
+                AGX_HOIST_RA_CAP_SUBPEAK_ONLY,
+             false, true, false},
             {init_sched_mode, AGX_HOIST_WINDOW,
              safe_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, false, true, false},
             {init_sched_mode, AGX_HOIST_WINDOW,
@@ -37531,18 +37567,26 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                ok && info.nr_gprs > 0 && info.nr_gprs <= tier_limit &&
                agx_spill_ops(&info.stats) == 0 &&
                agx_effective_scratch_B(&info) == 0;
-            if (trial_fit) {
+            const bool trial_accepted =
+               trial_fit &&
+               (m5_vertex
+                   ? agx3_vertex_latency_recovery_better(out, &info,
+                                                         tier_limit)
+                   : agx3_frag_latency_recovery_better(out, &info,
+                                                       tier_limit));
+            const bool rejected_with_overlap =
+               trial_fit && !trial_accepted &&
+               (info.nonloop_sample_overlaps > out->nonloop_sample_overlaps ||
+                info.loop_sample_overlaps > out->loop_sample_overlaps ||
+                info.nonloop_mem_overlaps > out->nonloop_mem_overlaps ||
+                info.loop_mem_overlaps > out->loop_mem_overlaps);
+            if (trial_fit && !rejected_with_overlap) {
                if (rec_trials[ri].is_default_recovery)
                   default_fit = true;
                else
                   cur_mode_fit = true;
             }
-            if (trial_fit &&
-                (m5_vertex
-                    ? agx3_vertex_latency_recovery_better(out, &info,
-                                                          tier_limit)
-                    : agx3_frag_latency_recovery_better(out, &info,
-                                                        tier_limit))) {
+            if (trial_accepted) {
                util_dynarray_fini(binary);
                *binary = trial;
                *key = trial_key;
@@ -37756,7 +37800,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    const bool spill_hoist_subpeak_only =
       selected_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER &&
       selected_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER_SAFE &&
-      (selected_hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
+      (selected_hoist_ra_cap & AGX_HOIST_RA_CAP_FLAGS) != 0;
    const bool agx3_gfx_spill_recovery_eligible =
       agx3_main && (m5_fragment || m5_vertex) && retry_remat && m5_hoist &&
       !out->uses_ray_traversal && out->nr_gprs > 0 &&

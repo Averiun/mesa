@@ -2523,3 +2523,82 @@ TEST(NirIntegerLICM, HoistBeforeLoopsGuardsEscapingJumpsMultiUseAndChannelCollis
    }
 }
 
+/* On loopless multi-if vertex shaders, aggressive sink_past_loops lowers
+ * single-block pass-through / tiny pure-ALU if phis into bcsels after
+ * sink_ifs_past_loops and sinks read-only load_constant_agx / non-writeable
+ * reorderable load_agx past high-pressure (>= 104 halves) ifs, while leaving
+ * coherent/writable loads and shared branch ops untouched. */
+TEST(NirIntegerLICM, VertexLowerPassthroughIfPhisAndSinkReadonlyLoads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vtx-passthrough-phi-readonly-sink");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cbase = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *cond0 = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 8));
+   nir_def *cond1 = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 10));
+
+   /* Coherent load emitted first (must NOT sink past high_if), followed by
+    * read-only constant and non-writeable reorderable loads before high_if. */
+   nir_def *coh_agx = nir_load_agx(
+      &b, 4, 32, ptr, nir_iadd_imm(&b, vid, 32),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_COHERENT),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ro_const = nir_load_constant_agx(
+      &b, 4, 32, cbase, vid,
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ro_agx = nir_load_agx(
+      &b, 4, 32, ptr, nir_iadd_imm(&b, vid, 16),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_block *entry_blk = nir_def_block(coh_agx);
+
+   /* Early single-block if with one branch output consumed inside high_if (so
+    * sink_ifs_past_loops cannot move the whole if) and a second tiny pure-ALU
+    * phi only consumed after high_if (which lower_passthrough_if_phis converts
+    * to bcsel so it and its read-only load producers sink past high_if). */
+   nir_if *early_if = nir_push_if(&b, cond0);
+   nir_def *t_val = nir_fadd(&b, ro_const, ro_agx);
+   nir_def *t_idx = nir_iadd_imm(&b, vid, 4);
+   nir_push_else(&b, early_if);
+   nir_def *e_val = ro_const;
+   nir_def *e_idx = vid;
+   nir_pop_if(&b, early_if);
+   nir_def *early_phi = nir_if_phi(&b, t_val, e_val);
+   nir_def *idx_phi = nir_if_phi(&b, t_idx, e_idx);
+
+   /* High-pressure vertex if (>= 104 halves, < 144 halves): 16 live vec4s. */
+   nir_if *high_if = nir_push_if(&b, cond1);
+   nir_def *hot = emit_high_vec4_pressure_chain(&b, ptr, idx_phi, 16);
+   nir_push_else(&b, high_if);
+   nir_def *cold = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, high_if);
+   nir_def *h_res = nir_if_phi(&b, hot, cold);
+
+   nir_def *out = nir_fadd(&b, nir_fadd(&b, early_phi, coh_agx),
+                           nir_replicate(&b, h_res, 4));
+   nir_block *after_high = nir_def_block(out);
+   nir_store_global(&b, out, ptr, .align_mul = 16);
+   nir_validate_shader(b.shader, "before");
+
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                              true));
+   nir_validate_shader(b.shader, "after");
+
+   /* Both phis in early_if's merge block were lowered to bcsels, and both
+    * read-only loads sunk past high_if while the coherent load stayed put. */
+   nir_block *after_early = nir_cf_node_as_block(nir_cf_node_next(&early_if->cf_node));
+   unsigned remaining_phis = 0;
+   nir_foreach_phi(phi, after_early)
+      remaining_phis++;
+   EXPECT_EQ(remaining_phis, 0u);
+   EXPECT_EQ(nir_def_block(ro_const), after_high);
+   EXPECT_EQ(nir_def_block(ro_agx), after_high);
+   EXPECT_EQ(nir_def_block(coh_agx), entry_blk);
+
+   ralloc_free(b.shader);
+}
