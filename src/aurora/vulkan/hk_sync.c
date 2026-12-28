@@ -14783,7 +14783,6 @@ hk_sync_build_lead_ts_detached_cb(
    wrapper->usage_flags =
       source->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
    wrapper->has_rt_stack_replay = source->has_rt_stack_replay;
-   wrapper->has_stamp_redirects = source->has_stamp_redirects;
    wrapper->render_pack = source->render_pack;
    wrapper->pack_gen = 0;
    wrapper->state.uses_events = source->state.uses_events;
@@ -15067,11 +15066,6 @@ sync_redirect_stamp(struct hk_cmd_buffer *const *cmdbufs, unsigned cmdbuf_count,
        hk_cs_end_alias_count(carrier))
       return false;
 
-   /* Cap forward scan length so large >64-command submissions with many bare
-    * carriers and no matching in-submit copy stay linear in stream count while
-    * matching the historical post-strip 64-command window. */
-   enum { HK_SYNC_REDIRECT_SCAN_LIMIT = 64 };
-   unsigned scanned = 0;
    unsigned idx = prev_idx;
    const struct list_head *node = prev->node.next;
    for (unsigned c = prev_cb; c < cmdbuf_count; ++c) {
@@ -15083,9 +15077,6 @@ sync_redirect_stamp(struct hk_cmd_buffer *const *cmdbufs, unsigned cmdbuf_count,
          ++idx;
          if (idx == carrier_idx || absorbed_mask[idx])
             continue;
-         if (!(skip_mask && skip_mask[idx]) &&
-             ++scanned > HK_SYNC_REDIRECT_SCAN_LIMIT)
-            return false;
          if (sync_cs_stamps_slot(cs, src) || sync_cs_stamps_slot(cs, dst))
             return false;
 
@@ -15652,82 +15643,6 @@ hk_sync_absorb_bare_stamp_carriers_ex(
    if (unlikely(map != map_stack))
       free(map);
    return absorbed_count;
-}
-
-void
-hk_sync_rewrite_submit_point(struct hk_sync_queue *q, uint64_t old_point,
-                             uint64_t new_point)
-{
-   if (old_point == new_point)
-      return;
-
-   for (unsigned i = 0; i < q->recent_count; ++i) {
-      const uint32_t idx =
-         (q->recent_next + HK_SYNC_RECENT_FOOTPRINTS - 1 - i) %
-         HK_SYNC_RECENT_FOOTPRINTS;
-      if (q->recent[idx].point != old_point)
-         break;
-      undo_save_recent(q, idx);
-      q->recent[idx].point = new_point;
-   }
-
-   if (q->recent_last_point == old_point)
-      q->recent_last_point = new_point;
-
-   if (q->recent_max == old_point) {
-      if (!q->recent_non_monotonic) {
-         q->recent_max = new_point;
-      } else {
-         uint64_t max_pt = 0;
-         for (unsigned i = 0; i < q->recent_count; ++i) {
-            const uint32_t idx =
-               (q->recent_next + HK_SYNC_RECENT_FOOTPRINTS - 1 - i) %
-               HK_SYNC_RECENT_FOOTPRINTS;
-            max_pt = MAX2(max_pt, q->recent[idx].point);
-         }
-         q->recent_max = max_pt;
-      }
-   }
-
-   if (q->last_preserve == old_point) {
-      if (!q->recent_non_monotonic) {
-         q->last_preserve = new_point;
-      } else {
-         uint64_t max_preserve = new_point;
-         for (unsigned i = 0; i < q->recent_count; ++i) {
-            const uint32_t idx =
-               (q->recent_next + HK_SYNC_RECENT_FOOTPRINTS - 1 - i) %
-               HK_SYNC_RECENT_FOOTPRINTS;
-            if (q->recent[idx].fp.preserve)
-               max_preserve = MAX2(max_preserve, q->recent[idx].point);
-         }
-         q->last_preserve = max_preserve;
-      }
-   }
-
-   if (q->evicted == old_point)
-      q->evicted = new_point;
-   if (q->evicted_vdm == old_point)
-      q->evicted_vdm = new_point;
-   if (q->evicted_vdm_partial == old_point)
-      q->evicted_vdm_partial = new_point;
-   if (q->evicted_cdm == old_point)
-      q->evicted_cdm = new_point;
-   if (q->evicted_cdm_partial == old_point)
-      q->evicted_cdm_partial = new_point;
-   if (q->evicted_preserve == old_point)
-      q->evicted_preserve = new_point;
-
-   if (q->retired_count) {
-      const unsigned last_ret =
-         (q->retired_next + HK_SYNC_RETIRED_RING - 1) % HK_SYNC_RETIRED_RING;
-      if (q->retired[last_ret].point == old_point) {
-         undo_save_retired(q, last_ret);
-         q->retired[last_ret].point = new_point;
-         if (new_point <= q->retired_checked_completed)
-            q->retired_checked_completed = 0;
-      }
-   }
 }
 
 unsigned

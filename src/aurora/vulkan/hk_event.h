@@ -70,13 +70,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_event, base, VkEvent, VK_OBJECT_TYPE_EVENT)
 void hk_events_init(struct hk_device *dev);
 void hk_events_finish(struct hk_device *dev);
 
-/* The command buffers are about to be submitted to queue at point.
- * pre_chained captures whether queue->sync already chained compute work behind
- * an earlier render before this submission's wait tails and sync resolution
- * updated queue->sync.tail. */
+/* The command buffers are about to be submitted to queue at point. */
 void hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
                           struct vk_command_buffer *const *cmds,
-                          unsigned count, uint64_t point, bool pre_chained);
+                          unsigned count, uint64_t point);
 
 /* The kernel refused that submission. */
 void hk_event_forget_submit(struct hk_queue *queue,

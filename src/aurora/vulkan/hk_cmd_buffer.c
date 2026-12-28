@@ -3519,9 +3519,6 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             summary.has_host_qreset = true;
          if (unlikely(cs->scratch.cs.main || cs->scratch.cs.preamble))
             summary.has_cs_scratch = true;
-         if (unlikely(hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs) ||
-                      hk_cs_is_launch_stamp_carrier(cs)))
-            summary.has_bare_cdm_carrier = true;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
             (has_g18_compute_res ? sizeof(struct drm_asahi_cmd_compute_g18)

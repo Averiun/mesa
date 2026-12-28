@@ -2702,14 +2702,6 @@ unsigned hk_sync_absorb_bare_stamp_carriers_ex(
 void hk_sync_write_stamp_redirects(struct hk_cmd_buffer *const *cmdbufs,
                                    unsigned cmdbuf_count, bool clear);
 
-/* Rewrite the timeline point recorded in recent[] footprints, evicted*
- * tracking, and the newest retired[] entry from old_point to new_point when
- * post-resolve absorption reduces a chunked submission's timeline count.
- * Must run before hk_sync_queue_undo_end() so rollback still restores the
- * pre-submit entries. */
-void hk_sync_rewrite_submit_point(struct hk_sync_queue *q, uint64_t old_point,
-                                  uint64_t new_point);
-
 /* Compatibility wrapper performing single-slot untimestamped-CDM absorption. */
 unsigned hk_sync_absorb_bare_stamp_carriers(
    struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,

@@ -287,20 +287,6 @@ test_submit_flags(void)
    assert(cdm_cb.submit_summary.has_single_stream &&
           !cdm_cb.submit_summary.has_head_vdm_edge &&
           !cdm_cb.submit_summary.has_tail_vdm_edge);
-   assert(!sum_cb.submit_summary.has_bare_cdm_carrier);
-   assert(!cdm_cb.submit_summary.has_bare_cdm_carrier);
-
-   /* Bare CDM stamp carrier sets has_bare_cdm_carrier in submit_summary. */
-   struct hk_cmd_buffer bare_cb;
-   init_cmd(&bare_cb, &dev);
-   struct hk_cs bare_cs = {
-      .type = HK_CS_CDM,
-      .timestamp = {.end = {.handle = 42, .offset_B = 8}},
-      .sync = {.kind = HK_SYNC_STAMP},
-   };
-   list_addtail(&bare_cs.node, &bare_cb.control_streams);
-   hk_cmd_buffer_finalize_submit_flags(&bare_cb);
-   assert(bare_cb.submit_summary.has_bare_cdm_carrier);
 }
 
 static void
