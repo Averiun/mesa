@@ -398,17 +398,37 @@ last_stream(struct hk_cmd_buffer *cmd, enum hk_cs_type type)
 }
 
 /* Whether cs starts after what the producer recorded in from, which had this
- * many flushes then and did or did not end in one. */
+ * many flushes then and did or did not end in one (or in an intact weak CDM
+ * ordering barrier). */
 static bool
 waits(const struct hk_cs *cs, enum producer producer, const struct hk_cs *from,
-      uint32_t flushes, bool flushed)
+      uint32_t flushes, bool flushed, const uint32_t *weak_tail,
+      uint32_t weak_word)
 {
    if (producer == EARLIER)
       return (cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0;
    /* One stream runs its launches in order across a flush. M1 and M2 already
-    * record one after each copy, and none for a barrier right behind it. */
-   if (cs == from)
-      return flushed || cs->stats.flushes > flushes;
+    * record one after each copy, and none for a barrier right behind it.
+    * Single-die HAL200/M5 chips keep pure-buffer global-store transfers
+    * coherent with same-stream Mode-1 indirect group-count fetches and
+    * conditional-rendering predicate loads under the weak 0x60000160 CDM
+    * ordering record (hk_agx3_indirect_xfer_can_stay_weak()). Verify that
+    * the barrier armed deferred global-store + indirect visibility and left
+    * the producer's trailing ordering barrier intact (not elided). */
+   if (cs == from) {
+      if (flushed || cs->stats.flushes > flushes)
+         return true;
+      return producer == COPY &&
+             agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+             agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+             !agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+             cs->has_unflushed_xfer_buffer_only &&
+             cs->pending_xfer_visibility_flush &&
+             cs->pending_xfer_requires_global_store &&
+             cs->pending_indirect_arg_flush &&
+             weak_tail && *weak_tail == weak_word &&
+             (weak_word >> 29) == AGX_CDM_BLOCK_TYPE_BARRIER;
+   }
    const struct hk_cs *cut =
       cs->sync.dep[producer == RENDER ? HK_SYNC_VDM : HK_SYNC_CDM].cut;
    return cut && cut->sync.seq >= from->sync.seq;
@@ -440,6 +460,8 @@ check(const struct test *t)
    const struct hk_cs *from = NULL;
    uint32_t flushes = 0;
    bool flushed = false;
+   const uint32_t *weak_tail = NULL;
+   uint32_t weak_word = 0;
    switch (t->producer) {
    case RENDER:
       render(cb);
@@ -464,6 +486,16 @@ check(const struct test *t)
       flushes = from->stats.flushes;
       flushed = from->type == HK_CS_CDM && from->strong_flush_end &&
                 from->strong_flush_end == from->current;
+      if (from->type == HK_CS_CDM && from->weak_barrier_end &&
+          from->weak_barrier_end == from->current &&
+          (const uint8_t *)from->current >=
+             (const uint8_t *)from->start + AGX3_CDM_BARRIER_SIZE) {
+         weak_tail =
+            (const uint32_t *)((const uint8_t *)from->current -
+                               AGX3_CDM_BARRIER_SIZE);
+         weak_word = *weak_tail;
+         CHECK((weak_word >> 29) == AGX_CDM_BLOCK_TYPE_BARRIER);
+      }
    }
    if (t->open)
       dispatch(cb);
@@ -486,7 +518,8 @@ check(const struct test *t)
       if (it->type != HK_CS_CDM || !it->stats.cmds)
          continue;
       streams++;
-      waiting += waits(it, t->producer, from, flushes, flushed);
+      waiting += waits(it, t->producer, from, flushes, flushed, weak_tail,
+                       weak_word);
    }
    const bool ok = streams && waiting == (t->waits ? streams : 0);
    printf("%s %-52s %u of %u streams wait, expected %s\n", ok ? "ok  " : "FAIL",

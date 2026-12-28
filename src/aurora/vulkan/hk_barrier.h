@@ -335,6 +335,15 @@ enum hk_coherent_xfer_barrier_flags {
     * and image transfer-write barriers (oldLayout == TRANSFER_DST_OPTIMAL or
     * transfer-stage write accesses on image barriers). */
    HK_COHERENT_XFER_OPTIMAL_IMG_STREAM = 1u << 3,
+   /* Admit clean image transitions (including TRANSFER_SRC_OPTIMAL and
+    * non-discard UNDEFINED transitions even under OPTIMAL_IMG_STREAM) when
+    * the open CDM stream contains only pure-buffer global-store transfers
+    * (zero image transfers, zero tiled uploads, no unflushed_avail, no linear
+    * image/buffer alias) and the caller proved every target image clean
+    * against cdm_dirty_img_bloom. Still rejects PREINITIALIZED,
+    * ZERO_INITIALIZED_EXT, newLayout == UNDEFINED, and image transfer writes
+    * under OPTIMAL_IMG_STREAM. */
+   HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES = 1u << 4,
 };
 
 /* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU

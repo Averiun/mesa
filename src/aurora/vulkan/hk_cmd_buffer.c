@@ -5713,11 +5713,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        cs && !cs->has_unflushed_xfer_image_write &&
        !cs->has_unflushed_tiled_upload && !alias_scope &&
        no_linear_image_alias);
+   const bool coherent_buf_xfer_open =
+      cs &&
+      (cs->pending_xfer_requires_global_store ||
+       (cs->has_unflushed_xfer_buffer_only &&
+        !cs->pending_xfer_visibility_flush)) &&
+      coherent_xfer_images_ok;
    const bool xfer_blocks_weak =
       (cs && cs->has_unflushed_sparse_xfer_dst) ||
       (cs && cs->has_unflushed_xfer_write &&
-       !(cs->pending_xfer_requires_global_store && coherent_xfer_images_ok &&
-         !(src_kinds & HK_SYNC_XFER))) ||
+       !(coherent_buf_xfer_open && !(src_kinds & HK_SYNC_XFER))) ||
       xfer_forgets_to_gfx;
    bool buffer_only_with_images = false;
    if (cmd->state.cs.cdm_stream_has_images &&
@@ -6056,6 +6061,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       }
       if (pure_ssbo_weak &&
           (buffer_only_with_images || defer_optimal_image_writes ||
+           (cs && cs->has_unflushed_xfer_write) ||
            ((allow_non_compute_image_layout || allow_clean_vis_image_layout ||
              allow_clean_undef_images) &&
             pDependencyInfo->imageMemoryBarrierCount > 0)) &&
@@ -6082,16 +6088,34 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->strong_flush_end) &&
-              !(pDependencyInfo->imageMemoryBarrierCount == 0 &&
+              !((pDependencyInfo->imageMemoryBarrierCount == 0 ||
+                 (cs->has_unflushed_xfer_buffer_only &&
+                  !cs->has_unflushed_xfer_image_write &&
+                  !cs->has_unflushed_tiled_upload && !cs->unflushed_avail &&
+                  no_linear_image_alias && all_layout_imgs_clean &&
+                  all_vis_imgs_clean && all_undef_imgs_safe_clean)) &&
                 !fs2cs_stream && coherent_xfer_images_ok &&
                 agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
                 !stream_opt_img_alias && !cs->has_unflushed_sparse_xfer_dst &&
                 hk_dependency_is_coherent_xfer_barrier_ex(
-                   pDependencyInfo, HK_COHERENT_XFER_ALLOW_ATT_WRITE |
-                                       HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
-                                       (cmd->state.cs.cdm_stream_has_images
-                                           ? HK_COHERENT_XFER_OPTIMAL_IMG_STREAM
-                                           : 0))) &&
+                   pDependencyInfo,
+                   HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                      HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
+                      (cs->has_unflushed_xfer_buffer_only &&
+                       !cs->has_unflushed_tiled_upload
+                          ? HK_COHERENT_XFER_ALLOW_MEMORY_READ
+                          : 0) |
+                      (cmd->state.cs.cdm_stream_has_images
+                          ? HK_COHERENT_XFER_OPTIMAL_IMG_STREAM
+                          : 0) |
+                      (cs->has_unflushed_xfer_buffer_only &&
+                       !cs->has_unflushed_xfer_image_write &&
+                       !cs->has_unflushed_tiled_upload &&
+                       !cs->unflushed_avail && no_linear_image_alias &&
+                       all_layout_imgs_clean && all_vis_imgs_clean &&
+                       all_undef_imgs_safe_clean
+                          ? HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES
+                          : 0))) &&
               hk_dependency_is_deferrable_xfer_visibility(pDependencyInfo)) {
       /* Defer a TRANSFER_WRITE -> non-TRANSFER visibility barrier across
        * subsequent independent CopyBufferToImage uploads in the same CDM
@@ -6133,6 +6157,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                         HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
                         (!cs->has_unflushed_tiled_upload
                             ? HK_COHERENT_XFER_ALLOW_MEMORY_READ
+                            : 0) |
+                        (cs->has_unflushed_xfer_buffer_only &&
+                         !cs->has_unflushed_xfer_image_write &&
+                         !cs->has_unflushed_tiled_upload &&
+                         !cs->unflushed_avail && no_linear_image_alias &&
+                         all_layout_imgs_clean && all_vis_imgs_clean &&
+                         all_undef_imgs_safe_clean
+                            ? HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES
                             : 0))
                      : 0) |
                     (cmd->state.cs.cdm_stream_has_images
@@ -6183,6 +6215,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             }
             if (dev->host_alias.dynamic)
                cmd->linear_img_deferred_ro_tex = true;
+         } else if (pDependencyInfo->imageMemoryBarrierCount > 0 &&
+                    dev->host_alias.dynamic) {
+            cmd->linear_img_deferred_ro_tex = true;
          }
          coherent_xfer_deferred = true;
       }
@@ -6254,13 +6289,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !cs->g18_dispatch_sealed && !alias_scope && !init && !gfx_open &&
               !fs2cs_stream && !chains_fetch && !chains_cdm &&
               !cs->unflushed_avail && !cs->pending_gfx_visibility_flush &&
-              !cs->has_unflushed_sparse_xfer_dst && !xfer_active_in_cs &&
+              !cs->has_unflushed_sparse_xfer_dst &&
+              (!xfer_active_in_cs ||
+               (!cs->has_unflushed_xfer_write &&
+                !cs->pending_xfer_visibility_flush && !cs->imm_writes.size &&
+                !cmd->tiled_upload_pending.count && !xfer_forgets_to_gfx &&
+                cmd->copy_pending.batch.count &&
+                hk_copy_pending_barrier_keeps(pDependencyInfo))) &&
               !cmd->state.as_build_recording && !cs->as_build &&
               (!cmd->state.cs.cdm_stream_has_images ||
                (cmd->state.cs.cdm_stream_optimal_images_only &&
                 no_linear_image_alias)) &&
-              !(src_kinds & HK_SYNC_COMPUTE) && (src_kinds & HK_SYNC_GFX) &&
-              (src_kinds & HK_SYNC_XFER) && dst_kinds &&
+              !(src_kinds & HK_SYNC_COMPUTE) &&
+              (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER)) && dst_kinds &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               !hk_dependency_has_host_dst_stage(pDependencyInfo) &&
               !hk_dependency_has_qf_transfer_or_pnext(pDependencyInfo) &&
@@ -6270,12 +6311,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               hk_dependency_is_non_cdm_src_only(
                  pDependencyInfo, allow_clean_undef_images,
                  allow_clean_vis_image_layout, allow_clean_non_undef_layout)) {
-      /* Every barrier entry names strictly non-CDM producer stages combining
-       * graphics and transfer (pure graphics already skips the CDM flush below
-       * when !fs2cs_stream, while standalone transfer-only barriers without a
-       * graphics or compute producer stay conservative) while no graphics,
-       * FS2CS, or transfer work is active in this open CDM stream (!gfx_open
-       * && !fs2cs_stream && !xfer_active_in_cs). Prior closed VDM/transfer
+      /* Every barrier entry names strictly non-CDM producer stages (graphics,
+       * transfer, or both) while no graphics, FS2CS, or emitted transfer work
+       * is active in this open CDM stream (!gfx_open && !fs2cs_stream &&
+       * !xfer_active_in_cs, or only an unemitted copy_pending batch kept open
+       * across a pure transfer-to-transfer barrier). Prior closed VDM/transfer
        * streams are already flushed and ordered by
        * hk_sync_pipeline_barrier_info(), and any image layout transition in
        * this dependency was verified clean against cdm_dirty_img_bloom. Keep

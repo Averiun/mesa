@@ -7886,6 +7886,11 @@ bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
                                        const struct hk_cs *cs,
                                        uint64_t sparse_map_addr,
                                        enum agx_cdm_mode mode);
+bool hk_agx3_indirect_xfer_can_stay_weak(const struct hk_device *dev,
+                                         struct hk_cmd_buffer *cmd,
+                                         const struct hk_cs *cs,
+                                         uint64_t sparse_map_addr,
+                                         enum agx_cdm_mode mode);
 void hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
                                           struct hk_cs *cs,
                                           bool force_if_cmds);
