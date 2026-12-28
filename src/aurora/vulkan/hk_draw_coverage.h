@@ -176,45 +176,28 @@ hk_cover_resolve_ref(struct hk_cover_input input, uint32_t *available,
       enum hk_cover_retire_reason retire_reason = HK_COVER_RETIRE_UNKNOWN;
       unsigned bo_entries = 0, bo_quads = 0, bo_large = 0;
       simple_mtx_lock(&mem->shader_reach.lock);
-      for (struct hk_cover_shadow **pp = &mem->cover_shadows; *pp;
-           pp = &(*pp)->next) {
-         struct hk_cover_shadow *s = *pp;
-         if (input.offset >= s->offset + s->size ||
-             s->offset >= input.offset + input.size)
-            continue;
+      /* A claim invalidates every older version of its range, so at most one
+       * visible shadow holds the first byte, whatever the order. */
+      hk_cover_foreach_overlap_locked(s, mem, input.offset,
+                                      input.offset + input.size) {
          gpu = true;
-         uint64_t off = input.offset - s->offset;
+         const uint64_t off = input.offset - s->offset;
          if (off < s->size && !s->invalid &&
              hk_cover_visible_scoped(s, order, copying)) {
             *available = MIN2(input.size, s->size - off);
             p_atomic_inc(&s->refs);
-            if (!copying) {
-               __atomic_store_n(&s->used_by_cover, true, __ATOMIC_RELAXED);
-               /* Promote matched cover-draw shadows to MRU head so LRU
-                * eviction preserves hot static VB quads over cold uploads. */
-               if (pp != &mem->cover_shadows) {
-                  *pp = s->next;
-                  s->next = mem->cover_shadows;
-                  mem->cover_shadows = s;
-               }
-            }
             *shadow_out = s;
             map = s->data + off;
             break;
          }
-         if (unlikely(!copying && order.detail && !sub_reason)) {
-            ov_off = s->offset;
-            ov_sz = s->size;
-            if (off >= s->size)
-               sub_reason = "offset_mismatch";
-            else if (s->invalid)
-               sub_reason = hk_cover_invalid_sub_reason(s->invalid_cause, false);
-            else if (s->rewritten && s->writer != order.queue &&
-                     !hk_cover_shadow_writer_retired(s))
-               sub_reason = "unretired_cross_queue";
-            else
-               sub_reason = hk_cover_invalid_sub_reason(s->invalid_cause, true);
-         }
+      }
+      if (map && !copying) {
+         struct hk_cover_shadow *s = *shadow_out;
+         __atomic_store_n(&s->used_by_cover, true, __ATOMIC_RELAXED);
+         hk_cover_shadow_update_quad_locked(mem, s);
+         /* Promote matched cover-draw shadows to MRU head so LRU
+          * eviction preserves hot static VB quads over cold uploads. */
+         hk_cover_shadow_promote_locked(mem, s);
       }
       if (!map && mem->cover_retired_ranges.size &&
           hk_cover_retired_range_overlaps_locked(mem, input.offset,
@@ -226,6 +209,23 @@ hk_cover_resolve_ref(struct hk_cover_input input, uint32_t *available,
                    !order.detail->text[0])) {
          for (const struct hk_cover_shadow *s = mem->cover_shadows; s;
               s = s->next) {
+            const uint64_t off = input.offset - s->offset;
+            if (!sub_reason && input.offset < s->offset + s->size &&
+                s->offset < input.offset + input.size) {
+               ov_off = s->offset;
+               ov_sz = s->size;
+               if (off >= s->size)
+                  sub_reason = "offset_mismatch";
+               else if (s->invalid)
+                  sub_reason =
+                     hk_cover_invalid_sub_reason(s->invalid_cause, false);
+               else if (s->rewritten && s->writer != order.queue &&
+                        !hk_cover_shadow_writer_retired(s))
+                  sub_reason = "unretired_cross_queue";
+               else
+                  sub_reason =
+                     hk_cover_invalid_sub_reason(s->invalid_cause, true);
+            }
             bo_entries++;
             if (!s->marker &&
                 __atomic_load_n(&s->quad_candidate, __ATOMIC_ACQUIRE))
@@ -328,12 +328,6 @@ hk_cover_clear_cmd_copies(struct hk_cmd_buffer *cmd)
       }
    }
    util_dynarray_clear(&cmd->cover_copies);
-}
-
-static inline uint32_t
-hk_cover_shadow_charge(const struct hk_cover_shadow *s)
-{
-   return sizeof(*s) + (s->marker ? 0 : s->size);
 }
 
 static inline bool
@@ -655,7 +649,7 @@ struct hk_cover_salvage_buf {
 };
 
 static inline void
-hk_cover_salvage_scan_locked(const struct hk_device_memory *mem,
+hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
                              const struct hk_cover_shadow *s,
                              uint64_t skip_lo, uint64_t skip_hi,
                              struct hk_cover_salvage_buf *out)
@@ -755,11 +749,8 @@ hk_cover_salvage_scan_locked(const struct hk_device_memory *mem,
             if (skip_lo < skip_hi && abs_lo < skip_hi && skip_lo < abs_hi_eff)
                continue;
             bool overlaps_other = false;
-            for (const struct hk_cover_shadow *o = mem->cover_shadows; o;
-                 o = o->next) {
-               if (o == s)
-                  continue;
-               if (abs_lo < o->offset + o->size && o->offset < abs_hi_eff) {
+            hk_cover_foreach_overlap_locked(o, mem, abs_lo, abs_hi_eff) {
+               if (o != s) {
                   overlaps_other = true;
                   break;
                }
@@ -805,13 +796,8 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
 {
    if (!buf->count || !dev)
       return 0;
-   unsigned small_n = 0, small_bytes = 0;
-   for (const struct hk_cover_shadow *o = mem->cover_shadows; o; o = o->next) {
-      if (o->marker || o->size <= HK_COVER_SMALL_COPY_MAX) {
-         small_n++;
-         small_bytes += o->marker ? 0 : o->size;
-      }
-   }
+   unsigned small_n = mem->cover_tier_count[1];
+   unsigned small_bytes = mem->cover_tier_bytes[1];
    uint32_t total_charge = 0;
    for (unsigned i = 0; i < buf->count; ++i) {
       const struct hk_cover_salvage_slice *sl = &buf->slices[i];
@@ -830,7 +816,7 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
       if (small_n >= HK_COVER_SMALL_SHADOW_MAX ||
           small_bytes + sl->size > HK_COVER_SMALL_SHADOW_BUDGET)
          break;
-      const uint32_t charge = sizeof(struct hk_cover_shadow) + sl->size;
+      const uint32_t charge = HK_COVER_SHADOW_OVERHEAD + sl->size;
       if (total_charge > max_salvage_charge ||
           charge > max_salvage_charge - total_charge)
          break;
@@ -847,7 +833,7 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
       }
       if (!charged)
          break;
-      struct hk_cover_shadow *q = calloc(1, charge);
+      struct hk_cover_shadow *q = calloc(1, sizeof(*q) + sl->size);
       if (!q) {
          p_atomic_add(&dev->cover_shadow_bytes, -(int)charge);
          break;
@@ -866,9 +852,7 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
       q->quad_candidate = true;
       q->dst_flags = dst_flags;
       memcpy(q->data, sl->data, sl->size);
-      q->next = mem->cover_shadows;
-      mem->cover_shadows = q;
-      p_atomic_set(&mem->cover_has_shadows, true);
+      hk_cover_shadow_link_locked(mem, q);
       small_n++;
       small_bytes += sl->size;
       total_charge += charge;
@@ -876,34 +860,108 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
    return total_charge;
 }
 
+/* hk_cover_range_fully_written_locked() for the range of a shadow. A range that
+ * cover_writes does not contain stays that way until their union grows, so do
+ * not search again before that. Call with mem->shader_reach.lock held. */
+static inline bool
+hk_cover_shadow_overwritten_locked(const struct hk_device_memory *mem,
+                                   struct hk_cover_shadow *s)
+{
+   const uint32_t gen = mem->cover_writes_gen + 1;
+   /* cover_gpu_written stands for every byte and is set without the lock. */
+   if (s->unwritten_gen == gen && !p_atomic_read(&mem->cover_gpu_written))
+      return false;
+   if (hk_cover_range_fully_written_locked(mem, s->offset, s->size))
+      return true;
+   s->unwritten_gen = gen;
+   return false;
+}
+
+/* The last queue that reclaiming asked about, and how far it was. */
+struct hk_cover_retired_memo {
+   struct hk_queue *queue;
+   uint64_t done;
+   bool peeked; /* done is current, not just the last point anyone noted. */
+};
+
+/* hk_cover_shadow_writer_retired() of a finished shadow with a writer. */
+static inline bool
+hk_cover_point_retired_memo(struct hk_device *dev, struct hk_queue *queue,
+                            uint64_t point, struct hk_cover_retired_memo *memo)
+{
+   if (!point)
+      return false;
+   if (memo->queue == queue) {
+      if (memo->done >= point)
+         return true;
+      if (memo->peeked)
+         return false;
+   }
+   const bool retired = hk_queue_timeline_point_retired(dev, queue, point);
+   *memo = (struct hk_cover_retired_memo){
+      .queue = queue,
+      .done = p_atomic_read_u64(&queue->drm.signalled_value),
+      .peeked = !retired,
+   };
+   return retired;
+}
+
 /* Reclaim shadows that can no longer supply bytes or race any later write.
- * Returns exact bytes freed from dev->cover_shadow_bytes.
+ * A claimed shadow that is neither invalid nor transient never qualifies and is
+ * in neither list. Returns exact bytes freed from dev->cover_shadow_bytes.
  * Call with mem->shader_reach.lock held. */
 static inline uint32_t
 hk_cover_reclaim_shadows_locked(struct hk_device_memory *mem)
 {
    uint32_t freed_bytes = 0;
-   struct hk_cover_shadow **pp = &mem->cover_shadows;
-   while (*pp) {
-      struct hk_cover_shadow *s = *pp;
-      const bool abandoned = __atomic_load_n(&s->abandoned, __ATOMIC_ACQUIRE);
-      if (!s->claimed && abandoned) {
-         if (p_atomic_read(&s->refs) == 1)
-            freed_bytes += hk_cover_shadow_charge(s);
-         *pp = s->next;
-         hk_cover_shadow_unref(s);
+   struct hk_cover_shadow *next;
+   for (struct hk_cover_shadow *s = mem->cover_unclaimed_shadows; s; s = next) {
+      next = s->index.reclaim_next;
+      if (likely(!__atomic_load_n(&s->abandoned, __ATOMIC_RELAXED)))
          continue;
-      }
-      if (s->invalid && (s->claimed || abandoned) &&
-          hk_cover_range_fully_written_locked(mem, s->offset, s->size)) {
-         if (p_atomic_read(&s->refs) == 1)
-            freed_bytes += hk_cover_shadow_charge(s);
-         *pp = s->next;
-         hk_cover_shadow_unref(s);
-         continue;
-      }
-      if (s->claimed && (s->invalid || s->transient) &&
-          hk_cover_shadow_writer_retired(s)) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (p_atomic_read(&s->refs) == 1)
+         freed_bytes += hk_cover_shadow_charge(s);
+      hk_cover_shadow_unlink_locked(mem, s);
+   }
+
+   if (!mem->cover_invalid_shadows)
+      return freed_bytes;
+
+   const uint32_t gen = mem->cover_writes_gen + 1;
+   if (mem->cover_reclaim_skip_gen == gen &&
+       !p_atomic_read(&mem->cover_gpu_written) &&
+       (!mem->cover_reclaim_skip_queue ||
+        !hk_queue_timeline_point_retired(mem->cover_invalid_shadows->dev,
+                                         mem->cover_reclaim_skip_queue,
+                                         mem->cover_reclaim_skip_point)))
+      return freed_bytes;
+
+   struct hk_cover_retired_memo memo = {0};
+   bool can_skip = true;
+   struct hk_queue *skip_queue = NULL;
+   uint64_t skip_point = 0;
+   for (struct hk_cover_shadow *s = mem->cover_invalid_shadows; s; s = next) {
+      next = s->index.reclaim_next;
+      bool reclaim = s->invalid && hk_cover_shadow_overwritten_locked(mem, s);
+      if (!reclaim) {
+         struct hk_queue *writer = s->writer;
+         if (!writer || !__atomic_load_n(&s->finished, __ATOMIC_ACQUIRE)) {
+            can_skip = false;
+            continue;
+         }
+         const uint64_t point =
+            __atomic_load_n(&s->writer_point, __ATOMIC_ACQUIRE);
+         if (!hk_cover_point_retired_memo(s->dev, writer, point, &memo)) {
+            /* The point of a finished shadow is final. Zero never retires. */
+            if (point) {
+               if (skip_queue && skip_queue != writer)
+                  can_skip = false;
+               skip_point = skip_queue ? MIN2(skip_point, point) : point;
+               skip_queue = writer;
+            }
+            continue;
+         }
          enum hk_cover_retire_reason r =
             (enum hk_cover_retire_reason)s->invalid_cause;
          if (r == HK_COVER_RETIRE_UNKNOWN) {
@@ -913,19 +971,20 @@ hk_cover_reclaim_shadows_locked(struct hk_device_memory *mem)
          }
          const bool prio =
             !s->marker && __atomic_load_n(&s->quad_candidate, __ATOMIC_ACQUIRE);
-         if (hk_cover_retired_range_note_locked_ex(mem, s->offset, s->size, r,
-                                                   prio)) {
-            if (p_atomic_read(&s->refs) == 1)
-               freed_bytes += hk_cover_shadow_charge(s);
-            *pp = s->next;
-            hk_cover_shadow_unref(s);
-            continue;
-         }
+         reclaim = hk_cover_retired_range_note_locked_ex(mem, s->offset,
+                                                         s->size, r, prio);
       }
-      pp = &s->next;
+      if (!reclaim) {
+         can_skip = false;
+         continue;
+      }
+      if (p_atomic_read(&s->refs) == 1)
+         freed_bytes += hk_cover_shadow_charge(s);
+      hk_cover_shadow_unlink_locked(mem, s);
    }
-   if (!mem->cover_shadows)
-      p_atomic_set(&mem->cover_has_shadows, false);
+   mem->cover_reclaim_skip_gen = can_skip ? gen : 0;
+   mem->cover_reclaim_skip_queue = skip_queue;
+   mem->cover_reclaim_skip_point = skip_point;
    return freed_bytes;
 }
 
@@ -938,6 +997,8 @@ hk_cover_evictable_charge_locked(const struct hk_device_memory *mem,
                                  bool allow_tiny_vb, bool allow_quad,
                                  bool allow_used)
 {
+   if (match_tier && !mem->cover_tier_count[want_small])
+      return 0;
    uint32_t total = 0;
    for (const struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
       if (!s->claimed || !hk_cover_shadow_writer_retired(s) ||
@@ -978,14 +1039,14 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
                           uint32_t *freed_payload_out,
                           uint32_t *freed_charge_out)
 {
-   struct hk_cover_shadow **marker_victim = NULL;
-   struct hk_cover_shadow **nonquad_victim = NULL;
-   struct hk_cover_shadow **tiny_vb_victim = NULL;
-   struct hk_cover_shadow **quad_victim = NULL;
-   struct hk_cover_shadow **used_victim = NULL;
-   for (struct hk_cover_shadow **pp = &mem->cover_shadows; *pp;
-        pp = &(*pp)->next) {
-      struct hk_cover_shadow *s = *pp;
+   if (match_tier && !mem->cover_tier_count[want_small])
+      return false;
+   struct hk_cover_shadow *marker_victim = NULL;
+   struct hk_cover_shadow *nonquad_victim = NULL;
+   struct hk_cover_shadow *tiny_vb_victim = NULL;
+   struct hk_cover_shadow *quad_victim = NULL;
+   struct hk_cover_shadow *used_victim = NULL;
+   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
       if (!s->claimed || !hk_cover_shadow_writer_retired(s) ||
           p_atomic_read(&s->refs) != 1)
          continue;
@@ -1003,17 +1064,17 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
       if (!allow_tiny_vb && s_tiny_vb)
          continue;
       if (s->marker)
-         marker_victim = pp;
+         marker_victim = s;
       else if (s_used)
-         used_victim = pp;
+         used_victim = s;
       else if (s_quad)
-         quad_victim = pp;
+         quad_victim = s;
       else if (s_tiny_vb)
-         tiny_vb_victim = pp;
+         tiny_vb_victim = s;
       else
-         nonquad_victim = pp;
+         nonquad_victim = s;
    }
-   struct hk_cover_shadow **victim =
+   struct hk_cover_shadow *victim =
       marker_victim   ? marker_victim
       : nonquad_victim ? nonquad_victim
       : tiny_vb_victim ? tiny_vb_victim
@@ -1021,7 +1082,7 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
                        : used_victim;
    if (!victim)
       return false;
-   struct hk_cover_shadow *s = *victim;
+   struct hk_cover_shadow *s = victim;
    const bool s_quad =
       !s->marker && __atomic_load_n(&s->quad_candidate, __ATOMIC_ACQUIRE);
    const bool s_used = __atomic_load_n(&s->used_by_cover, __ATOMIC_RELAXED);
@@ -1036,12 +1097,12 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
    uint32_t salvage_cap = max_salvage_charge;
    if (reason == HK_COVER_RETIRE_DEV_BUDGET) {
       const uint32_t min_salv =
-         (uint32_t)(sizeof(struct hk_cover_shadow) + 24u) * 2u;
+         (HK_COVER_SHADOW_OVERHEAD + 24u) * 2u;
       const uint32_t half = charge >= min_salv ? (charge / 2u) : 0u;
       salvage_cap = MIN2(salvage_cap, half);
    }
    struct hk_cover_salvage_buf salvage = {0};
-   if (salvage_cap >= sizeof(struct hk_cover_shadow) + 24 && !s->marker &&
+   if (salvage_cap >= HK_COVER_SHADOW_OVERHEAD + 24 && !s->marker &&
        s->size > HK_COVER_SMALL_COPY_MAX)
       hk_cover_salvage_scan_locked(mem, s, 0, 0, &salvage);
 
@@ -1051,10 +1112,7 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
    const bool s_rewritten = s->rewritten;
    const uint8_t s_dst_flags = s->dst_flags;
 
-   *victim = s->next;
-   hk_cover_shadow_unref(s);
-   if (!mem->cover_shadows)
-      p_atomic_set(&mem->cover_has_shadows, false);
+   hk_cover_shadow_unlink_locked(mem, s);
 
    uint32_t salvaged_charge = 0;
    if (salvage.count) {
@@ -1145,21 +1203,12 @@ static inline void
 hk_cover_tier_usage_locked(const struct hk_device_memory *mem, bool is_small,
                            struct hk_cover_tier_usage *out)
 {
-   *out = (struct hk_cover_tier_usage){0};
-   for (const struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      const bool s_small = s->marker || s->size <= HK_COVER_SMALL_COPY_MAX;
-      if (s_small != is_small)
-         continue;
-      const unsigned sz = s->marker ? 0 : s->size;
-      out->n++;
-      out->bytes += sz;
-      if (is_small &&
-          (__atomic_load_n(&s->quad_candidate, __ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&s->used_by_cover, __ATOMIC_ACQUIRE))) {
-         out->quad_n++;
-         out->quad_bytes += sz;
-      }
-   }
+   *out = (struct hk_cover_tier_usage){
+      .n = mem->cover_tier_count[is_small],
+      .bytes = mem->cover_tier_bytes[is_small],
+      .quad_n = is_small ? mem->cover_quad_count : 0,
+      .quad_bytes = is_small ? mem->cover_quad_bytes : 0,
+   };
 }
 
 static inline bool
@@ -1181,6 +1230,15 @@ hk_cover_bo_budget_fits(bool is_small, bool incoming_quad,
          return false;
    }
    return true;
+}
+
+/* A large snapshot that nothing can read or race any more. Call with
+ * mem->shader_reach.lock held. */
+static inline bool
+hk_cover_retirable_large_locked(const struct hk_cover_shadow *s)
+{
+   return !s->marker && s->size > HK_COVER_SMALL_COPY_MAX && s->claimed &&
+          hk_cover_shadow_writer_retired(s) && p_atomic_read(&s->refs) == 1;
 }
 
 /* Keep ordered transfers separate from sticky allocation hazards. A marker
@@ -1252,7 +1310,7 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
       is_small ? HK_COVER_SMALL_SHADOW_MAX : HK_COVER_LARGE_SHADOW_MAX;
    const unsigned payload = marker ? 0 : to.size;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const uint32_t charge = sizeof(struct hk_cover_shadow) + payload;
+   const uint32_t charge = HK_COVER_SHADOW_OVERHEAD + payload;
    const uint32_t reserve =
       is_small ? 0 : (to.size > 4096 ? 512 * 1024 : 256 * 1024);
    const uint32_t limit = HK_COVER_DEVICE_BUDGET - reserve;
@@ -1268,84 +1326,55 @@ retry_lock:
    /* Keep small (<= 256 B) forwarding/quad-VB shadows in a separate per-memory
     * tier so large pool uploads cannot starve them. All snapshots still count
     * against the global device cap. */
-   struct hk_cover_tier_usage usage = {0};
    bool retire_large_overlaps = false;
-   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      const bool s_small = s->marker || s->size <= HK_COVER_SMALL_COPY_MAX;
-      if (s_small == is_small) {
-         const unsigned sz = s->marker ? 0 : s->size;
-         usage.n++;
-         usage.bytes += sz;
-         if (is_small &&
-             (__atomic_load_n(&s->quad_candidate, __ATOMIC_ACQUIRE) ||
-              __atomic_load_n(&s->used_by_cover, __ATOMIC_ACQUIRE))) {
-            usage.quad_n++;
-            usage.quad_bytes += sz;
-         }
-      }
-      if (to.offset < s->offset + s->size && s->offset < to.offset + to.size) {
-         const bool full_small_replace =
-            !marker && to.size <= HK_COVER_SMALL_COPY_MAX &&
-            to.offset <= s->offset &&
-            s->offset + s->size <= to.offset + to.size;
-         if ((!marker && to.size > HK_COVER_SMALL_COPY_MAX) ||
-             (!staging && !full_small_replace)) {
-            /* Allow a private copy to cleanly retire an older hardware-retired
-             * large (> 256 B) pool shadow covering this sub-range (salvaging
-             * any disjoint embedded quads) rather than failing with overlap. */
-            if (!marker && mem->cover_private && !s->marker &&
-                s->size > HK_COVER_SMALL_COPY_MAX && s->claimed &&
-                hk_cover_shadow_writer_retired(s) &&
-                p_atomic_read(&s->refs) == 1) {
-               retire_large_overlaps = true;
-               continue;
-            }
-            simple_mtx_unlock(&mem->shader_reach.lock);
-            return "overlap";
-         }
-      }
-   }
-   if (unlikely(retire_large_overlaps)) {
-      struct hk_cover_shadow **pp = &mem->cover_shadows;
-      while (*pp) {
-         struct hk_cover_shadow *s = *pp;
-         if (to.offset < s->offset + s->size &&
-             s->offset < to.offset + to.size && !s->marker &&
-             s->size > HK_COVER_SMALL_COPY_MAX && s->claimed &&
-             hk_cover_shadow_writer_retired(s) &&
-             p_atomic_read(&s->refs) == 1) {
-            if (!hk_cover_retired_range_note_locked_ex(
-                   mem, s->offset, s->size, HK_COVER_RETIRE_OVERLAP_COPY,
-                   false)) {
-               simple_mtx_unlock(&mem->shader_reach.lock);
-               return "overlap";
-            }
-            struct hk_cover_salvage_buf salvage = {0};
-            hk_cover_salvage_scan_locked(mem, s, to.offset, to.offset + to.size,
-                                         &salvage);
-            struct hk_device *s_dev = s->dev;
-            struct hk_queue *s_writer = s->writer;
-            const uint64_t s_pt =
-               __atomic_load_n(&s->writer_point, __ATOMIC_ACQUIRE);
-            const bool s_rewritten = s->rewritten;
-            const uint8_t s_dst_flags = s->dst_flags;
-            *pp = s->next;
-            hk_cover_shadow_unref(s);
-            if (salvage.count) {
-               hk_cover_salvage_commit_locked(mem, s_dev, s_writer, s_pt,
-                                              s_rewritten, s_dst_flags,
-                                              &salvage, UINT32_MAX);
-               /* Salvage links at list head; restart walk safely. */
-               pp = &mem->cover_shadows;
-            }
+   hk_cover_foreach_overlap_locked(s, mem, to.offset, to.offset + to.size) {
+      const bool full_small_replace =
+         !marker && to.size <= HK_COVER_SMALL_COPY_MAX &&
+         to.offset <= s->offset && s->offset + s->size <= to.offset + to.size;
+      if ((!marker && to.size > HK_COVER_SMALL_COPY_MAX) ||
+          (!staging && !full_small_replace)) {
+         /* Allow a private copy to cleanly retire an older hardware-retired
+          * large (> 256 B) pool shadow covering this sub-range (salvaging
+          * any disjoint embedded quads) rather than failing with overlap. */
+         if (!marker && mem->cover_private &&
+             hk_cover_retirable_large_locked(s)) {
+            retire_large_overlaps = true;
             continue;
          }
-         pp = &s->next;
+         simple_mtx_unlock(&mem->shader_reach.lock);
+         return "overlap";
       }
-      if (!mem->cover_shadows)
-         p_atomic_set(&mem->cover_has_shadows, false);
-      hk_cover_tier_usage_locked(mem, is_small, &usage);
    }
+   while (unlikely(retire_large_overlaps)) {
+      /* The most recently used first: the shadows salvaged from one count
+       * against the budgets and the overlaps of the next. */
+      struct hk_cover_shadow *s = NULL;
+      hk_cover_foreach_overlap_locked(o, mem, to.offset, to.offset + to.size) {
+         if (hk_cover_retirable_large_locked(o) &&
+             (!s || o->index.seq > s->index.seq))
+            s = o;
+      }
+      if (!s)
+         break;
+      if (!hk_cover_retired_range_note_locked_ex(
+             mem, s->offset, s->size, HK_COVER_RETIRE_OVERLAP_COPY, false)) {
+         simple_mtx_unlock(&mem->shader_reach.lock);
+         return "overlap";
+      }
+      struct hk_cover_salvage_buf salvage = {0};
+      hk_cover_salvage_scan_locked(mem, s, to.offset, to.offset + to.size,
+                                   &salvage);
+      struct hk_device *s_dev = s->dev;
+      struct hk_queue *s_writer = s->writer;
+      const uint64_t s_pt = __atomic_load_n(&s->writer_point, __ATOMIC_ACQUIRE);
+      const bool s_rewritten = s->rewritten;
+      const uint8_t s_dst_flags = s->dst_flags;
+      hk_cover_shadow_unlink_locked(mem, s);
+      hk_cover_salvage_commit_locked(mem, s_dev, s_writer, s_pt, s_rewritten,
+                                     s_dst_flags, &salvage, UINT32_MAX);
+   }
+   struct hk_cover_tier_usage usage;
+   hk_cover_tier_usage_locked(mem, is_small, &usage);
    while (mem->cover_private &&
           !hk_cover_bo_budget_fits(is_small, incoming_quad, &usage, payload,
                                    max_count, max_bytes)) {
@@ -1486,7 +1515,7 @@ retry_lock:
          break;
    }
 
-   struct hk_cover_shadow *shadow = calloc(1, charge);
+   struct hk_cover_shadow *shadow = calloc(1, sizeof(*shadow) + payload);
    struct hk_cover_copy *copy = shadow ?
       util_dynarray_grow(&cmd->cover_copies, struct hk_cover_copy, 1) : NULL;
    if (!copy) {
@@ -1513,9 +1542,7 @@ retry_lock:
    shadow->refs = 2; /* One for mem->cover_shadows, one for cmd->cover_copies. */
    shadow->offset = to.offset;
    shadow->size = to.size;
-   shadow->next = mem->cover_shadows;
-   mem->cover_shadows = shadow;
-   p_atomic_set(&mem->cover_has_shadows, true);
+   hk_cover_shadow_link_locked(mem, shadow);
    *copy = (struct hk_cover_copy){from, to, shadow, staging};
    simple_mtx_unlock(&mem->shader_reach.lock);
    return NULL;
@@ -1608,40 +1635,46 @@ hk_cover_claim_copy_ordered(struct hk_cover_copy *copy, struct hk_queue *queue,
    } else {
       s->claimed = true;
       s->writer = queue;
+      hk_cover_reclaim_list_del(s);
+      hk_cover_shadow_update_reclaim_locked(mem, s);
       if (mem->cover_retired_ranges.size &&
           hk_cover_retired_range_overlaps_locked(mem, s->offset, s->size))
          s->rewritten = true;
-      struct hk_cover_shadow **pp = &mem->cover_shadows;
-      while (*pp) {
-         struct hk_cover_shadow *old = *pp;
-         if (old == s || !old->claimed || s->offset >= old->offset + old->size ||
-             old->offset >= s->offset + s->size) {
-            pp = &old->next;
-            continue;
+      /* The tree cannot change under the walk. Unlink in batches. */
+      struct hk_cover_shadow *replaced[16];
+      unsigned count;
+      do {
+         count = 0;
+         hk_cover_foreach_overlap_locked(old, mem, s->offset,
+                                         s->offset + s->size) {
+            if (old == s || !old->claimed)
+               continue;
+            old->invalid = true;
+            if (!old->invalid_cause)
+               old->invalid_cause = HK_COVER_RETIRE_OVERLAP_COPY;
+            hk_cover_shadow_update_reclaim_locked(mem, old);
+            s->rewritten = true;
+            bool old_ordered =
+               old->writer == queue || hk_cover_shadow_writer_retired(old);
+            if (!old_ordered && waits &&
+                __atomic_load_n(&old->finished, __ATOMIC_ACQUIRE)) {
+               const uint64_t old_pt =
+                  __atomic_load_n(&old->writer_point, __ATOMIC_ACQUIRE);
+               if (hk_cover_wait_points_cover(waits, old->writer, old_pt, true))
+                  old_ordered = true;
+            }
+            if (!old_ordered)
+               why = "cross_queue";
+            if (old_ordered && s->offset <= old->offset &&
+                old->offset + old->size <= s->offset + s->size) {
+               replaced[count++] = old;
+               if (count == ARRAY_SIZE(replaced))
+                  break;
+            }
          }
-         old->invalid = true;
-         if (!old->invalid_cause)
-            old->invalid_cause = HK_COVER_RETIRE_OVERLAP_COPY;
-         s->rewritten = true;
-         bool old_ordered =
-            old->writer == queue || hk_cover_shadow_writer_retired(old);
-         if (!old_ordered && waits &&
-             __atomic_load_n(&old->finished, __ATOMIC_ACQUIRE)) {
-            const uint64_t old_pt =
-               __atomic_load_n(&old->writer_point, __ATOMIC_ACQUIRE);
-            if (hk_cover_wait_points_cover(waits, old->writer, old_pt, true))
-               old_ordered = true;
-         }
-         if (!old_ordered)
-            why = "cross_queue";
-         if (old_ordered && s->offset <= old->offset &&
-             old->offset + old->size <= s->offset + s->size) {
-            *pp = old->next;
-            hk_cover_shadow_unref(old);
-            continue;
-         }
-         pp = &old->next;
-      }
+         for (unsigned i = 0; i < count; ++i)
+            hk_cover_shadow_unlink_locked(mem, replaced[i]);
+      } while (count == ARRAY_SIZE(replaced));
    }
    simple_mtx_unlock(&mem->shader_reach.lock);
    return why;
@@ -1703,8 +1736,12 @@ hk_cover_prepare_copies_ordered(struct hk_cmd_buffer *cmd, unsigned cmd_index,
             memcpy(s->data, map, s->size);
             if (s->size <= HK_COVER_SMALL_COPY_MAX &&
                 hk_cover_bytes_is_quad_candidate(s->data, s->size,
-                                                 s->dst_flags))
+                                                 s->dst_flags)) {
+               simple_mtx_lock(&copy->dst.mem->shader_reach.lock);
                __atomic_store_n(&s->quad_candidate, true, __ATOMIC_RELEASE);
+               hk_cover_shadow_update_quad_locked(copy->dst.mem, s);
+               simple_mtx_unlock(&copy->dst.mem->shader_reach.lock);
+            }
          }
          if (src_shadow)
             hk_cover_shadow_unref(src_shadow);
@@ -1735,6 +1772,7 @@ hk_cover_prepare_copies_ordered(struct hk_cmd_buffer *cmd, unsigned cmd_index,
             s->invalid = true;
             if (!s->invalid_cause)
                s->invalid_cause = HK_COVER_RETIRE_DEPENDENCY;
+            hk_cover_shadow_update_reclaim_locked(copy->dst.mem, s);
             simple_mtx_unlock(&copy->dst.mem->shader_reach.lock);
             continue;
          }

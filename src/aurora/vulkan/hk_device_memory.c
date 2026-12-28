@@ -1471,6 +1471,7 @@ hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
       ranges = writes->data;
       memmove(ranges + i + 1, ranges + i, (count - i) * sizeof(*ranges));
       ranges[i++] = (struct hk_cover_write){lo, end, cause, copy};
+      mem->cover_writes_gen++;
       count++;
       lo = end;
    }
@@ -1540,12 +1541,11 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
    simple_mtx_lock(&mem->shader_reach.lock);
    /* The proof belongs to one upload, even if a later draw binds only a
     * subrange. A conflicting write may race publication of a pending copy. */
-   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      if (s->offset < offset + size && offset < s->offset + s->size) {
-         s->invalid = true;
-         if (!s->invalid_cause)
-            s->invalid_cause = HK_COVER_RETIRE_GPU_WRITE;
-      }
+   hk_cover_foreach_overlap_locked(s, mem, offset, offset + size) {
+      s->invalid = true;
+      if (!s->invalid_cause)
+         s->invalid_cause = HK_COVER_RETIRE_GPU_WRITE;
+      hk_cover_shadow_update_reclaim_locked(mem, s);
    }
    if (unlikely(mem->cover_notes)) {
       hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
@@ -1574,6 +1574,9 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
       }
       ranges = writes->data;
       memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
+      mem->cover_writes_gen++;
+   } else if (ranges[first].lo != offset || ranges[first].hi != hi) {
+      mem->cover_writes_gen++;
    }
    ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
    simple_mtx_unlock(&mem->shader_reach.lock);
