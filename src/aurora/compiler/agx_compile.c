@@ -27847,8 +27847,16 @@ lower_f16dot2_fadd_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       b1 = nir_f2f32(b, b1);
    }
 
-   nir_def *acc = nir_ffma(b, a0, b0, c);
-   nir_def *res = nir_ffma(b, a1, b1, acc);
+   /* Complete the 2-element dot product before accumulating c so that small
+    * products do not round away against a large accumulator (e.g. SM 6.4
+    * dot2add / VK_VALVE_shader_mixed_float_dot_product:
+    * (1*1 + 1*1) + 2^24 == 2^24 + 2, not 2^24). Each fp16*fp16 product is
+    * exact in fp32, so fmul + ffma computes a0*b0 + a1*b1 with one rounding.
+    * Mark the outer fadd exact so nir_opt_algebraic_late cannot reassociate
+    * fadd(ffma(a1, b1, fmul(a0, b0)), c) back into ffma(a1, b1, ffma(a0, b0, c)). */
+   nir_def *dot = nir_ffma(b, a1, b1, nir_fmul(b, a0, b0));
+   b->fp_math_ctrl = alu->fp_math_ctrl | nir_fp_exact;
+   nir_def *res = nir_fadd(b, dot, c);
    b->fp_math_ctrl = old_fp_math_ctrl;
 
    nir_def_replace(&alu->def, res);
