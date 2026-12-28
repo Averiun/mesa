@@ -92,6 +92,12 @@ extern "C" {
 #define AGX_RT_HOPELESS_INSTRS    65536u
 #define AGX_RT_HOPELESS_SPILL_OPS 256u
 
+/* Each optional whole-shader retry compiles the whole function (or shader)
+ * again. Past this size one backend compile takes seconds, and a soft-fp64
+ * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
+ * the first program instead; a refused first compile still retries. */
+#define AGX_MAX_TRIAL_INSTRS 65536u
+
 struct agx_shader_info;
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
                                  const struct agx_shader_info *current);
@@ -2163,6 +2169,7 @@ unsigned agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
                                             const struct agx_shader_info *cand,
                                             unsigned base_threads,
                                             unsigned cand_threads);
+bool agx_unroll_trial_allowed(bool compiled, const struct agx_shader_info *info);
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
@@ -2171,6 +2178,17 @@ bool agx_agx3c_preamble_480_should_rollback(const struct agx_shader_info *base,
                                             const struct agx_shader_info *expanded);
 bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
                                     const struct agx_shader_info *coarse);
+
+/* Exposed for compiler tests: counts optional outer whole-shader retries
+ * entered on the current thread when installed via
+ * agx_set_outer_retry_counts(). */
+struct agx_outer_retry_counts {
+   unsigned unroll_factor4;
+   unsigned unroll_compact;
+   unsigned shifted_index;
+   unsigned preamble_480;
+};
+void agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts);
 
 unsigned agx_spill_min_registers(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
