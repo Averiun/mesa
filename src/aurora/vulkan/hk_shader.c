@@ -21252,13 +21252,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * through stage prefixes (hk_allow_vs_cprog()). A vertex shader whose
     * main body uses TPS anyway takes it after all
     * (hk_m5_vs_cprog_beside_main_tps()). */
-   bool vs_cprog = hk_allow_vs_cprog(
+   bool vs_cprog = !fast_compile && hk_allow_vs_cprog(
       dev->dev.chip, agx_dev_native_graphics_preamble(&dev->dev),
       dev->dev.params.features, hw, nir->info.stage,
       shader->info.agx3_gen1_fragment_rq);
    bool compiled = vs_cprog &&
       hk_g17p_compile_vs_cprog(dev, &nir, &backend_key, shader);
-   if (!compiled && !shader->b.aborted &&
+   if (!compiled && !shader->b.aborted && !fast_compile &&
        hk_m5_vs_cprog_beside_main_tps(dev->dev.chip, dev->dev.params.features,
                                       hw, nir->info.stage,
                                       shader->info.agx3_gen1_fragment_rq))
@@ -29920,8 +29920,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct hk_shader *count_variant = hk_count_gs_variant(obj);
 
       nir_shader *count = NULL, *rast = NULL, *rast_sw = NULL, *pre_gs = NULL;
+      /* Conservative passthrough geometry shaders never have transform feedback
+       * (hk_nir_passthrough_gs_conservative asserts !xfb), never dispatch
+       * count or pre-GS programs (hk_launch_gs_prerast() counts passthrough
+       * input primitives directly), and are never chained into a second
+       * conservative GS stage (HK_GS_VARIANT_RAST_SW is unreachable). */
+      const bool skip_aux_gs = conservative_gs != NULL;
       const bool need_rast_sw =
-         !nir->info.internal && conservative_mode != 0 &&
+         !nir->info.internal && !skip_aux_gs && conservative_mode != 0 &&
          u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES;
 
       struct agx_gen1_ray_query_layout rq_layout =
@@ -29937,9 +29943,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             ? (dev->m5_native_as ? HK_GS_RAY_QUERY_M5_SW : HK_GS_RAY_QUERY_SW)
             : HK_GS_RAY_QUERY_NONE;
       const unsigned gs_vertices_out = nir->info.gs.vertices_out;
-      if (!hk_nir_lower_gs_ex(nir, &count, &rast,
-                              (need_rast_sw && !conservative_gs) ? &rast_sw : NULL,
-                              &pre_gs, &count_variant->info.gs,
+      if (!hk_nir_lower_gs_ex(nir, skip_aux_gs ? NULL : &count, &rast,
+                              need_rast_sw ? &rast_sw : NULL,
+                              skip_aux_gs ? NULL : &pre_gs,
+                              &count_variant->info.gs,
                               hk_native_rq_profile(dev) ? &rq_layout : NULL,
                               sw_gs_queries, side_effects, NULL, per_vertex)) {
          ralloc_free(nir);
@@ -29954,17 +29961,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (conservative_gs) {
          hk_nir_conservative_expand_outputs(rast, conservative_gs,
                                             gs_vertices_out);
-         if (need_rast_sw) {
-            rast_sw = nir_shader_clone(NULL, rast);
-            if (!rast_sw) {
-               ralloc_free(nir);
-               ralloc_free(count);
-               ralloc_free(rast);
-               ralloc_free(pre_gs);
-               hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-               return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-            }
-         }
       }
 
       /* Lower deferred global 64-bit float atomics per GS variant now that
@@ -30042,16 +30038,34 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          {rast_sw, hk_rast_sw_gs_variant(obj), false},
       };
 
+      const bool fast_gs = conservative_gs != NULL;
       for (unsigned v = 0; v < ARRAY_SIZE(variants); ++v) {
          if (variants[v].in) {
             /* hk_compile_nir() takes ownership, including on failure. */
             nir_shader *variant_nir = variants[v].in;
             variants[v].in = NULL;
-            result =
-               hk_compile_nir(dev, pAllocator, variant_nir, info->flags,
-                              info->robustness, NULL, features, variants[v].out,
-                              sw_stage, variants[v].hw, NULL,
-                              info->set_layout_count, static_set_mask);
+            struct hk_shader_info saved_info = variants[v].out->info;
+            nir_shader *fallback_nir =
+               fast_gs ? nir_shader_clone(NULL, variant_nir) : NULL;
+            result = hk_compile_nir_ex(dev, pAllocator, variant_nir,
+                                       info->flags, info->robustness, NULL,
+                                       features, variants[v].out, sw_stage,
+                                       variants[v].hw, NULL,
+                                       info->set_layout_count, static_set_mask,
+                                       fast_gs);
+            if (result != VK_SUCCESS && result != VK_NOT_READY &&
+                fallback_nir) {
+               hk_shader_destroy(dev, variants[v].out, true);
+               memset(variants[v].out, 0, sizeof(*variants[v].out));
+               variants[v].out->info = saved_info;
+               result = hk_compile_nir(dev, pAllocator, fallback_nir,
+                                       info->flags, info->robustness, NULL,
+                                       features, variants[v].out, sw_stage,
+                                       variants[v].hw, NULL,
+                                       info->set_layout_count, static_set_mask);
+               fallback_nir = NULL;
+            }
+            ralloc_free(fallback_nir);
 
             if (result != VK_SUCCESS) {
                hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
