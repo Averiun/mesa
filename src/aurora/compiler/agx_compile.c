@@ -26459,6 +26459,9 @@ after_schedule:
       out->agx3_staging_known = ctx->agx3_staging_known;
       out->agx3_fltnorm_start = ctx->agx3_fltnorm_start;
       out->agx3_colour_link = ctx->agx3_colour_link;
+      if (ctx->any_interlock && ctx->stage == MESA_SHADER_FRAGMENT &&
+          !ctx->key->fs.ignore_tib_dependencies)
+         out->agx3_colour_link.interlock = true;
       out->agx3_pixel_held =
          agx_isa_is_agx3(ctx->key->dev.encoding) ? ctx->already_pixel_waited : 0;
    }

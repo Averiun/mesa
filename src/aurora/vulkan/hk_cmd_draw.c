@@ -27786,19 +27786,21 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       }
    }
 
-   /* An attachmentless side-effecting draw with no occlusion query and no
-    * prolog/epilog kills has no colour, depth, stencil, or visibility target
-    * that can observe late Z/S feedback. Elide deferred Z/S and sample-mask
-    * exports so monolithic linking DCEs the pass-through FragDepth/MOVMSK tail
-    * and keeps TRANSLUCENT pass type (preserving HSR-free side-effect ordering
-    * while unlocking hardware triangle merging). */
+   /* An attachmentless side-effecting draw with no occlusion query, no
+    * fragment shader interlock, and no prolog/epilog kills has no colour,
+    * depth, stencil, or visibility target that can observe late Z/S feedback.
+    * Elide deferred Z/S and sample-mask exports so monolithic linking DCEs
+    * the pass-through FragDepth/MOVMSK tail and keeps TRANSLUCENT pass type
+    * (preserving HSR-free side-effect ordering while unlocking hardware
+    * triangle merging). Fragment shader interlock draws manage their own
+    * pixel-class transaction and rely on consistent pass-type ordering across
+    * mixed per-pixel/per-sample draws, so leave them untouched. */
    const bool attachmentless_sidefx =
       fs != NULL &&
       fs->info.fs.writes_memory &&
+      !fs->b.info.agx3_colour_link.interlock &&
       !fs->b.info.early_fragment_tests &&
       !fs->b.info.writes_sample_mask &&
-      !(fs->b.info.agx3_colour_link.interlock &&
-        (fs->b.info.agx3_pixel_held & 1)) &&
       in->color_att_count == 0 &&
       !any_color_written &&
       !key->epilog.native_spills &&
