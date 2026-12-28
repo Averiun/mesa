@@ -6,6 +6,7 @@
  */
 #include "hk_device_memory.h"
 
+#include "hk_cmd_pool.h"
 #include "hk_device.h"
 #include "hk_descriptor_set.h"
 #include "hk_agx3b_storage_decomp.h"
@@ -818,19 +819,25 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
          if (!kernel_reclaims && !hk_system_memory_fits(aligned_size)) {
+            hk_device_evict_cmd_large_bos(dev);
             agx_bo_cache_evict_all(&dev->dev);
             mem_rejected = !hk_system_memory_fits(aligned_size);
          }
       } else {
-         errno = 0;
-         mem->bo = agx_bo_create_checked(
-            &dev->dev, aligned_size, va_align, flags, "App memory",
-            kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
-         if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
-             errno == ENOSPC) {
+         for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
+            /* Nor may idle command-pool memory, which it does not see. */
+            if (attempt && !hk_device_evict_cmd_large_bos(dev))
+               break;
+            errno = 0;
             mem->bo = agx_bo_create_checked(
-               &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+               &dev->dev, aligned_size, va_align, flags, "App memory",
                kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+            if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
+                errno == ENOSPC) {
+               mem->bo = agx_bo_create_checked(
+                  &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+            }
          }
       }
 
@@ -854,8 +861,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
           * cached BOs and tries once more; with bit 49 this is the only
           * eviction. A failed agx_bo_create_at() frees its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
-            if (attempt)
+            if (attempt) {
+               hk_device_evict_cmd_large_bos(dev);
                agx_bo_cache_evict_all(&dev->dev);
+            }
             struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size,
                                              cr_va_align, va_flags, fixed_addr);
             if (!va && !fixed_addr && cr_va_align > 64 * 1024)

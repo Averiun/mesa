@@ -2015,6 +2015,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_MAIN, &cmd->uploader.main.bos);
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_USC, &cmd->uploader.usc.bos);
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_ROOT, &cmd->uploader.root.bos);
+   hk_cmd_pool_free_large_bos(pool, &cmd->pool_large_bos);
    list_for_each_entry_safe(struct hk_vdm_allocation, allocation,
                             &cmd->vdm_allocations, link) {
       list_del(&allocation->link);
@@ -2061,6 +2062,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->lazy_twin_border_uab_sets);
    util_dynarray_fini(&cmd->lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->pool_large_bos);
    util_dynarray_fini(&cmd->meta_push_saves);
    free(cmd->retained_set);
    free(cmd->copy_regions);
@@ -2114,6 +2116,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+   cmd->pool_large_bos = UTIL_DYNARRAY_INIT;
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
    cmd->cover_copies = UTIL_DYNARRAY_INIT;
@@ -2654,8 +2657,9 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
    if (cpu_cached_out)
       *cpu_cached_out = false;
 
-   /* Specially handle large allocations owned by the command buffer, e.g. used
-    * for statically allocated vertex output buffers with geometry shaders.
+   /* Specially handle large allocations, e.g. used for statically allocated
+    * vertex output buffers with geometry shaders: whole BOs the command pool
+    * recycles (hk_cmd_pool_alloc_large_bo()).
     */
    if (size > HK_CMD_BO_SIZE) {
       enum agx_bo_flags flags =
@@ -2663,7 +2667,7 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
          : type == HK_CMD_BO_ROOT ? AGX_BO_WRITEBACK
                                   : 0;
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
+         hk_cmd_pool_alloc_large_bo(hk_cmd_buffer_pool(cmd), size, flags);
 
       if (unlikely(bo == NULL)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -2678,7 +2682,7 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
       }
 
       struct agx_bo **slot =
-         util_dynarray_grow(&cmd->large_bos, struct agx_bo *, 1);
+         util_dynarray_grow(&cmd->pool_large_bos, struct agx_bo *, 1);
       if (unlikely(slot == NULL)) {
          agx_bo_unreference(&dev->dev, bo);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
