@@ -46,6 +46,7 @@
 #include "hk_physical_device.h"
 #include "hk_query_pool.h"
 #include "hk_sparse.h"
+#include "hk_video.h"
 #include "vk_enum_to_str.h"
 
 #include <errno.h>
@@ -4153,10 +4154,11 @@ hk_QueueWaitIdle(VkQueue _queue)
    if (vk_device_is_lost(&dev->vk))
       return vk_device_check_status_after_wait(&dev->vk);
 
-   if (!vk_queue_has_immediate_submit(&queue->vk) ||
+   if (queue->is_video_encode || !vk_queue_has_immediate_submit(&queue->vk) ||
        vk_queue_is_emulated(&queue->vk) || !queue->drm.syncobj) {
       VkResult res = vk_common_QueueWaitIdle(_queue);
-      if (res == VK_SUCCESS && dev->host_qcopy_enabled) {
+      if (res == VK_SUCCESS && dev->host_qcopy_enabled &&
+          !queue->is_video_encode) {
          struct vk_queue *real =
             queue->vk.real_queue ? queue->vk.real_queue : &queue->vk;
          hk_host_qcopy_worker_wait_idle(dev,
@@ -4501,7 +4503,8 @@ hk_queue_host_writes_need_flush(struct hk_device *dev, struct hk_queue *queue,
 
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-      if (other != queue && !vk_queue_is_emulated(iter) &&
+      if (other != queue && !other->is_video_encode &&
+          !vk_queue_is_emulated(iter) &&
           hk_queue_maybe_in_flight(
              dev, other, p_atomic_read_u64(&other->drm.timeline_value)))
          return true;
@@ -4803,6 +4806,9 @@ hk_host_qcopy_other_work_idle(struct hk_device *dev,
          if (queued)
             return false;
       }
+
+      if (queue->is_video_encode)
+         continue;
 
       const uint64_t submitted = p_atomic_read_u64(&queue->drm.timeline_value);
       if (submitted > p_atomic_read_u64(&queue->drm.signalled_value)) {
@@ -5132,6 +5138,8 @@ hk_device_unflushed_bda_seq(struct hk_device *dev,
    uint64_t max_seq = 0;
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (q->is_video_encode)
+         continue;
       const uint64_t seq =
          __atomic_load_n(&q->host_qcopy.unpublished_bda_seq, __ATOMIC_ACQUIRE);
       if (seq > max_seq)
@@ -6329,7 +6337,8 @@ hk_device_wait_host_qcopy_idle(struct hk_device *dev)
 
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
-      hk_host_qcopy_worker_wait_idle(dev, queue);
+      if (!queue->is_video_encode)
+         hk_host_qcopy_worker_wait_idle(dev, queue);
    }
 }
 
@@ -7286,6 +7295,8 @@ hk_device_has_unpublished_qcopy_cdm(struct hk_device *dev,
       return false;
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (q->is_video_encode)
+         continue;
       if (__atomic_load_n(&q->host_qcopy.unpublished_dst_write_cdm,
                           __ATOMIC_ACQUIRE) != 0)
          return true;
@@ -7317,6 +7328,8 @@ hk_device_has_active_events(struct hk_device *dev)
    bool any = false;
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (q->is_video_encode)
+         continue;
       const uint64_t pt = p_atomic_read(&q->drm.last_event_point);
       if (!pt)
          continue;
@@ -9708,7 +9721,7 @@ check_ts_aliases:
          if (vk_queue_is_emulated(iter))
             continue;
          const struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-         if (other != queue && other != as)
+         if (other != queue && other != as && !other->is_video_encode)
             other_non_emulated_queues++;
       }
    }
@@ -11557,7 +11570,7 @@ check_ts_aliases:
                      continue;
                   struct hk_queue *other =
                      container_of(iter, struct hk_queue, vk);
-                  if (other == queue || other == as)
+                  if (other == queue || other == as || other->is_video_encode)
                      continue;
                   const uint64_t pt = other->drm.submitted_timeline_value;
                   if (p_atomic_read(&other->drm.id) != UINT32_MAX &&
@@ -11637,7 +11650,8 @@ check_ts_aliases:
             if (vk_queue_is_emulated(iter))
                continue;
             struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-            if (other == queue || other == as || !other->drm.packed_atomic_point)
+            if (other == queue || other == as || other->is_video_encode ||
+                !other->drm.packed_atomic_point)
                continue;
             const uint64_t pt = other->drm.packed_atomic_point;
             uint64_t done = 0;
@@ -12231,7 +12245,7 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
       if (vk_queue_is_emulated(iter))
          continue;
       struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-      if (other == queue || other == as)
+      if (other == queue || other == as || other->is_video_encode)
          continue;
       has_other_queue = true;
       if (hk_other_queue_in_flight(dev, other))
@@ -20709,10 +20723,10 @@ hk_device_quiesce_lost_submissions(struct hk_device *dev)
     * and sync implementations referenced by deferred/threaded submissions.
     */
    vk_foreach_queue(queue, &dev->vk) {
+      struct hk_queue *hq = container_of(queue, struct hk_queue, vk);
       vk_queue_wait_lost_submissions(queue);
-      if (dev->host_qcopy_enabled)
-         hk_host_qcopy_worker_wait_idle(dev,
-                                        container_of(queue, struct hk_queue, vk));
+      if (dev->host_qcopy_enabled && !hq->is_video_encode)
+         hk_host_qcopy_worker_wait_idle(dev, hq);
    }
 }
 
@@ -20976,7 +20990,8 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
    vk_foreach_queue(iter, &dev->vk) {
       if (iter == &queue->vk)
          break;
-      if (!vk_queue_is_emulated(iter))
+      const struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (!vk_queue_is_emulated(iter) && !q->is_video_encode)
          independent++;
    }
    if (independent < hk_queue_independent_budget(dev))
@@ -20992,6 +21007,8 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
       if (vk_queue_is_emulated(iter))
          continue;
       const struct hk_queue *real = container_of(iter, struct hk_queue, vk);
+      if (real->is_video_encode)
+         continue;
       if (!single_kernel_queue &&
           (real->drm.virt_ring_idx != queue->drm.virt_ring_idx ||
            real->vk.flags != queue->vk.flags))
@@ -21138,6 +21155,25 @@ hk_queue_create(struct hk_device *dev,
    if (result != VK_SUCCESS) {
       vk_free(&dev->vk.alloc, queue);
       return result;
+   }
+
+   const bool is_video =
+      !kick &&
+      (pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
+       VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
+   if (is_video) {
+      queue->is_video_encode = true;
+      p_atomic_set(&queue->drm.id, UINT32_MAX);
+      queue->vk.driver_submit = hk_video_queue_submit;
+      result = vk_queue_enable_submit_thread(&queue->vk);
+      if (result != VK_SUCCESS) {
+         vk_queue_finish(&queue->vk);
+         vk_free(&dev->vk.alloc, queue);
+         return result;
+      }
+      if (out)
+         *out = queue;
+      return VK_SUCCESS;
    }
 
    queue->vk.driver_submit = hk_queue_submit;
@@ -21309,6 +21345,12 @@ hk_queue_init_kick(struct hk_device *dev, enum drm_asahi_priority priority,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
+   if (queue->is_video_encode) {
+      vk_queue_finish(&queue->vk);
+      vk_free(&dev->vk.alloc, queue);
+      return;
+   }
+
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
    hk_g17p_storage_queue_finish(dev, queue);

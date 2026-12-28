@@ -36,6 +36,7 @@
 #include "aurora/libagx/query.h"
 #include "hk_query_oq.h"
 #include "hk_query_pool.h"
+#include "hk_video.h"
 
 #include "hk_private.h"
 #include "hk_descriptor_set_layout.h"
@@ -7360,6 +7361,10 @@ struct hk_cmd_buffer {
    uint32_t lazy_twin_patched_long_texel_mask;
    uint32_t lazy_twin_patched_store_window_mask;
    uint32_t lazy_twin_patched_min_lod_mask;
+
+   /* Recorded video encode operations (VK_QUEUE_VIDEO_ENCODE_BIT_KHR). */
+   struct util_dynarray video_ops;
+   struct hk_video_cmd_state video;
 };
 
 static inline void

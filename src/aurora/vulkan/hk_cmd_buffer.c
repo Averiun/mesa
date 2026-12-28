@@ -2033,6 +2033,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_as_build_pending_clear(&cmd->as_build_pending);
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
+   util_dynarray_clear(&cmd->video_ops);
+   memset(&cmd->video, 0, sizeof(cmd->video));
 }
 
 static void
@@ -2077,6 +2079,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->oq_segments);
    util_dynarray_fini(&cmd->oq_merges);
    util_dynarray_fini(&cmd->oq_merged_available);
+   util_dynarray_fini(&cmd->video_ops);
    hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
@@ -2121,6 +2124,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   cmd->video_ops = UTIL_DYNARRAY_INIT;
    hk_as_build_pending_init(&cmd->as_build_pending);
    hk_g17p_storage_cmd_init(&cmd->g17p_storage);
    list_inithead(&cmd->alias_link);
@@ -3130,6 +3134,9 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       return VK_SUCCESS;
    }
 
+   if (hk_cmd_buffer_is_video(cmd))
+      return VK_SUCCESS;
+
    cmd->state.compute_pair_simultaneous =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
 
@@ -3790,6 +3797,10 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_log_record_error(cmd);
+      return vk_command_buffer_end(&cmd->vk);
+   }
    hk_fs2cs_release_end(cmd);
    hk_copy_pending_drain(cmd);
 
@@ -5286,6 +5297,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd))
+      return;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    /* Everything below tells barriers apart by their scopes, and a stage it does

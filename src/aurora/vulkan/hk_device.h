@@ -47,6 +47,7 @@
 
 struct hk_physical_device;
 struct hk_shader_binary_cache_entry;
+struct hk_v4l2_ops;
 struct vk_command_buffer;
 struct vk_pipeline_cache;
 
@@ -984,6 +985,10 @@ struct hk_device {
 
    /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
    struct hk_g17p_storage_dev_state g17p_storage_decomp;
+
+   /* Optional V4L2 ops override for Vulkan Video encode unit tests; NULL uses
+    * the production Linux syscall ops. */
+   const struct hk_v4l2_ops *v4l2_ops;
 };
 
 VkResult hk_init_internal_shaders(struct hk_internal_shaders *s);

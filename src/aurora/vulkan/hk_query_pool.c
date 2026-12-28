@@ -25,6 +25,7 @@
 #include "hk_queue.h"
 #include "hk_shader.h"
 #include "hk_acceleration_structure.h"
+#include "hk_video.h"
 
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
@@ -71,6 +72,8 @@ hk_query_pool_map(const struct hk_query_pool *pool)
 {
    if (likely(pool->bo_map))
       return pool->bo_map;
+   if (pool->host_storage)
+      return pool->host_storage;
    return pool->bo ? agx_bo_map(pool->bo) : NULL;
 }
 
@@ -93,6 +96,8 @@ hk_query_type_supported(VkQueryType type)
    case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
       return true;
    default:
       return hk_is_acceleration_structure_query(type);
@@ -125,6 +130,9 @@ hk_reports_per_query(struct hk_query_pool *pool)
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       // Primitives succeeded and primitives needed
       return 2;
+   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
+      return hk_video_query_slot_count(pool);
    default:
       return 0;
    }
@@ -1639,11 +1647,25 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       if (timestamp || can_bind_stamped)
          flags |= AGX_BO_SHARED;
 
-      pool->bo = agx_bo_create(&dev->dev, bo_size, 0, flags, "Query pool");
-      pool->bo_map = pool->bo ? agx_bo_map(pool->bo) : NULL;
-      if (!pool->bo || !pool->bo_map) {
-         hk_DestroyQueryPool(device, hk_query_pool_to_handle(pool), pAllocator);
-         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      if (hk_is_video_query_type(pool->vk.query_type) &&
+          dev->dev.ops.bo_alloc == NULL) {
+         pool->host_storage =
+            vk_zalloc2(&dev->vk.alloc, pAllocator, bo_size, 8,
+                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         pool->bo_map = pool->host_storage;
+         if (!pool->host_storage) {
+            hk_DestroyQueryPool(device, hk_query_pool_to_handle(pool),
+                                pAllocator);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+      } else {
+         pool->bo = agx_bo_create(&dev->dev, bo_size, 0, flags, "Query pool");
+         pool->bo_map = pool->bo ? agx_bo_map(pool->bo) : NULL;
+         if (!pool->bo || !pool->bo_map) {
+            hk_DestroyQueryPool(device, hk_query_pool_to_handle(pool),
+                                pAllocator);
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
       }
 
       /* Timestamp buffers must be explicitly bound as such before we can use
@@ -1692,8 +1714,12 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       memset(oq_index, 0xff, occlusion_queries * sizeof(*oq_index));
    pool->oq_queries = occlusion_queries;
 
-   if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR)
-      host_zero_queries(dev, pool, 0, pool->vk.query_count, false);
+   if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR) {
+      if (hk_is_video_query_type(pool->vk.query_type))
+         hk_video_query_reset_host(pool, 0, pool->vk.query_count);
+      else
+         host_zero_queries(dev, pool, 0, pool->vk.query_count, false);
+   }
 
    if (timestamp && dev->host_qcopy_enabled)
       p_atomic_set(&dev->has_timestamp_query_pool, true);
@@ -1734,6 +1760,7 @@ hk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
    }
 
    agx_bo_unreference(&dev->dev, pool->bo);
+   vk_free2(&dev->vk.alloc, pAllocator, pool->host_storage);
    vk_free2(&dev->vk.alloc, pAllocator, pool->oq_submit);
    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
 }
@@ -1747,6 +1774,11 @@ hk_ResetQueryPool(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
 
    if (!queryCount || !hk_query_range_valid(pool, firstQuery, queryCount))
       return;
+
+   if (hk_is_video_query_type(pool->vk.query_type)) {
+      hk_video_query_reset_host(pool, firstQuery, queryCount);
+      return;
+   }
 
    if (dev->host_qcopy_enabled &&
        pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP && pool->handle &&
@@ -1768,9 +1800,14 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                      uint32_t firstQuery, uint32_t queryCount)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   if (hk_cmd_buffer_is_video(cmd)) {
+      if (hk_query_range_valid(pool, firstQuery, queryCount))
+         hk_video_cmd_reset_query_pool(cmd, pool, firstQuery, queryCount);
+      return;
+   }
    cmd->state.reorder_fence_epoch++;
    hk_copy_pending_drain(cmd);
-   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    perf_debug(cmd, "Reset query pool");
 
@@ -2185,8 +2222,12 @@ hk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   cmd->state.reorder_fence_epoch++;
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_video_cmd_begin_query(cmd, pool, query);
+      return;
+   }
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    /* Occlusion queries only toggle VDM visibility-counter state and publish
@@ -2205,8 +2246,12 @@ hk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                          uint32_t query, uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   cmd->state.reorder_fence_epoch++;
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_video_cmd_end_query(cmd, pool, query);
+      return;
+   }
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION)
@@ -3847,6 +3892,12 @@ hk_queues_idle(struct hk_device *dev)
       if (queued)
          return false;
 
+      if (queue->is_video_encode) {
+         if (p_atomic_read(&queue->video_inflight) > 0)
+            return false;
+         continue;
+      }
+
       const uint64_t submitted = p_atomic_read(&queue->drm.timeline_value);
       if (submitted <= p_atomic_read(&queue->drm.signalled_value))
          continue;
@@ -4012,6 +4063,39 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
       return vk_device_check_status(&dev->vk);
 
    const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+   if (hk_is_video_query_type(pool->vk.query_type)) {
+      const uint32_t fb_count = hk_video_query_feedback_count(pool);
+      const uint32_t extra =
+         !!(flags & (VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                     VK_QUERY_RESULT_WITH_STATUS_BIT_KHR));
+      const uint32_t word_count = fb_count + extra;
+      const uint64_t word_size = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+      const uint64_t tuple_size = word_size * (uint64_t)word_count;
+      if (!word_count || !pData || !hk_query_pool_map(pool) ||
+          dataSize < tuple_size ||
+          (queryCount > 1 &&
+           stride > (dataSize - tuple_size) / (queryCount - 1)))
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      VkResult status = VK_SUCCESS;
+      for (uint32_t i = 0; i < queryCount; i++) {
+         const uint32_t query = firstQuery + i;
+         bool available = hk_query_is_available(dev, pool, query);
+         if (!available && wait) {
+            bool never = false;
+            VkResult wait_res =
+               hk_query_wait_for_available(dev, pool, query, &never);
+            if (wait_res != VK_SUCCESS)
+               return wait_res;
+            available = !never && hk_query_is_available(dev, pool, query);
+         }
+         void *dst = (char *)pData + (size_t)i * (size_t)stride;
+         if (!hk_video_query_read_cpu(pool, query, dst, flags, available))
+            status = VK_NOT_READY;
+      }
+      return status;
+   }
+
    const uint32_t reports = hk_reports_per_query(pool);
    const uint64_t word_size = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
    const uint64_t tuple_size =
@@ -4773,9 +4857,18 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            VkDeviceSize stride, VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   cmd->state.reorder_fence_epoch++;
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
+
+   if (hk_cmd_buffer_is_video(cmd)) {
+      if (hk_query_range_valid(pool, firstQuery, queryCount))
+         hk_video_cmd_copy_query_pool_results(cmd, pool, firstQuery, queryCount,
+                                              dst_buffer, dstOffset, stride,
+                                              flags);
+      return;
+   }
+
+   cmd->state.reorder_fence_epoch++;
 
    if (unlikely(cmd->as_build_pending.infos.size) &&
        hk_is_acceleration_structure_query(pool->vk.query_type)) {
