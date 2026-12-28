@@ -70,6 +70,7 @@ extern "C" {
  * ========================================================================= */
 #define AURORA_AGXW_ADAPTER_IDENTITY_MAGIC    0x57584741u /* 'AGXW' */
 #define AURORA_AGXW_ADAPTER_IDENTITY_VERSION  1u
+#define AURORA_AGXW_FEAT_VIDEO_PLANE          (UINT64_C(1) << 54)
 #define AURORA_AGXW_FEAT_D3D11_TEST           (UINT64_C(1) << 59)
 #define AURORA_AGXW_FEAT_D3D11_PRESENT        (UINT64_C(1) << 60)
 #define AURORA_AGXW_FEAT_D3D11_ALL            (UINT64_C(1) << 61)
@@ -737,6 +738,15 @@ void aurora_video_preopen_avd(void);
 HRESULT APIENTRY aurora_RetrieveSubObject(
    D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T ParamSize,
    void *pParams, SIZE_T OutputParamSize, void *pOutputParamsBuffer);
+
+/* The kernel driver can show a video picture as a layer of its own under the
+ * desktop, read by the panel instead of drawn by the GPU. */
+static inline bool
+aurora_video_plane_offered(const struct aurora_device *dev)
+{
+   return dev && dev->adapter && dev->adapter->identity_valid &&
+          (dev->adapter->identity.features & AURORA_AGXW_FEAT_VIDEO_PLANE) != 0u;
+}
 
 static inline void
 aurora_lock(struct aurora_device *dev)
