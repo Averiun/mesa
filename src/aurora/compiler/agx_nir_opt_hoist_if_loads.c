@@ -84,6 +84,22 @@ struct value {
    uint32_t pair;
    /* Equal for defs that compute the same. */
    uint64_t hash;
+   /* For wide loads matched by narrow slices (pair == 0): 1 + pair index and
+    * sub-component within the narrow load, indexed by wide component. */
+   uint32_t comp_pair[4];
+   uint8_t comp_sub[4];
+   uint8_t comp_mask;
+   /* Per-component canonical hash for decomposable memory loads. */
+   bool has_comp_hash;
+   uint64_t comp_hash[4];
+};
+
+enum pair_kind {
+   PAIR_EXACT = 0,
+   /* Narrow load in then (`t`) matches a slice of wide load in else (`e`). */
+   PAIR_SLICE_ELSE_WIDE,
+   /* Narrow load in else (`e`) matches a slice of wide load in then (`t`). */
+   PAIR_SLICE_THEN_WIDE,
 };
 
 /* The same computation in both arms. */
@@ -92,6 +108,9 @@ struct pair {
    /* The last pair that reads the result, or UINT32_MAX if others do. */
    uint32_t last;
    unsigned halves;
+   enum pair_kind kind;
+   uint8_t comp_off;
+   uint8_t slice_comps;
 };
 
 /* A pre-dominating value whose last use inside the if is in `pairs[last]` and
@@ -124,8 +143,9 @@ struct hoist_state {
    unsigned peak;
 
    struct hash_table_u64 *by_hash;
-   struct util_dynarray then_instrs, else_instrs, pairs, freed, prefixes,
-      killed;
+   struct hash_table_u64 *by_load_key;
+   struct util_dynarray then_instrs, else_instrs, then_loads, pair_slots,
+      pairs, freed, prefixes, killed;
 };
 
 static unsigned
@@ -505,6 +525,32 @@ cf_list_hazards(struct exec_list *list)
    return hazards;
 }
 
+#define SLICE_COMP_TAG 0x736c696365636f6dull
+#define LOAD_EXACT_TAG 0x6c6f616465786163ull
+
+struct slice_load_info {
+   nir_intrinsic_op op;
+   enum pipe_format format;
+   uint8_t bit_size;
+   uint8_t elem_bytes;
+   uint8_t num_components;
+   bool is_const_idx;
+   bool sign_extend;
+   uint8_t dyn_shift;
+   enum gl_access_qualifier access;
+   nir_def *base_ptr;
+   nir_def *dyn_idx;
+   int64_t byte_offset;
+   uint64_t key_hash;
+};
+
+struct slice_load_entry {
+   nir_instr *instr;
+   uint32_t then_idx;
+   uint32_t next;
+   struct slice_load_info info;
+};
+
 static uint64_t
 mix(uint64_t hash, uint64_t x)
 {
@@ -526,11 +572,192 @@ hash_src(const struct hoist_state *s, nir_block *pre, nir_def *def,
    return value->scan == s->scan;
 }
 
+static bool
+strip_slice_load_mov(const struct hoist_state *s, nir_block *pre,
+                     nir_def **def, unsigned *comp)
+{
+   if (nir_block_dominates(nir_def_block(*def), pre))
+      return false;
+
+   nir_instr *instr = nir_def_instr(*def);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_mov || alu->def.num_components != 1)
+      return false;
+
+   nir_def *src = alu->src[0].src.ssa;
+   if (nir_block_dominates(nir_def_block(src), pre))
+      return false;
+
+   const struct value *sv = &s->values[src->index];
+   if (sv->scan != s->scan || !sv->has_comp_hash)
+      return false;
+
+   *def = src;
+   *comp = alu->src[0].swizzle[0];
+   return true;
+}
+
+static bool
+hash_src_comp(const struct hoist_state *s, nir_block *pre, nir_def *def,
+              unsigned comp, uint64_t *hash)
+{
+   if (nir_block_dominates(nir_def_block(def), pre)) {
+      *hash = mix(*hash, def->index);
+      *hash = mix(*hash, comp);
+      return true;
+   }
+
+   strip_slice_load_mov(s, pre, &def, &comp);
+
+   const struct value *value = &s->values[def->index];
+   if (value->scan != s->scan)
+      return false;
+
+   if (value->has_comp_hash && comp < 4) {
+      *hash = mix(*hash, value->comp_hash[comp]);
+   } else {
+      *hash = mix(*hash, value->hash);
+      *hash = mix(*hash, comp);
+   }
+   return true;
+}
+
+static int
+raw_load_format_shift(enum pipe_format fmt, unsigned bit_size)
+{
+   if (fmt == PIPE_FORMAT_R8_UINT && bit_size == 8)
+      return 0;
+   if (fmt == PIPE_FORMAT_R16_UINT && bit_size == 16)
+      return 1;
+   if (fmt == PIPE_FORMAT_R32_UINT && bit_size == 32)
+      return 2;
+   return -1;
+}
+
+/* Decompose a raw AGX memory load into a canonical `(base, dyn_idx, offset)`
+ * representation so a narrow load in one arm can match an aligned sub-range of
+ * a wider load in the other arm (non-speculatively hoisting only the narrow
+ * load) and equal-width loads with differing index/shift encodings still match.
+ */
+static bool
+analyze_slice_load(const struct hoist_state *s, nir_block *pre,
+                   nir_instr *instr, struct slice_load_info *out)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_agx &&
+       intr->intrinsic != nir_intrinsic_load_constant_agx)
+      return false;
+
+   const unsigned nc = intr->def.num_components;
+   if (nc < 1 || nc > 4)
+      return false;
+
+   const enum pipe_format fmt = nir_intrinsic_format(intr);
+   const int fmt_shift = raw_load_format_shift(fmt, intr->def.bit_size);
+   if (fmt_shift < 0)
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
+                 ACCESS_BUFFER_DESCRIPTOR_AGX))
+      return false;
+
+   const uint32_t raw_base = nir_intrinsic_base(intr);
+   if (raw_base &
+       (AGX_NIR_MEMORY_PACKED_COUNT_MASK | AGX_NIR_MEMORY_UNPACK_W8_WORD))
+      return false;
+
+   const int16_t imm_off =
+      (int16_t)(raw_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+   const uint32_t scale = raw_base & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+   if (scale > 3 && scale != AGX_NIR_MEMORY_INDEX_BYTES)
+      return false;
+
+   const uint8_t shift =
+      scale == AGX_NIR_MEMORY_INDEX_BYTES ? 0 : (uint8_t)(fmt_shift + scale);
+
+   if (nir_src_num_components(intr->src[0]) != 1 ||
+       nir_src_num_components(intr->src[1]) != 1 ||
+       nir_src_bit_size(intr->src[1]) > 32)
+      return false;
+
+   uint64_t kh = mix(intr->intrinsic, (uint64_t)fmt);
+   kh = mix(kh, intr->def.bit_size);
+   kh = mix(kh, (uint64_t)access);
+   if (!hash_src_comp(s, pre, intr->src[0].ssa, 0, &kh))
+      return false;
+
+   const bool is_const_idx = nir_src_is_const(intr->src[1]);
+   kh = mix(kh, is_const_idx ? 1u : 0u);
+
+   int64_t byte_offset;
+   bool sign_extend = false;
+   uint8_t dyn_shift = 0;
+   nir_def *dyn_idx = NULL;
+   if (is_const_idx) {
+      const int64_t idx = nir_intrinsic_sign_extend(intr)
+                             ? nir_src_as_int(intr->src[1])
+                             : (int64_t)nir_src_as_uint(intr->src[1]);
+      byte_offset = idx * (INT64_C(1) << shift) + (int64_t)imm_off;
+   } else {
+      sign_extend = nir_intrinsic_sign_extend(intr);
+      dyn_shift = shift;
+      dyn_idx = intr->src[1].ssa;
+      byte_offset = (int64_t)imm_off;
+      kh = mix(kh, sign_extend ? 1u : 0u);
+      kh = mix(kh, dyn_shift);
+      if (!hash_src_comp(s, pre, dyn_idx, 0, &kh))
+         return false;
+   }
+
+   *out = (struct slice_load_info){
+      .op = intr->intrinsic,
+      .format = fmt,
+      .bit_size = (uint8_t)intr->def.bit_size,
+      .elem_bytes = (uint8_t)(1u << fmt_shift),
+      .num_components = (uint8_t)nc,
+      .is_const_idx = is_const_idx,
+      .sign_extend = sign_extend,
+      .dyn_shift = dyn_shift,
+      .access = access,
+      .base_ptr = intr->src[0].ssa,
+      .dyn_idx = dyn_idx,
+      .byte_offset = byte_offset,
+      .key_hash = kh,
+   };
+   return true;
+}
+
 /* False if something that cannot move in front of the if is an input. */
 static bool
 hash_instr(const struct hoist_state *s, nir_block *pre, nir_instr *instr,
-           uint64_t *out)
+           bool allow_slices, uint64_t *out, uint64_t comp_hash[4],
+           bool *has_comp_hash)
 {
+   *has_comp_hash = false;
+
+   if (allow_slices) {
+      struct slice_load_info info;
+      if (analyze_slice_load(s, pre, instr, &info)) {
+         *has_comp_hash = true;
+         for (unsigned c = 0; c < info.num_components; ++c) {
+            comp_hash[c] = mix(
+               mix(SLICE_COMP_TAG, info.key_hash),
+               (uint64_t)(info.byte_offset + (int64_t)c * info.elem_bytes));
+         }
+         *out = mix(mix(LOAD_EXACT_TAG, info.key_hash),
+                    ((uint64_t)info.num_components << 56) ^
+                       (uint64_t)info.byte_offset);
+         return true;
+      }
+   }
+
    const nir_def *def = nir_instr_def(instr);
    uint64_t hash = mix(instr->type, def->num_components);
    hash = mix(hash, def->bit_size);
@@ -547,9 +774,16 @@ hash_instr(const struct hoist_state *s, nir_block *pre, nir_instr *instr,
       hash = mix(hash, alu->op);
       for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
          const unsigned comps = nir_ssa_alu_instr_src_components(alu, i);
-         for (unsigned c = 0; c < comps; ++c)
-            hash = mix(hash, alu->src[i].swizzle[c]);
-         if (!hash_src(s, pre, alu->src[i].src.ssa, &hash))
+         for (unsigned c = 0; c < comps; ++c) {
+            if (allow_slices) {
+               if (!hash_src_comp(s, pre, alu->src[i].src.ssa,
+                                  alu->src[i].swizzle[c], &hash))
+                  return false;
+            } else {
+               hash = mix(hash, alu->src[i].swizzle[c]);
+            }
+         }
+         if (!allow_slices && !hash_src(s, pre, alu->src[i].src.ssa, &hash))
             return false;
       }
       break;
@@ -561,8 +795,12 @@ hash_instr(const struct hoist_state *s, nir_block *pre, nir_instr *instr,
       for (unsigned i = 0; i < info->num_index_slots; ++i)
          hash = mix(hash, (uint32_t)intr->const_index[i]);
       for (unsigned i = 0; i < info->num_srcs; ++i) {
-         if (!hash_src(s, pre, intr->src[i].ssa, &hash))
+         if (allow_slices && nir_src_num_components(intr->src[i]) == 1) {
+            if (!hash_src_comp(s, pre, intr->src[i].ssa, 0, &hash))
+               return false;
+         } else if (!hash_src(s, pre, intr->src[i].ssa, &hash)) {
             return false;
+         }
       }
       break;
    }
@@ -578,7 +816,7 @@ hash_instr(const struct hoist_state *s, nir_block *pre, nir_instr *instr,
 static void
 gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
               struct util_dynarray *instrs, bool stop_on_barrier,
-              unsigned init_hazards)
+              unsigned init_hazards, bool allow_slices)
 {
    util_dynarray_clear(instrs);
    unsigned hazards = init_hazards;
@@ -608,11 +846,20 @@ gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
             continue;
 
          uint64_t hash;
-         if (!hash_instr(s, pre, instr, &hash))
+         uint64_t comp_hash[4] = {0};
+         bool has_comp_hash = false;
+         if (!hash_instr(s, pre, instr, allow_slices, &hash, comp_hash,
+                         &has_comp_hash))
             continue;
 
-         s->values[nir_instr_def(instr)->index] =
-            (struct value){.scan = s->scan, .hash = hash};
+         struct value v = {
+            .scan = s->scan,
+            .hash = hash,
+            .has_comp_hash = has_comp_hash,
+         };
+         if (has_comp_hash)
+            memcpy(v.comp_hash, comp_hash, sizeof(v.comp_hash));
+         s->values[nir_instr_def(instr)->index] = v;
          util_dynarray_append(instrs, instr);
       }
    }
@@ -622,7 +869,7 @@ static void
 gather_arm(struct hoist_state *s, nir_block *pre, struct exec_list *list,
            struct util_dynarray *instrs)
 {
-   gather_arm_ex(s, pre, list, instrs, false, HOIST_HAZARD_NONE);
+   gather_arm_ex(s, pre, list, instrs, false, HOIST_HAZARD_NONE, true);
 }
 
 /* Collect movable instructions in the post-dominating merge block up to the
@@ -647,7 +894,9 @@ gather_merge(struct hoist_state *s, nir_block *pre, nir_block *merge,
          continue;
 
       uint64_t hash;
-      if (!hash_instr(s, pre, instr, &hash))
+      uint64_t comp_hash[4] = {0};
+      bool has_comp_hash = false;
+      if (!hash_instr(s, pre, instr, false, &hash, comp_hash, &has_comp_hash))
          continue;
 
       s->values[nir_instr_def(instr)->index] =
@@ -667,11 +916,136 @@ same_src(const struct hoist_state *s, nir_block *pre, nir_def *t, nir_def *e)
           vt->pair == ve->pair;
 }
 
+static bool
+same_src_comp(const struct hoist_state *s, nir_block *pre, nir_def *t,
+              unsigned ct, nir_def *e, unsigned ce)
+{
+   if (t == e)
+      return ct == ce && nir_block_dominates(nir_def_block(t), pre);
+
+   const struct value *vt = &s->values[t->index], *ve = &s->values[e->index];
+   if (vt->scan == s->scan && ve->scan == s->scan && vt->pair &&
+       vt->pair == ve->pair)
+      return ct == ce;
+
+   const bool stripped_t = strip_slice_load_mov(s, pre, &t, &ct);
+   const bool stripped_e = strip_slice_load_mov(s, pre, &e, &ce);
+   vt = &s->values[t->index];
+   ve = &s->values[e->index];
+   if (vt->scan != s->scan || ve->scan != s->scan)
+      return false;
+
+   if (vt->pair && ce < 4 && ve->comp_pair[ce] == vt->pair &&
+       (!stripped_t) && (!stripped_e || t->num_components == 1))
+      return ct == ve->comp_sub[ce];
+   if (ve->pair && ct < 4 && vt->comp_pair[ct] == ve->pair &&
+       (!stripped_e) && (!stripped_t || e->num_components == 1))
+      return ce == vt->comp_sub[ct];
+
+   return false;
+}
+
+static bool
+same_slice_load_key(const struct hoist_state *s, nir_block *pre,
+                    const struct slice_load_info *t,
+                    const struct slice_load_info *e)
+{
+   if (t->op != e->op || t->format != e->format || t->bit_size != e->bit_size ||
+       t->access != e->access || t->is_const_idx != e->is_const_idx)
+      return false;
+
+   if (!same_src_comp(s, pre, t->base_ptr, 0, e->base_ptr, 0))
+      return false;
+
+   if (!t->is_const_idx) {
+      if (t->sign_extend != e->sign_extend || t->dyn_shift != e->dyn_shift ||
+          !same_src_comp(s, pre, t->dyn_idx, 0, e->dyn_idx, 0))
+         return false;
+   }
+
+   return true;
+}
+
+static uint32_t
+alu_src_read_mask(const nir_alu_instr *alu, unsigned src_idx)
+{
+   const unsigned comps = nir_ssa_alu_instr_src_components(alu, src_idx);
+   uint32_t mask = 0;
+   for (unsigned c = 0; c < comps; ++c)
+      mask |= BITFIELD_BIT(alu->src[src_idx].swizzle[c]);
+   return mask;
+}
+
+/* Verify every use of `wide_def` touching `slice_mask` is an ALU source whose
+ * read components lie wholly inside `slice_mask`, so those uses can be
+ * rewritten directly to the hoisted narrow load without synthesizing a vec. */
+static bool
+wide_slice_uses_rewritable(nir_def *wide_def, uint8_t slice_mask)
+{
+   nir_foreach_use_including_if(use, wide_def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->type != nir_instr_type_alu)
+         return false;
+
+      const nir_alu_instr *alu = nir_instr_as_alu(ui);
+      const nir_alu_src *asrc = container_of(use, nir_alu_src, src);
+      const unsigned src_idx = (unsigned)(asrc - alu->src);
+      const uint32_t rmask = alu_src_read_mask(alu, src_idx);
+      if ((rmask & slice_mask) && (rmask & ~slice_mask))
+         return false;
+   }
+   return true;
+}
+
+static void
+propagate_liveness_batch(nir_function_impl *impl, const uint32_t *from_idx,
+                         const uint32_t *to_idx, unsigned n);
+
+static void
+rewrite_wide_slice_uses(struct hoist_state *s, uint32_t count,
+                        nir_def *wide_def, nir_def *narrow_def,
+                        uint8_t comp_off, uint8_t slice_comps)
+{
+   const uint32_t slice_mask = BITFIELD_MASK(slice_comps) << comp_off;
+   nir_foreach_use_safe(use, wide_def) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
+      nir_alu_src *asrc = container_of(use, nir_alu_src, src);
+      const unsigned src_idx = (unsigned)(asrc - alu->src);
+      const uint32_t rmask = alu_src_read_mask(alu, src_idx);
+      if (!(rmask & slice_mask))
+         continue;
+
+      assert(!(rmask & ~slice_mask));
+      if (alu->op == nir_op_mov && alu->def.num_components == 1 &&
+          narrow_def->num_components == 1) {
+         const struct value *av = &s->values[alu->def.index];
+         if (!(av->scan == s->scan && av->pair && av->pair <= count)) {
+            if (u_sparse_bitset_test(&alu->instr.block->live_out,
+                                     alu->def.index)) {
+               uint32_t f = alu->def.index, t = narrow_def->index;
+               propagate_liveness_batch(s->impl, &f, &t, 1);
+            }
+            nir_def_rewrite_uses(&alu->def, narrow_def);
+            nir_instr_remove(&alu->instr);
+            continue;
+         }
+      }
+
+      const unsigned comps = nir_ssa_alu_instr_src_components(alu, src_idx);
+      for (unsigned c = 0; c < comps; ++c)
+         asrc->swizzle[c] -= comp_off;
+      nir_src_rewrite(&asrc->src, narrow_def);
+   }
+}
+
 /* Whether two instructions compute the same. The inputs that are in the arms
  * must already be known to. */
 static bool
 same_instr(const struct hoist_state *s, nir_block *pre, nir_instr *t,
-           nir_instr *e)
+           nir_instr *e, bool allow_slices)
 {
    const nir_def *dt = nir_instr_def(t), *de = nir_instr_def(e);
    if (t->type != e->type || dt->num_components != de->num_components ||
@@ -698,11 +1072,11 @@ same_instr(const struct hoist_state *s, nir_block *pre, nir_instr *t,
       for (unsigned i = 0; i < nir_op_infos[at->op].num_inputs; ++i) {
          const unsigned comps = nir_ssa_alu_instr_src_components(at, i);
          for (unsigned c = 0; c < comps; ++c) {
-            if (at->src[i].swizzle[c] != ae->src[i].swizzle[c])
+            if (!same_src_comp(s, pre, at->src[i].src.ssa,
+                               at->src[i].swizzle[c], ae->src[i].src.ssa,
+                               ae->src[i].swizzle[c]))
                return false;
          }
-         if (!same_src(s, pre, at->src[i].src.ssa, ae->src[i].src.ssa))
-            return false;
       }
       return true;
    }
@@ -713,15 +1087,39 @@ same_instr(const struct hoist_state *s, nir_block *pre, nir_instr *t,
           it->num_components != ie->num_components)
          return false;
       const nir_intrinsic_info *info = &nir_intrinsic_infos[it->intrinsic];
+      bool exact_idx = true;
       for (unsigned i = 0; i < info->num_index_slots; ++i) {
-         if (it->const_index[i] != ie->const_index[i])
-            return false;
+         if (it->const_index[i] != ie->const_index[i]) {
+            exact_idx = false;
+            break;
+         }
       }
-      for (unsigned i = 0; i < info->num_srcs; ++i) {
-         if (!same_src(s, pre, it->src[i].ssa, ie->src[i].ssa))
-            return false;
+      if (exact_idx) {
+         bool srcs_ok = true;
+         for (unsigned i = 0; i < info->num_srcs; ++i) {
+            const bool ok =
+               (allow_slices && nir_src_num_components(it->src[i]) == 1)
+                  ? same_src_comp(s, pre, it->src[i].ssa, 0, ie->src[i].ssa, 0)
+                  : same_src(s, pre, it->src[i].ssa, ie->src[i].ssa);
+            if (!ok) {
+               srcs_ok = false;
+               break;
+            }
+         }
+         if (srcs_ok)
+            return true;
       }
-      return true;
+
+      if (allow_slices) {
+         struct slice_load_info tl, el;
+         if (analyze_slice_load(s, pre, t, &tl) &&
+             analyze_slice_load(s, pre, e, &el) &&
+             tl.num_components == el.num_components &&
+             tl.byte_offset == el.byte_offset &&
+             same_slice_load_key(s, pre, &tl, &el))
+            return true;
+      }
+      return false;
    }
    default:
       return false;
@@ -731,63 +1129,222 @@ same_instr(const struct hoist_state *s, nir_block *pre, nir_instr *t,
 /* Find the pairs, in the order of the then arm. A pair comes after the pairs
  * that it reads, so any number of the first ones can move without the rest. */
 static void
-find_pairs(struct hoist_state *s, nir_block *pre)
+find_pairs(struct hoist_state *s, nir_block *pre, bool allow_slices)
 {
    const uint32_t count =
       util_dynarray_num_elements(&s->then_instrs, nir_instr *);
    nir_instr **then_instrs = util_dynarray_begin(&s->then_instrs);
+   const uint32_t stride = allow_slices ? 4u : 1u;
 
    _mesa_hash_table_u64_clear(s->by_hash);
+   util_dynarray_clear(&s->then_loads);
+   if (allow_slices)
+      _mesa_hash_table_u64_clear(s->by_load_key);
+
    for (uint32_t i = count; i-- > 0;) {
       const uint64_t hash =
          s->values[nir_instr_def(then_instrs[i])->index].hash;
       _mesa_hash_table_u64_insert(s->by_hash, hash, (void *)(uintptr_t)(i + 1));
+
+      if (allow_slices) {
+         struct slice_load_info info;
+         if (analyze_slice_load(s, pre, then_instrs[i], &info)) {
+            const uint32_t prev =
+               (uintptr_t)_mesa_hash_table_u64_search(s->by_load_key,
+                                                      info.key_hash);
+            const struct slice_load_entry entry = {
+               .instr = then_instrs[i],
+               .then_idx = i,
+               .next = prev,
+               .info = info,
+            };
+            util_dynarray_append(&s->then_loads, entry);
+            const uint32_t idx1 = util_dynarray_num_elements(
+               &s->then_loads, struct slice_load_entry);
+            _mesa_hash_table_u64_insert(s->by_load_key, info.key_hash,
+                                        (void *)(uintptr_t)idx1);
+         }
+      }
    }
 
-   /* Number the pairs by the then arm first. */
-   util_dynarray_clear(&s->pairs);
-   if (!util_dynarray_resize(&s->pairs, struct pair, count))
+   /* Number the pairs by the then arm first; with slicing, one wide `then`
+    * load can supply up to 4 disjoint slice slots at `then_idx * 4 + comp_off`.
+    */
+   util_dynarray_clear(&s->pair_slots);
+   if (!util_dynarray_resize(&s->pair_slots, struct pair, count * stride)) {
+      util_dynarray_clear(&s->pairs);
       return;
-   struct pair *pairs = util_dynarray_begin(&s->pairs);
-   memset(pairs, 0, count * sizeof(*pairs));
+   }
+   struct pair *slots = util_dynarray_begin(&s->pair_slots);
+   memset(slots, 0, count * stride * sizeof(*slots));
+
+   const struct slice_load_entry *tloads =
+      util_dynarray_begin(&s->then_loads);
 
    util_dynarray_foreach(&s->else_instrs, nir_instr *, it) {
       struct value *ve = &s->values[nir_instr_def(*it)->index];
       const uint32_t i =
          (uintptr_t)_mesa_hash_table_u64_search(s->by_hash, ve->hash);
-      if (!i || pairs[i - 1].e || !same_instr(s, pre, then_instrs[i - 1], *it))
+      if (i) {
+         struct value *vt = &s->values[nir_instr_def(then_instrs[i - 1])->index];
+         const uint32_t slot = (i - 1) * stride;
+         if (!slots[slot].e && !vt->comp_mask &&
+             same_instr(s, pre, then_instrs[i - 1], *it, allow_slices)) {
+            slots[slot] = (struct pair){
+               .t = then_instrs[i - 1],
+               .e = *it,
+               .kind = PAIR_EXACT,
+            };
+            ve->pair = slot + 1;
+            vt->pair = slot + 1;
+            continue;
+         }
+      }
+
+      if (!allow_slices || ve->pair)
          continue;
 
-      pairs[i - 1] = (struct pair){.t = then_instrs[i - 1], .e = *it};
-      ve->pair = i;
-      s->values[nir_instr_def(then_instrs[i - 1])->index].pair = i;
+      struct slice_load_info el;
+      if (!analyze_slice_load(s, pre, *it, &el))
+         continue;
+
+      uint32_t cur =
+         (uintptr_t)_mesa_hash_table_u64_search(s->by_load_key, el.key_hash);
+      for (; cur; cur = tloads[cur - 1].next) {
+         const struct slice_load_entry *tl = &tloads[cur - 1];
+         if (!same_slice_load_key(s, pre, &tl->info, &el))
+            continue;
+
+         struct value *vt = &s->values[nir_instr_def(tl->instr)->index];
+         if (tl->info.num_components < el.num_components) {
+            if (vt->pair || vt->comp_mask)
+               continue;
+            const int64_t diff = tl->info.byte_offset - el.byte_offset;
+            if (diff < 0 || (diff % el.elem_bytes) != 0)
+               continue;
+            const unsigned comp_off = (unsigned)(diff / el.elem_bytes);
+            if (comp_off + tl->info.num_components > el.num_components)
+               continue;
+            const uint8_t mask =
+               (uint8_t)(BITFIELD_MASK(tl->info.num_components) << comp_off);
+            if (ve->comp_mask & mask)
+               continue;
+            if (!wide_slice_uses_rewritable(nir_instr_def(*it), mask))
+               continue;
+
+            const uint32_t slot = tl->then_idx * stride;
+            slots[slot] = (struct pair){
+               .t = tl->instr,
+               .e = *it,
+               .kind = PAIR_SLICE_ELSE_WIDE,
+               .comp_off = (uint8_t)comp_off,
+               .slice_comps = tl->info.num_components,
+            };
+            vt->pair = slot + 1;
+            ve->comp_mask |= mask;
+            for (unsigned c = 0; c < tl->info.num_components; ++c) {
+               ve->comp_pair[comp_off + c] = slot + 1;
+               ve->comp_sub[comp_off + c] = (uint8_t)c;
+            }
+         } else if (el.num_components < tl->info.num_components) {
+            if (ve->pair || ve->comp_mask || vt->pair)
+               continue;
+            const int64_t diff = el.byte_offset - tl->info.byte_offset;
+            if (diff < 0 || (diff % el.elem_bytes) != 0)
+               continue;
+            const unsigned comp_off = (unsigned)(diff / el.elem_bytes);
+            if (comp_off + el.num_components > tl->info.num_components)
+               continue;
+            const uint8_t mask =
+               (uint8_t)(BITFIELD_MASK(el.num_components) << comp_off);
+            if (vt->comp_mask & mask)
+               continue;
+            if (!wide_slice_uses_rewritable(nir_instr_def(tl->instr), mask))
+               continue;
+
+            const uint32_t slot = tl->then_idx * stride + comp_off;
+            slots[slot] = (struct pair){
+               .t = tl->instr,
+               .e = *it,
+               .kind = PAIR_SLICE_THEN_WIDE,
+               .comp_off = (uint8_t)comp_off,
+               .slice_comps = el.num_components,
+            };
+            ve->pair = slot + 1;
+            vt->comp_mask |= mask;
+            for (unsigned c = 0; c < el.num_components; ++c) {
+               vt->comp_pair[comp_off + c] = slot + 1;
+               vt->comp_sub[comp_off + c] = (uint8_t)c;
+            }
+            break;
+         }
+      }
    }
 
+   util_dynarray_clear(&s->pairs);
    uint32_t n = 0;
-   for (uint32_t i = 0; i < count; ++i) {
-      if (!pairs[i].e)
+   for (uint32_t k = 0; k < count * stride; ++k) {
+      if (!slots[k].e)
          continue;
-      pairs[n++] = pairs[i];
-      s->values[nir_instr_def(pairs[i].t)->index].pair = n;
-      s->values[nir_instr_def(pairs[i].e)->index].pair = n;
+      util_dynarray_append(&s->pairs, slots[k]);
+      ++n;
+      if (slots[k].kind == PAIR_EXACT) {
+         s->values[nir_instr_def(slots[k].t)->index].pair = n;
+         s->values[nir_instr_def(slots[k].e)->index].pair = n;
+      } else if (slots[k].kind == PAIR_SLICE_ELSE_WIDE) {
+         s->values[nir_instr_def(slots[k].t)->index].pair = n;
+         struct value *ve = &s->values[nir_instr_def(slots[k].e)->index];
+         for (unsigned c = 0; c < slots[k].slice_comps; ++c)
+            ve->comp_pair[slots[k].comp_off + c] = n;
+      } else {
+         s->values[nir_instr_def(slots[k].e)->index].pair = n;
+         struct value *vt = &s->values[nir_instr_def(slots[k].t)->index];
+         for (unsigned c = 0; c < slots[k].slice_comps; ++c)
+            vt->comp_pair[slots[k].comp_off + c] = n;
+      }
    }
-   s->pairs.size = n * sizeof(*pairs);
 }
 
 static uint32_t
-last_pair_to_read(const struct hoist_state *s, nir_def *def, uint32_t last)
+last_pair_to_read_comps(const struct hoist_state *s, nir_def *def,
+                        uint32_t comp_mask, uint32_t last)
 {
    nir_foreach_use_including_if(use, def) {
       if (nir_src_is_if(use))
          return UINT32_MAX;
 
-      const nir_def *user = nir_instr_def(nir_src_use_instr(use));
+      nir_instr *ui = nir_src_use_instr(use);
+      if (comp_mask != UINT32_MAX && ui->type == nir_instr_type_alu) {
+         const nir_alu_instr *alu = nir_instr_as_alu(ui);
+         const nir_alu_src *asrc = container_of(use, nir_alu_src, src);
+         const unsigned src_idx = (unsigned)(asrc - alu->src);
+         if (!(alu_src_read_mask(alu, src_idx) & comp_mask))
+            continue;
+      }
+
+      const nir_def *user = nir_instr_def(ui);
       const struct value *value = user ? &s->values[user->index] : NULL;
-      if (!value || value->scan != s->scan || !value->pair)
+      if (!value || value->scan != s->scan || !value->pair) {
+         if (comp_mask != UINT32_MAX && ui->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(ui);
+            if (alu->op == nir_op_mov && alu->def.num_components == 1) {
+               last = last_pair_to_read_comps(s, &alu->def, UINT32_MAX, last);
+               if (last == UINT32_MAX)
+                  return UINT32_MAX;
+               continue;
+            }
+         }
          return UINT32_MAX;
+      }
       last = MAX2(last, value->pair - 1);
    }
    return last;
+}
+
+static uint32_t
+last_pair_to_read(const struct hoist_state *s, nir_def *def, uint32_t last)
+{
+   return last_pair_to_read_comps(s, def, UINT32_MAX, last);
 }
 
 static nir_block *
@@ -860,8 +1417,7 @@ collect_killed_src(nir_src *src, void *data)
       return true;
    if (s->values[d->index].scan == s->scan)
       return true;
-   s->values[d->index].scan = s->scan;
-   s->values[d->index].pair = 0;
+   s->values[d->index] = (struct value){.scan = s->scan};
 
    const unsigned halves = def_halves(d);
    if (!halves)
@@ -1028,9 +1584,15 @@ check_arm(struct hoist_state *s, struct exec_list *list, uint32_t count,
       .more = &more,
    };
    if (nkilled) {
-      for (uint32_t i = 0; i < count; ++i)
-         nir_foreach_src(is_then ? pairs[i].t : pairs[i].e, inc_killed_use,
-                         &uctx);
+      for (uint32_t i = 0; i < count; ++i) {
+         const bool removed =
+            pairs[i].kind == PAIR_EXACT ||
+            (is_then ? pairs[i].kind == PAIR_SLICE_ELSE_WIDE
+                     : pairs[i].kind == PAIR_SLICE_THEN_WIDE);
+         if (removed)
+            nir_foreach_src(is_then ? pairs[i].t : pairs[i].e, inc_killed_use,
+                            &uctx);
+      }
       for (unsigned k = 0; k < nkilled; ++k) {
          if (killed[k].last < count && rem[k] > 0)
             more -= (int)killed[k].halves;
@@ -1119,13 +1681,17 @@ propagate_rewritten_liveness(struct hoist_state *s, uint32_t count)
    unsigned n = 0;
 
    for (uint32_t i = 0; i < count; ++i) {
-      nir_def *e = nir_instr_def(pairs[i].e);
-      nir_def *t = nir_instr_def(pairs[i].t);
-      if (!u_sparse_bitset_test(&pairs[i].e->block->live_out, e->index))
+      nir_instr *src_instr =
+         pairs[i].kind == PAIR_SLICE_THEN_WIDE ? pairs[i].t : pairs[i].e;
+      nir_instr *dst_instr =
+         pairs[i].kind == PAIR_SLICE_THEN_WIDE ? pairs[i].e : pairs[i].t;
+      nir_def *src_def = nir_instr_def(src_instr);
+      nir_def *dst_def = nir_instr_def(dst_instr);
+      if (!u_sparse_bitset_test(&src_instr->block->live_out, src_def->index))
          continue;
 
-      from_idx[n] = e->index;
-      to_idx[n] = t->index;
+      from_idx[n] = src_def->index;
+      to_idx[n] = dst_def->index;
       if (++n == ARRAY_SIZE(from_idx)) {
          propagate_liveness_batch(s->impl, from_idx, to_idx, n);
          n = 0;
@@ -1153,13 +1719,27 @@ try_hoist(struct hoist_state *s, nir_if *nif)
    if (!s->then_instrs.size || !s->else_instrs.size)
       return false;
 
-   find_pairs(s, pre);
+   find_pairs(s, pre, true);
    bool any_load = false;
    util_dynarray_foreach(&s->pairs, struct pair, pair) {
       const uint32_t i = pair - (struct pair *)util_dynarray_begin(&s->pairs);
       nir_def *t = nir_instr_def(pair->t), *e = nir_instr_def(pair->e);
-      pair->halves = def_halves(t);
-      pair->last = last_pair_to_read(s, e, last_pair_to_read(s, t, i));
+      if (pair->kind == PAIR_EXACT) {
+         pair->halves = def_halves(t);
+         pair->last = last_pair_to_read(s, e, last_pair_to_read(s, t, i));
+      } else if (pair->kind == PAIR_SLICE_ELSE_WIDE) {
+         const uint32_t smask =
+            BITFIELD_MASK(pair->slice_comps) << pair->comp_off;
+         pair->halves = def_halves(t);
+         pair->last =
+            last_pair_to_read_comps(s, e, smask, last_pair_to_read(s, t, i));
+      } else {
+         const uint32_t smask =
+            BITFIELD_MASK(pair->slice_comps) << pair->comp_off;
+         pair->halves = def_halves(e);
+         pair->last =
+            last_pair_to_read_comps(s, t, smask, last_pair_to_read(s, e, i));
+      }
       any_load |= is_load(pair->t);
    }
    if (!any_load)
@@ -1208,19 +1788,92 @@ try_hoist(struct hoist_state *s, nir_if *nif)
 
    const struct pair *pairs = util_dynarray_begin(&s->pairs);
    const unsigned *freed = util_dynarray_begin(&s->freed);
-   int cur = (int)s->out[pre->index];
+   /* Move load_const pairs (0 halves, 0 inputs) first so any slice or
+    * re-encoded memory load whose constant index lived in its arm is
+    * dominated in `pre`. */
    for (uint32_t i = 0; i < count; ++i) {
-      if (pairs[i].last > i)
-         cur += (int)pairs[i].halves;
-      const unsigned hoisted_at = cur > 0 ? (unsigned)cur : 0;
-      s->at[pairs[i].t->index] = hoisted_at;
-      s->peak = MAX2(s->peak, hoisted_at);
-      cur -= (int)freed[i];
+      if (pairs[i].t->type != nir_instr_type_load_const)
+         continue;
+      s->at[pairs[i].t->index] = s->out[pre->index];
       nir_instr_remove(pairs[i].t);
       nir_instr_insert_after_block(pre, pairs[i].t);
       nir_def_rewrite_uses(nir_instr_def(pairs[i].e),
                            nir_instr_def(pairs[i].t));
       nir_instr_remove(pairs[i].e);
+   }
+   for (uint32_t i = 0; i < count; ++i) {
+      nir_instr *hoist =
+         pairs[i].kind == PAIR_SLICE_THEN_WIDE ? pairs[i].e : pairs[i].t;
+      if (hoist->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(hoist);
+      if (intr->intrinsic != nir_intrinsic_load_agx &&
+          intr->intrinsic != nir_intrinsic_load_constant_agx)
+         continue;
+      if (!nir_src_is_const(intr->src[1]))
+         continue;
+      nir_def *idx_def = intr->src[1].ssa;
+      if (nir_block_dominates(nir_def_block(idx_def), pre))
+         continue;
+      nir_instr *lc = nir_def_instr(idx_def);
+      s->at[lc->index] = s->out[pre->index];
+      nir_instr_remove(lc);
+      nir_instr_insert_after_block(pre, lc);
+   }
+
+   int cur = (int)s->out[pre->index];
+   for (uint32_t i = 0; i < count; ++i) {
+      if (pairs[i].last > i)
+         cur += (int)pairs[i].halves;
+      const unsigned hoisted_at = cur > 0 ? (unsigned)cur : 0;
+      cur -= (int)freed[i];
+      if (pairs[i].t->type == nir_instr_type_load_const)
+         continue;
+
+      if (pairs[i].kind == PAIR_EXACT) {
+         s->at[pairs[i].t->index] = hoisted_at;
+         s->peak = MAX2(s->peak, hoisted_at);
+         nir_instr_remove(pairs[i].t);
+         nir_instr_insert_after_block(pre, pairs[i].t);
+         nir_def_rewrite_uses(nir_instr_def(pairs[i].e),
+                              nir_instr_def(pairs[i].t));
+         nir_instr_remove(pairs[i].e);
+      } else if (pairs[i].kind == PAIR_SLICE_ELSE_WIDE) {
+         s->at[pairs[i].t->index] = hoisted_at;
+         s->peak = MAX2(s->peak, hoisted_at);
+         nir_instr_remove(pairs[i].t);
+         nir_instr_insert_after_block(pre, pairs[i].t);
+         rewrite_wide_slice_uses(s, count, nir_instr_def(pairs[i].e),
+                                 nir_instr_def(pairs[i].t), pairs[i].comp_off,
+                                 pairs[i].slice_comps);
+      } else {
+         s->at[pairs[i].e->index] = hoisted_at;
+         s->peak = MAX2(s->peak, hoisted_at);
+         nir_instr_remove(pairs[i].e);
+         nir_instr_insert_after_block(pre, pairs[i].e);
+         rewrite_wide_slice_uses(s, count, nir_instr_def(pairs[i].t),
+                                 nir_instr_def(pairs[i].e), pairs[i].comp_off,
+                                 pairs[i].slice_comps);
+      }
+   }
+
+   /* Remove any wide load whose uses were all replaced by hoisted slices. */
+   for (uint32_t i = 0; i < count; ++i) {
+      if (pairs[i].kind == PAIR_EXACT)
+         continue;
+      nir_instr *wide =
+         pairs[i].kind == PAIR_SLICE_THEN_WIDE ? pairs[i].t : pairs[i].e;
+      bool seen = false;
+      for (uint32_t j = 0; j < i; ++j) {
+         if (pairs[j].kind != PAIR_EXACT &&
+             ((pairs[j].kind == PAIR_SLICE_THEN_WIDE ? pairs[j].t
+                                                     : pairs[j].e) == wide)) {
+            seen = true;
+            break;
+         }
+      }
+      if (!seen && nir_def_is_unused(nir_instr_def(wide)))
+         nir_instr_remove(wide);
    }
    const int new_out = (int)s->out[pre->index] + live;
    s->out[pre->index] = new_out > 0 ? (unsigned)new_out : 0;
@@ -1487,7 +2140,7 @@ try_hoist_postdom_arm(struct hoist_state *s, nir_block *pre,
 {
    s->scan++;
    util_dynarray_clear(&s->killed);
-   gather_arm_ex(s, pre, arm_list, &s->then_instrs, true, arms_hazards);
+   gather_arm_ex(s, pre, arm_list, &s->then_instrs, true, arms_hazards, false);
    if (!s->then_instrs.size)
       return false;
 
@@ -1495,7 +2148,7 @@ try_hoist_postdom_arm(struct hoist_state *s, nir_block *pre,
    if (!s->else_instrs.size)
       return false;
 
-   find_pairs(s, pre);
+   find_pairs(s, pre, false);
    bool any_load = false;
    util_dynarray_foreach(&s->pairs, struct pair, pair) {
       const uint32_t i = pair - (struct pair *)util_dynarray_begin(&s->pairs);
@@ -2633,33 +3286,32 @@ hoist_leading_ifs_in_cf_list(nir_function_impl *impl, struct exec_list *list,
 }
 
 static bool
-hoist_impl(nir_function_impl *impl, bool *cfg_changed)
+run_hoist_leading_ifs_round(nir_function_impl *impl)
 {
-   if (!has_any_if(&impl->body))
+   bool has_if_mem = false, has_mem = false;
+   if (!has_leading_if_candidate(&impl->body, &has_if_mem, &has_mem))
       return false;
 
-   require_divergence(impl);
+   nir_metadata_require(impl, nir_metadata_dominance);
 
-   bool cf_prog = false;
-   bool has_if_mem = false, has_mem = false;
-   if (has_leading_if_candidate(&impl->body, &has_if_mem, &has_mem)) {
-      nir_metadata_require(impl, nir_metadata_dominance);
+   void *cf_ctx_mem = ralloc_context(NULL);
+   struct cf_hoist_ctx cf_ctx = {
+      .hoisted_ifs = _mesa_pointer_set_create(cf_ctx_mem),
+      .hoisted_defs = _mesa_pointer_set_create(cf_ctx_mem),
+   };
+   unsigned path_halves = 0;
+   const bool cf_prog =
+      hoist_leading_ifs_in_cf_list(impl, &impl->body, &cf_ctx, 0, &path_halves);
+   ralloc_free(cf_ctx_mem);
+   return cf_prog;
+}
 
-      void *cf_ctx_mem = ralloc_context(NULL);
-      struct cf_hoist_ctx cf_ctx = {
-         .hoisted_ifs = _mesa_pointer_set_create(cf_ctx_mem),
-         .hoisted_defs = _mesa_pointer_set_create(cf_ctx_mem),
-      };
-      unsigned path_halves = 0;
-      cf_prog = hoist_leading_ifs_in_cf_list(impl, &impl->body, &cf_ctx, 0,
-                                             &path_halves);
-      ralloc_free(cf_ctx_mem);
-   }
-   *cfg_changed = cf_prog;
-
+static bool
+run_hoist_loads_round(nir_function_impl *impl)
+{
    bool load = false;
    if (!has_candidate(&impl->body, &load))
-      return cf_prog;
+      return false;
 
    nir_metadata_require(impl,
                         nir_metadata_control_flow | nir_metadata_live_defs);
@@ -2672,9 +3324,12 @@ hoist_impl(nir_function_impl *impl, bool *cfg_changed)
       .at = rzalloc_array(mem_ctx, unsigned, nir_index_instrs(impl)),
       .out = rzalloc_array(mem_ctx, unsigned, impl->num_blocks),
       .by_hash = _mesa_hash_table_u64_create(mem_ctx),
+      .by_load_key = _mesa_hash_table_u64_create(mem_ctx),
    };
    util_dynarray_init(&s.then_instrs, mem_ctx);
    util_dynarray_init(&s.else_instrs, mem_ctx);
+   util_dynarray_init(&s.then_loads, mem_ctx);
+   util_dynarray_init(&s.pair_slots, mem_ctx);
    util_dynarray_init(&s.pairs, mem_ctx);
    util_dynarray_init(&s.freed, mem_ctx);
    util_dynarray_init(&s.prefixes, mem_ctx);
@@ -2684,7 +3339,38 @@ hoist_impl(nir_function_impl *impl, bool *cfg_changed)
    const bool progress = hoist_in_cf_list(&s, &impl->body);
 
    ralloc_free(mem_ctx);
-   return progress || cf_prog;
+   return progress;
+}
+
+static bool
+hoist_impl(nir_function_impl *impl, bool *cfg_changed)
+{
+   if (!has_any_if(&impl->body))
+      return false;
+
+   require_divergence(impl);
+
+   bool cf_prog = run_hoist_leading_ifs_round(impl);
+   bool load_prog = run_hoist_loads_round(impl);
+
+   /* If load hoisting moved a prerequisite load (such as a narrow slice of a
+    * wider header load) out of arm prologues, retry leading-if hoisting once
+    * so newly matching guarded memory/atomic diamonds factor out too, and if
+    * any diamond moved, run one more load-hoist pass over the unblocked
+    * post-diamond loads. */
+   if (load_prog) {
+      nir_progress(true, impl, nir_metadata_control_flow);
+      require_divergence(impl);
+      const bool cf_prog2 = run_hoist_leading_ifs_round(impl);
+      if (cf_prog2) {
+         cf_prog = true;
+         require_divergence(impl);
+         load_prog |= run_hoist_loads_round(impl);
+      }
+   }
+
+   *cfg_changed = cf_prog;
+   return load_prog || cf_prog;
 }
 
 bool

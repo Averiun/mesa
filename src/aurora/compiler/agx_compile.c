@@ -16023,7 +16023,7 @@ struct agx_shrink_load_cand {
 };
 
 static bool
-agx_nir_shrink_memory_loads_impl(nir_function_impl *impl)
+agx_nir_shrink_memory_loads_impl(nir_function_impl *impl, bool preserve_shared)
 {
    struct util_dynarray cands;
    util_dynarray_init(&cands, NULL);
@@ -16055,9 +16055,10 @@ agx_nir_shrink_memory_loads_impl(nir_function_impl *impl)
    /* Keep matching sibling loads at the same component count so post-LICM
     * CSE and select_load continue to merge identical loads across blocks. */
    struct hash_table *max_by_load =
-      count > 1 ? _mesa_hash_table_create(NULL, agx_memory_load_hash,
-                                          agx_memory_loads_match_key)
-                : NULL;
+      (preserve_shared && count > 1)
+         ? _mesa_hash_table_create(NULL, agx_memory_load_hash,
+                                   agx_memory_loads_match_key)
+         : NULL;
    if (max_by_load) {
       for (unsigned i = 0; i < count; ++i) {
          struct hash_entry *e =
@@ -16084,7 +16085,7 @@ agx_nir_shrink_memory_loads_impl(nir_function_impl *impl)
          struct hash_entry *e = _mesa_hash_table_search(max_by_load, intr);
          if (e)
             target = MAX2(target, (unsigned)(uintptr_t)e->data);
-      } else {
+      } else if (preserve_shared) {
          for (unsigned j = 0; j < count; ++j) {
             if (i == j)
                continue;
@@ -16177,7 +16178,8 @@ agx_shrink_memory_load_start(nir_builder *b, nir_intrinsic_instr *intr)
 }
 
 static bool
-agx_nir_shrink_memory_load_starts_impl(nir_function_impl *impl)
+agx_nir_shrink_memory_load_starts_impl(nir_function_impl *impl,
+                                       bool preserve_shared)
 {
    struct util_dynarray loads;
    util_dynarray_init(&loads, NULL);
@@ -16202,9 +16204,10 @@ agx_nir_shrink_memory_load_starts_impl(nir_function_impl *impl)
     * so later CSE and select_load can still merge them. Resolve sharing
     * before shrinking removes any non-shared load instruction. */
    struct hash_table *count_by_load =
-      count > 1 ? _mesa_hash_table_create(NULL, agx_memory_load_hash,
-                                          agx_memory_loads_match_key)
-                : NULL;
+      (preserve_shared && count > 1)
+         ? _mesa_hash_table_create(NULL, agx_memory_load_hash,
+                                   agx_memory_loads_match_key)
+         : NULL;
    if (count_by_load) {
       for (unsigned i = 0; i < count; ++i) {
          struct hash_entry *e =
@@ -16230,8 +16233,10 @@ agx_nir_shrink_memory_load_starts_impl(nir_function_impl *impl)
    } else {
       for (unsigned i = 0; i < count; ++i) {
          bool shared = false;
-         for (unsigned j = 0; j < count && !shared; ++j)
-            shared = i != j && agx_memory_loads_match(items[i], items[j]);
+         if (preserve_shared) {
+            for (unsigned j = 0; j < count && !shared; ++j)
+               shared = i != j && agx_memory_loads_match(items[i], items[j]);
+         }
 
          if (!shared)
             progress |= agx_shrink_memory_load_start(&b, items[i]);
@@ -16243,15 +16248,17 @@ agx_nir_shrink_memory_load_starts_impl(nir_function_impl *impl)
 }
 
 bool
-agx_nir_shrink_memory_loads(nir_shader *nir, bool byte_offsets)
+agx_nir_shrink_memory_loads_ex(nir_shader *nir, bool byte_offsets,
+                               bool preserve_shared)
 {
    nir_divergence_analysis(nir);
 
    bool progress = false, start_progress = false;
    nir_foreach_function_impl(impl, nir) {
-      progress |= agx_nir_shrink_memory_loads_impl(impl);
+      progress |= agx_nir_shrink_memory_loads_impl(impl, preserve_shared);
       if (byte_offsets)
-         start_progress |= agx_nir_shrink_memory_load_starts_impl(impl);
+         start_progress |=
+            agx_nir_shrink_memory_load_starts_impl(impl, preserve_shared);
    }
 
    /* Fold the channel selects through the placeholder vectors. */
@@ -16261,6 +16268,12 @@ agx_nir_shrink_memory_loads(nir_shader *nir, bool byte_offsets)
    }
 
    return progress || start_progress;
+}
+
+bool
+agx_nir_shrink_memory_loads(nir_shader *nir, bool byte_offsets)
+{
+   return agx_nir_shrink_memory_loads_ex(nir, byte_offsets, true);
 }
 
 /* Whether a compile with a preamble size forms its preamble. Internal shaders
@@ -17948,13 +17961,6 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * uniform vec4->vec3 / divergent power-of-two shrinking saves uniform slots
     * or GPRs without breaking vector register affinity. */
    NIR_PASS(_, nir, agx_nir_shrink_memory_loads, byte_indices || m5);
-
-   if (uniform_atomics) {
-      bool datom = false;
-      NIR_PASS(datom, nir, agx_nir_opt_divergent_atomics);
-      sub_progress |= datom;
-      addr_progress |= datom;
-   }
 
    NIR_PASS(sub_progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (g18_scans)
@@ -38887,6 +38893,32 @@ agx_hash_backend_input(nir_shader *nir, const struct agx_shader_key *key,
 /* If known_input is set and the backend would be handed that same input again,
  * set *same_input and return false without compiling. */
 static bool
+agx_supports_uniform_atomics(const struct agx_shader_key *key,
+                             mesa_shader_stage stage)
+{
+   const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool is_agx3 = is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+
+   /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
+    * across non-fragment subgroup stages and lowers TOTAL_ACTIVE_THREADS via
+    * simd_reduce (fragment stays excluded because simd_reduce includes helper
+    * lanes after discard).
+    */
+   return !is_agx3 ||
+          (is_agx3b && (stage == MESA_SHADER_COMPUTE ||
+                        stage == MESA_SHADER_VERTEX ||
+                        stage == MESA_SHADER_TESS_CTRL ||
+                        stage == MESA_SHADER_FRAGMENT)) ||
+          (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+           (stage == MESA_SHADER_COMPUTE ||
+            stage == MESA_SHADER_VERTEX ||
+            stage == MESA_SHADER_TESS_CTRL ||
+            stage == MESA_SHADER_GEOMETRY ||
+            stage == MESA_SHADER_MESH ||
+            stage == MESA_SHADER_TASK));
+}
+
+static bool
 agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out,
                             struct blob *pre_preamble_blob,
@@ -38972,25 +39004,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    const bool native_wide_product = is_agx3;
 
-   /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
-    * across non-fragment subgroup stages and lowers TOTAL_ACTIVE_THREADS via
-    * simd_reduce (fragment stays excluded because simd_reduce includes helper
-    * lanes after discard).
-    */
    const mesa_shader_stage stage = nir->info.stage;
-   const bool uniform_atomics =
-      !is_agx3 ||
-      (is_agx3b && (stage == MESA_SHADER_COMPUTE ||
-                   stage == MESA_SHADER_VERTEX ||
-                   stage == MESA_SHADER_TESS_CTRL ||
-                   stage == MESA_SHADER_FRAGMENT)) ||
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       (stage == MESA_SHADER_COMPUTE ||
-        stage == MESA_SHADER_VERTEX ||
-        stage == MESA_SHADER_TESS_CTRL ||
-        stage == MESA_SHADER_GEOMETRY ||
-        stage == MESA_SHADER_MESH ||
-        stage == MESA_SHADER_TASK));
+   const bool uniform_atomics = agx_supports_uniform_atomics(key, stage);
 
    /* Only the one-sample AGX3B coverage path reads
     * bit 0 alone; sample loops and multisampled variants keep whole masks. */
@@ -39800,6 +39815,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       if (hoisted_if_alu || hoisted_if_loads || sunk_phi_bcsel) {
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+         if (hoisted_if_loads)
+            NIR_PASS(_, nir, agx_nir_shrink_memory_loads_ex, is_agx3, false);
          if (sunk_phi_bcsel) {
             nir_opt_peephole_select_options sel_opts = {
                .limit = 16,
@@ -39816,7 +39833,47 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          }
          nir_divergence_analysis(nir);
       }
+   }
 
+   /* Coalesce divergent-address global atomics after switch factoring and
+    * if-load hoisting so identical per-arm atomics factor into one cross-arm
+    * atomic first and do not erect hoist hazards over shared post-atomic loads.
+    */
+   if (agx_supports_uniform_atomics(key, stage)) {
+      bool datom = false;
+      NIR_PASS(datom, nir, agx_nir_opt_divergent_atomics);
+      if (datom) {
+         static const nir_lower_subgroups_options datom_subgroup_opts = {
+            .ballot_bit_size = 32,
+            .ballot_components = 1,
+            .lower_elect = true,
+            .lower_subgroup_masks = true,
+         };
+         const bool m5 = key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+         const bool g18_scans = key->dev.emit_agx3d;
+
+         NIR_PASS(_, nir, nir_opt_uniform_subgroup, &datom_subgroup_opts);
+         if (g18_scans)
+            NIR_PASS(_, nir, agx_nir_lower_g18_subgroups);
+         NIR_PASS(_, nir, agx_nir_lower_subgroups_for_target, is_agx3b, m5,
+                  g18_scans);
+         if (is_agx3)
+            NIR_PASS(_, nir, agx_nir_lower_dynamic_shuffle_xor);
+         NIR_PASS(_, nir, agx_nir_fuse_selects);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_remove_phis);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
+   if (!nir->info.internal && !key->is_helper) {
       bool zp_clusters = false;
       NIR_PASS(zp_clusters, nir, agx_nir_opt_ubo_zero_page_clusters);
       if (zp_clusters) {
