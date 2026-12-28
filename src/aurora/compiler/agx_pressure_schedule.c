@@ -9230,9 +9230,7 @@ agx_hoist_loads(agx_context *ctx)
        (agx2 && !(ctx->stage == MESA_SHADER_FRAGMENT && ctx->any_interlock))) &&
       !ctx->is_preamble;
    const bool keep_tex_order =
-      hoist_tex && agx3 && ctx->stage == MESA_SHADER_COMPUTE &&
-      !ctx->key->fast_compile &&
-      agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG;
+      hoist_tex && agx3 && ctx->stage != MESA_SHADER_VERTEX;
    const unsigned chain_limit =
       agx3 ? (ctx->stage == MESA_SHADER_VERTEX ? AGX_HOIST_MAX_CHAIN : 8u)
            : 4u;
@@ -9416,12 +9414,14 @@ agx_hoist_loads(agx_context *ctx)
               &P->link != &block->instructions && n < hoist_window;
               P = list_entry(P->link.prev, agx_instr, link), ++n) {
 
-            /* The fog reduction consumes its taps in issue order. Still
-             * hoist each tap over ALU, without reversing the stream and
-             * putting the first tap just before its comparison.
+            /* Preserve FIFO issue order across texture/image loads: stop
+             * hoisting a texture/image load before an earlier one so hardware
+             * fetches stay ordered and avoid LIFO scoreboard stalls.
              */
-            if (keep_tex_order && I->op == AGX_OPCODE_TEXTURE_LOAD &&
-                P->op == AGX_OPCODE_TEXTURE_LOAD)
+            if (keep_tex_order && is_tex_load &&
+                (P->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 P->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                 P->op == AGX_OPCODE_IMAGE_LOAD))
                break;
 
             bool dep = false;
@@ -9786,9 +9786,634 @@ agx_remat_register_budget(agx_context *ctx)
    return budget;
 }
 
+static bool
+instr_may_modify_or_sync_local_mem(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_LOCAL_ATOMIC:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_DOORBELL:
+   case AGX_OPCODE_THREADGROUP_BARRIER:
+   case AGX_OPCODE_MEMORY_BARRIER:
+   case AGX_OPCODE_SCOPED_BARRIER_AGX3:
+   case AGX_OPCODE_FENCE_UVB_GEN1:
+      return true;
+   default:
+      break;
+   }
+   const enum agx_schedule_class sc = agx_opcodes_info[I->op].schedule_class;
+   return sc == AGX_SCHEDULE_CLASS_BARRIER || sc == AGX_SCHEDULE_CLASS_ATOMIC;
+}
+
+struct ll_remat_cand {
+   agx_instr *load;
+   agx_instr *split;
+   agx_block *def_b;
+   unsigned chans[4];
+   uint8_t chan_idx[4];
+   bool chan_used_in_def_b[4];
+   unsigned nr_chans;
+   unsigned ssa_srcs[2];
+   unsigned nr_ssa_srcs;
+   unsigned saved_halves;
+   unsigned nr_use_blks;
+   agx_block *use_blks[2];
+   unsigned hits_hot;
+   unsigned max_first_use_in_hot;
+   bool used_in_def_b;
+};
+
+static int
+cmp_ll_remat_cand(const void *a, const void *b)
+{
+   const struct ll_remat_cand *ca = a;
+   const struct ll_remat_cand *cb = b;
+   if (ca->hits_hot != cb->hits_hot)
+      return cb->hits_hot > ca->hits_hot ? 1 : -1;
+   if (ca->max_first_use_in_hot != cb->max_first_use_in_hot)
+      return cb->max_first_use_in_hot > ca->max_first_use_in_hot ? 1 : -1;
+   if (ca->saved_halves != cb->saved_halves)
+      return cb->saved_halves > ca->saved_halves ? 1 : -1;
+   return 0;
+}
+
+/*
+ * Rematerialize provably read-only post-barrier local_load vectors into
+ * downstream use blocks to cross an AGX3 compute occupancy tier.
+ *
+ * When threadgroup memory is never modified or synchronized again after a
+ * non-coherent local_load L (no local_store/atomic/barrier after L in def_b
+ * and none in any block reachable from def_b's successors), carrying L's
+ * narrow address/offset SSA source(s) (<= 2 halves) instead of L's wide result
+ * (4-8 halves) kills wide live ranges both live-through hot blocks and live-in
+ * to late-use spans inside hot blocks. Each cloned load is placed up to 6
+ * instructions ahead of its first use in the use block to hide SRAM latency,
+ * and cloning stops greedily once all hot blocks fit within target.
+ */
+static bool
+remat_readonly_local_loads(agx_context *ctx, signed target, agx_block **hot,
+                           unsigned nr_hot, const unsigned *loop_depth,
+                           agx_block *const *blk_by_idx, unsigned nr_blocks,
+                           const bool *cb_split, unsigned orig_alloc,
+                           BITSET_WORD *reach, unsigned *bfs_q)
+{
+   bool any_local_load = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent) {
+         any_local_load = true;
+         break;
+      }
+   }
+   if (!any_local_load || !nr_hot || !nr_blocks)
+      return false;
+
+   const unsigned cur_alloc = ctx->alloc;
+   unsigned cap_alloc = cur_alloc + 128u;
+   bool *blk_has_mod = calloc(nr_blocks, sizeof(*blk_has_mod));
+   uint32_t *ll_use_cnt = calloc(cur_alloc, sizeof(*ll_use_cnt));
+   agx_instr **ll_sole_use = calloc(cur_alloc, sizeof(*ll_sole_use));
+   agx_block **ll_sole_blk = calloc(cur_alloc, sizeof(*ll_sole_blk));
+   uint8_t *cur_ra_size = calloc(cap_alloc, sizeof(*cur_ra_size));
+   BITSET_WORD *cur_live = BITSET_CALLOC(cap_alloc);
+   bool *ll_locked = calloc(cur_alloc, sizeof(*ll_locked));
+   bool *ll_rematted = calloc(cur_alloc, sizeof(*ll_rematted));
+
+   if (!blk_has_mod || !ll_use_cnt || !ll_sole_use || !ll_sole_blk ||
+       !cur_ra_size || !cur_live || !ll_locked || !ll_rematted) {
+      free(blk_has_mod);
+      free(ll_use_cnt);
+      free(ll_sole_use);
+      free(ll_sole_blk);
+      free(cur_ra_size);
+      free(cur_live);
+      free(ll_locked);
+      free(ll_rematted);
+      return false;
+   }
+
+   agx_foreach_block(ctx, B) {
+      agx_foreach_instr_in_block(B, I) {
+         if (B->index < nr_blocks && instr_may_modify_or_sync_local_mem(I))
+            blk_has_mod[B->index] = true;
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned dv = I->dest[d].value;
+            if (dv < cur_alloc) {
+               cur_ra_size[dv] =
+                  util_next_power_of_two(agx_index_size_16(I->dest[d]));
+            }
+         }
+         agx_foreach_ssa_src(I, s) {
+            const unsigned sv = I->src[s].value;
+            if (sv < cur_alloc) {
+               ll_use_cnt[sv]++;
+               if (ll_use_cnt[sv] == 1) {
+                  ll_sole_use[sv] = I;
+                  ll_sole_blk[sv] = B;
+               }
+            }
+         }
+      }
+   }
+
+   /* Verify at least one hot block still exceeds target before scanning. */
+   bool any_still_hot = false;
+   for (unsigned h = 0; h < nr_hot; ++h) {
+      if (ilp_block_ra_demand_live(ctx, hot[h], cur_ra_size, cur_live) > target) {
+         any_still_hot = true;
+         break;
+      }
+   }
+   if (!any_still_hot) {
+      free(blk_has_mod);
+      free(ll_use_cnt);
+      free(ll_sole_use);
+      free(ll_sole_blk);
+      free(cur_ra_size);
+      free(cur_live);
+      free(ll_locked);
+      free(ll_rematted);
+      return false;
+   }
+
+   struct util_dynarray cands = UTIL_DYNARRAY_INIT;
+
+   agx_foreach_block(ctx, def_b) {
+      if (def_b->index >= nr_blocks)
+         continue;
+
+      /* Quick check whether def_b even contains a non-coherent LOCAL_LOAD. */
+      int32_t last_mod_pos = -1;
+      bool has_ll_after_mod = false;
+      int32_t pos = 0;
+      agx_foreach_instr_in_block(def_b, I) {
+         if (instr_may_modify_or_sync_local_mem(I)) {
+            last_mod_pos = pos;
+            has_ll_after_mod = false;
+         } else if (I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent) {
+            has_ll_after_mod = true;
+         }
+         pos++;
+      }
+      if (!has_ll_after_mod)
+         continue;
+
+      /* BFS from def_b's successors: require ZERO reachable local writes,
+       * atomics, or barriers (including def_b itself if in a loop). */
+      memset(reach, 0, BITSET_BYTES(nr_blocks));
+      unsigned qh = 0, qt = 0;
+      bool readonly_after = true;
+      agx_foreach_successor(def_b, succ) {
+         if (succ->index < nr_blocks && !BITSET_TEST(reach, succ->index)) {
+            BITSET_SET(reach, succ->index);
+            bfs_q[qt++] = succ->index;
+         }
+      }
+      while (qh < qt) {
+         const unsigned bi = bfs_q[qh++];
+         if (blk_has_mod[bi]) {
+            readonly_after = false;
+            break;
+         }
+         agx_block *B = blk_by_idx[bi];
+         if (!B)
+            continue;
+         agx_foreach_successor(B, succ) {
+            if (succ->index < nr_blocks && !BITSET_TEST(reach, succ->index)) {
+               BITSET_SET(reach, succ->index);
+               bfs_q[qt++] = succ->index;
+            }
+         }
+      }
+      if (!readonly_after || qt == 0)
+         continue;
+
+      /* Reject if def_b loops back to itself via reach (keep CFG acyclic
+       * between def_b and use blocks). */
+      if (BITSET_TEST(reach, def_b->index))
+         continue;
+
+      const unsigned def_depth = loop_depth[def_b->index];
+
+      pos = 0;
+      agx_foreach_instr_in_block(def_b, L) {
+         const int32_t cur_pos = pos++;
+         if (cur_pos <= last_mod_pos)
+            continue;
+         if (L->op != AGX_OPCODE_LOCAL_LOAD || L->coherent ||
+             L->nr_dests != 1 || L->dest[0].type != AGX_INDEX_NORMAL ||
+             L->dest[0].memory)
+            continue;
+
+         /* Check narrow SSA sources (<= 2 halves total, e.g. u16/u32 offset). */
+         unsigned ssa_srcs[2];
+         unsigned nr_ssa_srcs = 0;
+         unsigned src_halves = 0;
+         bool src_ok = true;
+         agx_foreach_ssa_src(L, s) {
+            if (L->src[s].memory) {
+               src_ok = false;
+               break;
+            }
+            const unsigned sv = L->src[s].value;
+            if (sv >= cur_alloc || (cb_split && sv < orig_alloc && cb_split[sv])) {
+               src_ok = false;
+               break;
+            }
+            bool dup = false;
+            for (unsigned k = 0; k < nr_ssa_srcs; ++k)
+               dup |= ssa_srcs[k] == sv;
+            if (dup)
+               continue;
+            if (nr_ssa_srcs >= ARRAY_SIZE(ssa_srcs)) {
+               src_ok = false;
+               break;
+            }
+            ssa_srcs[nr_ssa_srcs++] = sv;
+            src_halves += cur_ra_size[sv];
+         }
+         if (!src_ok || src_halves > 2u)
+            continue;
+
+         struct ll_remat_cand cand = {
+            .load = L,
+            .def_b = def_b,
+            .nr_ssa_srcs = nr_ssa_srcs,
+         };
+         for (unsigned k = 0; k < nr_ssa_srcs; ++k)
+            cand.ssa_srcs[k] = ssa_srcs[k];
+
+         const unsigned lv = L->dest[0].value;
+         if (lv < cur_alloc && ll_use_cnt[lv] == 1 && ll_sole_use[lv] &&
+             ll_sole_use[lv]->op == AGX_OPCODE_SPLIT &&
+             ll_sole_blk[lv] == def_b) {
+            agx_instr *S = ll_sole_use[lv];
+            if (S->nr_dests > ARRAY_SIZE(cand.chans))
+               continue;
+            bool split_ok = true;
+            cand.split = S;
+            agx_foreach_ssa_dest(S, d) {
+               if (S->dest[d].memory || S->dest[d].value >= cur_alloc) {
+                  split_ok = false;
+                  break;
+               }
+               cand.chans[cand.nr_chans] = S->dest[d].value;
+               cand.chan_idx[cand.nr_chans] = (uint8_t)d;
+               cand.nr_chans++;
+            }
+            if (!split_ok)
+               continue;
+         } else if (lv < cur_alloc) {
+            cand.chans[0] = lv;
+            cand.chan_idx[0] = 0;
+            cand.nr_chans = 1;
+         }
+         if (!cand.nr_chans)
+            continue;
+
+         /* Check uses in def_b itself. */
+         unsigned found_uses = 0;
+         agx_foreach_instr_in_block(def_b, DI) {
+            if (DI == L || DI == cand.split)
+               continue;
+            agx_foreach_ssa_src(DI, s) {
+               const unsigned sv = DI->src[s].value;
+               for (unsigned j = 0; j < cand.nr_chans; ++j) {
+                  if (sv == cand.chans[j]) {
+                     cand.chan_used_in_def_b[j] = true;
+                     cand.used_in_def_b = true;
+                     found_uses++;
+                  }
+               }
+            }
+         }
+
+         /* Scan all reachable blocks for uses of any channel. */
+         bool chan_used_out[4] = {false};
+         unsigned hot_use_first[2] = {0, 0};
+         bool ok = true;
+         unsigned bi;
+         BITSET_FOREACH_SET(bi, reach, nr_blocks) {
+            agx_block *U = blk_by_idx[bi];
+            if (!U)
+               continue;
+            bool preload_use = false;
+            int32_t first_pos = -1;
+            int32_t upos = 0;
+            agx_foreach_instr_in_block(U, UI) {
+               if (agx_opcodes_info[UI->op].schedule_class ==
+                   AGX_SCHEDULE_CLASS_PRELOAD) {
+                  agx_foreach_ssa_src(UI, s) {
+                     const unsigned sv = UI->src[s].value;
+                     for (unsigned j = 0; j < cand.nr_chans; ++j) {
+                        if (sv == cand.chans[j])
+                           preload_use = true;
+                     }
+                  }
+               } else {
+                  agx_foreach_ssa_src(UI, s) {
+                     const unsigned sv = UI->src[s].value;
+                     for (unsigned j = 0; j < cand.nr_chans; ++j) {
+                        if (sv == cand.chans[j]) {
+                           chan_used_out[j] = true;
+                           found_uses++;
+                           if (first_pos < 0)
+                              first_pos = upos;
+                        }
+                     }
+                  }
+               }
+               upos++;
+            }
+            if (preload_use) {
+               ok = false;
+               break;
+            }
+            if (first_pos < 0)
+               continue;
+            if (loop_depth[bi] > def_depth ||
+                cand.nr_use_blks >= ARRAY_SIZE(cand.use_blks)) {
+               ok = false;
+               break;
+            }
+            hot_use_first[cand.nr_use_blks] = (unsigned)first_pos;
+            cand.use_blks[cand.nr_use_blks++] = U;
+         }
+         unsigned expected_uses = 0;
+         for (unsigned j = 0; j < cand.nr_chans; ++j)
+            expected_uses += ll_use_cnt[cand.chans[j]];
+         if (!ok || cand.nr_use_blks == 0 || found_uses != expected_uses)
+            continue;
+
+         unsigned saved = 0;
+         for (unsigned j = 0; j < cand.nr_chans; ++j) {
+            if (chan_used_out[j])
+               saved += cur_ra_size[cand.chans[j]];
+         }
+         if (saved < src_halves + 3u)
+            continue;
+         cand.saved_halves = saved;
+
+         /* Check which hot blocks this candidate relieves (either live-through
+          * H, live-in to a later use inside H, or live-out of hot def_b). */
+         for (unsigned h = 0; h < nr_hot; ++h) {
+            agx_block *H = hot[h];
+            if (H == def_b) {
+               cand.hits_hot++;
+               continue;
+            }
+            bool is_use_blk = false;
+            unsigned use_first = 0;
+            for (unsigned ui = 0; ui < cand.nr_use_blks; ++ui) {
+               if (cand.use_blks[ui] == H) {
+                  is_use_blk = true;
+                  use_first = hot_use_first[ui];
+                  break;
+               }
+            }
+            if (is_use_blk) {
+               if (use_first > 0) {
+                  cand.hits_hot++;
+                  cand.max_first_use_in_hot =
+                     MAX2(cand.max_first_use_in_hot, use_first);
+               }
+            } else {
+               bool live_through = false;
+               for (unsigned j = 0; j < cand.nr_chans; ++j) {
+                  if (chan_used_out[j] &&
+                      u_sparse_bitset_test(&H->live_in, cand.chans[j]) &&
+                      u_sparse_bitset_test(&H->live_out, cand.chans[j])) {
+                     live_through = true;
+                     break;
+                  }
+               }
+               if (live_through)
+                  cand.hits_hot++;
+            }
+         }
+         if (!cand.hits_hot)
+            continue;
+
+         util_dynarray_append(&cands, cand);
+      }
+   }
+
+   const unsigned nr_cands =
+      util_dynarray_num_elements(&cands, struct ll_remat_cand);
+   bool any_cloned = false;
+
+   if (nr_cands > 0) {
+      qsort(cands.data, nr_cands, sizeof(struct ll_remat_cand),
+            cmp_ll_remat_cand);
+
+      unsigned cloned_cands = 0;
+      unsigned added_loads = 0;
+      const unsigned max_cloned_cands = 8u;
+      const unsigned max_added_loads = 16u;
+
+      util_dynarray_foreach(&cands, struct ll_remat_cand, C) {
+         if (cloned_cands >= max_cloned_cands)
+            break;
+         const unsigned added =
+            C->used_in_def_b ? C->nr_use_blks : (C->nr_use_blks - 1u);
+         if (added_loads + added > max_added_loads)
+            continue;
+
+         bool dep_conflict = false;
+         for (unsigned k = 0; k < C->nr_ssa_srcs; ++k) {
+            if (ll_rematted[C->ssa_srcs[k]])
+               dep_conflict = true;
+         }
+         for (unsigned j = 0; j < C->nr_chans; ++j) {
+            if (ll_locked[C->chans[j]])
+               dep_conflict = true;
+         }
+         if (dep_conflict)
+            continue;
+
+         for (unsigned ui = 0; ui < C->nr_use_blks; ++ui) {
+            agx_block *U = C->use_blks[ui];
+            agx_instr *first_use = NULL;
+            bool used_chan[4] = {false};
+
+            agx_foreach_instr_in_block(U, UI) {
+               if (agx_opcodes_info[UI->op].schedule_class ==
+                   AGX_SCHEDULE_CLASS_PRELOAD)
+                  continue;
+               agx_foreach_ssa_src(UI, s) {
+                  const unsigned sv = UI->src[s].value;
+                  for (unsigned j = 0; j < C->nr_chans; ++j) {
+                     if (sv == C->chans[j]) {
+                        used_chan[j] = true;
+                        if (!first_use)
+                           first_use = UI;
+                     }
+                  }
+               }
+            }
+            if (!first_use)
+               continue;
+
+            agx_cursor cur;
+            if (instr_after_logical_end(first_use)) {
+               cur = agx_after_block_logical(U);
+            } else {
+               agx_instr *ins_pt = first_use;
+               unsigned lead = 0;
+               while (lead < 6u && ins_pt->link.prev != &U->instructions) {
+                  agx_instr *prev =
+                     list_entry(ins_pt->link.prev, agx_instr, link);
+                  const enum agx_schedule_class psc =
+                     agx_opcodes_info[prev->op].schedule_class;
+                  if (psc == AGX_SCHEDULE_CLASS_PRELOAD ||
+                      psc == AGX_SCHEDULE_CLASS_INVALID ||
+                      prev->op == AGX_OPCODE_BEGIN_CF ||
+                      instr_after_logical_end(prev) ||
+                      instr_may_modify_or_sync_local_mem(prev))
+                     break;
+                  bool defines_src = false;
+                  agx_foreach_ssa_dest(prev, d) {
+                     for (unsigned k = 0; k < C->nr_ssa_srcs; ++k) {
+                        if (prev->dest[d].value == C->ssa_srcs[k])
+                           defines_src = true;
+                     }
+                  }
+                  if (defines_src)
+                     break;
+                  ins_pt = prev;
+                  lead++;
+               }
+               cur = agx_before_instr(ins_pt);
+            }
+
+            agx_builder b = agx_init_builder(ctx, cur);
+            agx_index clone_load_dst = agx_temp_like(ctx, C->load->dest[0]);
+            agx_instr *clone_load = remat_clone_instr(
+               &b, C->load, clone_load_dst, ~0u, agx_null());
+            agx_foreach_ssa_src(clone_load, s)
+               clone_load->src[s].kill = false;
+
+            agx_index new_chans[4];
+            if (C->split) {
+               agx_instr *clone_sp =
+                  agx_split(&b, C->split->nr_dests, clone_load_dst);
+               for (unsigned d = 0; d < C->split->nr_dests; ++d)
+                  clone_sp->dest[d] = agx_null();
+               for (unsigned j = 0; j < C->nr_chans; ++j) {
+                  if (!used_chan[j])
+                     continue;
+                  const unsigned d = C->chan_idx[j];
+                  new_chans[j] = agx_temp_like(ctx, C->split->dest[d]);
+                  clone_sp->dest[d] = new_chans[j];
+               }
+            } else {
+               new_chans[0] = clone_load_dst;
+            }
+
+            agx_foreach_instr_in_block(U, UI) {
+               if (agx_opcodes_info[UI->op].schedule_class ==
+                   AGX_SCHEDULE_CLASS_PRELOAD)
+                  continue;
+               agx_foreach_ssa_src(UI, s) {
+                  const unsigned sv = UI->src[s].value;
+                  for (unsigned j = 0; j < C->nr_chans; ++j) {
+                     if (used_chan[j] && sv == C->chans[j]) {
+                        UI->src[s].value = new_chans[j].value;
+                        UI->src[s].kill = false;
+                        break;
+                     }
+                  }
+               }
+            }
+
+            /* Keep cur_ra_size / cur_live sized to ctx->alloc. */
+            if (ctx->alloc > cap_alloc) {
+               unsigned new_cap = MAX2(ctx->alloc + 64u, cap_alloc * 2u);
+               uint8_t *nsz = realloc(cur_ra_size, new_cap * sizeof(*nsz));
+               BITSET_WORD *nlive = BITSET_CALLOC(new_cap);
+               if (!nsz || !nlive) {
+                  if (nsz)
+                     cur_ra_size = nsz;
+                  free(nlive);
+                  goto done;
+               }
+               memset(nsz + cap_alloc, 0, (new_cap - cap_alloc) * sizeof(*nsz));
+               cur_ra_size = nsz;
+               free(cur_live);
+               cur_live = nlive;
+               cap_alloc = new_cap;
+            }
+            cur_ra_size[clone_load_dst.value] =
+               util_next_power_of_two(agx_index_size_16(clone_load_dst));
+            if (C->split) {
+               for (unsigned j = 0; j < C->nr_chans; ++j) {
+                  if (used_chan[j]) {
+                     cur_ra_size[new_chans[j].value] = util_next_power_of_two(
+                        agx_index_size_16(new_chans[j]));
+                  }
+               }
+            }
+         }
+
+         if (!C->used_in_def_b) {
+            if (C->split)
+               agx_remove_instruction(C->split);
+            agx_remove_instruction(C->load);
+         } else {
+            agx_foreach_ssa_src(C->load, s)
+               C->load->src[s].kill = false;
+            if (C->split) {
+               for (unsigned j = 0; j < C->nr_chans; ++j) {
+                  if (!C->chan_used_in_def_b[j])
+                     C->split->dest[C->chan_idx[j]] = agx_null();
+               }
+            }
+         }
+
+         for (unsigned j = 0; j < C->nr_chans; ++j)
+            ll_rematted[C->chans[j]] = true;
+         for (unsigned k = 0; k < C->nr_ssa_srcs; ++k)
+            ll_locked[C->ssa_srcs[k]] = true;
+
+         cloned_cands++;
+         added_loads += added;
+         if (ctx->out && added > 0)
+            ctx->out->remat_readonly_local_loads += (uint16_t)added;
+         any_cloned = true;
+
+         agx_compute_liveness(ctx);
+         const signed fit_target = target > 8 ? target - 4 : target;
+         bool all_fit = true;
+         for (unsigned h = 0; h < nr_hot; ++h) {
+            if (ilp_block_ra_demand_live(ctx, hot[h], cur_ra_size, cur_live) >
+                fit_target) {
+               all_fit = false;
+               break;
+            }
+         }
+         if (all_fit)
+            break;
+      }
+   }
+
+done:
+   util_dynarray_fini(&cands);
+   free(blk_has_mod);
+   free(ll_use_cnt);
+   free(ll_sole_use);
+   free(ll_sole_blk);
+   free(cur_ra_size);
+   free(cur_live);
+   free(ll_locked);
+   free(ll_rematted);
+   return any_cloned;
+}
+
 bool
 agx_remat_high_pressure_chains(agx_context *ctx)
 {
+   if (ctx->out)
+      ctx->out->remat_readonly_local_loads = 0;
    if (!ctx->key || ctx->is_preamble || !ctx->alloc)
       return false;
 
@@ -10903,6 +11528,22 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                      progress = true;
                   }
                   committed_this_target = true;
+               }
+
+               if (!spill_mode && ctx->occupancy_remat_cap != 0 &&
+                   ctx->m5_dense_sample_cap == 0 &&
+                   ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
+                   is_agx3 && nr_over > 0) {
+                  if (commit_cb)
+                     agx_compute_liveness(ctx);
+                  if (remat_readonly_local_loads(ctx, target, hot, nr_hot,
+                                                 loop_depth, blk_by_idx,
+                                                 nr_blocks,
+                                                 commit_cb ? cb_split : NULL,
+                                                 orig_alloc, reach, bfs_q)) {
+                     progress = true;
+                     committed_this_target = true;
+                  }
                }
             }
 
