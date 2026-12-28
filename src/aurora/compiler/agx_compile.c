@@ -5232,6 +5232,22 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                               ? AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP
                               : AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT)
                         : AGX3_BARRIER_SCOPE_TEXTURE);
+
+               /* On AGX3B and AGX3C the workgroup barrier's texture form
+                * (f29=1, f39=1) keeps its memory scope threadgroup-local, just
+                * like DEVICE above. At device or queue-family memory scope,
+                * follow the rendezvous with the device-scope texture fence
+                * (f39=0) so prior PBE writes become visible to other
+                * workgroups and subsequent texture-cache reads see cross-
+                * workgroup writes.
+                */
+               if (device_rendezvous) {
+                  agx_scoped_barrier_agx3(
+                     b, b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                              !wait_for_prior_texture
+                           ? AGX3_BARRIER_SCOPE_TEXTURE_FENCE
+                           : AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT);
+               }
                emitted = true;
             }
 
