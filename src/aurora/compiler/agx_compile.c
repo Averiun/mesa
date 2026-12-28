@@ -11606,20 +11606,20 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          agx_subdivide_to(b, half_count, s1, 0);
          s1 = half_count;
       }
-      /* Native G17P implements constant left shifts 1..4 with the iadd
-       * source-B shift and 5..8 with two such adds (shifting by k-4, then 4),
-       * using SLL only from 9 (captured shift corpus sll_1..8, and the native
-       * throughput shader's x << 5). The adds take the zero immediate in
-       * slot A. G18G keeps the shift instruction: its iadd encoder has no
-       * shifted-source form.
+      /* Native AGX3 implements constant left shifts 1..4 with the iadd
+       * source-B shift (and G17P/G17G implement 5..8 with two such adds,
+       * shifting by k-4 then 4, using SLL only from 9). The adds take the
+       * zero immediate in slot A. On G18G, keep 5..8 on a single SLL rather
+       * than splitting into two adds, while using the shorter single shifted
+       * iadd32 for 1..4 (which also enables inline staging and add folding).
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          !agx_is_agx3d(&b->shader->key->dev) &&
           sz == 32 && nir_src_is_const(instr->src[1].src)) {
          const unsigned shift = nir_alu_src_as_uint(instr->src[1]) & 31;
          if (shift >= 1 && shift <= 4)
             return agx_iadd_to(b, dst, agx_zero(), s0, shift);
-         if (shift >= 5 && shift <= 8) {
+         if (!agx_is_agx3d(&b->shader->key->dev) &&
+             shift >= 5 && shift <= 8) {
             agx_index partial = agx_temp(b->shader, AGX_SIZE_32);
             agx_iadd_to(b, partial, agx_zero(), s0, shift - 4);
             agx_instr *last = agx_iadd_to(b, dst, agx_zero(), partial, 4);
