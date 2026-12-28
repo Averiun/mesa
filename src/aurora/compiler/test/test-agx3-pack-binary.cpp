@@ -31407,7 +31407,7 @@ TEST_F(AGX3PackBinary, StageCacheDoesNotOverlapLivePublication)
 
       agx_block *block = agx_start_block(b->shader);
       EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3B, block, array0,
-                                          true, false),
+                                          true, false, false),
                 nullptr);
       EXPECT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
    }
@@ -34543,6 +34543,190 @@ TEST_F(AGX3PackBinary, G18GStageCacheReuseSamplesAndFetches)
          EXPECT_EQ(smps[i].f27, i < 2 ? 0u : 1u);
          EXPECT_EQ(smps[i].f57, i < 2 ? 0u : 1u);
       }
+   }
+}
+
+TEST_F(AGX3PackBinary, G18GStageCacheGathersOffsetsAndGrad)
+{
+   struct smp_info {
+      uint64_t f19, f56, f27, f57;
+   };
+   auto decode_g18g = [](const struct util_dynarray &bin, unsigned *copies_out,
+                         unsigned *pack_smpir_out,
+                         std::vector<smp_info> &smps) {
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      *copies_out = 0;
+      *pack_smpir_out = 0;
+      smps.clear();
+      for (size_t off = 0; off < bin.size;) {
+         const char *disp = nullptr;
+         int len = agx3d_instr_length(code + off, bin.size - off, &disp);
+         ASSERT_GT(len, 0) << "at offset " << off;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3d_table, code + off, len, AGX3_MN_copy, f) >= 0 &&
+             f[9] == 5) {
+            (*copies_out)++;
+         } else if (agx3_decode(&agx3d_table, code + off, len,
+                                AGX3_MN_pack_smpir, f) >= 0) {
+            (*pack_smpir_out)++;
+         } else if (agx3_decode(&agx3d_table, code + off, len, AGX3_MN_smp,
+                                f) >= 0) {
+            smps.push_back({f[19], f[56], f[27], f[57]});
+         }
+         off += (size_t)len;
+      }
+   };
+
+   /* 1. 2D gathers with differing immediate offsets + unstaged immediate-LOD
+    *    2D sample at the same UV share one staged XY block (2 copies total). */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      coord.cache = true;
+      agx_index tex = agx_register(4, AGX_SIZE_64);
+      agx_index smp = agx_register(8, AGX_SIZE_64);
+      const enum agx_gather gathers[3] = {
+         AGX_GATHER_R, AGX_GATHER_G, AGX_GATHER_NONE,
+      };
+      const uint16_t offsets[3] = {0, 0x02, 0x11};
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index dst = agx_register(16 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *s = agx_texture_sample_to(
+            b, dst, coord, agx_immediate(0), agx_immediate(0), tex, smp,
+            offsets[i] ? agx_immediate(offsets[i]) : agx_null(), AGX_DIM_2D,
+            i == 2 ? AGX_LOD_MODE_LOD_MIN : AGX_LOD_MODE_AUTO_LOD, 15,
+            offsets[i] != 0, false, false, gathers[i], false);
+         s->mask = 15;
+         s->offset_xyz = offsets[i];
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 3u);
+      EXPECT_EQ(copies, 2u);
+      EXPECT_EQ(pack_smpirs, 0u);
+      for (unsigned i = 0; i < 3; ++i) {
+         EXPECT_EQ(smps[i].f19, 0u);
+         EXPECT_EQ(smps[i].f56, 2u);
+         EXPECT_EQ(smps[i].f27, i < 2 ? 0u : 1u);
+         EXPECT_EQ(smps[i].f57, i < 2 ? 0u : 1u);
+      }
+   }
+
+   /* 2. 2D LOD_GRAD with same UV and different gradients reuses X/Y (10 copies,
+    *    not 12); 2D_ARRAY LOD_GRAD with different gradients keeps full-bank
+    *    staging (12 copies, 2 pack_smpir) so the layer word is not clobbered. */
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY}) {
+      SCOPED_TRACE(dim);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = dim == AGX_DIM_2D_ARRAY ? 2 : 1;
+      coord.cache = true;
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index grad = agx_register(8 + 8 * i, AGX_SIZE_32);
+         grad.channels_m1 = 3;
+         agx_index dst = agx_register(32 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *s = agx_texture_sample_to(
+            b, dst, coord, grad, agx_immediate(0), agx_immediate(i),
+            agx_immediate(0), agx_null(), dim, AGX_LOD_MODE_LOD_GRAD, 15,
+            false, false, false, AGX_GATHER_NONE, false);
+         s->mask = 15;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 2u);
+      if (dim == AGX_DIM_2D) {
+         EXPECT_EQ(copies, 10u);
+         EXPECT_EQ(pack_smpirs, 0u);
+         EXPECT_EQ(smps[0].f27, 0u);
+         EXPECT_EQ(smps[0].f57, 0u);
+         EXPECT_EQ(smps[1].f27, 1u);
+         EXPECT_EQ(smps[1].f57, 1u);
+      } else {
+         EXPECT_EQ(copies, 12u);
+         EXPECT_EQ(pack_smpirs, 2u);
+         EXPECT_EQ(smps[0].f27, 1u);
+         EXPECT_EQ(smps[0].f57, 1u);
+      }
+   }
+
+   /* 3. Non-straight-line fragment shader interleaves uvA/uvB samples across
+    *    rotated banks even while g17p_colour_open is false (4 copies, not 8). */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.fs.ignore_tib_dependencies = true;
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index uvA = agx_register(0, AGX_SIZE_32);
+      uvA.channels_m1 = 1;
+      uvA.cache = true;
+      agx_index uvB = agx_register(4, AGX_SIZE_32);
+      uvB.channels_m1 = 1;
+      uvB.cache = true;
+      agx_index tex = agx_register(8, AGX_SIZE_64);
+      agx_index smp = agx_register(12, AGX_SIZE_64);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index dst = agx_register(16 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *s = agx_texture_sample_to(
+            b, dst, (i & 1) ? uvB : uvA, agx_immediate(0), agx_immediate(0),
+            tex, smp, agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15,
+            false, false, false, AGX_GATHER_NONE, false);
+         s->mask = 15;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 4u);
+      EXPECT_EQ(copies, 4u);
+      EXPECT_EQ(smps[0].f19, smps[2].f19);
+      EXPECT_EQ(smps[1].f19, smps[3].f19);
+      EXPECT_NE(smps[0].f19, smps[1].f19);
+      EXPECT_EQ(smps[0].f27, 0u);
+      EXPECT_EQ(smps[1].f27, 0u);
+      EXPECT_EQ(smps[2].f27, 1u);
+      EXPECT_EQ(smps[3].f27, 1u);
    }
 }
 
