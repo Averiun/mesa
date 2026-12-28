@@ -40291,8 +40291,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          regs = MIN2(regs, 32);
 
       if (is_agx3 && nir->info.shared_size > 0) {
+         const unsigned max_shared_byte_offset =
+            key->dev.encoding == AGX_ISA_ENCODING_AGX3B ? 32767u : 255u;
          bool shared_fold = false;
-         NIR_PASS(shared_fold, nir, agx_nir_opt_shared_byte_offsets);
+         NIR_PASS(shared_fold, nir, agx_nir_opt_shared_byte_offsets_limit,
+                  max_shared_byte_offset);
          bool shared_reassoc = false;
          NIR_PASS(shared_reassoc, nir, agx_nir_opt_shared_index_reassoc);
          if (shared_fold || shared_reassoc) {
@@ -40398,8 +40401,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
 
    if (is_agx3 || agx2_compute_post) {
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_bitfield_slices);
-      if (is_agx3 && nir->info.shared_size > 0)
-         NIR_PASS(post_opt_progress, nir, agx_nir_opt_shared_byte_offsets);
+      if (is_agx3 && nir->info.shared_size > 0) {
+         const unsigned max_shared_byte_offset =
+            key->dev.encoding == AGX_ISA_ENCODING_AGX3B ? 32767u : 255u;
+         NIR_PASS(post_opt_progress, nir, agx_nir_opt_shared_byte_offsets_limit,
+                  max_shared_byte_offset);
+      }
       bool cse_progress = false;
       NIR_PASS(cse_progress, nir, nir_opt_cse);
       if (cse_progress || post_opt_progress)
