@@ -4301,12 +4301,26 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       if (!cs)
          return;
       const bool need_mem = hk_cmd_alias_scope(cmd);
-      hk_cdm_ensure_flush_space(cmd, cs);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
-      hk_cdm_visibility_flush(dev, cs, need_mem);
-      if (!need_mem)
-         hk_cdm_note_alias_site(cmd, cs);
+      const bool skip_leading_flush =
+         !redirectable && !sparse_dst && !need_mem &&
+         agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+         !HK_PERF(dev, FULLCDMBARRIER) &&
+         !cs->has_unflushed_sparse_xfer_dst &&
+         !cs->pending_xfer_visibility_flush &&
+         !cs->pending_memory_read_flush &&
+         !cs->pending_ssbo_image_flush &&
+         !cs->pending_image_write_flush &&
+         !cs->pending_gfx_visibility_flush &&
+         !cs->pending_att_flush &&
+         cs->query_copy_end && cs->current == cs->query_copy_end;
+      if (!skip_leading_flush) {
+         hk_cdm_ensure_flush_space(cmd, cs);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+         if (!need_mem)
+            hk_cdm_note_alias_site(cmd, cs);
+      }
       const unsigned variant = libagx_query_layout_variant(
          reports, info.availability != 0, info.oq_index != 0,
          info.availability_shift);
@@ -4330,6 +4344,9 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          if (sparse_dst && cs->current != cs->memory_flush_end)
             cs->has_unflushed_sparse_xfer_dst = true;
       }
+      if (cs && !redirectable && !sparse_dst &&
+          cs->current == cs->weak_barrier_end)
+         cs->query_copy_end = cs->current;
       for (uint32_t i = 0; i < span_count; ++i) {
          hk_drm_attachment_set_add(&cs->compute_attachments, spans[i].pointer,
                                    spans[i].size);
@@ -4341,12 +4358,26 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                         AGX_CS_GENERATION_AGX2;
       const bool need_mem = hk_cmd_alias_scope(cmd);
-      hk_cdm_ensure_flush_space(cmd, cs);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
-      hk_cdm_visibility_flush(dev, cs, need_mem);
-      if (!agx2 && !need_mem)
-         hk_cdm_note_alias_site(cmd, cs);
+      const bool skip_leading_flush =
+         !redirectable && !sparse_dst && !need_mem &&
+         agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+         !HK_PERF(dev, FULLCDMBARRIER) &&
+         !cs->has_unflushed_sparse_xfer_dst &&
+         !cs->pending_xfer_visibility_flush &&
+         !cs->pending_memory_read_flush &&
+         !cs->pending_ssbo_image_flush &&
+         !cs->pending_image_write_flush &&
+         !cs->pending_gfx_visibility_flush &&
+         !cs->pending_att_flush &&
+         cs->query_copy_end && cs->current == cs->query_copy_end;
+      if (!skip_leading_flush) {
+         hk_cdm_ensure_flush_space(cmd, cs);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+         if (!agx2 && !need_mem)
+            hk_cdm_note_alias_site(cmd, cs);
+      }
 
       struct libagx_copy_query_args info = {
          .availability = hk_has_available(pool) ? pool->bo->va->addr : 0,
@@ -4385,6 +4416,9 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          if (sparse_dst && cs->current != cs->memory_flush_end)
             cs->has_unflushed_sparse_xfer_dst = true;
       }
+      if (cs && !redirectable && !sparse_dst &&
+          cs->current == cs->weak_barrier_end)
+         cs->query_copy_end = cs->current;
    }
 
    struct hk_cs *cs = cmd->current_cs.cs;

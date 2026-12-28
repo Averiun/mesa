@@ -17682,6 +17682,193 @@ test_opt_img_alias_scoping_and_selective_sites(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* Verify pre_gfx_needs_end_flush lifecycle across G15/G16/G17P/M5 (including
+ * G15 indirect-groups wide-vis upgrade and cs merge propagation), AGX2
+ * HK_PRE_GFX_OVERLAP_DGC_PREP + compute pending_dgc_prep_flush materialization
+ * before app dispatches, and query_copy_end invalidation on flush/merge. */
+static void
+test_pre_gfx_weak_end_flush_and_agx2_dgc(void)
+{
+   /* 1. hk_cmd_pre_gfx_overlap_class() maps dgc_prep_recording to
+    *    HK_PRE_GFX_OVERLAP_DGC_PREP without overriding VDM or explicit classes. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) == HK_PRE_GFX_OVERLAP_NONE);
+      f.cmd.state.dgc_prep_recording = true;
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) ==
+             HK_PRE_GFX_OVERLAP_DGC_PREP);
+      f.cmd.state.indirect_vdm_recording = true;
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) == HK_PRE_GFX_OVERLAP_VDM);
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_CONDITIONAL;
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) ==
+             HK_PRE_GFX_OVERLAP_CONDITIONAL);
+      fixture_fini(&f);
+   }
+
+   /* 2. pre_gfx_needs_end_flush upgrades a single trailing weak barrier at
+    *    pre_gfx stream close with wide-vis/memory scope on G15 and
+    *    visible-completion chips (M5), and plain device scope on G16G/G17P. */
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+   } agx3_chips[] = {
+      {AGX_CHIP_G15S, 15},
+      {AGX_CHIP_G16G, 16},
+      {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17G, 17},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
+      for (unsigned vc = 0; vc < 2; ++vc) {
+         const enum agx_chip chip = agx3_chips[i].chip;
+         struct fixture f;
+         fixture_init(&f, chip, agx3_chips[i].arch, 0);
+         if (vc)
+            f.dev.dev.params.features |=
+               DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+
+         uint8_t strong_dev[AGX3_CDM_BARRIER_SIZE];
+         uint8_t strong_mem[AGX3_CDM_BARRIER_SIZE];
+         assert(hk_cdm_pack_visibility_flush(&f.dev, false, strong_dev));
+         assert(hk_cdm_pack_visibility_flush(&f.dev, true, strong_mem));
+         const bool expect_mem =
+            hk_cdm_visible_completion(&f.dev) ||
+            agx_chip_indirect_geometry_flush(chip);
+
+         f.cs.current = f.stream + 64;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.query_copy_end = f.cs.current;
+         f.cs.strong_flush_end = NULL;
+         f.cs.memory_flush_end = NULL;
+         f.cs.stats.cmds = 2;
+         f.cs.stats.flushes = 0;
+         f.cs.pre_gfx_needs_end_flush = true;
+
+         /* Pure-query-reset classifier must reject streams with pending
+          * weak pre_gfx writes. */
+         f.cs.query_access = true;
+         f.cs.stats.query_reset_dispatches = 2;
+         f.cs.stats.query_reset_queries = 4;
+         assert(!hk_cs_is_pure_query_reset(&f.cs));
+         f.cs.query_access = false;
+
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         assert(!f.cs.pre_gfx_needs_end_flush);
+         assert(f.cs.query_copy_end == NULL);
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(f.cs.weak_barrier_end == NULL);
+         assert((f.cs.memory_flush_end == f.cs.current) == expect_mem);
+         assert(memcmp((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE,
+                       expect_mem ? strong_mem : strong_dev,
+                       AGX3_CDM_BARRIER_SIZE) == 0);
+
+         /* G15 indirect-groups flush must also upgrade pending weak pre_gfx
+          * outputs to wide visibility (0x600215fe) before an indirect launch. */
+         if (agx_chip_indirect_geometry_flush(chip)) {
+            f.cs.current = f.stream + 128;
+            f.cs.weak_barrier_end = f.cs.current;
+            f.cs.strong_flush_end = NULL;
+            f.cs.memory_flush_end = NULL;
+            f.cs.stats.cmds = 3;
+            f.cs.stats.flushes = 0;
+            f.cs.pre_gfx_needs_end_flush = true;
+
+            /* A plain device-scoped flush on G15 must NOT clear
+             * pre_gfx_needs_end_flush prematurely. */
+            hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+            assert(f.cs.pre_gfx_needs_end_flush);
+            assert(f.cs.memory_flush_end == NULL);
+
+            hk_g17p_ensure_indirect_groups_flush(&f.cmd, &f.cs, false);
+            assert(!f.cs.pre_gfx_needs_end_flush);
+            assert(f.cs.memory_flush_end == f.cs.current);
+            assert(memcmp((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE,
+                          strong_mem, AGX3_CDM_BARRIER_SIZE) == 0);
+         }
+
+         /* Merging cs b into a must propagate pre_gfx_needs_end_flush and
+          * clear query_copy_end. */
+         uint8_t stream_b[256] = {0};
+         struct hk_cs cs_b = {
+            .cmd = &f.cmd,
+            .type = HK_CS_CDM,
+            .start = stream_b,
+            .current = stream_b + 32,
+            .end = stream_b + sizeof(stream_b),
+            .weak_barrier_end = stream_b + 32,
+            .pre_gfx_needs_end_flush = true,
+            .stats = {.cmds = 1},
+         };
+         f.cs.current = f.stream + 192;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.strong_flush_end = NULL;
+         f.cs.memory_flush_end = NULL;
+         f.cs.query_copy_end = f.cs.current;
+         f.cs.pre_gfx_needs_end_flush = false;
+         assert(hk_cs_merge_cdm(&f.cs, &cs_b));
+         assert(f.cs.pre_gfx_needs_end_flush);
+         assert(f.cs.query_copy_end == NULL);
+
+         fixture_fini(&f);
+      }
+   }
+
+   /* 3. AGX2 compute DGC prep deferral + mandatory flush before non-DGC app
+    *    compute launch (mutation guard against dropping flush_dgc_prep). */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      struct agx_cdm_launch_word_0_packed launch = {0};
+
+      /* Two back-to-back DGC prep launches defer their flush on AGX2. */
+      f.cmd.state.dgc_prep_recording = true;
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, launch, 0x1000, agx_1d(64),
+                                  agx_workgroup(64, 1, 1), true);
+      f.cs.pending_dgc_prep_flush = true;
+      assert(f.cs.cdm_flush_pending);
+      assert(f.cs.stats.flushes == 0);
+
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, launch, 0x1000, agx_1d(64),
+                                  agx_workgroup(64, 1, 1), true);
+      assert(f.cs.cdm_flush_pending);
+      assert(f.cs.pending_dgc_prep_flush);
+      assert(f.cs.stats.flushes == 0);
+
+      /* Transitioning to a non-DGC app compute launch MUST materialize a full
+       * 0x1ff cache flush (not narrowed 0x170) before the consumer launches. */
+      f.cmd.state.dgc_prep_recording = false;
+      void *before_app = f.cs.current;
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, launch, 0x2000, agx_1d(64),
+                                  agx_workgroup(64, 1, 1), true);
+      uint32_t *flush_word = (uint32_t *)before_app;
+      assert(*flush_word == barrier_record(0x1ffu));
+      assert(!f.cs.pending_dgc_prep_flush);
+      assert(f.cs.stats.flushes == 1);
+
+      /* AGX2 pre_gfx DGC prep launch defers when dgc_prep_recording is active. */
+      struct hk_cs pre = {
+         .cmd = &f.cmd,
+         .type = HK_CS_CDM,
+         .start = alt_chunk,
+         .current = alt_chunk,
+         .end = alt_chunk + sizeof(alt_chunk),
+      };
+      f.cmd.current_cs.pre_gfx = &pre;
+      f.cmd.state.dgc_prep_recording = true;
+      hk_dispatch_with_usc_launch(&f.dev, &pre, launch, 0x3000, agx_1d(64),
+                                  agx_workgroup(64, 1, 1), true);
+      assert(pre.cdm_flush_pending);
+      assert(pre.stats.flushes == 0);
+      f.cmd.state.dgc_prep_recording = false;
+      hk_cdm_end_stream_flush(&f.cmd, &pre);
+      assert(pre.stats.flushes == 1);
+      assert(*((uint32_t *)pre.current - 1) == barrier_record(0x1ffu));
+
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -17778,6 +17965,7 @@ main(void)
    test_agx3_per_image_cdm_bloom_deferral();
    test_agx3_non_cdm_src_only_and_batched_att_xfer_mem_write();
    test_fs2cs_color_att_write_bloom_scoping();
+   test_pre_gfx_weak_end_flush_and_agx2_dgc();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

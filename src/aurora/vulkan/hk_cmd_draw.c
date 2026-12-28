@@ -12247,6 +12247,33 @@ hk_pre_gfx_overlap_end(struct hk_cmd_buffer *cmd,
    cmd->state.pre_gfx_overlap_class = scope->prev_class;
 }
 
+/* Explicit weak barrier for sequential pure-global-memory pre-graphics helpers
+ * (indirect setup, prefix sum, tess/GS prep, non-atomic query counters, XFB
+ * counter copies) on single-die coherent AGX3B/C. Serializes producer->consumer
+ * global-memory accesses inside pre_gfx via weak ordering without mid-stream
+ * strong/memory cache flushes, then relies on pre_gfx_needs_end_flush to emit
+ * a single visibility flush at pre_gfx stream close.
+ *
+ * When indirect_arg is true and the chip requires wide-visibility flushes for
+ * CDM indirect group/local fetches (G15), keep AGX_BARRIER_ALL | AGX_PREGFX. */
+static inline enum agx_barrier
+hk_pre_gfx_weak_barrier(struct hk_cmd_buffer *cmd, bool indirect_arg)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+       !(indirect_arg && agx_chip_indirect_geometry_flush(dev->dev.chip)) &&
+       !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER))
+      return AGX_BARRIER_NONE | AGX_PREGFX;
+   return AGX_BARRIER_ALL | AGX_PREGFX;
+}
+
+static inline void
+hk_pre_gfx_note_weak_output(struct hk_cmd_buffer *cmd, enum agx_barrier barrier)
+{
+   if (!(barrier & AGX_BARRIER_ALL) && cmd->current_cs.pre_gfx)
+      cmd->current_cs.pre_gfx->pre_gfx_needs_end_flush = true;
+}
+
 static void
 hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -13526,11 +13553,16 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                             sizeof(imgs.compressed));
                      memcpy(&imgs.uncompressed, &view->planes[plane].emrt_pbe,
                             sizeof(imgs.uncompressed));
+                     struct hk_pre_gfx_overlap_scope overlap_scope;
+                     const enum agx_barrier decomp_barrier =
+                        hk_pre_gfx_decomp_begin(cmd, &decomp_batch, &decomp_op,
+                                                decomp_can_overlap,
+                                                &overlap_scope);
                      libagx_decompress(
-                        cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX, layout, layer,
+                        cmd, grid, decomp_barrier, layout, layer,
                         level, base,
                         hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
-                     decomp_batch.count = 0;
+                     hk_pre_gfx_overlap_end(cmd, &overlap_scope);
                   }
                }
             }
@@ -17588,8 +17620,10 @@ hk_draw_without_restart_ex(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          .verts_per_patch = dyn->ts.patch_control_points,
       };
 
+      const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, false);
       libagx_unroll_restart_patches_struct(cmd, agx_1d(1024 * draw_count),
-                                           AGX_BARRIER_ALL | AGX_PREGFX, ia);
+                                           barrier, ia);
+      hk_pre_gfx_note_weak_output(cmd, barrier);
    } else {
       struct libagx_unroll_restart_args ia = {
          .heap = hk_heap(cmd),
@@ -17605,9 +17639,11 @@ hk_draw_without_restart_ex(struct hk_cmd_buffer *cmd, struct agx_draw draw,
             VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
       };
 
+      const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, false);
       libagx_unroll_restart_struct(cmd, agx_1d(1024 * draw_count),
-                                   AGX_BARRIER_ALL | AGX_PREGFX, ia,
+                                   barrier, ia,
                                    poly_compact_prim(prim));
+      hk_pre_gfx_note_weak_output(cmd, barrier);
    }
 
    return agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
@@ -17894,8 +17930,9 @@ hk_count_passthrough_gs_input(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          return false;
    }
 
+   const enum agx_barrier stat_barrier = hk_pre_gfx_weak_barrier(cmd, false);
    libagx_increment_ia(
-      cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, AGX_SCRATCH_PAGE_ADDRESS,
+      cmd, agx_1d(1), stat_barrier, AGX_SCRATCH_PAGE_ADDRESS,
       hk_prims_generated_addr(cmd, 0) ?: AGX_SCRATCH_PAGE_ADDRESS,
       AGX_SCRATCH_PAGE_ADDRESS,
       hk_pipeline_stat_addr(
@@ -17903,6 +17940,7 @@ hk_count_passthrough_gs_input(struct hk_cmd_buffer *cmd, struct agx_draw draw,
       hk_pipeline_stat_addr(
          cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
       draw_ptr, prim, 0);
+   hk_pre_gfx_note_weak_output(cmd, stat_barrier);
 
    /* The application's geometry shader was folded into the vertex shader and
     * emitted each of these primitives. */
@@ -17912,10 +17950,11 @@ hk_count_passthrough_gs_input(struct hk_cmd_buffer *cmd, struct agx_draw draw,
       cmd, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT);
    if (cmd->state.gfx.folded_gs &&
        (hk_stat_enabled(gs_prims) || hk_stat_enabled(gs_invocations))) {
-      libagx_increment_ia(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+      libagx_increment_ia(cmd, agx_1d(1), stat_barrier,
                           AGX_SCRATCH_PAGE_ADDRESS, AGX_SCRATCH_PAGE_ADDRESS,
                           AGX_SCRATCH_PAGE_ADDRESS, gs_prims, gs_invocations,
                           draw_ptr, prim, 0);
+      hk_pre_gfx_note_weak_output(cmd, stat_barrier);
    }
    return true;
 }
@@ -17981,8 +18020,9 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
 
       if (!gs_batch) {
-         libagx_gs_setup_indirect_struct(cmd, agx_1d(1),
-                                         AGX_BARRIER_ALL | AGX_PREGFX, gsi);
+         const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, true);
+         libagx_gs_setup_indirect_struct(cmd, agx_1d(1), barrier, gsi);
+         hk_pre_gfx_note_weak_output(cmd, barrier);
       }
 
       grid_vs = agx_grid_indirect_local(
@@ -18064,8 +18104,9 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             ls.orig_index_size_B = agx_index_size_to_B(orig_draw_ind.index_size);
          }
 
-         libagx_line_stipple_setup_struct(cmd, agx_1d(64),
-                                          AGX_BARRIER_ALL | AGX_PREGFX, ls);
+         const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, false);
+         libagx_line_stipple_setup_struct(cmd, agx_1d(64), barrier, ls);
+         hk_pre_gfx_note_weak_output(cmd, barrier);
       }
 
       /* Transform feedback and various queries require extra dispatching,
@@ -18089,9 +18130,10 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
          if (count->info.gs.prefix_sum) {
             perf_debug(dev, "Geometry shader transform feedback prefix sum");
-            libagx_prefix_sum_geom(cmd, agx_1d(1024 * count_words),
-                                   AGX_BARRIER_ALL | AGX_PREGFX,
+            const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, false);
+            libagx_prefix_sum_geom(cmd, agx_1d(1024 * count_words), barrier,
                                    geometry_params);
+            hk_pre_gfx_note_weak_output(cmd, barrier);
          }
 
          /* Transform feedback / query program */
@@ -18230,8 +18272,9 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          gsi2.index_size_B = agx_index_size_to_B(draw1.index_size);
          gsi2.index_buffer_range_el = agx_draw_index_range_el(draw1);
       }
-      libagx_gs_setup_indirect_struct(cmd, agx_1d(1),
-                                      AGX_BARRIER_ALL | AGX_PREGFX, gsi2);
+      const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, true);
+      libagx_gs_setup_indirect_struct(cmd, agx_1d(1), barrier, gsi2);
+      hk_pre_gfx_note_weak_output(cmd, barrier);
 
       grid_vs2 = agx_grid_indirect_local(
          vp2.gpu + offsetof(struct poly_vertex_params, grid));
@@ -18460,8 +18503,9 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
 
       if (!batch) {
-         libagx_tess_setup_indirect_struct(cmd, agx_1d(1),
-                                           AGX_BARRIER_ALL | AGX_PREGFX, tsi);
+         const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, true);
+         libagx_tess_setup_indirect_struct(cmd, agx_1d(1), barrier, tsi);
+         hk_pre_gfx_note_weak_output(cmd, barrier);
       } else {
          assert(!hk_stat_enabled(tcs_stat));
       }
@@ -18480,9 +18524,10 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* TCS invocation counter increments once per-patch, in every instance */
       if (hk_stat_enabled(tcs_stat)) {
          perf_debug(cmd, "Direct TCS statistic");
-         libagx_increment_statistic(
-            cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, tcs_stat,
-            grid_tess.count[0]);
+         const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, false);
+         libagx_increment_statistic(cmd, agx_1d(1), barrier, tcs_stat,
+                                    grid_tess.count[0]);
+         hk_pre_gfx_note_weak_output(cmd, barrier);
       }
    }
 
@@ -18518,22 +18563,31 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    /* First generate counts, then prefix sum them, and then tessellate. */
    if (!batch) {
-      libagx_tessellate(cmd, grid_tess, AGX_BARRIER_ALL | AGX_PREGFX,
-                        info.mode, POLY_TESS_MODE_COUNT, state);
-      libagx_prefix_sum_tess(cmd, agx_1d(1024),
-                             AGX_BARRIER_ALL | AGX_PREGFX, state, c_prims,
+      const enum agx_barrier step_barrier = hk_pre_gfx_weak_barrier(cmd, false);
+      libagx_tessellate(cmd, grid_tess, step_barrier, info.mode,
+                        POLY_TESS_MODE_COUNT, state);
+      hk_pre_gfx_note_weak_output(cmd, step_barrier);
+      libagx_prefix_sum_tess(cmd, agx_1d(1024), step_barrier, state, c_prims,
                              c_inv, prims_generated,
                              c_prims || c_inv || prims_generated);
+      hk_pre_gfx_note_weak_output(cmd, step_barrier);
       /* When no geometry shader consumes the tessellated primitives inside
-       * pre_gfx, only VDM reads the generated index/coordinate buffers. */
+       * pre_gfx, only VDM reads the generated index/coordinate buffers. When a
+       * geometry shader follows, sequential weak ordering on single-die
+       * coherent chips still serializes tessellation before GS setup. */
       const bool geom = gfx->shaders[MESA_SHADER_GEOMETRY] != NULL;
-      struct hk_pre_gfx_overlap_scope overlap_scope;
-      const enum agx_barrier tess_barrier = hk_pre_gfx_overlap_begin(
-         cmd, geom ? HK_PRE_GFX_OVERLAP_NONE : HK_PRE_GFX_OVERLAP_VDM,
-         &overlap_scope);
-      libagx_tessellate(cmd, grid_tess, tess_barrier, info.mode,
-                        POLY_TESS_MODE_WITH_COUNTS, state);
-      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
+      if (geom) {
+         libagx_tessellate(cmd, grid_tess, step_barrier, info.mode,
+                           POLY_TESS_MODE_WITH_COUNTS, state);
+         hk_pre_gfx_note_weak_output(cmd, step_barrier);
+      } else {
+         struct hk_pre_gfx_overlap_scope overlap_scope;
+         const enum agx_barrier tess_barrier = hk_pre_gfx_overlap_begin(
+            cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
+         libagx_tessellate(cmd, grid_tess, tess_barrier, info.mode,
+                           POLY_TESS_MODE_WITH_COUNTS, state);
+         hk_pre_gfx_overlap_end(cmd, &overlap_scope);
+      }
    }
 
    return agx_draw_indexed_indirect(gfx->tess.out_draws, hk_heap_base(cmd),
@@ -34376,6 +34430,7 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 
    uint32_t patch_size = dyn->ts.patch_control_points;
 
+   const enum agx_barrier ia_barrier = hk_pre_gfx_weak_barrier(cmd, false);
    hk_zclear_internal_begin(cmd);
    if (draw.restart) {
       uint32_t index_size_B = agx_index_size_to_B(draw.index_size);
@@ -34390,22 +34445,23 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
           * so all five addresses are valid. Use the native specialization
           * that does not need to reduce nullable 64-bit pointers. */
          libagx_increment_ia_restart_nonnull(
-            cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX, ia_vertices,
+            cmd, agx_1d(1024), ia_barrier, ia_vertices,
             ia_prims, vs_invocations, c_prims, c_inv, draw_ptr,
             index_buffer, agx_draw_index_range_el(draw),
             dyn->ia.primitive_restart_index, index_size_B, prim, patch_size);
       } else {
          libagx_increment_ia_restart(
-            cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX, ia_vertices,
+            cmd, agx_1d(1024), ia_barrier, ia_vertices,
             ia_prims, vs_invocations, c_prims, c_inv, draw_ptr,
             index_buffer, agx_draw_index_range_el(draw),
             dyn->ia.primitive_restart_index, index_size_B, prim, patch_size);
       }
    } else {
-      libagx_increment_ia(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+      libagx_increment_ia(cmd, agx_1d(1), ia_barrier,
                           ia_vertices, ia_prims, vs_invocations, c_prims, c_inv,
                           draw_ptr, prim, patch_size);
    }
+   hk_pre_gfx_note_weak_output(cmd, ia_barrier);
    hk_zclear_internal_end(cmd);
 }
 
@@ -35084,9 +35140,7 @@ hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool overlap = agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
-                        hk_cdm_flush_recorded(dev) &&
-                        !HK_PERF(dev, FULLCDMBARRIER);
+   const bool overlap = hk_pre_gfx_can_overlap(dev);
    const enum agx_barrier barrier =
       (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    const bool prev_recording = cmd->state.vdm_truncate_recording;
@@ -38214,12 +38268,16 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
             } else {
                struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
+               struct hk_pre_gfx_overlap_scope overlap_scope;
+               const enum agx_barrier adj_barrier = hk_pre_gfx_overlap_begin(
+                  cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
                libagx_draw_without_adj(
-                  cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, out_draw,
+                  cmd, agx_1d(1), adj_barrier, out_draw,
                   draw.b.ptr, desc->root.draw.vertex_params, draw.index_buffer,
                   draw.indexed ? agx_draw_index_range_el(draw) : 0,
                   draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
                   prim);
+               hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
                draw = agx_draw_indirect(out_draw);
             }
@@ -38681,11 +38739,13 @@ hk_dispatch_task_kernel(struct hk_cmd_buffer *cmd, struct hk_shader *task,
    if (!ccs)
       return;
    if (gpu_setup) {
-      libagx_task_setup(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, record,
+      const enum agx_barrier setup_barrier = hk_pre_gfx_weak_barrier(cmd, true);
+      libagx_task_setup(cmd, agx_1d(1), setup_barrier, record,
                         grid, count_address,
                         conditional ? cmd->state.conditional.address : 0,
                         pool_entries ? 0 : hk_heap(cmd), draw_id,
                         conditional && cmd->state.conditional.inverted);
+      hk_pre_gfx_note_weak_output(cmd, setup_barrier);
    }
    ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
    if (!ccs)
@@ -38697,18 +38757,28 @@ hk_dispatch_task_kernel(struct hk_cmd_buffer *cmd, struct hk_shader *task,
    hk_dispatch_with_local_size(cmd, ccs, task, task_grid,
                                agx_workgroup(wg[0], wg[1], wg[2]));
 
-   /* The launch ends in a weak ordering record, which doesn't make the
-    * entries visible to the mesh draws that read them; strengthen it into a
-    * cache flush, as a barrier does, including its patch site. */
+   /* The launch ends in a weak ordering record. When the task shader only
+    * writes global memory on single-die coherent AGX3B/C (no image/texel
+    * writes, no alias scope), defer the visibility flush to pre_gfx stream
+    * close instead of flushing after every draw's task kernel. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
-   if (!ccs->g18_dispatch_sealed &&
-       hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
-      hk_cdm_ensure_flush_space(cmd, ccs);
-      hk_cdm_visibility_flush(dev, ccs, alias_scope);
+   const bool defer_task_flush =
+      !ccs->g18_dispatch_sealed && !alias_scope &&
+      !task->info.writes_images && !task->info.writes_texel_buffers &&
+      agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+      !HK_PERF(dev, FULLCDMBARRIER);
+   if (defer_task_flush) {
+      ccs->pre_gfx_needs_end_flush = true;
+   } else {
+      if (!ccs->g18_dispatch_sealed &&
+          hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
+         hk_cdm_ensure_flush_space(cmd, ccs);
+         hk_cdm_visibility_flush(dev, ccs, alias_scope);
+      }
+      if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, ccs);
    }
-   if (!alias_scope)
-      hk_cdm_note_alias_site(cmd, ccs);
 }
 
 /* G17P software task stage. The task shader runs as a compute kernel in the
@@ -39222,9 +39292,11 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
             return;
       }
 
+      const enum agx_barrier prep_barrier = hk_pre_gfx_weak_barrier(cmd, true);
       libagx_mesh_conservative_prep(
-         cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, cons_params.gpu, vp2.gpu,
+         cmd, agx_1d(1), prep_barrier, cons_params.gpu, vp2.gpu,
          mesh_dispatch.gpu, hk_heap(cmd), prep_info_gpu);
+      hk_pre_gfx_note_weak_output(cmd, prep_barrier);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
@@ -39241,27 +39313,45 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
-      /* Make draw_cmd[0] and output_buffer writes visible to finish + GS. */
+      /* Make draw_cmd[0] and output_buffer writes visible to finish + GS.
+       * On single-die coherent AGX3B/C when mesh_sw writes only raw global
+       * memory, weak ordering already serializes finish + cons_main inside
+       * pre_gfx and pre_gfx_needs_end_flush emits one flush at stream close. */
       const bool alias_scope = hk_cmd_alias_scope(cmd);
-      if (!ccs->g18_dispatch_sealed &&
-          hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
-         hk_cdm_ensure_flush_space(cmd, ccs);
-         hk_cdm_visibility_flush(dev, ccs, alias_scope);
+      const bool defer_mesh_flush =
+         !ccs->g18_dispatch_sealed && !alias_scope &&
+         !mesh_sw->info.writes_images && !mesh_sw->info.writes_texel_buffers &&
+         agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+         !HK_PERF(dev, FULLCDMBARRIER);
+      if (defer_mesh_flush) {
+         ccs->pre_gfx_needs_end_flush = true;
+      } else {
+         if (!ccs->g18_dispatch_sealed &&
+             hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
+            hk_cdm_ensure_flush_space(cmd, ccs);
+            hk_cdm_visibility_flush(dev, ccs, alias_scope);
+         }
+         if (!alias_scope)
+            hk_cdm_note_alias_site(cmd, ccs);
       }
-      if (!alias_scope)
-         hk_cdm_note_alias_site(cmd, ccs);
 
+      const enum agx_barrier finish_barrier =
+         hk_pre_gfx_weak_barrier(cmd, true);
       libagx_mesh_conservative_finish(
-         cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, draw_cmd.gpu, vp2.gpu,
+         cmd, agx_1d(1), finish_barrier, draw_cmd.gpu, vp2.gpu,
          gp2.gpu, hk_heap(cmd), cons_gsi->max_indices, cons_gsi->shape,
          sw_prim);
+      hk_pre_gfx_note_weak_output(cmd, finish_barrier);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
       if (line_stipple) {
+         const enum agx_barrier stipple_barrier =
+            hk_pre_gfx_weak_barrier(cmd, false);
          libagx_line_stipple_setup_struct(
-            cmd, agx_1d(64), AGX_BARRIER_ALL | AGX_PREGFX,
+            cmd, agx_1d(64), stipple_barrier,
             hk_line_stipple_setup_args(cmd, vp2.gpu, gp2.gpu));
+         hk_pre_gfx_note_weak_output(cmd, stipple_barrier);
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
       }
@@ -41838,10 +41928,14 @@ hk_batch_conditional_indirect(struct hk_cmd_buffer *cmd, uint64_t *base,
       return false;
 
    hk_zclear_internal_begin(cmd);
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier cond_barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_CONDITIONAL, &overlap_scope);
    libagx_conditional_render_multi(
-      cmd, agx_1d(draw_count), AGX_BARRIER_ALL | AGX_PREGFX, patched.gpu,
+      cmd, agx_1d(draw_count), cond_barrier, patched.gpu,
       *base, pred_addr, *stride / 4u, indexed ? 1u : 0u,
       cmd->state.conditional.inverted ? 1u : 0u);
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
    hk_zclear_internal_end(cmd);
    if (vk_command_buffer_has_error(&cmd->vk))
       return false;
@@ -44449,9 +44543,10 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       if (cmd->current_cs.pre_gfx)
          hk_sync_pre_gfx_wait_all(cmd, cmd->current_cs.pre_gfx);
 
-      libagx_copy_xfb_counters(cmd, agx_1d(copies),
-                               AGX_BARRIER_ALL | AGX_PREGFX,
+      const enum agx_barrier xfb_barrier = hk_pre_gfx_weak_barrier(cmd, false);
+      libagx_copy_xfb_counters(cmd, agx_1d(copies), xfb_barrier,
                                hk_pool_upload(cmd, &params, sizeof(params), 8));
+      hk_pre_gfx_note_weak_output(cmd, xfb_barrier);
    }
    if (!begin)
       gfx->xfb_enabled = false;
