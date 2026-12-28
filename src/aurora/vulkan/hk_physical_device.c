@@ -3426,14 +3426,16 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             .scope = VK_SCOPE_SUBGROUP_KHR,
          };
       }
-      /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only. AGX3B and AGX3D (G18G) build 16x16 floating-point
+      /* Hardware 16x16x16 GEMM (fGeMM16x16x16 / iGeMM16x16x16) is unlocked by
+       * DRM_ASAHI_FEATURE_COMPUTE_MATRIX on AGX3C (M5) and AGX3D (G18G / M6).
+       * AGX3B (and AGX3D without COMPUTE_MATRIX) build 16x16 floating-point
        * products from four 8x8 tiles of their 8x8 matmad (agx_nir_lower_cmat);
        * integer products remain GEMM16-only. */
       const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
       const bool gemm16 =
          (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-         mm_enc == AGX_ISA_ENCODING_AGX3C;
+         (mm_enc == AGX_ISA_ENCODING_AGX3C ||
+          mm_enc == AGX_ISA_ENCODING_AGX3D);
       unsigned max_size =
          gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ||
          mm_enc == AGX_ISA_ENCODING_AGX3D ? 16 : 8;
@@ -3556,7 +3558,8 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
    const bool gemm16 =
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-      mm_enc == AGX_ISA_ENCODING_AGX3C;
+      (mm_enc == AGX_ISA_ENCODING_AGX3C ||
+       mm_enc == AGX_ISA_ENCODING_AGX3D);
    if (!pdev->vk.supported_features.cooperativeMatrixFlexibleDimensions ||
        (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3D))
       return vk_outarray_status(&out);

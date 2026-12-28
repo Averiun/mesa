@@ -7313,6 +7313,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           grid.mode != AGX_CDM_MODE_INDIRECT_LOCAL) ||
          sparse_indirect)) ||
        (s->b.info.uses_ray_traversal && (!g18 || !dev->m5_rt.enabled)) ||
+       (s->b.info.uses_matrix16 &&
+        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX)) ||
        (g18 && (s->b.info.nr_preamble_gprs ||
                 (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
                 scratch_bytes > max_spill ||
@@ -8164,6 +8166,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          },
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
+      cs->m5_matrix_ops |= s->b.info.uses_matrix16;
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
       cs->m5_max_workgroup_threads =
          MAX2(cs->m5_max_workgroup_threads, agx_workgroup_threads(local_size));
@@ -8711,6 +8714,8 @@ hk_fused_compute_shader_eligible_ranges(
                    linked->b.agx3_spectpr_scratch_size));
       if (s->b.info.has_preamble || s->b.info.nr_preamble_gprs ||
           (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
+          (s->b.info.uses_matrix16 &&
+           !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX)) ||
           scratch_bytes > max_spill_B || (scratch_bytes & 15u) ||
           linked->b.nr_gprs > 256u ||
           (uint32_t)s->b.info.agx3_staging_halfs * 2u > 256u ||
@@ -9222,6 +9227,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
          .local_size = {local.x, local.y, local.z},
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
+      cs->m5_matrix_ops |= s->b.info.uses_matrix16;
    } else if (agx_chip_g17_m5(dev->dev.chip)) {
       struct agx3_g17p_graphics_program_desc desc = {
          .program_va = ioto_va,

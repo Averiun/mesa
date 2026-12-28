@@ -767,14 +767,20 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
 {
    /* Matrices of flexible dimensions become 16x16 pieces, then tensor loads
     * and stores are lowered: they inline the decode functions they call,
-    * which the rest of the lowering must then see. On M5 (AGX3C), the pieces
-    * of a matrix may pair K 64 deep, which the tensor loads then take; G18G
-    * (AGX3D) uses the four-8x8-tile layout_16_tiled without K pairing. */
-   const enum agx_chip cmat_chip =
-      ((struct hk_physical_device *)vk_pdev)->dev.chip;
+    * which the rest of the lowering must then see. On M5 (AGX3C) and G18G
+    * (AGX3D with DRM_ASAHI_FEATURE_COMPUTE_MATRIX), hardware 16x16 GEMM lets
+    * matrix pieces pair K 64 deep; without GEMM16, G18G falls back to the
+    * four-8x8-tile layout_16_tiled without K pairing. */
+   const struct hk_physical_device *cmat_pdev =
+      (const struct hk_physical_device *)vk_pdev;
+   const enum agx_chip cmat_chip = cmat_pdev->dev.chip;
    if (agx_chip_g17_m5(cmat_chip) || agx_chip_is_agx3d(cmat_chip)) {
-      const bool cmat_tiled16 =
-         agx_chip_isa_encoding(cmat_chip) != AGX_ISA_ENCODING_AGX3C;
+      const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(cmat_chip);
+      const bool cmat_gemm16 =
+         cmat_enc == AGX_ISA_ENCODING_AGX3C ||
+         (cmat_enc == AGX_ISA_ENCODING_AGX3D &&
+          (cmat_pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
+      const bool cmat_tiled16 = !cmat_gemm16;
       unsigned wg_sg_m = 1, wg_sg_n = 1;
       bool split = false, pairing = false;
       NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n,
@@ -15654,11 +15660,15 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       else
          NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
    } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
+      const bool cmat_gemm16 =
+         cmat_enc == AGX_ISA_ENCODING_AGX3C ||
+         (cmat_enc == AGX_ISA_ENCODING_AGX3D &&
+          (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
                cmat_enc == AGX_ISA_ENCODING_AGX3C ||
                cmat_enc == AGX_ISA_ENCODING_AGX3D, false,
-               cmat_enc == AGX_ISA_ENCODING_AGX3C, robust_cmat_ssbo);
+               cmat_gemm16, robust_cmat_ssbo);
    }
 
    /* A matrix load becomes per-element loads, and a shader that loads one
