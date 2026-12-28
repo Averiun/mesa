@@ -32009,7 +32009,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       } else if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
                  !ctx->key->fs.ignore_tib_dependencies &&
                  !final_release_emitted &&
-                 ((!ctx->key->secondary &&
+                 ((!ctx->key->secondary && !interlock &&
                    ctx->nir && ctx->nir->info.fs.uses_fbfetch_output &&
                    !(enc == AGX_ISA_ENCODING_AGX3C && fragment_ray_query &&
                      g17p_colourless_fragment && ray_query_acquired)) ||
