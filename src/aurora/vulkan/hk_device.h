@@ -431,8 +431,13 @@ struct hk_device {
       /* Live fd/dma-buf imports not promoted globally at alloc time. Updated
        * and read under host_alias.lock. */
       uint32_t scoped_fd_live;
-      /* True while scoped_fd_live > 0 coexists with any live host import
-       * (imports.count > 0), holding one ref in alias_live. Protected by lock. */
+      /* Live host imports whose backing pages could also be imported as an
+       * fd/dma-buf (anything other than PRIVATE_ANON or ro_file_ok, e.g.
+       * memfd/udmabuf or shared mappings). Protected by lock. */
+      uint32_t fd_aliasable_host_imports;
+      /* True while scoped_fd_live > 0 coexists with any fd-aliasable host
+       * import (fd_aliasable_host_imports > 0), holding one ref in alias_live.
+       * Protected by lock. */
       bool fd_host_promoted;
       /* True when an unattributed UAB descriptor copy promoted all live scoped
        * fd imports, holding one ref in alias_live until scoped_fd_live drops
