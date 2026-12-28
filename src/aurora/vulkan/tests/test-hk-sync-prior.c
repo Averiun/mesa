@@ -9803,13 +9803,14 @@ test_color_att_only_barrier_narrowing(void)
         cmd->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
            last_r);
 
-      /* (e) ALIAS_BIT image and execution-only (dstAccessMask == 0) barriers
-       * are NOT deferred. */
+      /* (e) Aliased ALIAS_BIT image and execution-only (dstAccessMask == 0)
+       * barriers are NOT deferred. */
       q = new_queue(true);
       cmd = color_att_cmd();
       struct hk_image alias_sky = sky_cube;
       alias_sky.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
       alias_sky.va_bind_tracked = true;
+      alias_sky.has_va_alias = 1;
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va_spans(
          cmd, &alias_sky.vk, 0, 0, 1, 32, 32, area_32, false, false, true, true,

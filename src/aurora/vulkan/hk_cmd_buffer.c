@@ -5316,12 +5316,14 @@ hk_image_cdm_bloom(const struct hk_image *image, uint64_t *bloom_out)
    const VkImageCreateFlags unsafe_flags =
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
-      VK_IMAGE_CREATE_ALIAS_BIT;
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if ((vk_img->create_flags & unsafe_flags) || vk_img->external_handle_types ||
        vk_img->tiling != VK_IMAGE_TILING_OPTIMAL || image->swapchain_memory ||
        image->ax03 || image->alias_fd || image->plane_count == 0 ||
        image->plane_count > ARRAY_SIZE(image->planes) ||
+       ((vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+        (!image->va_bind_tracked || image->disjoint ||
+         (image->plane_count > 1 && !hk_split_depth_stencil(vk_img->format)))) ||
        __atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
       *bloom_out = UINT64_MAX;
       return false;
@@ -5338,6 +5340,83 @@ hk_image_cdm_bloom(const struct hk_image *image, uint64_t *bloom_out)
       *bloom_out = UINT64_MAX;
       return false;
    }
+   *bloom_out = bloom;
+   return true;
+}
+
+/* Whether @info consists solely of optimal-image barriers transitioning or
+ * publishing attachment writes to read-only graphics shader stages (no
+ * memory/buffer barriers, no UNDEFINED/PREINITIALIZED layouts, no attachment
+ * or compute/transfer/indirect destinations, every image valid under
+ * hk_image_cdm_bloom()). Used on FS2CS CDM streams to defer the strong PBE
+ * cache flush into pending_img_flush_bloom until an overlapping FS2CS pass,
+ * compute consumer, chaining barrier, or stream close runs. */
+static bool
+hk_dependency_is_fs2cs_opt_img_shader_read(const VkDependencyInfo *info,
+                                           uint64_t *bloom_out)
+{
+   *bloom_out = 0;
+   if (!info || info->memoryBarrierCount != 0 ||
+       info->bufferMemoryBarrierCount != 0 ||
+       info->imageMemoryBarrierCount == 0)
+      return false;
+
+   const VkPipelineStageFlags2 allowed_src_stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkAccessFlags2 allowed_src_access =
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+   const VkPipelineStageFlags2 allowed_dst_stages =
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+   const VkAccessFlags2 allowed_dst_access =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+
+   uint64_t bloom = 0;
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->newLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+          b->newLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          b->srcStageMask == 0 || b->dstStageMask == 0 ||
+          (b->srcStageMask & ~allowed_src_stages) != 0 ||
+          (b->srcAccessMask & ~allowed_src_access) != 0 ||
+          (b->dstStageMask & ~allowed_dst_stages) != 0 ||
+          (b->dstAccessMask & ~allowed_dst_access) != 0)
+         return false;
+
+      VK_FROM_HANDLE(hk_image, img, b->image);
+      uint64_t img_bloom = 0;
+      if (!hk_image_cdm_bloom(img, &img_bloom))
+         return false;
+      bloom |= img_bloom;
+   }
+   if (!bloom)
+      return false;
    *bloom_out = bloom;
    return true;
 }
@@ -6021,6 +6100,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    bool keeps_record = false;
    bool deferred_gfx_vis = false;
    bool coherent_xfer_deferred = false;
+   uint64_t fs2cs_bar_bloom = 0;
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
@@ -6068,7 +6148,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
       }
    } else if (cs &&
-       (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only) &&
+       (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only ||
+        (pure_ssbo_weak && !(src_kinds & HK_SYNC_GFX) &&
+         cmd->state.cs.cdm_stream_has_images &&
+         cmd->state.cs.cdm_stream_optimal_images_only &&
+         no_linear_image_alias && !cs->unflushed_avail)) &&
        weak_only && weak_alias_ok && weak_scope_ok &&
        !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
@@ -6334,10 +6418,56 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       const bool gfx_vis_need_mem = alias_scope || stream_opt_img_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, gfx_vis_need_mem)) {
          cs->pending_gfx_visibility_flush = true;
+         cs->pending_gfx_vis_images_only = false;
          cs->pending_gfx_visibility_alias |= alias_scope;
       } else if (!gfx_vis_need_mem) {
          hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
       }
+   } else if (cs && cs->stats.cmds > 0 && cs == cmd->current_cs.cs &&
+              fs2cs_stream && agx_chip_is_agx3_single_die(dev->dev.chip) &&
+              !agx_cdm_ordering_memory_scope(&dev->dev) && !gfx_open && !init &&
+              !HK_PERF(dev, FULLCDMBARRIER) && hk_cdm_flush_recorded(dev) &&
+              !cs->g18_dispatch_sealed && !cmd->state.as_build_recording &&
+              !cs->as_build && !cmd->copy_pending.batch.count &&
+              !cmd->tiled_upload_pending.count && !cs->imm_writes.size &&
+              !cs->has_unflushed_xfer_write &&
+              !cs->has_unflushed_sparse_xfer_dst && !xfer_forgets_to_gfx &&
+              !chains_fetch && !chains_cdm && !cs->unflushed_avail &&
+              !alias_scope && !stream_opt_img_alias && no_linear_image_alias &&
+              cmd->state.cs.cdm_stream_has_images &&
+              cmd->state.cs.cdm_stream_optimal_images_only &&
+              src_kinds == HK_SYNC_GFX && dst_kinds &&
+              !(dst_kinds &
+                (HK_SYNC_COMPUTE | HK_SYNC_XFER | HK_SYNC_GFX_INDIRECT)) &&
+              !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+              !hk_dependency_has_host_dst_stage(pDependencyInfo) &&
+              !hk_dependency_has_qf_transfer_or_pnext(pDependencyInfo) &&
+              (cs->current == cs->weak_barrier_end ||
+               cs->current == cs->link_weak_end ||
+               cs->current == cs->strong_flush_end) &&
+              hk_dependency_is_fs2cs_opt_img_shader_read(pDependencyInfo,
+                                                         &fs2cs_bar_bloom)) {
+      deferred_gfx_vis = true;
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+      cs->pending_att_read_order = true;
+      const uint64_t dirty_overlap = dirty_img_bloom & fs2cs_bar_bloom;
+      if (dirty_overlap != 0 &&
+          hk_cdm_visibility_flush_needed(dev, cs, false)) {
+         cs->pending_gfx_vis_images_only =
+            !cs->pending_gfx_visibility_flush ||
+            cs->pending_gfx_vis_images_only;
+         cs->pending_gfx_visibility_flush = true;
+         if (cs->pending_image_write_flush &&
+             cs->pending_img_flush_bloom == 0)
+            cs->pending_img_flush_bloom = UINT64_MAX;
+         cs->pending_image_write_flush = true;
+         cs->pending_img_flush_bloom |= dirty_overlap;
+      } else {
+         hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
+      }
+      if (dev->host_alias.dynamic)
+         cmd->linear_img_deferred_ro_tex = true;
    } else if (cs && cs == cmd->current_cs.cs &&
               agx_chip_is_agx3_single_die(dev->dev.chip) &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
