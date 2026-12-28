@@ -39101,14 +39101,18 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   /* G18G never forms a constant program, so agx_optimize_nir()'s preamble-gated
-    * bounds-sharing and field-offset folding block does not run. Run both here
-    * after uniform DMA lowering so DMA still sees the original constant ends it
-    * can drop, while surviving robust record reads share their subtraction. */
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && key->dev.emit_agx3d &&
-       !form_preamble) {
+   /* Shaders compiled without a constant program (e.g. G18G or AGX3
+    * uniform-DMA vertex/secondary shaders with no_preamble) skip
+    * agx_optimize_nir()'s preamble-gated bounds-sharing and field-offset
+    * folding block. Run both here after uniform DMA lowering so DMA still sees
+    * the original constant ends it can drop, while surviving robust record
+    * reads share their subtraction. Only AGX3C caps buffer descriptor sizes
+    * below UINT32_MAX, so only AGX3C also shares saturating ends. */
+   if (is_agx3 && !form_preamble) {
+      const bool post_dma_m5 =
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
       bool shared = false;
-      NIR_PASS(shared, nir, agx_nir_share_bounds, true);
+      NIR_PASS(shared, nir, agx_nir_share_bounds, post_dma_m5);
       if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
          NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
       if (shared) {
