@@ -1388,6 +1388,413 @@ test_postdom_rewrite_liveness(bool loop_backedge)
    ralloc_free(b->shader);
 }
 
+static void
+test_narrow_into_wide_const_slices(bool then_wide, bool full_cover)
+{
+   nir_builder builder = begin(
+      MESA_SHADER_COMPUTE,
+      full_cover ? (then_wide ? "slice const full then_wide"
+                              : "slice const full else_wide")
+                 : (then_wide ? "slice const partial then_wide"
+                              : "slice const partial else_wide"));
+   nir_builder *b = &builder;
+   nir_def *arm_res[2];
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      if (arm)
+         nir_push_else(b, NULL);
+
+      const bool is_wide = (arm == 0) == then_wide;
+      nir_def *x, *z, *extra;
+      if (is_wide) {
+         /* Single wide load covering bytes +16, +20, +24 (or +16, +20). */
+         nir_def *idx_wide = nir_imm_int(b, 1);
+         nir_def *w = nir_load_constant_agx(b, full_cover ? 2 : 3, 32, address,
+                                            idx_wide, .base = 2,
+                                            .format = PIPE_FORMAT_R32_UINT);
+         x = nir_channel(b, w, 0);
+         z = nir_channel(b, w, full_cover ? 1 : 2);
+         extra = full_cover ? nir_imm_int(b, 7) : nir_channel(b, w, 1);
+      } else {
+         /* Two disjoint scalar loads with differing index/shift encodings:
+          * +16 = (1 << (2 + 2)) and +24 = (3 << (2 + 1)) (or +20 = (5 << 2)). */
+         nir_def *idx_x = nir_imm_int(b, 1);
+         x = nir_load_constant_agx(b, 1, 32, address, idx_x, .base = 2,
+                                   .format = PIPE_FORMAT_R32_UINT);
+         nir_def *idx_z = nir_imm_int(b, full_cover ? 5 : 3);
+         z = nir_load_constant_agx(b, 1, 32, address, idx_z,
+                                   .base = full_cover ? 0 : 1,
+                                   .format = PIPE_FORMAT_R32_UINT);
+         extra = nir_imm_int(b, 11);
+      }
+
+      /* Downstream ALU + dependent load consuming both sliced channels. */
+      nir_def *a = nir_ubfe_imm(b, x, 0, 16);
+      nir_def *c = nir_ushr_imm(b, z, 16);
+      nir_def *dep_idx = nir_iadd(b, nir_iadd(b, a, c), lane);
+      nir_def *dep = load(b, address, dep_idx, 1);
+      arm_res[arm] = nir_iadd(b, nir_imul_imm(b, dep, 3 + arm), extra);
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+   const unsigned peak_before = peak_live_halves(b->impl);
+   CHECK(count_loads(b, -1) == 5);
+   CHECK(run(b));
+   /* Both narrow scalar slices + dependent load hoist to depth 0. */
+   CHECK(count_loads(b, 0) == 3);
+   /* Wide load stays in its arm if partially used, or is removed if dead. */
+   CHECK(count_loads(b, 1) == (full_cover ? 0u : 1u));
+   CHECK(count_loads(b, -1) == (full_cover ? 3u : 4u));
+   CHECK(peak_live_halves(b->impl) <= peak_before + 4);
+   CHECK(!run(b));
+   ralloc_free(b->shader);
+}
+
+static void
+test_narrow_into_wide_dynamic_slice(bool then_wide)
+{
+   nir_builder builder = begin(MESA_SHADER_COMPUTE,
+                               then_wide ? "slice dyn then_wide"
+                                         : "slice dyn else_wide");
+   nir_builder *b = &builder;
+   nir_def *dyn_off = nir_ishl_imm(b, lane, 6);
+   const unsigned base_off32 =
+      (32u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) | AGX_NIR_MEMORY_INDEX_BYTES;
+   const enum gl_access_qualifier ro =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                 ACCESS_RESTRICT);
+   nir_def *arm_res[2];
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      if (arm)
+         nir_push_else(b, NULL);
+
+      const bool is_wide = (arm == 0) == then_wide;
+      nir_def *x, *extra;
+      if (is_wide) {
+         nir_def *w = nir_load_agx(b, 4, 32, address, dyn_off, .access = ro,
+                                   .base = base_off32,
+                                   .format = PIPE_FORMAT_R32_UINT);
+         x = nir_channel(b, w, 0);
+         extra = nir_fadd(b, nir_channel(b, w, 1),
+                          nir_fadd(b, nir_channel(b, w, 2),
+                                   nir_channel(b, w, 3)));
+      } else {
+         x = nir_load_agx(b, 1, 32, address, dyn_off, .access = ro,
+                          .base = base_off32, .format = PIPE_FORMAT_R32_UINT);
+         extra = nir_imm_float(b, 2.0f);
+      }
+
+      nir_def *n = nir_frsq(b, nir_ffma(b, x, x, nir_imm_float(b, 1.0f)));
+      arm_res[arm] = nir_fadd(b, nir_fmul_imm(b, n, (float)(arm + 1)), extra);
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+   CHECK(count_loads(b, -1) == 2);
+   CHECK(run(b));
+   CHECK(count_loads(b, 0) == 1);
+   CHECK(count_loads(b, 1) == 1);
+   CHECK(!run(b));
+   ralloc_free(b->shader);
+}
+
+static nir_def *
+emit_slice_switch(nir_builder *b, nir_def *key, nir_def *dyn_off,
+                  unsigned lo, unsigned n)
+{
+   if (n == 1) {
+      const unsigned base_off32 =
+         (32u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) | AGX_NIR_MEMORY_INDEX_BYTES;
+      const enum gl_access_qualifier ro =
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                    ACCESS_RESTRICT);
+      const bool narrow_hdr = (lo == 2 || lo == 7);
+      const bool wide_o2w = (lo == 7);
+
+      nir_def *hx, *hz, *hy;
+      if (narrow_hdr) {
+         hx = nir_load_constant_agx(b, 1, 32, address, nir_imm_int(b, 1),
+                                    .base = 2, .format = PIPE_FORMAT_R32_UINT);
+         hz = nir_load_constant_agx(b, 1, 32, address, nir_imm_int(b, 3),
+                                    .base = 1, .format = PIPE_FORMAT_R32_UINT);
+         hy = nir_imm_int(b, 13 + lo);
+      } else {
+         nir_def *hdr =
+            nir_load_constant_agx(b, 3, 32, address, nir_imm_int(b, 1),
+                                  .base = 2, .format = PIPE_FORMAT_R32_UINT);
+         hx = nir_channel(b, hdr, 0);
+         hy = nir_channel(b, hdr, 1);
+         hz = nir_channel(b, hdr, 2);
+      }
+
+      nir_def *dep_idx = nir_iadd(b, nir_ubfe_imm(b, hx, 0, 16),
+                                  nir_ushr_imm(b, hz, 16));
+      nir_def *dep = load(b, address, dep_idx, 1);
+
+      nir_def *ox, *oextra;
+      if (wide_o2w) {
+         nir_def *row = nir_load_agx(b, 4, 32, address, dyn_off, .access = ro,
+                                     .base = base_off32,
+                                     .format = PIPE_FORMAT_R32_UINT);
+         ox = nir_channel(b, row, 0);
+         oextra = nir_iadd(b, nir_channel(b, row, 1), nir_channel(b, row, 2));
+      } else {
+         ox = nir_load_agx(b, 1, 32, address, dyn_off, .access = ro,
+                           .base = base_off32, .format = PIPE_FORMAT_R32_UINT);
+         oextra = nir_imm_int(b, 100 + lo);
+      }
+
+      return nir_iadd(b, nir_imul_imm(b, nir_iadd(b, dep, ox), 3 + lo),
+                      nir_iadd(b, hy, oextra));
+   }
+
+   nir_push_if(b, nir_ult_imm(b, key, lo + n / 2));
+   nir_def *x = emit_slice_switch(b, key, dyn_off, lo, n / 2);
+   nir_push_else(b, NULL);
+   nir_def *y = emit_slice_switch(b, key, dyn_off, lo + n / 2, n - n / 2);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, x, y);
+}
+
+static void
+test_narrow_into_wide_switch_tree(void)
+{
+   nir_builder builder = begin(MESA_SHADER_COMPUTE, "slice switch tree 8arm");
+   nir_builder *b = &builder;
+   nir_def *key = nir_iand_imm(b, lane, 7);
+   nir_def *dyn_off = nir_ishl_imm(b, lane, 6);
+   store(b, emit_slice_switch(b, key, dyn_off, 0, 8));
+
+   CHECK(run(b));
+   /* Depth 0 gets: hdr+16 (1), hdr+24 (1), dep (1), o2w+32 (1) = 4 loads! */
+   CHECK(count_loads(b, 0) == 4);
+   /* Surviving wide loads: sibling wide pairs (0+1, 4+5) merge hdr 32x3 at
+    * depth 2 (2 loads); leaves 3, 6 keep hdr 32x3 and leaf 7 keeps o2w 32x4
+    * at depth 3 (3 loads), down from 26 loads total to 9. */
+   CHECK(count_loads(b, 2) == 2);
+   CHECK(count_loads(b, 3) == 3);
+   CHECK(count_loads(b, -1) == 9);
+   CHECK(!run(b));
+   ralloc_free(b->shader);
+}
+
+static void
+test_narrow_into_wide_negative_guards(void)
+{
+   static const char *names[] = {
+      "slice_neg_access_in_bounds",
+      "slice_neg_access_robust_per_comp",
+      "slice_neg_format_mismatch",
+      "slice_neg_buffer_descriptor",
+      "slice_neg_coherent",
+      "slice_neg_unaligned_offset",
+      "slice_neg_oob_offset",
+      "slice_neg_mixed_vec_alu_use",
+      "slice_neg_non_alu_use",
+      "slice_neg_dyn_sign_extend",
+   };
+
+   for (unsigned mode = 0; mode < ARRAY_SIZE(names); ++mode) {
+      nir_builder builder = begin(MESA_SHADER_COMPUTE, names[mode]);
+      nir_builder *b = &builder;
+      nir_def *dyn_off = nir_ishl_imm(b, lane, 6);
+      const enum gl_access_qualifier ro =
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                    ACCESS_RESTRICT);
+      nir_def *arm_res[2];
+
+      nir_push_if(b, nir_ult_imm(b, lane, 4));
+      for (unsigned arm = 0; arm < 2; ++arm) {
+         if (arm)
+            nir_push_else(b, NULL);
+
+         if (mode == 0 || mode == 1) {
+            enum gl_access_qualifier extra =
+               mode == 0 ? ACCESS_IN_BOUNDS : ACCESS_ROBUST_PER_COMPONENT;
+            nir_def *v = nir_load_constant_agx(
+               b, arm ? 3 : 1, 32, address, nir_imm_int(b, 1), .base = 2,
+               .access = arm ? extra : 0, .format = PIPE_FORMAT_R32_UINT);
+            arm_res[arm] =
+               nir_iadd_imm(b, arm ? nir_channel(b, v, 0) : v, arm + 1);
+         } else if (mode == 2) {
+            nir_def *v = nir_load_constant_agx(
+               b, arm ? 3 : 1, 32, address, nir_imm_int(b, 1), .base = 2,
+               .format = arm ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT);
+            arm_res[arm] =
+               nir_iadd_imm(b, arm ? nir_channel(b, v, 0) : v, arm + 1);
+         } else if (mode == 3) {
+            nir_def *v = nir_load_constant_agx(
+               b, arm ? 3 : 1, 32, address, nir_imm_int(b, 1), .base = 2,
+               .access = ACCESS_BUFFER_DESCRIPTOR_AGX,
+               .format = PIPE_FORMAT_R32_UINT);
+            arm_res[arm] =
+               nir_iadd_imm(b, arm ? nir_channel(b, v, 0) : v, arm + 1);
+         } else if (mode == 4) {
+            nir_def *v = nir_load_agx(
+               b, arm ? 3 : 1, 32, address, nir_imm_int(b, 1), .base = 2,
+               .access = (enum gl_access_qualifier)(ro | ACCESS_COHERENT),
+               .format = PIPE_FORMAT_R32_UINT);
+            arm_res[arm] =
+               nir_iadd_imm(b, arm ? nir_channel(b, v, 0) : v, arm + 1);
+         } else if (mode == 5) {
+            /* Unaligned +18 byte offset inside +16..+28 32x3 load. */
+            const unsigned base_unaligned =
+               (18u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
+               AGX_NIR_MEMORY_INDEX_BYTES;
+            nir_def *v =
+               arm ? nir_load_constant_agx(b, 3, 32, address, nir_imm_int(b, 1),
+                                           .base = 2,
+                                           .format = PIPE_FORMAT_R32_UINT)
+                   : nir_load_constant_agx(b, 1, 32, address, nir_imm_int(b, 0),
+                                           .base = base_unaligned,
+                                           .format = PIPE_FORMAT_R32_UINT);
+            arm_res[arm] =
+               nir_iadd_imm(b, arm ? nir_channel(b, v, 0) : v, arm + 1);
+         } else if (mode == 6) {
+            /* +28 is outside 32x3 at +16 (+16, +20, +24). */
+            nir_def *v =
+               arm ? nir_load_constant_agx(b, 3, 32, address, nir_imm_int(b, 1),
+                                           .base = 2,
+                                           .format = PIPE_FORMAT_R32_UINT)
+                   : nir_load_constant_agx(b, 1, 32, address, nir_imm_int(b, 7),
+                                           .base = 0,
+                                           .format = PIPE_FORMAT_R32_UINT);
+            arm_res[arm] =
+               nir_iadd_imm(b, arm ? nir_channel(b, v, 0) : v, arm + 1);
+         } else if (mode == 7) {
+            /* Wide arm has vector ALU reading .xy together when slicing .x. */
+            if (arm) {
+               nir_def *w = nir_load_constant_agx(b, 3, 32, address,
+                                                  nir_imm_int(b, 1), .base = 2,
+                                                  .format = PIPE_FORMAT_R32_UINT);
+               nir_def *v2 = nir_iadd(b, nir_channels(b, w, 0x3),
+                                      nir_imm_ivec2(b, 1, 2));
+               arm_res[arm] = nir_iadd(b, nir_channel(b, v2, 0),
+                                       nir_channel(b, v2, 1));
+            } else {
+               nir_def *s = nir_load_constant_agx(b, 1, 32, address,
+                                                  nir_imm_int(b, 1), .base = 2,
+                                                  .format = PIPE_FORMAT_R32_UINT);
+               arm_res[arm] = nir_iadd_imm(b, s, 1);
+            }
+         } else if (mode == 8) {
+            /* Wide arm passes vector directly to store_agx (non-ALU use). */
+            if (arm) {
+               nir_def *w = nir_load_constant_agx(b, 3, 32, address,
+                                                  nir_imm_int(b, 1), .base = 2,
+                                                  .format = PIPE_FORMAT_R32_UINT);
+               nir_store_agx(b, w, nir_load_preamble(b, 1, 64, .base = 8), lane,
+                             .format = PIPE_FORMAT_R32_UINT);
+               arm_res[arm] = nir_channel(b, w, 0);
+            } else {
+               nir_def *s = nir_load_constant_agx(b, 1, 32, address,
+                                                  nir_imm_int(b, 1), .base = 2,
+                                                  .format = PIPE_FORMAT_R32_UINT);
+               arm_res[arm] = nir_iadd_imm(b, s, 1);
+            }
+         } else {
+            /* Dynamic src[1] with mismatched sign_extend. */
+            const unsigned base_off32 =
+               (32u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
+               AGX_NIR_MEMORY_INDEX_BYTES;
+            nir_def *v = nir_load_agx(b, arm ? 4 : 1, 32, address, dyn_off,
+                                      .access = ro, .base = base_off32,
+                                      .format = PIPE_FORMAT_R32_UINT,
+                                      .sign_extend = arm != 0);
+            arm_res[arm] =
+               nir_iadd_imm(b, arm ? nir_channel(b, v, 0) : v, arm + 1);
+         }
+      }
+      nir_pop_if(b, NULL);
+      store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+      CHECK(!run(b));
+      CHECK(count_loads(b, 0) == 0);
+      CHECK(count_loads(b, -1) == 2);
+      ralloc_free(b->shader);
+   }
+}
+
+/* When a width-mismatched header load feeds a guarded fire-and-forget atomic
+ * diamond that in turn precedes shared post-atomic loads, a single pass of
+ * agx_nir_opt_hoist_if_loads() hoists the narrow header slice, then factors
+ * the guarded atomic diamond, then hoists the newly unblocked post-atomic
+ * loads (including a second narrow-into-wide slice). */
+static void
+test_slice_unblocks_guarded_atomic_and_post_loads(void)
+{
+   nir_builder builder =
+      begin(MESA_SHADER_COMPUTE, "slice unblocks atomic and post loads");
+   nir_builder *b = &builder;
+   nir_def *flag = nir_ine_imm(b, nir_iand_imm(b, lane, 8), 0);
+   nir_def *dyn_off = nir_ishl_imm(b, lane, 6);
+   const unsigned base_off32 =
+      (32u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) | AGX_NIR_MEMORY_INDEX_BYTES;
+   const enum gl_access_qualifier ro =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                 ACCESS_RESTRICT);
+   nir_def *arm_res[2];
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      if (arm)
+         nir_push_else(b, NULL);
+
+      nir_def *hx, *hy;
+      if (arm == 0) {
+         nir_def *hdr = nir_load_constant_agx(
+            b, 3, 32, address, nir_imm_int(b, 1), .base = 2,
+            .format = PIPE_FORMAT_R32_UINT);
+         hx = nir_channel(b, hdr, 0);
+         hy = nir_channel(b, hdr, 1);
+      } else {
+         hx = nir_load_constant_agx(b, 1, 32, address, nir_imm_int(b, 1),
+                                    .base = 2, .format = PIPE_FORMAT_R32_UINT);
+         hy = nir_imm_int(b, 19);
+      }
+
+      nir_push_if(b, flag);
+      nir_global_atomic_agx(b, 32, address, hx, nir_imm_int(b, 1),
+                            .access = ACCESS_COHERENT,
+                            .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(b, NULL);
+
+      nir_def *ox, *oextra;
+      if (arm == 1) {
+         nir_def *row = nir_load_agx(b, 4, 32, address, dyn_off, .access = ro,
+                                     .base = base_off32,
+                                     .format = PIPE_FORMAT_R32_UINT);
+         ox = nir_channel(b, row, 0);
+         oextra = nir_iadd(b, nir_channel(b, row, 1), nir_channel(b, row, 2));
+      } else {
+         ox = nir_load_agx(b, 1, 32, address, dyn_off, .access = ro,
+                           .base = base_off32, .format = PIPE_FORMAT_R32_UINT);
+         oextra = nir_imm_int(b, 7);
+      }
+
+      arm_res[arm] = nir_iadd(b, nir_imul_imm(b, ox, 3 + arm),
+                              nir_iadd(b, hy, oextra));
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+   CHECK(count_loads(b, -1) == 4);
+   CHECK(count_atomics(b, -1) == 2);
+   CHECK(run(b));
+   /* Both narrow slices hoist to depth 0, guarded atomic climbs to depth 1,
+    * and each arm keeps only its unhoisted wide load at depth 1. */
+   CHECK(count_loads(b, 0) == 2);
+   CHECK(count_loads(b, 1) == 2);
+   CHECK(count_atomics(b, -1) == 1);
+   CHECK(count_atomics(b, 1) == 1);
+   CHECK(!run(b));
+   ralloc_free(b->shader);
+}
+
 int
 main(void)
 {
@@ -1440,6 +1847,15 @@ main(void)
    test_postdom_ignores_stale_killed_pre();
    test_postdom_rewrite_liveness(false);
    test_postdom_rewrite_liveness(true);
+   test_narrow_into_wide_const_slices(false, false);
+   test_narrow_into_wide_const_slices(true, false);
+   test_narrow_into_wide_const_slices(false, true);
+   test_narrow_into_wide_const_slices(true, true);
+   test_narrow_into_wide_dynamic_slice(false);
+   test_narrow_into_wide_dynamic_slice(true);
+   test_narrow_into_wide_switch_tree();
+   test_narrow_into_wide_negative_guards();
+   test_slice_unblocks_guarded_atomic_and_post_loads();
 
    glsl_type_singleton_decref();
 
