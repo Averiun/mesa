@@ -67,6 +67,24 @@ hk_zclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi)
    (void)hi;
 }
 
+static void
+reset_test_context(void)
+{
+   ralloc_free(test_context);
+   test_context = ralloc_context(NULL);
+   if (!test_context) {
+      fputs("Failed to allocate synchronization test fixture\n", stderr);
+      exit(EXIT_FAILURE);
+   }
+}
+
+static void
+run_test(void (*fn)(void))
+{
+   reset_test_context();
+   fn();
+}
+
 /* Fixtures need only the recorded synchronization fields, not a Vulkan device.
  * Keep all fixture allocations under one owner, including the overflow case. */
 static void *
@@ -147,7 +165,7 @@ new_cmd(void)
     * give each fixture a zeroed device. */
    c->vk.base.device = test_alloc(sizeof(struct hk_device));
    list_inithead(&c->control_streams);
-   util_dynarray_init(&c->sync_pass_records, NULL);
+   util_dynarray_init(&c->sync_pass_records, c);
    return c;
 }
 static struct hk_cs *
@@ -5360,6 +5378,7 @@ test_all_graphics_chains(void)
       const char *const chip_name = agx_chip_name(chip);
 
       for (unsigned i = 0; i < 2 * 2 * ARRAY_SIZE(links); ++i) {
+         reset_test_context();
          const enum chain_work first_work = i & 1 ? CHAIN_RENDER : CHAIN_COPY;
          const enum chain_work next_work = i & 2 ? CHAIN_DISPATCH : CHAIN_COPY;
          const unsigned l = i / 4;
@@ -6882,6 +6901,7 @@ test_vertex_half_chains(void)
    for (unsigned c = 0; c < ARRAY_SIZE(chains); ++c) {
       unsigned bad_frag = 0, bad_vertex[2] = {0};
       for (unsigned i = 0; i < PATHS * MODES * SHADERS * 2; ++i) {
+         reset_test_context();
          const bool writes = i & 1;
          const unsigned path = i / 2 % PATHS;
          const unsigned mode = i / (2 * PATHS) % MODES;
@@ -7133,6 +7153,7 @@ test_barrier_chain_stages(void)
    static const char *const paths[] = {"G17C", "G16G", "AGX2"};
 
    for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      reset_test_context();
       unsigned wrong = 0;
       /* The first command buffer has this many of the four commands. */
       for (unsigned split = 1; split <= 4; ++split) {
@@ -16665,10 +16686,11 @@ test_hal200_vdm_bloom_and_ta_fast_copy(void)
       simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
 
       struct agx_va va = {.addr = 0x60000000ULL, .size_B = 1ULL << 40};
-      struct agx_bo bo = {.size = 1ULL << 40, .va = &va};
+      struct agx_bo bo = {.size = (size_t)MIN2(va.size_B, (uint64_t)SIZE_MAX),
+                          .va = &va};
       struct hk_device_memory mem = {0};
       mem.bo = &bo;
-      mem.vk.size = bo.size;
+      mem.vk.size = va.size_B;
 
       enum { N = 48 };
       static struct hk_image img[N];
@@ -23594,55 +23616,53 @@ test_uab_set_mask_and_cdm_write_bloom_ta(void)
 int
 main(void)
 {
-   test_context = ralloc_context(NULL);
-   test_classic_submission_order();
-   if (!test_context)
-      return EXIT_FAILURE;
-   test_submit_stream_count();
-   test_host_copy_tails();
-   test_retired_history();
-   test_precise_tile_evictions();
-   test_direct_single_footprints();
-   test_xfer_write_order();
-   test_xfer_bounds_and_fast_reject();
-   test_draw_indirect_scope();
-   test_all_graphics_indirect_scope();
-   test_m5_as_update_barrier();
-   test_barrier_chains_without_work();
-   test_barrier_chains_across_command_buffers();
-   test_all_graphics_chains();
-   test_multiview_layer_preservation();
-   test_compute_clear_layer_preservation();
-   test_compute_clear_complete_writes();
-   test_compute_clear_fill_streams();
-   test_compute_clear_fill_layers();
-   test_deferred_clear_fill();
-   test_resume_after_compute_clear();
-   test_loaded_color_preservation();
-   test_history_tile_hazard_split();
-   test_load_hazard_frag();
-   test_pass_software_graphics_dependencies();
-   test_image_barrier_vertex_class();
-   test_discard_transition();
-   test_discard_transition_carry();
-   test_g17p_vertex_after_memory_writers();
-   test_g17p_tiling_order();
-   test_g17p_tiling_waited();
-   test_agx3_tiling_prefix_resolution();
-   test_sibling_prefix();
-   test_chain_first_skips_empty_buffers();
-   test_timestamp_carrier_with_lowered_wait();
-   test_repeated_recording();
-   test_simultaneous_recording();
-   test_rt_kernel_gate();
-   test_timestamp_execution_scopes();
-   test_timestamp_reused_compute();
-   test_timestamp_top_in_pass();
-   test_timestamp_leading_top();
-   test_stamp_kind_isolation();
-   test_cdm_overlap_splits();
-   test_compute_self_cut();
-   test_multi_channel_stamp();
+   run_test(test_classic_submission_order);
+   run_test(test_submit_stream_count);
+   run_test(test_host_copy_tails);
+   run_test(test_retired_history);
+   run_test(test_precise_tile_evictions);
+   run_test(test_direct_single_footprints);
+   run_test(test_xfer_write_order);
+   run_test(test_xfer_bounds_and_fast_reject);
+   run_test(test_draw_indirect_scope);
+   run_test(test_all_graphics_indirect_scope);
+   run_test(test_m5_as_update_barrier);
+   run_test(test_barrier_chains_without_work);
+   run_test(test_barrier_chains_across_command_buffers);
+   run_test(test_all_graphics_chains);
+   run_test(test_multiview_layer_preservation);
+   run_test(test_compute_clear_layer_preservation);
+   run_test(test_compute_clear_complete_writes);
+   run_test(test_compute_clear_fill_streams);
+   run_test(test_compute_clear_fill_layers);
+   run_test(test_deferred_clear_fill);
+   run_test(test_resume_after_compute_clear);
+   run_test(test_loaded_color_preservation);
+   run_test(test_history_tile_hazard_split);
+   run_test(test_load_hazard_frag);
+   run_test(test_pass_software_graphics_dependencies);
+   run_test(test_image_barrier_vertex_class);
+   run_test(test_discard_transition);
+   run_test(test_discard_transition_carry);
+   run_test(test_g17p_vertex_after_memory_writers);
+   run_test(test_g17p_tiling_order);
+   run_test(test_g17p_tiling_waited);
+   run_test(test_agx3_tiling_prefix_resolution);
+   run_test(test_sibling_prefix);
+   run_test(test_chain_first_skips_empty_buffers);
+   run_test(test_timestamp_carrier_with_lowered_wait);
+   run_test(test_repeated_recording);
+   run_test(test_simultaneous_recording);
+   run_test(test_rt_kernel_gate);
+   run_test(test_timestamp_execution_scopes);
+   run_test(test_timestamp_reused_compute);
+   run_test(test_timestamp_top_in_pass);
+   run_test(test_timestamp_leading_top);
+   run_test(test_stamp_kind_isolation);
+   run_test(test_cdm_overlap_splits);
+   run_test(test_compute_self_cut);
+   run_test(test_multi_channel_stamp);
+   reset_test_context();
    {
       /* A submission longer than the 16-bit barrier field: a wait on a
        * command past it is named by its ordinal (that command went in an
@@ -23659,6 +23679,7 @@ main(void)
       T("far wait becomes an ordinal",
         g->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE && g->sync.resolved.prior[1] == n);
    }
+   reset_test_context();
 
    /* Each matching destination retains the exact old source prefix, including
     * reuse of a recording and independent physical destinations on the queue. */
@@ -23843,6 +23864,7 @@ main(void)
       add(a, true);
    T("relative overflow resolves", submit(q, a));
    T("relative overflow counted", q->sync.submitted[1] == 65535);
+   reset_test_context();
    /* Legacy packet prefixes retain all original bytes, extensions are omitted.
     */
    struct drm_asahi_cmd_render lr;
@@ -24460,10 +24482,11 @@ main(void)
       T("wait_tails compute: subsequent compute waits on VDM 1",
         c_comp->sync.resolved.prior[HK_SYNC_VDM] == 1);
    }
-   test_depth_only_pre_graphics();
-   test_vertex_image_bloom();
-   test_vertex_image_excl();
-   test_evicted_footprint_subqueues();
+   run_test(test_depth_only_pre_graphics);
+   run_test(test_vertex_image_bloom);
+   run_test(test_vertex_image_excl);
+   run_test(test_evicted_footprint_subqueues);
+   reset_test_context();
    /* Forgetting a singleton render pass (such as an absorbed deferred-clear
     * VDM render) drops its pass footprint instead of rebinding it to an
     * earlier unrelated render on the subqueue. */
@@ -25643,48 +25666,48 @@ main(void)
            hr_q->sync.resolved.index == 1 && copy->sync.resolved.index == 2);
       }
    }
-   test_color_att_only_barrier_narrowing();
-   test_explicit_barrier_narrowing();
-   test_barrier_chain_stages();
-   test_vertex_half_chains();
-   test_chain_after_left_out_work();
-   test_compute_stream_stages();
-   test_image_barrier_execution_scope();
-   test_usc_inval_elision();
-   test_xfer_mem_vdm_provenance();
-   test_false_gfx_mem_alias_split();
-   test_pass_merge_unrelated_barrier_vdm_wait();
-   test_ta_img_sync_tight();
-   test_ta_gfx_mem_gate();
-   test_cdm_general_to_ro_frag_sync();
-   test_robust_index_pre_gfx_sync();
-   test_pre_gfx_wait_all_clears_narrowing();
-   test_pre_gfx_unbarriered_write();
-   test_alias_bit_exact_va_bloom();
-   test_hal200_vdm_bloom_and_ta_fast_copy();
-   test_m5_fs2cs_compute_coalesce();
-   test_fs2cs_deferred_waits();
-   test_pass_footprints_reverse_scan();
-   test_g18g_native_barrier_narrowing();
-   test_split_plane_tile_hazard();
-   test_vtx_img_mem_barrier_narrowing();
-   test_vtx_img_dims_and_pure_opt_img_cdm_narrowing();
-   test_xfb_stage_barrier_narrowing();
-   test_buffer_barrier_overlap_and_va_deferral();
-   test_as_and_micromap_access_narrowing();
-   test_split_render_chain();
-   test_split_compute_image_chain();
-   test_split_chain_writer();
-   test_split_copy_compute_chain();
-   test_split_random();
-   test_ta_split_preserved_with_leading_chain();
-   test_mixed_stage_image_barrier_bloom_narrowing();
-   test_vulkan_stage_access_narrowing();
-   test_xfer_render_ta_split();
-   test_agx2_aurora_v2_overlap();
-   test_general_cdm_ro_and_att_vdm_narrowing();
-   test_compute_ta_barriers();
-   test_uab_set_mask_and_cdm_write_bloom_ta();
+   run_test(test_color_att_only_barrier_narrowing);
+   run_test(test_explicit_barrier_narrowing);
+   run_test(test_barrier_chain_stages);
+   run_test(test_vertex_half_chains);
+   run_test(test_chain_after_left_out_work);
+   run_test(test_compute_stream_stages);
+   run_test(test_image_barrier_execution_scope);
+   run_test(test_usc_inval_elision);
+   run_test(test_xfer_mem_vdm_provenance);
+   run_test(test_false_gfx_mem_alias_split);
+   run_test(test_pass_merge_unrelated_barrier_vdm_wait);
+   run_test(test_ta_img_sync_tight);
+   run_test(test_ta_gfx_mem_gate);
+   run_test(test_cdm_general_to_ro_frag_sync);
+   run_test(test_robust_index_pre_gfx_sync);
+   run_test(test_pre_gfx_wait_all_clears_narrowing);
+   run_test(test_pre_gfx_unbarriered_write);
+   run_test(test_alias_bit_exact_va_bloom);
+   run_test(test_hal200_vdm_bloom_and_ta_fast_copy);
+   run_test(test_m5_fs2cs_compute_coalesce);
+   run_test(test_fs2cs_deferred_waits);
+   run_test(test_pass_footprints_reverse_scan);
+   run_test(test_g18g_native_barrier_narrowing);
+   run_test(test_split_plane_tile_hazard);
+   run_test(test_vtx_img_mem_barrier_narrowing);
+   run_test(test_vtx_img_dims_and_pure_opt_img_cdm_narrowing);
+   run_test(test_xfb_stage_barrier_narrowing);
+   run_test(test_buffer_barrier_overlap_and_va_deferral);
+   run_test(test_as_and_micromap_access_narrowing);
+   run_test(test_split_render_chain);
+   run_test(test_split_compute_image_chain);
+   run_test(test_split_chain_writer);
+   run_test(test_split_copy_compute_chain);
+   run_test(test_split_random);
+   run_test(test_ta_split_preserved_with_leading_chain);
+   run_test(test_mixed_stage_image_barrier_bloom_narrowing);
+   run_test(test_vulkan_stage_access_narrowing);
+   run_test(test_xfer_render_ta_split);
+   run_test(test_agx2_aurora_v2_overlap);
+   run_test(test_general_cdm_ro_and_att_vdm_narrowing);
+   run_test(test_compute_ta_barriers);
+   run_test(test_uab_set_mask_and_cdm_write_bloom_ta);
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
