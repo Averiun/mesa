@@ -403,7 +403,10 @@ agx_append_m5_compute_commands(struct agx_batch *batch,
       if (i > first &&
           !(cdm_dispatch[i].overlap && cdm_dispatch[i - 1].overlap &&
             !cdm_dispatch[i - 1].overlap_end)) {
-         cur_vdm_barrier = 0;
+         /* Earlier dispatches in this batch already waited on vdm_barrier;
+          * chaining on cur_cdm_barrier preserves that ordering without
+          * re-stalling behind unrelated prior renders. */
+         cur_vdm_barrier = DRM_ASAHI_BARRIER_NONE;
          cur_cdm_barrier = nr_cdm + (i - first);
       }
       struct drm_asahi_cmd_header header =
@@ -1808,18 +1811,173 @@ agx_batch_ordered(const struct agx_batch *prev, struct agx_barrier_state state)
            prev->barrier_epoch < state.global_memory_epoch);
 }
 
-/* On M5 (AGX3C), TA(B) must not overlap 3D(A) whenever render B depends on
- * render A's fragment output, touches an overlapping attachment/BO, or uses
- * vertex-stage thread-private storage (TPS). Independent render passes keep
- * full TA-over-3D overlap. */
 static bool
-agx_m5_render_blocks_fragment_barriers(
-   struct agx_context *ctx, struct agx_batch *batch,
-   const struct agx_pending_batch *entries, unsigned k)
+agx_batch_has_attachments(const struct agx_batch *batch)
 {
+   const struct pipe_framebuffer_state *fb = &batch->key;
+   if (fb->resolve || fb->zsbuf.texture)
+      return true;
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->cbufs[i].texture)
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_surface_matches_fb_extent(const struct pipe_framebuffer_state *fb,
+                              const struct pipe_resource *tex, unsigned level)
+{
+   if (!tex)
+      return false;
+   return u_minify(tex->width0, level) == fb->width &&
+          u_minify(tex->height0, level) == fb->height;
+}
+
+static bool
+agx_batch_has_whole_attachments(const struct agx_batch *batch)
+{
+   const struct pipe_framebuffer_state *fb = &batch->key;
+   if (!fb->width || !fb->height)
+      return false;
+
+   bool any = false;
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      const struct pipe_surface *surf = &fb->cbufs[i];
+      if (!surf->texture)
+         continue;
+      if (!agx_surface_matches_fb_extent(fb, surf->texture, surf->level))
+         return false;
+      any = true;
+   }
+
+   if (fb->resolve) {
+      if (!agx_surface_matches_fb_extent(fb, fb->resolve, 0))
+         return false;
+      any = true;
+   }
+
+   if (fb->zsbuf.texture) {
+      if (!agx_surface_matches_fb_extent(fb, fb->zsbuf.texture,
+                                         fb->zsbuf.level))
+         return false;
+      any = true;
+   }
+
+   return any;
+}
+
+static bool
+agx_batch_attachment_conflicts_bo(const struct agx_batch *prev,
+                                  const struct agx_batch *batch,
+                                  struct agx_bo *bo)
+{
+   if (!bo)
+      return false;
+   if (agx_batch_written_has_bo(prev, bo))
+      return true;
+   return agx_batch_written_has_bo(batch, bo) &&
+          _mesa_set_search(prev->bo_list.set, bo) != NULL;
+}
+
+static bool
+agx_batch_attachment_conflicts(const struct agx_batch *prev,
+                               const struct agx_batch *batch)
+{
+   const struct pipe_framebuffer_state *fb = &batch->key;
+
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->cbufs[i].texture &&
+          agx_batch_attachment_conflicts_bo(
+             prev, batch, agx_resource(fb->cbufs[i].texture)->bo))
+         return true;
+   }
+
+   if (fb->resolve &&
+       agx_batch_attachment_conflicts_bo(prev, batch,
+                                         agx_resource(fb->resolve)->bo))
+      return true;
+
+   if (fb->zsbuf.texture) {
+      struct agx_resource *zs = agx_resource(fb->zsbuf.texture);
+      if (agx_batch_attachment_conflicts_bo(prev, batch, zs->bo))
+         return true;
+      if (zs->separate_stencil &&
+          agx_batch_attachment_conflicts_bo(prev, batch,
+                                            zs->separate_stencil->bo))
+         return true;
+   }
+
+   return false;
+}
+
+/* Without ordered partial renders (or when a render covers only part of an
+ * attachment), an OOM partial render triggered during TA can load/store
+ * framebuffer attachments before frag_prior completes. Keep TA ordered behind
+ * any earlier render or compute that conflicts with this batch's attachments. */
+static void
+agx_batch_partial_render_blocks_split(
+   struct agx_context *ctx, struct agx_batch *batch,
+   const struct agx_pending_batch *entries, unsigned k,
+   bool vdm_partial_ordered, bool cdm_partial_ordered,
+   bool *block_vdm, bool *block_cdm)
+{
+   *block_vdm = false;
+   *block_cdm = false;
+
+   if ((vdm_partial_ordered && cdm_partial_ordered) ||
+       !agx_batch_has_attachments(batch))
+      return;
+
+   if (ctx->global_buffers.size > 0) {
+      *block_vdm = !vdm_partial_ordered;
+      *block_cdm = !cdm_partial_ordered;
+      return;
+   }
+
    const struct agx_barrier_state state =
       entries ? entries[k].barriers : agx_batch_effective_barriers(ctx, batch);
 
+   unsigned i;
+   foreach_submitted(ctx, i) {
+      struct agx_batch *prev = &ctx->batches.slots[i];
+      const bool check_vdm =
+         !vdm_partial_ordered && !*block_vdm &&
+         (prev->submitted_has_vdm || prev->submit_quarantined);
+      const bool check_cdm =
+         !cdm_partial_ordered && !*block_cdm &&
+         (prev->submitted_has_cdm || prev->submit_quarantined);
+      if (!check_vdm && !check_cdm)
+         continue;
+      if (prev->submit_quarantined || prev->barrier_untracked ||
+          agx_batch_ordered(prev, state) ||
+          agx_batch_attachment_conflicts(prev, batch)) {
+         *block_vdm |= check_vdm;
+         *block_cdm |= check_cdm;
+      }
+   }
+
+   for (unsigned j = 0; j < k; ++j) {
+      const struct agx_pending_batch *prev = &entries[j];
+      const bool check_vdm =
+         !vdm_partial_ordered && !*block_vdm && prev->has_render;
+      const bool check_cdm =
+         !cdm_partial_ordered && !*block_cdm && prev->has_compute;
+      if (!check_vdm && !check_cdm)
+         continue;
+      if (prev->untracked || agx_batch_ordered(prev->batch, state) ||
+          agx_batch_attachment_conflicts(prev->batch, batch)) {
+         *block_vdm |= check_vdm;
+         *block_cdm |= check_cdm;
+      }
+   }
+}
+
+/* On M5 (AGX3C), vertex-stage thread-private storage (TPS) must not overlap
+ * any earlier render's fragment work, even without a BO conflict. */
+static bool
+agx_m5_render_uses_vertex_tps(const struct agx_batch *batch)
+{
    if (batch->vs_scratch || batch->vs_preamble_scratch > 0)
       return true;
 
@@ -1828,6 +1986,20 @@ agx_m5_render_blocks_fragment_barriers(
       if (prog->legacy.stage == 0 && prog->legacy.primary_bytes != 0)
          return true;
    }
+
+   return false;
+}
+
+/* On M5 kernels without DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS +
+ * ordered fragment barriers, dependent renders keep TA(B) ordered after 3D(A)
+ * without clobbering exact vdm_barrier prefixes. */
+static bool
+agx_m5_render_has_render_dep(struct agx_context *ctx, struct agx_batch *batch,
+                             const struct agx_pending_batch *entries,
+                             unsigned k)
+{
+   const struct agx_barrier_state state =
+      entries ? entries[k].barriers : agx_batch_effective_barriers(ctx, batch);
 
    if (ctx->global_buffers.size > 0)
       return true;
@@ -1879,10 +2051,13 @@ agx_batch_compute_barriers(struct agx_context *ctx, struct agx_batch *batch,
 
    const struct agx_barrier_state state =
       entries ? entries[k].barriers : agx_batch_effective_barriers(ctx, batch);
-   /* Keep the existing cross-ioctl ordering on non-native queues without
-    * explicit M5 render-resource tracking. */
+   /* Use exact per-BO barriers whenever the kernel advertises
+    * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS (all GPUs on drm/aurora) or on
+    * native AGX3 / M5 render-resource queues. Legacy drm/asahi AGX2 queues
+    * without the feature keep conservative cross-ioctl ordering. */
    const bool exact =
-      agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev);
+      agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev) ||
+      (dev->params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
    bool need_vdm = !exact, need_cdm = !exact;
    unsigned i;
    foreach_submitted(ctx, i) {
@@ -1917,7 +2092,7 @@ agx_batch_compute_barriers(struct agx_context *ctx, struct agx_batch *batch,
       }
    }
 
-   if (exact || agx_m5_render_resources(dev)) {
+   if (exact) {
       *vdm = last_vdm;
       *cdm = last_cdm;
    }
@@ -1934,26 +2109,59 @@ agx_append_render_command(struct agx_device *dev, struct agx_batch *batch,
                           const struct agx_pending_batch *prior, unsigned count)
 {
    const uint64_t features = dev->params.features;
-   const bool m5_blocks =
-      agx_chip_g17_m5(dev->chip) &&
-      agx_m5_render_blocks_fragment_barriers(batch->ctx, batch, prior, count);
+   const bool m5_tps =
+      agx_chip_g17_m5(dev->chip) && agx_m5_render_uses_vertex_tps(batch);
    /* TPS can require the entire render prefix even with no BO conflict. */
-   if (m5_blocks)
+   if (m5_tps)
       header.vdm_barrier = count ? prior[count - 1].vdm_end : 0;
 
+   /* On M5 with ORDERED_PARTIAL_RENDERS + ordered fragment barriers (class-1
+    * render-after-render barrier), dependent non-TPS renders safely overlap
+    * TA(B) with 3D(A). On older M5 kernels without ORDERED_PARTIAL_RENDERS,
+    * suppress split_vdm on dependent renders while preserving exact
+    * header.vdm_barrier. */
+   const bool m5_ordered_split =
+      (features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) &&
+      agx_ordered_fragment_barriers(dev);
+   const bool m5_blocks_split =
+      m5_tps ||
+      (agx_chip_g17_m5(dev->chip) && !m5_ordered_split &&
+       agx_m5_render_has_render_dep(batch->ctx, batch, prior, count));
+
+   const bool no_overflow =
+      !batch->prims_unknown && batch->known_prims <= AGX_NO_OVERFLOW_PRIMITIVES;
+   const bool att_whole = agx_batch_has_whole_attachments(batch);
+   const bool vdm_partial_ordered =
+      att_whole &&
+      (no_overflow || (features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
+   const bool cdm_partial_ordered =
+      att_whole &&
+      (no_overflow || ((features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) &&
+                       dev->ordered_partial_renders_compute));
+
+   bool partial_blocks_vdm = false, partial_blocks_cdm = false;
+   if (allow_split) {
+      agx_batch_partial_render_blocks_split(
+         batch->ctx, batch, prior, count, vdm_partial_ordered,
+         cdm_partial_ordered, &partial_blocks_vdm, &partial_blocks_cdm);
+   }
+
    const bool split_vdm = allow_split && !batch->vtx_needs_render_barrier &&
-                          !m5_blocks &&
+                          !m5_blocks_split && !partial_blocks_vdm &&
                           header.vdm_barrier != DRM_ASAHI_BARRIER_NONE;
    const bool split_cdm = allow_split && !batch->vtx_needs_compute_barrier &&
+                          !partial_blocks_cdm &&
                           header.cdm_barrier != DRM_ASAHI_BARRIER_NONE;
    const uint16_t ta_vdm =
       split_vdm ? DRM_ASAHI_BARRIER_NONE : header.vdm_barrier;
    const uint16_t ta_cdm =
       split_cdm ? DRM_ASAHI_BARRIER_NONE : header.cdm_barrier;
 
-   /* G18 uses the same tail for its graphics resources. V2 places the
-    * prefixes after the ray-query state, V1 immediately after the priors. */
-   if ((split_vdm || split_cdm) && agx_chip_agx3bc_path(dev->chip)) {
+   /* Emit split TA/FRAG stage prefixes whenever the kernel advertises the
+    * feature (all GPUs on drm/aurora, excluding G18 scratch renders handled
+    * separately by DRM_ASAHI_RENDER_G18_RESOURCES). V2 places the prefixes
+    * after the ray-query state, V1 immediately after the priors. */
+   if (split_vdm || split_cdm) {
       if (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) {
          struct drm_asahi_cmd_render_staged staged = {
             .render.legacy.legacy = *render,
@@ -2645,44 +2853,49 @@ agx_batch_retire_faulted(struct agx_context *ctx, struct agx_batch *batch)
                             0, 0);
 }
 
-static void
+static bool
 asahi_add_attachment(struct attachments *att, struct agx_resource *rsrc)
 {
    if (!rsrc || !rsrc->bo || att->count >= MAX_ATTACHMENTS)
-      return;
+      return false;
 
    const uint64_t base_off = rsrc->layout.level_offsets_B[0];
    const uint64_t size =
       rsrc->layout.size_B > base_off ? rsrc->layout.size_B - base_off : 0;
+   const uint64_t pointer = agx_map_gpu(rsrc);
 
    att->list[att->count++] = (struct drm_asahi_attachment){
       .size = size,
-      .pointer = agx_map_gpu(rsrc),
+      .pointer = pointer,
    };
+   return size > 0 && pointer <= UINT64_MAX - size;
 }
 
-static void
-agx_append_render_attachments(struct agx_batch *batch,
+static bool
+agx_append_render_attachments(const struct agx_device *dev,
+                              struct agx_batch *batch,
                               struct util_dynarray *cmdbuf,
                               bool *prev_had_attachments)
 {
    struct attachments att = {.count = 0};
    struct pipe_framebuffer_state *fb = &batch->key;
+   bool complete = true;
 
    for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
       if (fb->cbufs[i].texture)
-         asahi_add_attachment(&att, agx_resource(fb->cbufs[i].texture));
+         complete &=
+            asahi_add_attachment(&att, agx_resource(fb->cbufs[i].texture));
    }
 
    if (fb->resolve)
-      asahi_add_attachment(&att, agx_resource(fb->resolve));
+      complete &= asahi_add_attachment(&att, agx_resource(fb->resolve));
 
    if (fb->zsbuf.texture) {
       struct agx_resource *rsrc = agx_resource(fb->zsbuf.texture);
-      asahi_add_attachment(&att, rsrc);
+      complete &= asahi_add_attachment(&att, rsrc);
 
       if (rsrc->separate_stencil)
-         asahi_add_attachment(&att, rsrc->separate_stencil);
+         complete &= asahi_add_attachment(&att, rsrc->separate_stencil);
    }
 
    /* SET_FRAGMENT_ATTACHMENTS persists across render commands within a
@@ -2703,6 +2916,30 @@ agx_append_render_attachments(struct agx_batch *batch,
       }
       *prev_had_attachments = att.count > 0;
    }
+
+   return complete && att.count > 0 && att.count <= dev->params.max_attachments;
+}
+
+/* Set render-tracking flags used by drm/aurora for disjoint-render prefix
+ * narrowing and HAL300 attachment/write-class hints, failing closed whenever
+ * shader memory writes or incomplete/partial attachments are present. */
+static void
+agx_apply_render_tracking_flags(const struct agx_device *dev,
+                                const struct agx_context *ctx,
+                                const struct agx_batch *batch,
+                                struct drm_asahi_cmd_render *render,
+                                bool att_complete)
+{
+   const uint64_t features = dev->params.features;
+
+   if ((features & DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) &&
+       (batch->m5_shader_writes || batch->incoherent_writes ||
+        batch->barrier_untracked || ctx->global_buffers.size > 0))
+      render->flags |= DRM_ASAHI_RENDER_SHADER_WRITES;
+
+   if ((features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) &&
+       att_complete && agx_batch_has_whole_attachments(batch))
+      render->flags |= DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
 }
 
 static void
@@ -3617,8 +3854,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             ASSERTED bool encoded =
                agx_append_m5_compute_resources(dev, batch, &chunk, false);
             assert(encoded);
+            const uint16_t chunk_vdm =
+               first || m5_unordered ? DRM_ASAHI_BARRIER_NONE : vdm_barrier;
+            const uint16_t chunk_cdm =
+               first ? 0 : (m5_unordered ? DRM_ASAHI_BARRIER_NONE : cdm_barrier);
             agx_append_m5_compute_commands(batch, compute, first, first + n,
-                                           cdm_dispatch_count, 0, 0, 0, &chunk);
+                                           cdm_dispatch_count, chunk_vdm,
+                                           chunk_cdm, 0, &chunk);
 
             struct drm_asahi_submit chunk_submit = {
                .flags = 0,
@@ -3662,9 +3904,12 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       ASSERTED bool encoded =
          agx_append_m5_compute_resources(dev, batch, &cmdbuf, false);
       assert(encoded);
-      const uint16_t wait = m5_unordered && !first ? DRM_ASAHI_BARRIER_NONE : 0;
+      const uint16_t tail_vdm =
+         first || m5_unordered ? DRM_ASAHI_BARRIER_NONE : vdm_barrier;
+      const uint16_t tail_cdm =
+         first ? 0 : (m5_unordered ? DRM_ASAHI_BARRIER_NONE : cdm_barrier);
       agx_append_m5_compute_commands(batch, compute, first, cdm_dispatch_count,
-                                     cdm_dispatch_count, wait, wait, 0,
+                                     cdm_dispatch_count, tail_vdm, tail_cdm, 0,
                                      &cmdbuf);
       compute_commands = cdm_dispatch_count - first;
    } else if (compute && !split_compute) {
@@ -3989,17 +4234,16 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    if (render) {
       bool prev_att = false;
-      agx_append_render_attachments(batch, &cmdbuf, &prev_att);
+      const bool att_complete =
+         agx_append_render_attachments(dev, batch, &cmdbuf, &prev_att);
 
       if (agx_m5_render_resources(dev)) {
          ASSERTED bool encoded =
             agx_append_m5_render_resources(dev, batch, &cmdbuf);
          assert(encoded);
-
-         if (batch->m5_shader_writes &&
-             (dev->params.features & DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES))
-            render->flags |= DRM_ASAHI_RENDER_SHADER_WRITES;
       }
+
+      agx_apply_render_tracking_flags(dev, ctx, batch, render, att_complete);
 
       /* Compute carries the batch's dependencies on both subqueues. Waiting
        * on its prefix orders render after the results and their dependencies,
@@ -4591,17 +4835,17 @@ agx_submit_pending(struct agx_context *ctx)
       }
 
       if (entry->has_render) {
-         agx_append_render_attachments(batch, &cmdbuf, &prev_frag_att);
+         const bool att_complete =
+            agx_append_render_attachments(dev, batch, &cmdbuf, &prev_frag_att);
 
          if (agx_m5_render_resources(dev)) {
             ASSERTED bool encoded =
                agx_append_m5_render_resources(dev, batch, &cmdbuf);
             assert(encoded);
-
-            if (batch->m5_shader_writes &&
-                (dev->params.features & DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES))
-               entry->render.flags |= DRM_ASAHI_RENDER_SHADER_WRITES;
          }
+
+         agx_apply_render_tracking_flags(dev, ctx, batch, &entry->render,
+                                         att_complete);
 
          struct drm_asahi_cmd_header header = agx_cmd_header(
             false, batch_compute_cmds ? DRM_ASAHI_BARRIER_NONE : vdm,

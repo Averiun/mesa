@@ -415,6 +415,7 @@ struct coalesced_record {
    uint64_t anchor;
    uint16_t compute_vdm_barriers[32];
    uint16_t compute_cdm_barriers[32];
+   uint64_t compute_flags[32];
 };
 
 static struct coalesced_record coalesced_log[16];
@@ -576,8 +577,10 @@ inspect_coalesced_submit(struct agx_device *dev, struct drm_asahi_submit *submit
          rec->renders++;
       } else if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          if (rec->computes < ARRAY_SIZE(rec->compute_vdm_barriers)) {
+            const struct drm_asahi_cmd_compute *cc = (const void *)(h + 1);
             rec->compute_vdm_barriers[rec->computes] = h->vdm_barrier;
             rec->compute_cdm_barriers[rec->computes] = h->cdm_barrier;
+            rec->compute_flags[rec->computes] = cc->flags;
          }
          rec->computes++;
       } else if (h->cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS) {
@@ -4741,6 +4744,872 @@ run_shared_coalesce_checks(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static void
+add_dummy_m5_dispatch(struct agx_device *dev, struct agx_batch *b)
+{
+   if (agx_chip_g17_m5(dev->chip) || agx_chip_is_agx3d(dev->chip)) {
+      struct agx_cdm_dispatch dispatch = {
+         .start = 0,
+         .end = 4,
+         .trace_mode = AGX_CDM_MODE_DIRECT,
+      };
+      util_dynarray_append(&b->cdm_dispatch, dispatch);
+   }
+}
+
+static void
+run_explicit_barrier_checks(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   const uint64_t saved_features = dev->params.features;
+   const uint32_t saved_max_cmds = dev->params.max_commands_per_submission;
+   const uint32_t saved_max_att = dev->params.max_attachments;
+   const bool saved_ordered_cdm = dev->ordered_partial_renders_compute;
+   int (*saved_submit)(struct agx_device *, struct drm_asahi_submit *,
+                       struct agx_submit_virt *) = dev->ops.submit;
+
+   dev->ops.submit = inspect_coalesced_submit;
+   dev->params.max_commands_per_submission = 64;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   p_atomic_set(&agx_screen(screen)->flush_wait_seqid, 0);
+
+   struct pipe_resource tex_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *col0 = screen->resource_create(screen, &tex_templ);
+   struct pipe_resource *col1 = screen->resource_create(screen, &tex_templ);
+   struct pipe_resource big_templ = tex_templ;
+   big_templ.width0 = 128;
+   big_templ.height0 = 128;
+   struct pipe_resource *col_big = screen->resource_create(screen, &big_templ);
+   struct pipe_resource zs_templ = tex_templ;
+   zs_templ.format = PIPE_FORMAT_Z32_FLOAT;
+   zs_templ.bind = PIPE_BIND_DEPTH_STENCIL;
+   struct pipe_resource *zs0 = screen->resource_create(screen, &zs_templ);
+   struct pipe_resource *buf0 = pipe_buffer_create(
+      screen, PIPE_BIND_SHADER_BUFFER | PIPE_BIND_VERTEX_BUFFER,
+      PIPE_USAGE_DEFAULT, 4096);
+   CHECK(col0 && col1 && col_big && zs0 && buf0);
+
+   const uint16_t none = DRM_ASAHI_BARRIER_NONE;
+   const bool m5 = agx_chip_g17_m5(dev->chip);
+   const bool direct_only =
+      agx_chip_m5_paths(dev->chip) && !agx_m5_render_resources(dev);
+   const uint16_t exp_dep = direct_only ? 0 : 1;
+   struct drm_asahi_cmd_render r = {0};
+   struct drm_asahi_cmd_compute c = {0};
+
+   /* 1. Feature-driven exact barriers & split stage prefixes across ALL GPUs
+    * (including AGX2 g13g and G18G g18g when drm/aurora advertises them). */
+   {
+      dev->params.features =
+         saved_features | DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+         DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+         DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+         DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+         DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+      dev->ordered_partial_renders_compute = true;
+
+      hold_submitted = true;
+      coalesced_calls = 0;
+      struct agx_batch *b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col1), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(buf0), 0);
+      add_dummy_m5_dispatch(dev, b);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+
+      /* Fragment-only consumer of col0 (R0) and buf0 (C0): exact barriers
+       * (R0=1, skipping disjoint R1=2) and split TA prefixes on ALL GPUs. */
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads_stage(b, agx_resource(col0), MESA_SHADER_FRAGMENT);
+      agx_batch_reads_stage(b, agx_resource(buf0), MESA_SHADER_FRAGMENT);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      /* Vertex consumer of buf0 (C0) keeps ta_cdm while still splitting ta_vdm. */
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads_stage(b, agx_resource(col0), MESA_SHADER_FRAGMENT);
+      agx_batch_reads_stage(b, agx_resource(buf0), MESA_SHADER_VERTEX);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      agx_submit_pending(ctx);
+      if (direct_only) {
+         /* Non-coalesced bringup chips (G18G) submit each batch directly. */
+         CHECK(coalesced_calls == 5);
+         CHECK(coalesced_log[1].renders == 1 &&
+               coalesced_log[1].render_vdm_barriers[0] == none);
+         CHECK(coalesced_log[2].computes == 1 &&
+               coalesced_log[2].compute_vdm_barriers[0] == 0);
+         CHECK(coalesced_log[3].renders == 1 &&
+               coalesced_log[3].render_vdm_barriers[0] == 0 &&
+               coalesced_log[3].render_cdm_barriers[0] == 0);
+         CHECK(coalesced_log[3].render_flags[0] &
+               DRM_ASAHI_RENDER_STAGE_PREFIXES);
+         CHECK(coalesced_log[3].ta_vdm[0] == none &&
+               coalesced_log[3].ta_cdm[0] == none);
+         CHECK(coalesced_log[4].renders == 1);
+         CHECK(coalesced_log[4].render_flags[0] &
+               DRM_ASAHI_RENDER_STAGE_PREFIXES);
+         CHECK(coalesced_log[4].ta_vdm[0] == none &&
+               coalesced_log[4].ta_cdm[0] == 0);
+      } else {
+         CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 4 &&
+               coalesced_log[0].computes == 1);
+         CHECK(coalesced_log[0].render_vdm_barriers[1] == none &&
+               coalesced_log[0].render_cdm_barriers[1] == none);
+         CHECK(coalesced_log[0].compute_vdm_barriers[0] == none &&
+               coalesced_log[0].compute_cdm_barriers[0] == none);
+         CHECK(coalesced_log[0].render_vdm_barriers[2] == 1 &&
+               coalesced_log[0].render_cdm_barriers[2] == 1);
+         CHECK(coalesced_log[0].render_flags[2] &
+               DRM_ASAHI_RENDER_STAGE_PREFIXES);
+         CHECK(coalesced_log[0].ta_vdm[2] == none &&
+               coalesced_log[0].ta_cdm[2] == none);
+         CHECK(coalesced_log[0].render_flags[3] &
+               DRM_ASAHI_RENDER_STAGE_PREFIXES);
+         CHECK(coalesced_log[0].ta_vdm[3] == none &&
+               coalesced_log[0].ta_cdm[3] == 1);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 1a");
+
+      /* Legacy AGX2 / G18G without EXACT_PRIOR_BARRIERS or stage prefixes stays
+       * conservative. */
+      if (!agx_chip_native_agx3(dev->chip) && !agx_m5_render_resources(dev)) {
+         dev->params.features =
+            saved_features & ~(DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
+                               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                               DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+                               DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS);
+         hold_submitted = true;
+         coalesced_calls = 0;
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         agx_batch_writes(b, agx_resource(col0), 0);
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         agx_batch_writes(b, agx_resource(col1), 0);
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         agx_submit_pending(ctx);
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         const unsigned ridx = rrec->renders - 1;
+         CHECK(rrec->render_vdm_barriers[ridx] == exp_dep);
+         CHECK(!(rrec->render_flags[ridx] & DRM_ASAHI_RENDER_STAGE_PREFIXES));
+         hold_submitted = false;
+         agx_sync_all(ctx, "explicit barriers test 1b");
+      }
+   }
+
+   /* 2. OOM partial-render attachment hazard guard (VDM + CDM, prims bound,
+    * ORDERED_PARTIAL_RENDERS, ordered_partial_renders_compute, partial tiles). */
+   {
+      struct pipe_framebuffer_state fb0 = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = col0, .format = col0->format},
+      };
+      struct pipe_framebuffer_state fb1 = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = col1, .format = col1->format},
+      };
+      struct pipe_framebuffer_state fb_partial = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = col_big, .format = col_big->format},
+      };
+
+      const uint64_t base_feat =
+         (saved_features & ~DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+         DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+         DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+         DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS;
+
+      /* 2a. !ORDERED_PARTIAL_RENDERS + heavy render (> 256 prims) sharing col0
+       * attachment with prior render -> suppress split_vdm. */
+      dev->params.features = base_feat;
+      dev->ordered_partial_renders_compute = false;
+      hold_submitted = true;
+      coalesced_calls = 0;
+      pctx->set_framebuffer_state(pctx, &fb0);
+      struct agx_batch *b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->known_prims = AGX_NO_OVERFLOW_PRIMITIVES + 1;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      {
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         const unsigned ridx = rrec->renders - 1;
+         CHECK(rrec->render_vdm_barriers[ridx] == exp_dep);
+         CHECK(rrec->ta_vdm[ridx] == exp_dep);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 2a");
+
+      /* 2b. !ORDERED_PARTIAL_RENDERS + prims_unknown sharing col0 -> suppress. */
+      hold_submitted = true;
+      coalesced_calls = 0;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->prims_unknown = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      {
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         const unsigned ridx = rrec->renders - 1;
+         CHECK(rrec->ta_vdm[ridx] == exp_dep);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 2b");
+
+      /* 2c. !ORDERED_PARTIAL_RENDERS + <= 256 prims (no overflow) -> allow
+       * split_vdm on non-M5 chips. */
+      if (!m5) {
+         hold_submitted = true;
+         coalesced_calls = 0;
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         agx_batch_writes(b, agx_resource(col0), 0);
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         b->known_prims = AGX_NO_OVERFLOW_PRIMITIVES;
+         agx_batch_writes(b, agx_resource(col0), 0);
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         agx_submit_pending(ctx);
+         {
+            const struct coalesced_record *rrec =
+               &coalesced_log[coalesced_calls - 1];
+            const unsigned ridx = rrec->renders - 1;
+            CHECK(rrec->render_flags[ridx] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+            CHECK(rrec->ta_vdm[ridx] == none);
+         }
+         hold_submitted = false;
+         agx_sync_all(ctx, "explicit barriers test 2c");
+
+         /* 2d. !ORDERED_PARTIAL_RENDERS + heavy render (> 256 prims) on
+          * disjoint FBO col1 sampling col0 in fragment -> allow split_vdm. */
+         hold_submitted = true;
+         coalesced_calls = 0;
+         pctx->set_framebuffer_state(pctx, &fb0);
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         agx_batch_writes(b, agx_resource(col0), 0);
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+         pctx->set_framebuffer_state(pctx, &fb1);
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         b->known_prims = AGX_NO_OVERFLOW_PRIMITIVES + 1;
+         agx_batch_reads_stage(b, agx_resource(col0), MESA_SHADER_FRAGMENT);
+         agx_batch_writes(b, agx_resource(col1), 0);
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         agx_submit_pending(ctx);
+         {
+            const struct coalesced_record *rrec =
+               &coalesced_log[coalesced_calls - 1];
+            const unsigned ridx = rrec->renders - 1;
+            CHECK(rrec->render_flags[ridx] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+            CHECK(rrec->ta_vdm[ridx] == none);
+         }
+         hold_submitted = false;
+         agx_sync_all(ctx, "explicit barriers test 2d");
+      }
+
+      /* 2e. !ORDERED_PARTIAL_RENDERS + heavy render sharing col0 with prior
+       * fast-clear compute -> suppress split_cdm; <= 256 prims -> allow. */
+      pctx->set_framebuffer_state(pctx, &fb0);
+      coalesced_calls = 0;
+      hold_submitted = true;
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      add_dummy_m5_dispatch(dev, b);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->known_prims = AGX_NO_OVERFLOW_PRIMITIVES + 1;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      {
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         CHECK(rrec->renders == 1);
+         CHECK(rrec->ta_cdm[0] == exp_dep);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 2e-heavy");
+
+      coalesced_calls = 0;
+      hold_submitted = true;
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      add_dummy_m5_dispatch(dev, b);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->known_prims = AGX_NO_OVERFLOW_PRIMITIVES;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      {
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         CHECK(rrec->renders == 1);
+         CHECK(rrec->render_flags[0] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+         CHECK(rrec->ta_cdm[0] == none);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 2e-small");
+
+      /* 2f. ORDERED_PARTIAL_RENDERS set, ordered_partial_renders_compute=false:
+       * heavy render sharing col0 with R0 and C0 splits VDM (even on M5!) but
+       * keeps CDM ordered in TA. */
+      dev->params.features = base_feat | DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+      dev->ordered_partial_renders_compute = false;
+      coalesced_calls = 0;
+      hold_submitted = true;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      add_dummy_m5_dispatch(dev, b);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->known_prims = AGX_NO_OVERFLOW_PRIMITIVES + 1;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      {
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         const unsigned ridx = rrec->renders - 1;
+         CHECK(rrec->render_flags[ridx] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+         CHECK(rrec->ta_vdm[ridx] == none);
+         CHECK(rrec->ta_cdm[ridx] == exp_dep);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 2f");
+
+      /* 2g. ORDERED_PARTIAL_RENDERS + ordered_partial_renders_compute=true:
+       * heavy render splits BOTH VDM and CDM. */
+      dev->ordered_partial_renders_compute = true;
+      coalesced_calls = 0;
+      hold_submitted = true;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      add_dummy_m5_dispatch(dev, b);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->known_prims = AGX_NO_OVERFLOW_PRIMITIVES + 1;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      {
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         const unsigned ridx = rrec->renders - 1;
+         CHECK(rrec->render_flags[ridx] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+         CHECK(rrec->ta_vdm[ridx] == none && rrec->ta_cdm[ridx] == none);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 2g");
+
+      /* 2h. Partial attachment extent (128x128 in 64x64 fb): suppresses both
+       * VDM and CDM TA splits on shared attachment even with
+       * ORDERED_PARTIAL_RENDERS + small prim count. */
+      pctx->set_framebuffer_state(pctx, &fb_partial);
+      coalesced_calls = 0;
+      hold_submitted = true;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col_big), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col_big), 0);
+      add_dummy_m5_dispatch(dev, b);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->known_prims = 1;
+      agx_batch_writes(b, agx_resource(col_big), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      {
+         const struct coalesced_record *rrec =
+            &coalesced_log[coalesced_calls - 1];
+         const unsigned ridx = rrec->renders - 1;
+         CHECK(rrec->ta_vdm[ridx] == exp_dep);
+         CHECK(rrec->ta_cdm[ridx] == exp_dep);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 2h");
+
+      struct pipe_framebuffer_state fb_none = {0};
+      pctx->set_framebuffer_state(pctx, &fb_none);
+   }
+
+   /* 3. M5 TA || 3D unlock with ORDERED_PARTIAL_RENDERS & exact vdm_barrier
+    * preservation without clobbering. */
+   if (m5) {
+      /* 3a. With ORDERED_PARTIAL_RENDERS: R2 depending only on R0 (skipping
+       * disjoint R1) gets exact vdm_barrier==1 and TA||3D (ta_vdm==NONE);
+       * vertex TPS R3 still forces full render prefix vdm_barrier==3. */
+      dev->params.features =
+         saved_features | DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+         DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+         DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+         DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+         DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+      coalesced_calls = 0;
+      struct agx_batch *b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col1), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads_stage(b, agx_resource(col0), MESA_SHADER_FRAGMENT);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->vs_preamble_scratch = 16;
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 4);
+      CHECK(coalesced_log[0].render_vdm_barriers[2] == 1);
+      CHECK(coalesced_log[0].render_flags[2] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+      CHECK(coalesced_log[0].ta_vdm[2] == none);
+      CHECK(coalesced_log[0].render_vdm_barriers[3] == 3 &&
+            coalesced_log[0].ta_vdm[3] == 3);
+      agx_sync_all(ctx, "explicit barriers test 3a");
+
+      /* 3b. Without ORDERED_PARTIAL_RENDERS: R2 suppresses TA split
+       * (ta_vdm==1) WITHOUT clobbering exact vdm_barrier (stays 1, not 2!). */
+      dev->params.features &= ~DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+      coalesced_calls = 0;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col1), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads_stage(b, agx_resource(col0), MESA_SHADER_FRAGMENT);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 3);
+      CHECK(coalesced_log[0].render_vdm_barriers[2] == 1 &&
+            coalesced_log[0].ta_vdm[2] == 1);
+      agx_sync_all(ctx, "explicit barriers test 3b");
+   }
+
+   /* 4. DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS & cross-chip SHADER_WRITES. */
+   {
+      struct pipe_framebuffer_state fb_whole = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = col0, .format = col0->format},
+         .zsbuf = {.texture = zs0, .format = zs0->format},
+      };
+      struct pipe_framebuffer_state fb_mismatch = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = col_big, .format = col_big->format},
+      };
+      struct pipe_framebuffer_state fb_empty = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
+      };
+
+      dev->params.features = saved_features |
+                             DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
+                             DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES;
+      dev->params.max_attachments = 16;
+
+      /* 4a. Clean matching attachments -> WHOLE_ATTACHMENTS set, SHADER_WRITES clear. */
+      pctx->set_framebuffer_state(pctx, &fb_whole);
+      coalesced_calls = 0;
+      r = (struct drm_asahi_cmd_render){0};
+      struct agx_batch *b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(coalesced_log[0].render_flags[0] &
+            DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS);
+      CHECK(!(coalesced_log[0].render_flags[0] &
+              DRM_ASAHI_RENDER_SHADER_WRITES));
+      agx_sync_all(ctx, "explicit barriers test 4a");
+
+      /* 4b. Mismatched attachment extent -> WHOLE_ATTACHMENTS clear. */
+      pctx->set_framebuffer_state(pctx, &fb_mismatch);
+      coalesced_calls = 0;
+      r = (struct drm_asahi_cmd_render){0};
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 &&
+            !(coalesced_log[0].render_flags[0] &
+              DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+      agx_sync_all(ctx, "explicit barriers test 4b");
+
+      /* 4c. Attachmentless render -> WHOLE_ATTACHMENTS clear. */
+      pctx->set_framebuffer_state(pctx, &fb_empty);
+      coalesced_calls = 0;
+      r = (struct drm_asahi_cmd_render){0};
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 &&
+            !(coalesced_log[0].render_flags[0] &
+              DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+      agx_sync_all(ctx, "explicit barriers test 4c");
+
+      /* 4d & 4e. Truncated (max_attachments < count) & max_attachments == 0
+       * -> WHOLE_ATTACHMENTS clear. */
+      pctx->set_framebuffer_state(pctx, &fb_whole);
+      const uint32_t limits[] = {1, 0};
+      for (unsigned li = 0; li < ARRAY_SIZE(limits); ++li) {
+         dev->params.max_attachments = limits[li];
+         coalesced_calls = 0;
+         r = (struct drm_asahi_cmd_render){0};
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         agx_submit_pending(ctx);
+         CHECK(coalesced_calls == 1 &&
+               !(coalesced_log[0].render_flags[0] &
+                 DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+         agx_sync_all(ctx, "explicit barriers test 4de");
+      }
+      dev->params.max_attachments = 16;
+
+      /* 4f. Cross-chip fail-closed SHADER_WRITES (m5_shader_writes,
+       * incoherent_writes, barrier_untracked) orthogonal to WHOLE_ATTACHMENTS. */
+      for (unsigned kind = 0; kind < 3; ++kind) {
+         coalesced_calls = 0;
+         r = (struct drm_asahi_cmd_render){0};
+         b = agx_get_batch(ctx);
+         b->initialized = true;
+         if (kind == 0)
+            b->m5_shader_writes = true;
+         else if (kind == 1)
+            b->incoherent_writes = true;
+         else
+            b->barrier_untracked = true;
+         agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         agx_submit_pending(ctx);
+         CHECK(coalesced_calls == 1);
+         CHECK(coalesced_log[0].render_flags[0] &
+               DRM_ASAHI_RENDER_SHADER_WRITES);
+         CHECK(coalesced_log[0].render_flags[0] &
+               DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS);
+         agx_sync_all(ctx, "explicit barriers test 4f");
+      }
+
+      /* 4g. Feature bits cleared -> neither flag emitted. */
+      dev->params.features = saved_features &
+                             ~(DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
+                               DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES);
+      coalesced_calls = 0;
+      r = (struct drm_asahi_cmd_render){0};
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->m5_shader_writes = true;
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 &&
+            !(coalesced_log[0].render_flags[0] &
+              (DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS |
+               DRM_ASAHI_RENDER_SHADER_WRITES)));
+      agx_sync_all(ctx, "explicit barriers test 4g");
+
+      struct pipe_framebuffer_state fb_none = {0};
+      pctx->set_framebuffer_state(pctx, &fb_none);
+      r = (struct drm_asahi_cmd_render){0};
+   }
+
+   /* 5. DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS via real agx_flush_batch(). */
+   {
+      dev->params.features =
+         saved_features | DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+
+      /* 5a. Clean compute batch sets COMPUTE_NO_QUERY_ACCESS. */
+      coalesced_calls = 0;
+      struct agx_batch *b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      add_dummy_m5_dispatch(dev, b);
+      agx_flush_batch(ctx, b);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].computes == 1);
+      CHECK(coalesced_log[0].compute_flags[0] &
+            DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS);
+      agx_sync_all(ctx, "explicit barriers test 5a");
+
+      /* 5b. Fail-closed on query_access, barrier_untracked, and
+       * uses_timestamp_queries (has_cdm_end_ts). */
+      struct agx_bo *saved_ts = ctx->timestamps;
+      struct agx_bo fake_ts = {.handle = 999, .refcnt = 1};
+      for (unsigned kind = 0; kind < 3; ++kind) {
+         coalesced_calls = 0;
+         b = agx_get_compute_batch(ctx);
+         b->initialized = true;
+         add_dummy_m5_dispatch(dev, b);
+         if (kind == 0) {
+            b->query_access = true;
+         } else if (kind == 1) {
+            b->barrier_untracked = true;
+         } else {
+            ctx->timestamps = &fake_ts;
+            p_atomic_set(&ctx->uses_timestamp_queries, 1);
+         }
+         agx_flush_batch(ctx, b);
+         agx_submit_pending(ctx);
+         p_atomic_set(&ctx->uses_timestamp_queries, 0);
+         ctx->timestamps = saved_ts;
+         CHECK(coalesced_calls == 1 && coalesced_log[0].computes == 1);
+         CHECK(!(coalesced_log[0].compute_flags[0] &
+                 DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS));
+         agx_sync_all(ctx, "explicit barriers test 5b");
+      }
+
+      /* 5c. Feature absent -> clear. */
+      dev->params.features =
+         saved_features & ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      coalesced_calls = 0;
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      add_dummy_m5_dispatch(dev, b);
+      agx_flush_batch(ctx, b);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].computes == 1);
+      CHECK(!(coalesced_log[0].compute_flags[0] &
+              DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS));
+      agx_sync_all(ctx, "explicit barriers test 5c");
+   }
+
+   /* 6. M5 multi-dispatch & direct-submit compute barriers. */
+   if (agx_m5_render_resources(dev)) {
+      dev->params.features =
+         saved_features | DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+
+      /* 6a. Coalesced 2-dispatch M5 compute reading R0 (with disjoint R1):
+       * dispatch 0 waits on R0 (vdm=1, cdm=NONE); dispatch 1 chains on
+       * dispatch 0 (cdm=1) with vdm=NONE (not 0!). */
+      coalesced_calls = 0;
+      struct agx_batch *b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col1), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads(b, agx_resource(col0));
+      struct agx_cdm_dispatch d0 = {.start = 0, .end = 4};
+      struct agx_cdm_dispatch d1 = {.start = 4, .end = 8};
+      util_dynarray_append(&b->cdm_dispatch, d0);
+      util_dynarray_append(&b->cdm_dispatch, d1);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2 &&
+            coalesced_log[0].computes == 2);
+      CHECK(coalesced_log[0].compute_vdm_barriers[0] == 1 &&
+            coalesced_log[0].compute_cdm_barriers[0] == none);
+      CHECK(coalesced_log[0].compute_vdm_barriers[1] == none &&
+            coalesced_log[0].compute_cdm_barriers[1] == 1);
+      agx_sync_all(ctx, "explicit barriers test 6a");
+
+      /* 6b. Direct agx_batch_submit() honors computed vdm/cdm barriers instead
+       * of hardcoding 0, 0 on non-anchored contexts. */
+      hold_submitted = true;
+      coalesced_calls = 0;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      ctx->batch = NULL;
+      agx_batch_submit(ctx, b, NULL, &r);
+
+      /* Disjoint 2-dispatch M5 compute -> NONE, NONE on d0; NONE, 1 on d1. */
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(buf0), 0);
+      util_dynarray_append(&b->cdm_dispatch, d0);
+      util_dynarray_append(&b->cdm_dispatch, d1);
+      ctx->batch = NULL;
+      agx_batch_submit(ctx, b, &c, NULL);
+
+      /* Conflicting 2-dispatch M5 compute reading col0 -> 0, NONE on d0;
+       * NONE, 1 on d1. */
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads(b, agx_resource(col0));
+      util_dynarray_append(&b->cdm_dispatch, d0);
+      util_dynarray_append(&b->cdm_dispatch, d1);
+      ctx->batch = NULL;
+      agx_batch_submit(ctx, b, &c, NULL);
+
+      CHECK(coalesced_calls == 3);
+      CHECK(coalesced_log[1].computes == 2);
+      CHECK(coalesced_log[1].compute_vdm_barriers[0] == none &&
+            coalesced_log[1].compute_cdm_barriers[0] == none);
+      CHECK(coalesced_log[1].compute_vdm_barriers[1] == none &&
+            coalesced_log[1].compute_cdm_barriers[1] == 1);
+      CHECK(coalesced_log[2].computes == 2);
+      CHECK(coalesced_log[2].compute_vdm_barriers[0] == 0 &&
+            coalesced_log[2].compute_cdm_barriers[0] == none);
+      CHECK(coalesced_log[2].compute_vdm_barriers[1] == none &&
+            coalesced_log[2].compute_cdm_barriers[1] == 1);
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 6b");
+   }
+
+   /* 7. agx_flush_resource() preserves inter-frame overlap for disjoint
+    * next-frame passes while keeping per-BO ordering for the flushed resource. */
+   {
+      dev->params.features =
+         saved_features | DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      hold_submitted = true;
+      coalesced_calls = 0;
+
+      /* Use buf0 (takes the non-shareable flush_resource path without
+       * transitioning to AGX_BO_SHARED so no dma-buf prime_fd ioctl runs).
+       * Queue b in pending first so flush_resource() submits it cleanly via
+       * agx_submit_pending() without invoking full render shader compilation. */
+      struct agx_batch *b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(buf0), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      CHECK(coalesced_calls == (direct_only ? 1 : 0));
+      pctx->flush_resource(pctx, buf0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+
+      /* Disjoint next-frame render & compute overlap Frame N without stalling. */
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col1), 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+
+      b = agx_get_compute_batch(ctx);
+      b->initialized = true;
+      agx_batch_writes(b, agx_resource(col0), 0);
+      add_dummy_m5_dispatch(dev, b);
+      agx_batch_queue_or_submit(ctx, b, &c, NULL);
+
+      /* Dependent pass reading the flushed buf0 STILL orders behind Frame N. */
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads(b, agx_resource(buf0));
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      agx_submit_pending(ctx);
+
+      if (direct_only) {
+         CHECK(coalesced_calls == 4);
+         CHECK(coalesced_log[1].render_vdm_barriers[0] == none);
+         CHECK(coalesced_log[2].compute_vdm_barriers[0] == 0);
+         CHECK(coalesced_log[3].render_vdm_barriers[0] == 0);
+      } else {
+         CHECK(coalesced_calls == 2 && coalesced_log[1].renders == 2 &&
+               coalesced_log[1].computes == 1);
+         CHECK(coalesced_log[1].render_vdm_barriers[0] == none &&
+               coalesced_log[1].render_cdm_barriers[0] == none);
+         CHECK(coalesced_log[1].compute_vdm_barriers[0] == none &&
+               coalesced_log[1].compute_cdm_barriers[0] == none);
+         CHECK(coalesced_log[1].render_vdm_barriers[1] == 0);
+      }
+      hold_submitted = false;
+      agx_sync_all(ctx, "explicit barriers test 7");
+   }
+
+   pipe_resource_reference(&col0, NULL);
+   pipe_resource_reference(&col1, NULL);
+   pipe_resource_reference(&col_big, NULL);
+   pipe_resource_reference(&zs0, NULL);
+   pipe_resource_reference(&buf0, NULL);
+   dev->ops.submit = saved_submit;
+   dev->params.features = saved_features;
+   dev->params.max_commands_per_submission = saved_max_cmds;
+   dev->params.max_attachments = saved_max_att;
+   dev->ordered_partial_renders_compute = saved_ordered_cdm;
+   pctx->destroy(pctx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4783,6 +5652,10 @@ main(int argc, char **argv)
    }
    if (argc == 2 && !strcmp(argv[1], "zls-depth-only")) {
       run_zls_depth_only_checks(screen);
+      goto done;
+   }
+   if (argc == 2 && !strcmp(argv[1], "explicit-barriers")) {
+      run_explicit_barrier_checks(screen);
       goto done;
    }
 

@@ -1251,6 +1251,23 @@ if with_tests and with_tools.contains('drm-shim')
     env : ['ASAHI_SHIM_CHIP=g17s-kernel'],
     suite : ['asahi'],
   )
+  foreach run : [
+    ['g13g', []],
+    ['g15s', []],
+    ['g16g', []],
+    ['g17p', []],
+    ['g17s-kernel', []],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
+  ]
+    test(
+      'asahi-' + run[0] + '-gallium-explicit-barriers',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim,
+              asahi_submit_test, 'explicit-barriers'],
+      env : ['ASAHI_SHIM_CHIP=' + run[0], 'MESA_SHADER_CACHE_DISABLE=true'] + run[1],
+      suite : ['asahi'],
+    )
+  endforeach
   foreach profile, sync_env : {
     'g17s-kernel' : ['ASAHI_SHIM_CHIP=g17s-kernel'],
     't6041' : ['ASAHI_SHIM_CHIP=t6041'],
