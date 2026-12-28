@@ -19260,8 +19260,16 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
     * immutable data address actually changes.  In particular, equivalent
     * shader objects must not clone the root and invalidate both native IOTO
     * programs merely because their API handles differ. */
+   /* A mesh shader's blob takes the vertex shader's slot
+    * (hk_nir_lower_descriptors.c lower_load_constant). */
+   const struct hk_shader *vs_const_shader =
+      gfx->shaders[MESA_SHADER_MESH]
+         ? (hk_mesh_sw_active(cmd)
+               ? hk_sw_mesh_variant(gfx->shaders[MESA_SHADER_MESH])
+               : hk_any_variant(gfx->shaders[MESA_SHADER_MESH]))
+         : hk_any_variant(gfx->shaders[MESA_SHADER_VERTEX]);
    const uint64_t vs_constant_data_addr = hk_cmd_upload_constants(
-      cmd, hk_any_variant(gfx->shaders[MESA_SHADER_VERTEX]), MESA_SHADER_VERTEX);
+      cmd, vs_const_shader, MESA_SHADER_VERTEX);
    const uint64_t fs_constant_data_addr =
       hk_cmd_upload_constants(cmd, fs, MESA_SHADER_FRAGMENT);
    if (desc->root.draw.vs_constant_data_addr != vs_constant_data_addr) {
