@@ -128,6 +128,10 @@ static struct test {
    uint32_t wto_col_mask;
    /* Link raygen and miss shaders with hit groups from another library. */
    bool libraries;
+   /* Subtree hoisting / boundary outlier peeling test mode. */
+   bool subtree_hoist;
+   bool subtree_stub_at_end;
+   unsigned subtree_mat_count;
 } test;
 
 static uint32_t ahit_side_effect;
@@ -631,6 +635,62 @@ __wrap_vk_pipeline_shader_stage_to_nir(
 {
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->stage);
    nir_builder b = nir_builder_init_simple_shader(stage, nir_options, "stage");
+   if (test.subtree_hoist) {
+      if (stage == MESA_SHADER_RAYGEN) {
+         nir_variable *p = create_payload(&b, nir_var_shader_call_data_out);
+         nir_def *x = nir_channel(&b, nir_load_ray_launch_id(&b), 0);
+         set(&b, p, 0, nir_imm_int(&b, 0));
+         nir_def *flags = nir_imm_int(&b, OPAQUE);
+         nir_def *sbt_off = x;
+         nir_def *origin = nir_vec3(&b, nir_imm_int(&b, 2),
+                                    nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_def *dir = nir_vec3(&b, nir_imm_float(&b, 0.0f),
+                                 nir_imm_float(&b, 0.0f),
+                                 nir_imm_float(&b, 1.0f));
+         nir_trace_ray(&b, nir_imm_int64(&b, 0x100000000ull), flags,
+                       nir_imm_int(&b, 0xff), sbt_off, nir_imm_int(&b, 0),
+                       nir_imm_int(&b, 0), origin,
+                       nir_imm_float(&b, 0.0f), dir,
+                       nir_imm_float(&b, 100.0f),
+                       &nir_build_deref_var(&b, p)->def);
+         nir_def *out = get(&b, p, 0);
+         nir_store_global(&b, out, nir_imm_int64(&b, (uintptr_t)&result),
+                          .align_mul = 4);
+      } else if (stage == MESA_SHADER_MISS) {
+         nir_variable *p = create_payload(&b, nir_var_shader_call_data_in);
+         set(&b, p, 0, nir_imm_int(&b, 0xdeadbeefu));
+      } else if (stage == MESA_SHADER_CLOSEST_HIT) {
+         nir_variable *p = create_payload(&b, nir_var_shader_call_data_in);
+         const unsigned which = (unsigned)atoi(info->pName);
+         const unsigned stub_id =
+            test.subtree_stub_at_end ? test.subtree_mat_count : 0;
+         if (which == stub_id) {
+            /* Stub arm: reads ONLY instance_custom_index (no prim/bary/OTW). */
+            nir_def *ci = nir_load_ray_instance_custom_index(&b);
+            set(&b, p, 0, nir_ixor(&b, ci, nir_imm_int(&b, 0x510bu)));
+         } else {
+            /* Material arm: reads prim_id + barycentrics + full OTW matrix. */
+            nir_def *acc = nir_iadd_imm(&b, nir_load_primitive_id(&b),
+                                        (which + 1u) * 0x100u);
+            nir_variable *attr = nir_variable_create(
+               b.shader, nir_var_ray_hit_attrib, glsl_vec2_type(), "bary");
+            nir_def *bary = nir_load_var(&b, attr);
+            acc = nir_ixor(&b, acc, nir_channel(&b, bary, 0));
+            acc = nir_iadd(&b, acc, nir_channel(&b, bary, 1));
+            for (unsigned c = 0; c < 4; ++c) {
+               nir_def *col = nir_load_ray_object_to_world(&b, .column = c);
+               for (unsigned r = 0; r < 3; ++r)
+                  acc = nir_iadd(&b, nir_imul_imm(&b, acc, 13),
+                                 nir_channel(&b, col, r));
+            }
+            set(&b, p, 0, acc);
+         }
+      }
+      nir_validate_shader(b.shader, "subtree hoist fixture");
+      ralloc_steal(ctx, b.shader);
+      *out = b.shader;
+      return VK_SUCCESS;
+   }
    if (stage == MESA_SHADER_RAYGEN)
       emit_raygen(&b);
    else if (stage == MESA_SHADER_CALLABLE)
@@ -652,6 +712,7 @@ static nir_shader *kernel;
 /* What the kernel did. */
 struct counts {
    unsigned instrs, iterations, scratch_words, candidates, first_hits, rays;
+   unsigned committed_prim_loads, committed_bary_loads, otw_rel_loads;
 };
 
 struct interp {
@@ -749,8 +810,19 @@ run_ray_query(struct interp *s, nir_intrinsic_instr *intr, nir_const_value *dest
          dest[0].u32 = committed ? s->committed : s->box;
          break;
       case nir_ray_query_value_intersection_primitive_index:
+         if (committed)
+            s->counts.committed_prim_loads++;
          dest[0].u32 = committed ? s->committed_primitive
                                  : primitive(s->origin, s->candidate);
+         break;
+      case nir_ray_query_value_intersection_barycentrics:
+         if (committed)
+            s->counts.committed_bary_loads++;
+         dest[0].u32 = 0x3e800000u; /* 0.25f */
+         dest[1].u32 = 0x3f000000u; /* 0.50f */
+         break;
+      case nir_ray_query_value_intersection_instance_custom_index:
+         dest[0].u32 = test_instance_record[24] & 0xffffffu;
          break;
       case nir_ray_query_value_intersection_t:
          dest[0].f32 = committed && !s->committed ? 100.0f : 1.0f;
@@ -780,10 +852,14 @@ run_intrinsic(struct interp *s, nir_intrinsic_instr *intr)
       dest[0].u64 = (uintptr_t)&s->root;
       break;
    case nir_intrinsic_load_global:
-   case nir_intrinsic_load_global_constant:
-      move((void *)(uintptr_t)as_uint(s, intr->src[0]), dest, intr->def.bit_size,
-           comps, false);
+   case nir_intrinsic_load_global_constant: {
+      const uint64_t addr = as_uint(s, intr->src[0]);
+      if (intr->def.bit_size == 64 && intr->def.num_components == 1 &&
+          addr == (uintptr_t)test_instance_record + 104)
+         s->counts.otw_rel_loads++;
+      move((void *)(uintptr_t)addr, dest, intr->def.bit_size, comps, false);
       break;
+   }
    case nir_intrinsic_load_constant: {
       const uint64_t offset = as_uint(s, intr->src[0]);
       CHECK(offset + intr->def.num_components * intr->def.bit_size / 8 <=
@@ -985,6 +1061,7 @@ struct outcome {
    unsigned size;
    unsigned global_vec4_loads, global_vec3_loads;
    unsigned committed_prim_loads;
+   unsigned otw_rel_loads;
    bool stores_unused_out, stores_unused_in, stores_kept;
 };
 
@@ -1056,6 +1133,16 @@ run_kernel(VkPipeline handle)
                   outcome.global_vec4_loads++;
                else if (intr->def.num_components == 3)
                   outcome.global_vec3_loads++;
+            } else if (intr->intrinsic == nir_intrinsic_load_global &&
+                       intr->def.bit_size == 64 &&
+                       intr->def.num_components == 1 &&
+                       nir_intrinsic_align_mul(intr) == 8) {
+               nir_scalar s = nir_get_scalar(intr->src[0].ssa, 0);
+               if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+                  nir_scalar c = nir_scalar_chase_alu_src(s, 1);
+                  if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) == 104)
+                     outcome.otw_rel_loads++;
+               }
             } else if (intr->intrinsic == nir_intrinsic_rq_load &&
                        nir_intrinsic_committed(intr) &&
                        nir_intrinsic_ray_query_value(intr) ==
@@ -1364,18 +1451,21 @@ check_counts(unsigned depth)
    check_iterations(&o);
    CHECK(o.global_vec3_loads == 0);
    CHECK(o.global_vec4_loads == 6);
+   CHECK(o.otw_rel_loads == 1);
 
    test.otw_col_mask = 1u << 3;
    o = report("native otw single col 3");
    check_iterations(&o);
    CHECK(o.global_vec3_loads == 0);
    CHECK(o.global_vec4_loads == 2);
+   CHECK(o.otw_rel_loads == 1);
 
    test.otw_col_mask = 1u << 1;
    o = report("native otw single col 1");
    check_iterations(&o);
    CHECK(o.global_vec3_loads == 0);
    CHECK(o.global_vec4_loads == 4);
+   CHECK(o.otw_rel_loads == 1);
    /* Both closest-hit stages read primitive_id: common hit-field hoisting must
     * emit a single committed primitive_index load before the CHIT switch. */
    CHECK(o.committed_prim_loads == 1);
@@ -1780,6 +1870,186 @@ check_payloads(void)
    check_payload(false, true, false, false, 0x3ff, 0xff);
 }
 
+static void
+check_subtree_hoist(unsigned depth)
+{
+   static const uint32_t code[5] = {SpvMagicNumber, 0x00010400, 0, 1, 0};
+   static const char *const names[7] = {"0", "1", "2", "3", "4", "5", "6"};
+   const unsigned mat_count = 6;
+   const unsigned total_hits = mat_count + 1;
+
+   for (unsigned stub_at_end = 0; stub_at_end < 2; ++stub_at_end) {
+      reset(depth);
+      test.subtree_hoist = true;
+      test.subtree_stub_at_end = stub_at_end != 0;
+      test.subtree_mat_count = mat_count;
+
+      VkShaderModule module;
+      const VkShaderModuleCreateInfo module_info = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(code), .pCode = code,
+      };
+      CHECK(vk_common_CreateShaderModule(hk_device_to_handle(&dev),
+                                         &module_info, NULL, &module) ==
+            VK_SUCCESS);
+
+      const uint32_t none = VK_SHADER_UNUSED_KHR;
+      VkPipelineShaderStageCreateInfo stages[2 + 7];
+      VkRayTracingShaderGroupCreateInfoKHR groups[2 + 7];
+      unsigned sc = 0, gc = 0;
+      stages[sc] = (VkPipelineShaderStageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+         .module = module, .pName = "0",
+      };
+      groups[gc++] = (VkRayTracingShaderGroupCreateInfoKHR){
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = sc++, .closestHitShader = none,
+         .anyHitShader = none, .intersectionShader = none,
+      };
+      stages[sc] = (VkPipelineShaderStageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_MISS_BIT_KHR,
+         .module = module, .pName = "0",
+      };
+      groups[gc++] = (VkRayTracingShaderGroupCreateInfoKHR){
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = sc++, .closestHitShader = none,
+         .anyHitShader = none, .intersectionShader = none,
+      };
+      for (unsigned i = 0; i < total_hits; ++i) {
+         stages[sc] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+            .module = module, .pName = names[i],
+         };
+         groups[gc++] = (VkRayTracingShaderGroupCreateInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+            .generalShader = none, .closestHitShader = sc++,
+            .anyHitShader = none, .intersectionShader = none,
+         };
+      }
+
+      kernel = NULL;
+      const VkRayTracingPipelineCreateInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+         .stageCount = sc, .pStages = stages,
+         .groupCount = gc, .pGroups = groups,
+         .maxPipelineRayRecursionDepth = depth,
+         .layout = vk_pipeline_layout_to_handle(layout),
+      };
+      const VkPipeline handle = create(&info);
+      CHECK(kernel);
+      nir_validate_shader(kernel, "subtree hoist kernel");
+
+      unsigned prim_loads = 0, bary_loads = 0, otw_rel_loads = 0;
+      nir_function_impl *impl = nir_shader_get_entrypoint(kernel);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_rq_load &&
+                nir_intrinsic_committed(intr)) {
+               const nir_ray_query_value v =
+                  nir_intrinsic_ray_query_value(intr);
+               if (v == nir_ray_query_value_intersection_primitive_index)
+                  prim_loads++;
+               else if (v == nir_ray_query_value_intersection_barycentrics)
+                  bary_loads++;
+            } else if (intr->intrinsic == nir_intrinsic_load_global &&
+                       intr->def.bit_size == 64 &&
+                       intr->def.num_components == 1 &&
+                       nir_intrinsic_align_mul(intr) == 8) {
+               nir_scalar s = nir_get_scalar(intr->src[0].ssa, 0);
+               if (nir_scalar_is_alu(s) &&
+                   nir_scalar_alu_op(s) == nir_op_iadd) {
+                  nir_scalar c = nir_scalar_chase_alu_src(s, 1);
+                  if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) == 104)
+                     otw_rel_loads++;
+               }
+            }
+         }
+      }
+      /* Outlier stub at boundary must be peeled so all 6 material arms share
+       * exactly one primitive_id, one barycentrics, and one OTW base load. */
+      CHECK(prim_loads == 1);
+      CHECK(bary_loads == 1);
+      CHECK(otw_rel_loads == 1);
+
+      /* Execute every hit group (stub + all 6 material arms) through the NIR
+       * interpreter and verify both bit-exact outputs and zero speculative
+       * loads on the stub arm. */
+      const struct hk_ray_tracing_pipeline *pipeline =
+         hk_ray_tracing_pipeline_from_handle(handle);
+      uint8_t records[2 + 7][64] = {0};
+      for (unsigned i = 0; i < pipeline->group_count; ++i) {
+         memcpy(records[i], &pipeline->groups[i].handle,
+                sizeof(pipeline->groups[i].handle));
+      }
+      const VkTraceRaysIndirectCommand2KHR command = {
+         .raygenShaderRecordAddress = (uintptr_t)records[0],
+         .raygenShaderRecordSize = 64,
+         .missShaderBindingTableAddress = (uintptr_t)records[1],
+         .missShaderBindingTableSize = 64, .missShaderBindingTableStride = 64,
+         .hitShaderBindingTableAddress = (uintptr_t)records[2],
+         .hitShaderBindingTableSize = total_hits * 64,
+         .hitShaderBindingTableStride = 64,
+         .width = total_hits, .height = 1, .depth = 1,
+      };
+      nir_index_ssa_defs(impl);
+      struct interp *s = calloc(1, sizeof(*s));
+      CHECK(s);
+      s->vals = calloc(impl->ssa_alloc, sizeof(*s->vals));
+      CHECK(s->vals);
+      const unsigned stub_id = stub_at_end ? mat_count : 0;
+      CHECK(triangles(2) > 0);
+      const uint32_t expected_prim = primitive(2, triangles(2) - 1);
+      for (unsigned x = 0; x < total_hits; ++x) {
+         memset(s->scratch, 0xa5, sizeof(s->scratch));
+         memset(s->vals, 0xa5, impl->ssa_alloc * sizeof(*s->vals));
+         memset(&s->counts, 0, sizeof(s->counts));
+         s->root.cs.trace_rays_addr = (uintptr_t)&command;
+         s->workgroup[0] = x / 8;
+         s->local_index = x % 8;
+         s->jumping = false;
+         result = 0;
+         run_list(s, &impl->body);
+         if (x == stub_id) {
+            const uint32_t expected =
+               (test_instance_record[24] & 0xffffffu) ^ 0x510bu;
+            CHECK(result == expected);
+            /* Stub arm must not speculatively load prim, bary, or OTW base. */
+            CHECK(s->counts.committed_prim_loads == 0);
+            CHECK(s->counts.committed_bary_loads == 0);
+            CHECK(s->counts.otw_rel_loads == 0);
+         } else {
+            uint32_t expected =
+               (expected_prim + (x + 1u) * 0x100u) ^ 0x3e800000u;
+            expected += 0x3f000000u;
+            for (unsigned c = 0; c < 4; ++c) {
+               for (unsigned r = 0; r < 3; ++r)
+                  expected = expected * 13u + test_otw_words[c * 3 + r];
+            }
+            CHECK(result == expected);
+            CHECK(s->counts.committed_prim_loads == 1);
+            CHECK(s->counts.committed_bary_loads == 1);
+            CHECK(s->counts.otw_rel_loads == 1);
+         }
+      }
+      free(s->vals);
+      free(s);
+      ralloc_free(kernel);
+      kernel = NULL;
+      destroy(handle);
+      vk_common_DestroyShaderModule(hk_device_to_handle(&dev), module, NULL);
+   }
+   test.subtree_hoist = false;
+}
+
 static void VKAPI_CALL
 get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *props)
 {
@@ -1825,6 +2095,7 @@ main(void)
    memset(test_instance_record, 0, sizeof(test_instance_record));
    memcpy((uint8_t *)test_instance_record + 16, test_wto_words,
           sizeof(test_wto_words));
+   test_instance_record[24] = 0x00123456u; /* custom_index at +96 */
    const uint64_t otw_rel = 128;
    memcpy((uint8_t *)test_instance_record + 104, &otw_rel, sizeof(otw_rel));
    memcpy((uint8_t *)test_instance_record + 128, test_otw_words,
@@ -1837,6 +2108,8 @@ main(void)
       dev.gen1_native_rq = gen1;
 
       /* Inlined, and with continuations. */
+      check_subtree_hoist(1);
+      check_subtree_hoist(4);
       check_counts(1);
       check_counts(4);
       check_gates(1);
