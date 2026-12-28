@@ -67,16 +67,63 @@ enum hk_cover_write_cause {
    HK_COVER_WRITE_IMAGE,
 };
 
+enum hk_cover_retire_reason {
+   HK_COVER_RETIRE_UNKNOWN = 0,
+   HK_COVER_RETIRE_DEV_BUDGET,
+   HK_COVER_RETIRE_BO_BYTES,
+   HK_COVER_RETIRE_BO_ENTRIES,
+   HK_COVER_RETIRE_OVERLAP_COPY,
+   HK_COVER_RETIRE_GPU_WRITE,
+   HK_COVER_RETIRE_HOST_MAP,
+   HK_COVER_RETIRE_UPDATE,
+   HK_COVER_RETIRE_FILL,
+   HK_COVER_RETIRE_DEPENDENCY,
+   HK_COVER_RETIRE_STAGING_FAIL,
+   HK_COVER_RETIRE_COUNT,
+};
+
+static inline const char *
+hk_cover_retire_reason_name(enum hk_cover_retire_reason reason)
+{
+   switch (reason) {
+   case HK_COVER_RETIRE_DEV_BUDGET:   return "retired_dev_budget";
+   case HK_COVER_RETIRE_BO_BYTES:     return "retired_bo_bytes";
+   case HK_COVER_RETIRE_BO_ENTRIES:   return "retired_bo_entries";
+   case HK_COVER_RETIRE_OVERLAP_COPY: return "retired_overlap_copy";
+   case HK_COVER_RETIRE_GPU_WRITE:    return "retired_gpu_write";
+   case HK_COVER_RETIRE_HOST_MAP:     return "retired_host_map";
+   case HK_COVER_RETIRE_UPDATE:       return "retired_update";
+   case HK_COVER_RETIRE_FILL:         return "retired_fill";
+   case HK_COVER_RETIRE_DEPENDENCY:   return "retired_dependency";
+   case HK_COVER_RETIRE_STAGING_FAIL: return "retired_staging_fail";
+   default:                           return "retired_unknown";
+   }
+}
+
+#define HK_COVER_RETIRE_LOG_MAX 32
+struct hk_cover_retire_note {
+   uint64_t lo, hi;
+   uint32_t orig_size;
+   uint8_t reason;   /* enum hk_cover_retire_reason */
+   uint8_t priority; /* 2=quad/used, 1=structural, 0=bulk bo_entries/bo_bytes */
+};
+
 /* Immutable upload snapshots and write-only markers owned by the allocation.
  * A submit, command buffer copy list, or active reader holds a temporary
  * reference because the allocation may reclaim or free shadows at any time. */
 #define HK_COVER_COPY_MAX            (256 * 1024)
 #define HK_COVER_SMALL_COPY_MAX      256
+#define HK_COVER_TINY_VB_MAX         64
 #define HK_COVER_DEVICE_BUDGET       (8 * 1024 * 1024)
 #define HK_COVER_SHADOW_BUDGET       (256 * 1024)
-#define HK_COVER_SMALL_SHADOW_BUDGET (128 * 1024)
-#define HK_COVER_LARGE_SHADOW_MAX    64
-#define HK_COVER_SMALL_SHADOW_MAX    1024
+#define HK_COVER_SMALL_SHADOW_BUDGET (512 * 1024)
+#define HK_COVER_LARGE_SHADOW_MAX    128
+#define HK_COVER_SMALL_SHADOW_MAX    4096
+#define HK_COVER_SMALL_QUAD_FLOOR    64
+#define HK_COVER_SMALL_QUAD_BYTES    (16 * 1024)
+#define HK_COVER_DST_VB              (1u << 0)
+#define HK_COVER_DST_IB              (1u << 1)
+#define HK_COVER_DST_XFER            (1u << 2)
 struct hk_cover_shadow {
    struct hk_cover_shadow *next, *submit_next, *claim_next;
    struct hk_device *dev;
@@ -91,6 +138,9 @@ struct hk_cover_shadow {
    bool marker; /* Ordered transfer with no known bytes. */
    bool rewritten; /* Only the writing queue may consume until retired. */
    bool invalid; /* Sticky under shader_reach.lock, even before publication. */
+   bool quad_candidate; /* Atomic. Payload matches canonical cover quad/tri or tiny IB. */
+   uint8_t dst_flags; /* HK_COVER_DST_{VB,IB} bitmask. */
+   uint8_t invalid_cause; /* enum hk_cover_retire_reason, under shader_reach.lock. */
    uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
    uint8_t data[];
 };
@@ -211,6 +261,11 @@ struct hk_device_memory {
     * for reclaimed ranges. */
    struct util_dynarray cover_retired_ranges;
    struct hk_cover_shadow *cover_shadows; /* Same lock. */
+   bool cover_has_shadows; /* Atomic hint: true while cover_shadows != NULL. */
+   uint8_t cover_retire_log_count;
+   uint8_t cover_retire_log_cursor;
+   uint32_t cover_retire_reason_counts[HK_COVER_RETIRE_COUNT];
+   struct hk_cover_retire_note cover_retire_log[HK_COVER_RETIRE_LOG_MAX];
    bool cover_transient; /* Atomic. Host-visible copy destinations in this BO. */
    bool cover_private; /* Only a shadow can supply bytes, never a CPU map. */
    const char *cover_reject; /* Immutable after insertion in cover_inputs. */
@@ -386,8 +441,17 @@ const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
 bool hk_cover_range_fully_written_locked(const struct hk_device_memory *mem,
                                          uint64_t offset, uint64_t size);
+bool hk_cover_retired_range_note_locked_ex(struct hk_device_memory *mem,
+                                           uint64_t offset, uint64_t size,
+                                           enum hk_cover_retire_reason reason,
+                                           bool priority);
 bool hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
                                         uint64_t offset, uint64_t size);
+enum hk_cover_retire_reason
+hk_cover_retired_range_reason_locked(const struct hk_device_memory *mem,
+                                     uint64_t offset, uint64_t size,
+                                     uint64_t *orig_off_out,
+                                     uint32_t *orig_sz_out);
 bool hk_cover_retired_range_overlaps_locked(const struct hk_device_memory *mem,
                                             uint64_t offset, uint64_t size);
 void hk_cover_address_write_ex(struct hk_device *dev, uint64_t addr,

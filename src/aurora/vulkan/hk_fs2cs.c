@@ -3985,6 +3985,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       target_cs = open_cs;
       open_cs->fs2cs_flushed = false;
       open_cs->compute_attachments.complete = false;
+      open_cs->dead_clear_cdm_unknown = true;
       if (vdm_cs->sync.alias_image_render)
          open_cs->sync.alias_image_render = true;
       uint64_t color_att_bloom = 0;
@@ -4071,6 +4072,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       target_cs = cdm_cs;
       cdm_cs->fs2cs_flushed = false;
       cdm_cs->compute_attachments.complete = false;
+      cdm_cs->dead_clear_cdm_unknown = true;
       cmd->sync.kind_override = 0;
       if (vdm_cs->sync.alias_image_render)
          cdm_cs->sync.alias_image_render = true;

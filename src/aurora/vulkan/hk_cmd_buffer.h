@@ -3457,9 +3457,16 @@ struct hk_zclear_layer {
     * attachment layout itself hides storage and no barrier earlier in the
     * pass's CB exposed it. */
    bool layout_hidden;
-   /* A shader ran while layout_hidden was true. */
+   /* A shader ran while layout_hidden or sync_hidden was true. */
    bool hidden_shader;
-   /* Snapshot of dev->image_va_alias_gen when layout_hidden was established. */
+   /* Image was cleared or consumed in VK_IMAGE_LAYOUT_GENERAL while storage-
+    * capable: tracked via 8-stage execution reachability + alias_gen. */
+   bool sync_hidden;
+   uint8_t sync_reach;
+   uint8_t sync_shader_hit;
+   uint8_t sync_reaches_shader;
+   /* Snapshot of dev->image_va_alias_gen when layout_hidden or sync_hidden
+    * was established. */
    bool alias_gen_valid;
    uint64_t alias_gen;
 };
@@ -4169,8 +4176,15 @@ struct hk_cs {
    /* Recording-time barrier/unknown-write watermarks snapshotted when this VDM
     * began (so post-pass barriers in the same CB do not taint it). */
    uint8_t att_only_expose_mark;
+   uint8_t sync_event_mark;
    uint32_t att_only_expose_gen;
+   uint32_t sync_event_overflow_gen;
    uint32_t zclear_unknown_gen;
+   /* True on a CDM stream whose image writes/reads cannot be bounded solely
+    * by compute_attachments + att_only_expose_ranges (FS2CS lowered render
+    * passes or meta compute_attachments list overflow). Application compute
+    * dispatches leave this false and are checked via sync_events/reach. */
+   bool dead_clear_cdm_unknown;
    /* Non-NULL when this standalone/coalesced zero-draw clear VDM is eligible
     * for submit-time stripping if every plane it stores is wholly overwritten
     * before being read. Owned by cmd->cclear.dead_clears. */
@@ -5797,10 +5811,13 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    for (unsigned i = 0; i < b->compute_attachments.count; ++i) {
       const struct drm_asahi_attachment *attachment =
          &b->compute_attachments.list[i];
-      hk_drm_attachment_set_add(&a->compute_attachments,
-                                attachment->pointer, attachment->size);
+      if (!hk_drm_attachment_set_add(&a->compute_attachments,
+                                     attachment->pointer, attachment->size))
+         a->dead_clear_cdm_unknown = true;
    }
    a->compute_attachments.complete &= b->compute_attachments.complete;
+   a->dead_clear_cdm_unknown |=
+      b->dead_clear_cdm_unknown || b->compute_attachments.overflowed;
 
    /* The merged command ends where b ended. It starts where a started; a
     * start stamp b carried was a top-of-pipe write, which any earlier value
@@ -7056,6 +7073,11 @@ struct hk_cmd_buffer {
           * or ATTACHMENT_OPTIMAL) with no subsequent barrier exposing it to
           * non-attachment layouts or overlapping aliases. */
          bool att_layout_only;
+         /* True when cleared in VK_IMAGE_LAYOUT_GENERAL and still in GENERAL
+          * with no non-attachment read exposure or overlapping alias. */
+         bool general_layout;
+         /* 8-stage execution reachability mask while sync_hidden in GENERAL. */
+         uint8_t sync_reach;
          /* True once this kept clear-only VDM has been carried across at least
           * one non-deferred render pass (drawing, FS2CS, or non-deferred empty
           * pass): leave its VDM in place on AGX3B rather than unkeeping it into
@@ -8497,6 +8519,12 @@ void hk_zclear_set_ex(struct hk_cmd_buffer *cmd, const struct hk_image *image,
 void hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
                    unsigned plane, unsigned first, unsigned count,
                    uint32_t value);
+void hk_zclear_note_clear_sync(struct hk_cmd_buffer *cmd,
+                               const struct hk_image *image, unsigned plane,
+                               unsigned first, unsigned count, uint32_t value,
+                               bool exposed, bool layout_hidden,
+                               uint8_t sync_reach, bool hidden_shader,
+                               uint64_t alias_gen, bool alias_gen_valid);
 void hk_zclear_note_clear_ex(struct hk_cmd_buffer *cmd,
                              const struct hk_image *image, unsigned plane,
                              unsigned first, unsigned count, uint32_t value,
@@ -8507,6 +8535,14 @@ void hk_zclear_note_clear(struct hk_cmd_buffer *cmd,
                           const struct hk_image *image, unsigned plane,
                           unsigned first, unsigned count, uint32_t value,
                           bool exposed);
+void hk_zclear_note_clear_aspect_sync(struct hk_cmd_buffer *cmd,
+                                      const struct hk_image *image,
+                                      VkImageAspectFlags aspect, unsigned first,
+                                      unsigned count,
+                                      const VkClearDepthStencilValue *value,
+                                      bool exposed, bool layout_hidden,
+                                      uint8_t sync_reach, bool hidden_shader,
+                                      uint64_t alias_gen, bool alias_gen_valid);
 void hk_zclear_note_clear_aspect_ex(struct hk_cmd_buffer *cmd,
                                     const struct hk_image *image,
                                     VkImageAspectFlags aspect, unsigned first,
@@ -8582,30 +8618,49 @@ hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
    struct hk_zclear_state *z = &cmd->zclear;
    if (!z->enabled)
       return;
+   struct hk_cclear_state *c = &cmd->cclear;
+   const uint8_t reach_mask = hk_csync_stages_reaching_shaders(c);
+   if (likely(z->wrote_shader && !z->layer_count && !c->layer_count &&
+              !cmd->state.deferred_clear_count &&
+              (c->shader_hit_from & reach_mask) == reach_mask))
+      return;
    if (!z->wrote_shader)
       hk_zclear_stat_inc(HK_ZCLEAR_STAT_SHADER);
    z->wrote_shader = true;
+   c->shader_hit_from |= reach_mask;
    for (unsigned i = 0; i < z->layer_count; ++i) {
-      if (z->layers[i].layout_hidden)
+      if (z->layers[i].layout_hidden) {
          z->layers[i].hidden_shader = true;
-      else
+      } else if (z->layers[i].sync_hidden &&
+                 (z->layers[i].sync_reach & HK_CSYNC_SHADERS) == 0) {
+         z->layers[i].hidden_shader = true;
+      } else {
          z->layers[i].exposed = true;
+         z->layers[i].sync_hidden = false;
+      }
    }
-   for (unsigned i = 0; i < cmd->cclear.layer_count; ++i) {
-      if (cmd->cclear.layers[i].layout_hidden)
-         cmd->cclear.layers[i].hidden_shader = true;
-      else
-         cmd->cclear.layers[i].exposed = true;
+   for (unsigned i = 0; i < c->layer_count; ++i) {
+      if (c->layers[i].layout_hidden) {
+         c->layers[i].hidden_shader = true;
+      } else if (c->layers[i].sync_hidden &&
+                 (c->layers[i].sync_reach & HK_CSYNC_SHADERS) == 0) {
+         c->layers[i].hidden_shader = true;
+      } else {
+         c->layers[i].exposed = true;
+         c->layers[i].sync_hidden = false;
+      }
    }
    if (unlikely(cmd->state.deferred_clear_count)) {
       for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
          struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
-         if (e->layout_hidden) {
+         if (e->layout_hidden ||
+             (e->sync_reach != 0 && (e->sync_reach & HK_CSYNC_SHADERS) == 0)) {
             e->zclear_hidden_shader = true;
             e->cclear_hidden_shader = true;
          } else {
             e->zclear_exposed = true;
             e->cclear_exposed = true;
+            e->sync_reach = 0;
          }
       }
    }
@@ -9755,7 +9810,10 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    cs->end = root.cpu + initial_size;
    cs->att_only_expose_mark = cmd->cclear.att_only_expose_count;
    cs->att_only_expose_gen = cmd->cclear.att_only_expose_all_gen;
+   cs->sync_event_mark = cmd->cclear.sync_event_count;
+   cs->sync_event_overflow_gen = cmd->cclear.sync_event_overflow_gen;
    cs->zclear_unknown_gen = cmd->zclear.wrote_unknown_gen;
+   hk_cclear_advance_watermarks(&cmd->cclear);
    if (compute)
       hk_cs_put_host_write_flush(dev, cs);
    list_inithead(&cs->node);
@@ -10861,6 +10919,8 @@ static inline bool
 hk_dead_clear_cs_eligible(const struct hk_cs *cs)
 {
    if (!cs || cs->type != HK_CS_VDM || cs->stats.cmds != 0 ||
+       cs->stats.calls || cs->query_access || cs->query_reset_pending ||
+       cs->timestamp.end.event ||
        !cs->g17p_pass_begins || !cs->g17p_pass_ends ||
        cs->m5_continued_pass || cs->has_conditional_render ||
        cs->tib.nr_samples > 1 || cs->cr.layers != 1 ||
