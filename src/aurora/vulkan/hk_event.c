@@ -1009,6 +1009,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
@@ -1096,6 +1097,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
@@ -1145,6 +1147,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    hk_copy_pending_drain(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);

@@ -944,6 +944,13 @@ struct hk_sync_stream {
    uint32_t cdm_pure_opt_img_cmds;
    uint8_t cdm_write_img_dims;
    bool cdm_pure_opt_img_poisoned;
+   /* Exact CDM image access bloom tracking (reads + writes): when
+    * cdm_img_access_cmds == cs->stats.cmds, every launch in this CDM stream
+    * recorded its accessed-image bloom in cdm_img_access_bloom; otherwise
+    * any unrecorded launch (meta, transfer, FS2CS, AS build, RT) makes the
+    * effective bloom UINT64_MAX. */
+   uint32_t cdm_img_access_cmds;
+   uint64_t cdm_img_access_bloom;
    /* For a render: its vertex half takes every HK_SYNC_GFX_IMG wait, never
     * narrowed by excl_atts: set by hk_sync_vertex_images() and
     * hk_sync_vertex_exec() (memory writes, transform feedback, software
@@ -1176,8 +1183,16 @@ struct hk_sync_cdm_ro_img_barrier {
    /* Exact non-aliased single-plane GPU VA when this slot tracks one image,
     * or 0 when multiple images collided/coalesced into this slot. */
    uint64_t img_va;
+   /* For explicit COMPUTE -> graphics shader-read image barriers
+    * (has_gfx_exec == true): union of effective cdm_img_access_bloom across
+    * unwaited in-CB CDM streams up to cdm_cut (or UINT64_MAX if unknown),
+    * plus img_bloom. Used to preserve Vulkan WAR/WAW execution ordering when
+    * a later render writes an attachment that compute read or wrote. 0 for
+    * omitting-gfx heuristic entries (no graphics execution scope). */
+   uint64_t war_bloom;
    uint16_t cdm_prior;
    uint8_t pending_stages;
+   bool has_gfx_exec;
 };
 
 #define HK_SYNC_MAX_DEF_BUF_BARRIERS 32
@@ -1417,25 +1432,39 @@ struct hk_sync_state {
    /* Monotonic generation incremented whenever frag_img_barriers[] or
     * cdm_ro_img_barriers[] changes, for O(1) draw-time memoization. */
    uint32_t def_img_barrier_gen;
-   /* Bounded deferred table for compute-write -> read-only layout transitions
-    * whose dstStageMask omits graphics stages. Entries stay deferred until a
-    * draw's read_img_bloom or vertex image bloom matches
-    * (hk_sync_frag_images() / hk_sync_vertex_images*()), a meta/out-of-pass
-    * render runs, a later barrier covers their pending stages or transitions
-    * the image out of read-only layout, the table overflows, or
-    * hk_sync_fold_cdm_ro_img_barriers() folds them at command-buffer end. */
+   /* Bounded deferred table for compute -> graphics read-only image barriers
+    * (both explicit COMPUTE -> FRAG/PRE_RASTER shader-read image barriers and
+    * compute-write -> read-only layout transitions whose dstStageMask omits
+    * graphics stages). Entries stay deferred until a draw's read_img_bloom or
+    * vertex image bloom matches (hk_sync_frag_images() /
+    * hk_sync_vertex_images*()), a render conflicts on attachments or writes
+    * external memory, a meta/out-of-pass render or query runs, a later barrier
+    * covers their pending stages or chains through them, the table overflows,
+    * or hk_sync_fold_cdm_ro_img_barriers() folds them at command-buffer end. */
    uint8_t cdm_ro_img_barrier_count;
    uint8_t cdm_ro_img_barrier_frag_count;
    uint8_t cdm_ro_img_barrier_vtx_count;
+   uint8_t cdm_ro_img_barrier_exec_count;
+   uint8_t cdm_ro_img_barrier_frag_exec_count;
    uint16_t cdm_ro_img_barrier_prior;
    uint16_t cdm_ro_img_barrier_frag_prior;
    uint16_t cdm_ro_img_barrier_vtx_prior;
+   uint16_t cdm_ro_img_barrier_exec_prior;
+   uint16_t cdm_ro_img_barrier_frag_exec_prior;
    uint64_t cdm_ro_img_barrier_bloom;
    uint64_t cdm_ro_img_barrier_frag_bloom;
    uint64_t cdm_ro_img_barrier_vtx_bloom;
    struct hk_cs *cdm_ro_img_barrier_max_cdm;
    struct hk_cs *cdm_ro_img_barrier_frag_max_cdm;
    struct hk_cs *cdm_ro_img_barrier_vtx_max_cdm;
+   struct hk_cs *cdm_ro_img_barrier_exec_max_cdm;
+   struct hk_cs *cdm_ro_img_barrier_frag_exec_max_cdm;
+   /* Bloom of images with an in-CB layout transition while compute work was
+    * pending, plus the latest CDM stream present when recorded, so deferred
+    * COMPUTE -> graphics read-only image barriers still check WAR against
+    * attachment-optimal renders after an intervening layout transition. */
+   uint64_t cdm_att_transition_bloom;
+   struct hk_cs *cdm_att_transition_cdm;
    /* Bloom of images transitioned via a VkImageMemoryBarrier2 whose own
     * stages did not force an unnarrowed GFX -> GFX_FRAG VDM wait (e.g.,
     * srcStageMask = NONE or attachment-only paired with a color-attachment
