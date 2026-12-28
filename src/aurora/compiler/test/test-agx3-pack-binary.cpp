@@ -40797,3 +40797,74 @@ TEST_F(AGX3PackBinary, AGX3CFcmpselAbsNegAndFiniteChecksEndToEndNir)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(AGX3PackBinary, AGX3BFragmentFixedGradientStagingAvoidsBank0Conflict)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G15S}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      agx_device_key_set_target(&key.dev, chip);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 64;
+
+      /* First: relocatable 2D AUTO_LOD sample. Because a fixed bank-0 2D
+       * LOD_GRAD sample follows in the same block, fixed_gradient_staging
+       * reserves banks 0..DDY_Y+1 so the relocatable sample allocates above
+       * bank 0 and the gradient sample's staging COPY needs zero wait. */
+      agx_index coord0 = agx_register(16, AGX_SIZE_32);
+      coord0.channels_m1 = 1;
+      agx_index dst0 = agx_register(32, AGX_SIZE_32);
+      dst0.channels_m1 = 3;
+      agx_texture_sample_to(b, dst0, coord0, agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0),
+                            agx_immediate(0), agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 15, false, false, false,
+                            AGX_GATHER_NONE, false);
+
+      agx_index coord1 = agx_register(20, AGX_SIZE_32);
+      coord1.channels_m1 = 1;
+      agx_index grad = agx_register(24, AGX_SIZE_32);
+      grad.channels_m1 = 3;
+      agx_index dst1 = agx_register(40, AGX_SIZE_32);
+      dst1.channels_m1 = 3;
+      agx_texture_sample_to(b, dst1, coord1, grad, agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 15, false, false,
+                            false, AGX_GATHER_NONE, false);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      /* Sample 0 must allocate above the reserved fixed gradient banks rather
+       * than bank 0, and sample 1's bank-0 coordinate staging COPY (r20 -> s0)
+       * must issue with wait_mask=0 rather than waiting on slot 1. */
+      uint8_t sample0_bank0[AGX3_TEX_COPY_MAX_LENGTH], s0len = 0;
+      ASSERT_TRUE(agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 16, 1,
+                                            0u, false, false, sample0_bank0,
+                                            &s0len));
+      EXPECT_EQ(std::search(code.begin(), code.end(), sample0_bank0,
+                            sample0_bank0 + s0len),
+                code.end());
+
+      bool found_stage0_nowait = false;
+      bool found_stage0_wait = false;
+      for (uint8_t slot = 0; slot < 8; ++slot) {
+         uint8_t copy[AGX3_TEX_COPY_MAX_LENGTH], len = 0;
+         if (agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 20, slot, 0u,
+                                       false, false, copy, &len) &&
+             std::search(code.begin(), code.end(), copy, copy + len) !=
+                code.end())
+            found_stage0_nowait = true;
+         if (agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 20, slot,
+                                       1u << 1, false, false, copy, &len) &&
+             std::search(code.begin(), code.end(), copy, copy + len) !=
+                code.end())
+            found_stage0_wait = true;
+      }
+      EXPECT_TRUE(found_stage0_nowait);
+      EXPECT_FALSE(found_stage0_wait);
+   }
+}

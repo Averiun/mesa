@@ -20148,14 +20148,19 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
        * not wait for them: Apple's RGSS terrain fragment puts its eight
        * explicit-LOD samples at banks 16..79 and the gradient sample at 0. */
       unsigned fixed_gradient_staging = 0;
-      if (enc == AGX_ISA_ENCODING_AGX3C && ctx->stage == MESA_SHADER_FRAGMENT) {
+      if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+          ctx->stage == MESA_SHADER_FRAGMENT) {
          agx_foreach_instr_in_block(block, J) {
             if (J->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(J) &&
                 J->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
-                (ctx->key->dev.emit_agx3d || !agx3_m5_banked_2d_grad(J))) {
+                (enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d ||
+                 !agx3_m5_banked_2d_grad(J))) {
+               const bool grad_3d =
+                  J->dim == AGX_DIM_3D || J->dim == AGX_DIM_CUBE ||
+                  J->dim == AGX_DIM_CUBE_ARRAY;
                fixed_gradient_staging = MAX2(fixed_gradient_staging,
-                  (J->dim == AGX_DIM_3D ? AGX3_TEX_GRADIENT_BANK_DDY_Z
-                                        : AGX3_TEX_GRADIENT_BANK_DDY_Y) + 2);
+                  (grad_3d ? AGX3_TEX_GRADIENT_BANK_DDY_Z
+                           : AGX3_TEX_GRADIENT_BANK_DDY_Y) + 2);
             }
          }
       }
