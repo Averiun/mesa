@@ -36172,6 +36172,349 @@ TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineTextureLoopAndHazardsAGX3C)
    }
 }
 
+/* Balanced conditional ST_VARY (identical slot sets in both then and else arms,
+ * including nested 2-deep if/else and same-block JMP_EXEC_NONE_AFTER forward
+ * skip in else) packs cleanly under early_vertex_outputs across AGX3B, AGX3C,
+ * and AGX3D, folding arm-end UVSW scoreboard waits into cndef/cndend without
+ * band-r0 wait carriers or spurious CF drains. */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsBalancedConditionalAGX3B3C3D)
+{
+   auto count_agx3_ops = [](enum agx_isa_encoding enc,
+                            const std::vector<uint8_t> &code,
+                            unsigned *uvsw_out, unsigned *band_out,
+                            unsigned *cndef_wait_out,
+                            unsigned *cndend_wait_out) {
+      const agx3_table *tbl =
+         enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table : &agx3c_table;
+      unsigned uvsw = 0, band = 0, cndef_w = 0, cndend_w = 0;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            enc == AGX_ISA_ENCODING_AGX3B
+               ? agx3b_instr_length(code.data() + at, code.size() - at, NULL)
+               : agx3c_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(tbl, code.data() + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = tbl->forms[form].mnemonic;
+            if (mn == AGX3_MN_uvsw)
+               uvsw++;
+            else if (mn == AGX3_MN_bit_and)
+               band++;
+            else if (mn == AGX3_MN_cndef) {
+               const unsigned slots = enc == AGX_ISA_ENCODING_AGX3B ? 6 : 8;
+               for (unsigned s = 0; s < slots; ++s) {
+                  if (f[4 + s]) {
+                     cndef_w++;
+                     break;
+                  }
+               }
+            } else if (mn == AGX3_MN_cndend) {
+               const unsigned slots = enc == AGX_ISA_ENCODING_AGX3B ? 6 : 8;
+               for (unsigned s = 0; s < slots; ++s) {
+                  if (f[2 + s]) {
+                     cndend_w++;
+                     break;
+                  }
+               }
+            }
+         }
+         at += len;
+      }
+      *uvsw_out = uvsw;
+      *band_out = band;
+      *cndef_wait_out = cndef_w;
+      *cndend_wait_out = cndend_w;
+   };
+
+   auto build_balanced_2deep = [&](enum agx_isa_encoding enc) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *outer_then = agx_test_block(b->shader);
+      agx_block *inner_then = agx_test_block(b->shader);
+      agx_block *inner_else = agx_test_block(b->shader);
+      agx_block *inner_merge = agx_test_block(b->shader);
+      agx_block *outer_else = agx_test_block(b->shader);
+      agx_block *outer_merge = agx_test_block(b->shader);
+
+      /* Live load across the outer diamond to ensure CF joins keep it live
+       * without spurious CF drains when arm-end UVSW waits fold into CF ops. */
+      agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, outer_else);
+      agx_jmp_exec_none(b, outer_else);
+      agx_block_add_successor(entry, outer_then);
+      agx_block_add_successor(entry, outer_else);
+
+      /* Outer then: nested if/else writing slots 0..3 in both arms. */
+      agx_builder otb = agx_init_builder(b->shader, agx_after_block(outer_then));
+      agx_if_icmp(&otb, agx_register(2, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, inner_else);
+      agx_jmp_exec_none(&otb, inner_else);
+      agx_block_add_successor(outer_then, inner_then);
+      agx_block_add_successor(outer_then, inner_else);
+
+      agx_builder itb = agx_init_builder(b->shader, agx_after_block(inner_then));
+      for (unsigned c = 0; c < 4; ++c)
+         agx_st_vary(&itb, agx_immediate(c), agx_register(4 + 2 * c, AGX_SIZE_32));
+      agx_block_add_successor(inner_then, inner_else);
+
+      agx_builder ieb = agx_init_builder(b->shader, agx_after_block(inner_else));
+      agx_else_fcmp(&ieb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    inner_merge);
+      /* Same-block JMP_EXEC_NONE_AFTER forward skip to pop_exec must NOT be
+       * misclassified as a loop backedge! */
+      agx_jmp_exec_none_after(&ieb, inner_else);
+      for (unsigned c = 0; c < 4; ++c)
+         agx_st_vary(&ieb, agx_immediate(c), agx_register(12, AGX_SIZE_32));
+      agx_pop_exec(&ieb, 1);
+      agx_block_add_successor(inner_else, inner_merge);
+
+      agx_builder imb = agx_init_builder(b->shader, agx_after_block(inner_merge));
+      agx_fadd_to(&imb, agx_register(24, AGX_SIZE_32),
+                  agx_register(12, AGX_SIZE_32), agx_register(14, AGX_SIZE_32));
+      agx_block_add_successor(inner_merge, outer_else);
+
+      agx_builder oeb = agx_init_builder(b->shader, agx_after_block(outer_else));
+      agx_else_fcmp(&oeb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    outer_merge);
+      agx_jmp_exec_none(&oeb, outer_merge);
+      for (unsigned c = 0; c < 4; ++c)
+         agx_st_vary(&oeb, agx_immediate(c), agx_register(14, AGX_SIZE_32));
+      agx_block_add_successor(outer_else, outer_merge);
+
+      agx_builder omb = agx_init_builder(b->shader, agx_after_block(outer_merge));
+      agx_pop_exec(&omb, 1);
+      /* Consume the pre-CF load after the merge + emit unconditional slot 4. */
+      agx_st_vary(&omb, agx_immediate(4), agx_register(20, AGX_SIZE_32));
+      agx_stop(&omb);
+      return b;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      const enum agx_isa_encoding enc =
+         chip == AGX_CHIP_G16G ? AGX_ISA_ENCODING_AGX3B
+                               : AGX_ISA_ENCODING_AGX3C;
+      key.g17p_uvs_reloc_base = 0;
+      key.g17p_uvs_reloc_size = enc == AGX_ISA_ENCODING_AGX3B ? 5 : 0;
+      agx_builder *b = build_balanced_2deep(enc);
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      if (enc == AGX_ISA_ENCODING_AGX3B) {
+         /* 3 balanced arms * 4 slots + 1 unconditional slot = 13 UVSWs. */
+         EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 13u);
+         const uint8_t *relocs =
+            (const uint8_t *)b->shader->agx3_uvs_relocs.data;
+         EXPECT_TRUE(agx3_vary_relocate_uvsw(
+            AGX_ISA_ENCODING_AGX3B, code.data(), code.size(), relocs,
+            b->shader->agx3_uvs_reloc_count, NULL));
+      }
+
+      if (!key.dev.emit_agx3d) {
+         unsigned uvsw = 0, band = 0, cndef_w = 0, cndend_w = 0;
+         count_agx3_ops(enc, code, &uvsw, &band, &cndef_w, &cndend_w);
+         EXPECT_EQ(uvsw, 13u);
+         EXPECT_EQ(band, 0u);
+         EXPECT_GT(cndef_w + cndend_w, 0u);
+      }
+   }
+}
+
+/* Negative guards for balanced conditional early vertex outputs: mismatched
+ * then/else slot sets, duplicate slots before and inside a conditional, and
+ * conditional stores inside loops must all refuse early batching. */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsBalancedConditionalGuards)
+{
+   auto count_agx3c_adj_uvsw = [](const std::vector<uint8_t> &code) {
+      unsigned adj = 0;
+      bool prev = false;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3c_instr_length(code.data() + at, code.size() - at, NULL);
+         EXPECT_GT(len, 0);
+         if (len <= 0)
+            break;
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3c_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         const bool is_uvsw =
+            form >= 0 && agx3c_table.forms[form].mnemonic == AGX3_MN_uvsw;
+         if (is_uvsw && prev)
+            adj++;
+         prev = is_uvsw;
+         at += len;
+      }
+      return adj;
+   };
+
+   /* Guard 1: Mismatched then/else slot sets ({0,1} vs {0,2}). */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      const enum agx_isa_encoding enc =
+         chip == AGX_CHIP_G16G ? AGX_ISA_ENCODING_AGX3B
+                               : AGX_ISA_ENCODING_AGX3C;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, else_blk);
+      agx_jmp_exec_none(b, else_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      agx_st_vary(&tb, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_st_vary(&tb, agx_immediate(1), agx_register(4, AGX_SIZE_32));
+      agx_block_add_successor(then_blk, else_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+      agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    merge_blk);
+      agx_jmp_exec_none(&eb, merge_blk);
+      agx_st_vary(&eb, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_st_vary(&eb, agx_immediate(2), agx_register(6, AGX_SIZE_32));
+      agx_block_add_successor(else_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      for (unsigned c = 3; c < 7; ++c)
+         agx_st_vary(&mb, agx_immediate(c), agx_register(8, AGX_SIZE_32));
+      agx_stop(&mb);
+
+      std::vector<uint8_t> code = pack(b, enc != AGX_ISA_ENCODING_AGX3B);
+      if (enc == AGX_ISA_ENCODING_AGX3B) {
+         EXPECT_TRUE(code.empty());
+      } else {
+         ASSERT_FALSE(code.empty());
+         EXPECT_EQ(count_agx3c_adj_uvsw(code), 0u);
+      }
+   }
+
+   /* Guard 2: Duplicate slot written on entry spine AND in balanced if/else. */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      const enum agx_isa_encoding enc =
+         chip == AGX_CHIP_G16G ? AGX_ISA_ENCODING_AGX3B
+                               : AGX_ISA_ENCODING_AGX3C;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+
+      agx_st_vary(b, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, else_blk);
+      agx_jmp_exec_none(b, else_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      agx_st_vary(&tb, agx_immediate(0), agx_register(4, AGX_SIZE_32));
+      agx_block_add_successor(then_blk, else_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+      agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    merge_blk);
+      agx_jmp_exec_none(&eb, merge_blk);
+      agx_st_vary(&eb, agx_immediate(0), agx_register(6, AGX_SIZE_32));
+      agx_block_add_successor(else_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(&mb, agx_immediate(c), agx_register(8, AGX_SIZE_32));
+      agx_stop(&mb);
+
+      std::vector<uint8_t> code = pack(b, enc != AGX_ISA_ENCODING_AGX3B);
+      if (enc == AGX_ISA_ENCODING_AGX3B) {
+         EXPECT_TRUE(code.empty());
+      } else {
+         ASSERT_FALSE(code.empty());
+         EXPECT_EQ(count_agx3c_adj_uvsw(code), 0u);
+      }
+   }
+
+   /* Guard 3: Balanced if/else inside a loop disables early batching. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *loop_hdr = agx_test_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *loop_tail = agx_test_block(b->shader);
+      agx_block *exit_blk = agx_test_block(b->shader);
+      loop_hdr->loop_header = true;
+
+      agx_begin_cf(b);
+      agx_if_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, NULL);
+      agx_block_add_successor(entry, loop_hdr);
+
+      agx_builder lh = agx_init_builder(b->shader, agx_after_block(loop_hdr));
+      agx_if_icmp(&lh, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, else_blk);
+      agx_jmp_exec_none(&lh, else_blk);
+      agx_block_add_successor(loop_hdr, then_blk);
+      agx_block_add_successor(loop_hdr, else_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      agx_st_vary(&tb, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_block_add_successor(then_blk, else_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+      agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    loop_tail);
+      agx_jmp_exec_none(&eb, loop_tail);
+      agx_st_vary(&eb, agx_immediate(0), agx_register(4, AGX_SIZE_32));
+      agx_block_add_successor(else_blk, loop_tail);
+
+      agx_builder lt = agx_init_builder(b->shader, agx_after_block(loop_tail));
+      agx_pop_exec(&lt, 1);
+      agx_while_icmp(&lt, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                     AGX_ICOND_UEQ, false, exit_blk);
+      agx_jmp_exec_any(&lt, loop_hdr);
+      agx_pop_exec(&lt, 1);
+      agx_block_add_successor(loop_tail, loop_hdr);
+      agx_block_add_successor(loop_tail, exit_blk);
+
+      agx_builder xb = agx_init_builder(b->shader, agx_after_block(exit_blk));
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(&xb, agx_immediate(c), agx_register(8, AGX_SIZE_32));
+      agx_stop(&xb);
+
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(count_agx3c_adj_uvsw(code), 0u);
+   }
+}
+
 /* Roundtrip verification (pack + agx3_transcode_agx3d + agx3d_instr_length /
  * agx3_decode walk) for G18G fragment/compute parity lifts:
  *  1. Partial sample/fetch result masks (1..15) across 2D, 2D_ARRAY, 3D, CUBE.
