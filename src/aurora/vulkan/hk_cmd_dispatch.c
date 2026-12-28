@@ -3720,11 +3720,22 @@ hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       no_linear_image_alias &&
       (!cmd->state.cs.cdm_stream_has_images ||
        cmd->state.cs.cdm_stream_optimal_images_only);
+   /* Bindless, UPDATE_AFTER_BIND, and descriptor-buffer optimal-image writers
+    * report UINT64_MAX blooms. After pure-buffer global-store transfers
+    * (has_unflushed_xfer_buffer_only && !has_unflushed_xfer_image_write &&
+    * !has_unflushed_tiled_upload), an optimal storage image cannot legally
+    * alias a VkBuffer without an UNDEFINED transition (or a live linear image
+    * alias, caught by no_linear_image_alias + linear_img_deferred_ro_tex).
+    * Prior published optimal-image writes remain independently gated by
+    * flush_image_write (which still triggers on access_bloom == UINT64_MAX),
+    * descriptor-buffer reads stay gated by flush_memory_read, texel-buffer
+    * writes/reads stay gated by !writes_texel_buffers && !needs_flush, and
+    * hk_cdm_note_image_write_bloom() below marks cdm_dirty_img_bloom and
+    * pending_opt_img_alias_flush conservatively for UINT64_MAX writes. */
    const bool xfer_buf_only_opt_img_write_ok =
       cs->has_unflushed_xfer_buffer_only &&
       coherent_xfer_opt_img_ok &&
-      !writes_texel_buffers &&
-      write_bloom != UINT64_MAX && access_bloom != UINT64_MAX;
+      !writes_texel_buffers;
    const bool pure_ssbo_xfer_can_skip =
       cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
       !cs->has_unflushed_sparse_xfer_dst && !flush_memory_read &&
@@ -3851,6 +3862,30 @@ hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * hk_flush_pending_indirect(). INDIRECT_LOCAL always feeds grid.ptr directly
  * to CDM, requiring agx_chip_indirect_geometry_flush() on G15 and taking any
  * deferred indirect-arg flush elsewhere. */
+bool
+hk_agx3_indirect_xfer_can_stay_weak(const struct hk_device *dev,
+                                    struct hk_cmd_buffer *cmd,
+                                    const struct hk_cs *cs,
+                                    uint64_t sparse_map_addr,
+                                    enum agx_cdm_mode mode)
+{
+   return agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+          agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+          !agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+          !HK_PERF(dev, FULLCDMBARRIER) &&
+          !hk_cmd_alias_scope(cmd) &&
+          cs && cs->pending_xfer_requires_global_store &&
+          cs->has_unflushed_xfer_buffer_only &&
+          !cs->has_unflushed_xfer_image_write &&
+          !cs->has_unflushed_tiled_upload &&
+          !cs->pending_xfer_chain &&
+          !cs->has_unflushed_sparse_xfer_dst &&
+          !cs->pending_xfer_one_address &&
+          !cs->as_build && !cmd->state.as_build_recording &&
+          sparse_map_addr == 0 &&
+          mode == AGX_CDM_MODE_INDIRECT_GLOBAL;
+}
+
 bool
 hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
                                   const struct hk_cs *cs,
@@ -4100,7 +4135,9 @@ hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
       return true;
 
    if (agx_is_indirect(grid)) {
-      if (cs->pending_xfer_visibility_flush)
+      if (cs->pending_xfer_visibility_flush &&
+          !((!g17p || agx_dev_native_indirect_groups(&dev->dev)) &&
+            hk_agx3_indirect_xfer_can_stay_weak(dev, cmd, cs, 0, grid.mode)))
          return true;
       if (g17p) {
          if (hk_g17p_indirect_needs_ssbo_flush(dev, cs, 0, grid.mode))
@@ -5033,7 +5070,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!cmd->m5_rt_capture) {
       const bool indirect_needs_flush =
          agx_is_indirect(grid) &&
-         (cs->pending_xfer_visibility_flush ||
+         ((cs->pending_xfer_visibility_flush &&
+           !hk_agx3_indirect_xfer_can_stay_weak(dev, cmd, cs, 0, grid.mode)) ||
           (cs->pending_indirect_arg_flush &&
            !agx_chip_cdm_indirect_arg_weak(dev->dev.chip)));
       const bool xfer_needs_flush =
@@ -6779,7 +6817,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       const bool indirect_needs_flush =
          indirect &&
-         (cs->pending_xfer_visibility_flush ||
+         ((cs->pending_xfer_visibility_flush &&
+           !(inline_indirect_groups &&
+             hk_agx3_indirect_xfer_can_stay_weak(dev, cmd, cs, sparse_map_addr,
+                                                 grid.mode))) ||
           ((!inline_indirect_groups || cs->as_build ||
             cmd->state.as_build_recording) &&
            hk_g17p_indirect_needs_ssbo_flush(dev, cs, sparse_map_addr,
