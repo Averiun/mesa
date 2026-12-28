@@ -398,6 +398,190 @@ test_sync_strip_leading_and_pre_vdm_clamp(void)
 }
 
 static void
+test_sync_strip_preserves_prior_submit_wait_across_cdm_and_tails(void)
+{
+   /* Regression test for stripping an independent leading dead-clear VDM when
+    * an intervening CDM dispatch or in-submission barrier collapsed a wait on
+    * an unretired prior-submit VDM (ordinal N = base_vdm) onto the dead clear.
+    * Verify across M3 (G15S), M4 (G16G), A18 Pro (G17P), and M5 (G17S), plus
+    * both unretired and retired prior submissions. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
+   const unsigned compute_k = util_logbase2(HK_SYNC_COMPUTE);
+   const unsigned vtx_mem_k = util_logbase2(HK_SYNC_GFX_VTX_MEM);
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      for (unsigned retired = 0; retired < 2; ++retired) {
+         struct hk_device dev;
+         init_dev(&dev, chips[ci], DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+
+         struct hk_queue queue;
+         init_queue(&queue, &dev);
+         struct hk_sync_queue *q = &queue.sync;
+         q->compute_ta_barriers = true;
+
+         /* Submission 1: render pass drawing texture T (VDM ordinal N = 1),
+          * with NO barriers yet so all pre_vdm tails start at 0. */
+         struct hk_cmd_buffer cb_pre;
+         struct hk_cs cs_pre;
+         init_cmd(&cb_pre, &dev);
+         init_vdm_cs(&cb_pre, &cs_pre, 1, HK_SYNC_GFX | HK_SYNC_GFX_MEM, W, H);
+         cs_pre.stats.cmds = 1;
+
+         struct hk_cmd_buffer *sub1[1] = {&cb_pre};
+         struct hk_sync_resolved res1[1] = {0};
+         assert(hk_sync_resolve_submit_ex(&queue, sub1, 1, false, false, 0,
+                                          res1, NULL));
+         assert(q->submitted[HK_SYNC_VDM] == 1);
+         assert(q->tail[compute_k][HK_SYNC_VDM] == 0);
+         assert(q->tail_vtx_indirect[HK_SYNC_VDM] == 0);
+         assert(q->tail_buf_mem_linear_img[HK_SYNC_VDM] == 0);
+         assert(q->tail_cdm_vdm_ta == 0);
+
+         if (retired)
+            q->retired_ord[HK_SYNC_VDM] = 1;
+
+         /* Submission 2:
+          *  cb0:
+          *   0: vdm_clear (dead clear on X, waits on NOTHING)
+          *   1: cdm_indep (no VDM dep at all -> must stay barrier=NONE, prior=0)
+          *   2: cdm_mid   (reads T from Sub 1 after barrier in Sub 2, collapsed
+          *                 onto vdm_clear -> barrier[VDM]=1, prior[VDM]=0)
+          *   3: cdm_ta    (TA-only VDM wait collapsed onto vdm_clear)
+          *   + end-of-cb0 barriers populating in-submission tail[COMPUTE],
+          *     tail_vtx_indirect, tail_buf_mem_linear_img, and tail_cdm_vdm_ta.
+          *  cb1:
+          *   4: vdm_cons  (consumer of X, waits on vdm_clear) */
+         struct hk_cmd_buffer cb0, cb1;
+         struct hk_cs vdm_clear, cdm_indep, cdm_mid, cdm_ta, vdm_cons;
+         init_cmd(&cb0, &dev);
+         init_vdm_cs(&cb0, &vdm_clear, 1, HK_SYNC_GFX, W, H);
+
+         init_cdm_cs(&cb0, &cdm_indep, 2, HK_SYNC_COMPUTE);
+         cdm_indep.stats.cmds = 1;
+
+         init_cdm_cs(&cb0, &cdm_mid, 3, HK_SYNC_COMPUTE);
+         cdm_mid.stats.cmds = 1;
+         cdm_mid.sync.dep[HK_SYNC_VDM].cut = &vdm_clear;
+         cdm_mid.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cdm_mid.sync.cdm_write_img_dims = HK_IMG_DIM_2D;
+
+         init_cdm_cs(&cb0, &cdm_ta, 4, HK_SYNC_COMPUTE);
+         cdm_ta.stats.cmds = 1;
+         cdm_ta.sync.dep_cdm_vdm_ta.cut = &vdm_clear;
+         cdm_ta.sync.dep_cdm_vdm_ta.prior = HK_SYNC_GFX;
+
+         cb0.sync.req[compute_k][HK_SYNC_VDM].cut = &vdm_clear;
+         cb0.sync.req[compute_k][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cb0.sync.req[vtx_mem_k][HK_SYNC_VDM].cut = &vdm_clear;
+         cb0.sync.req[vtx_mem_k][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cb0.sync.buf_barrier_skipped_gfx_img = true;
+         cb0.sync.req_vtx_indirect[HK_SYNC_VDM].cut = &vdm_clear;
+         cb0.sync.req_vtx_indirect[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cb0.sync.req_cdm_vdm_ta.cut = &vdm_clear;
+         cb0.sync.req_cdm_vdm_ta.prior = HK_SYNC_GFX;
+
+         init_cmd(&cb1, &dev);
+         init_vdm_cs(&cb1, &vdm_cons, 1, HK_SYNC_GFX, W, H);
+         vdm_cons.stats.cmds = 2;
+         vdm_cons.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         vdm_cons.sync.dep_ta[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+
+         struct hk_sync_queue q_snapshot = *q;
+         struct hk_sync_queue_undo undo = {0};
+         hk_sync_queue_undo_begin(q, &undo);
+
+         struct hk_sync_vdm_pre_state pre_vdm;
+         hk_sync_capture_vdm_pre_state(q, &pre_vdm);
+         const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
+            q->submitted[HK_SYNC_VDM],
+            q->submitted[HK_SYNC_CDM],
+         };
+
+         struct hk_cmd_buffer *sub2[2] = {&cb0, &cb1};
+         struct hk_sync_resolved res2[5] = {0};
+         assert(hk_sync_resolve_submit_ex(&queue, sub2, 2, false, false, 0,
+                                          res2, NULL));
+         /* Before stripping: vdm_clear waits on nothing, cdm_mid and cdm_ta
+          * collapsed onto vdm_clear (barrier=1), and all 4 tails hold 2. */
+         assert(res2[0].index == 1 &&
+                res2[0].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[0].prior[HK_SYNC_VDM] == 0);
+         assert(res2[1].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[1].prior[HK_SYNC_VDM] == 0);
+         assert(res2[2].barrier[HK_SYNC_VDM] == 1 &&
+                res2[2].prior[HK_SYNC_VDM] == 0);
+         assert(res2[3].ta_split &&
+                res2[3].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[3].prior[HK_SYNC_VDM] == 0 &&
+                res2[3].barrier_ta[HK_SYNC_VDM] == 1 &&
+                res2[3].prior_ta[HK_SYNC_VDM] == 0);
+         assert(q->tail[compute_k][HK_SYNC_VDM] == 2);
+         assert(q->tail_vtx_indirect[HK_SYNC_VDM] == 2);
+         assert(q->tail_buf_mem_linear_img[HK_SYNC_VDM] == 2);
+         assert(q->tail_cdm_vdm_ta == 2);
+
+         uint32_t sq_vdm = 2;
+         const bool strip[5] = {true, false, false, false, false};
+         struct hk_sync_vdm_remap vdm_map[3];
+         const unsigned removed = hk_sync_strip_dead_clear_vdms(
+            q, sub2, 2, prior_base, &sq_vdm, res2, 5, strip, vdm_map, &pre_vdm);
+         assert(removed == 1 && sq_vdm == 1);
+         assert(q->submitted[HK_SYNC_VDM] == 2);
+         assert(res2[0].index == 0);
+         assert(res2[4].index == 1);
+
+         const uint64_t expect_older = retired ? 0 : 1;
+
+         /* Independent CDM must stay unblocked (never raised to older). */
+         assert(res2[1].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[1].prior[HK_SYNC_VDM] == 0);
+
+         /* Intervening CDM must retain wait on prior-submit VDM N (1) when
+          * unretired, and drop to 0 when N is already retired. */
+         assert(res2[2].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[2].prior[HK_SYNC_VDM] == expect_older);
+
+         /* TA-split CDM must retain TA-only wait on N while keeping FS wait 0. */
+         assert(res2[3].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[3].prior[HK_SYNC_VDM] == 0);
+         assert(res2[3].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[3].prior_ta[HK_SYNC_VDM] == expect_older);
+         assert(res2[3].ta_split == (expect_older > 0));
+
+         /* In-submission queue tails must clamp to older (N when unretired). */
+         assert(q->tail[compute_k][HK_SYNC_VDM] == expect_older);
+         assert(q->tail_vtx_indirect[HK_SYNC_VDM] == expect_older);
+         assert(q->tail_buf_mem_linear_img[HK_SYNC_VDM] == expect_older);
+         assert(q->tail_cdm_vdm_ta == expect_older);
+
+         /* Recent CDM records for cdm_mid and cdm_ta must remap vdm_wait to
+          * older (never stale base_vdm + 1 and never 0 when unretired). */
+         bool saw_cdm_mid = false, saw_cdm_ta = false;
+         for (uint32_t k = 0; k < q->recent_cdm_count; ++k) {
+            const struct hk_sync_cdm_rec *e = &q->recent_cdm[k];
+            if (e->ordinal == res2[2].index) {
+               assert(e->vdm_wait == expect_older);
+               saw_cdm_mid = true;
+            } else if (e->ordinal == res2[3].index) {
+               assert(e->vdm_wait == expect_older);
+               saw_cdm_ta = true;
+            }
+         }
+         assert(saw_cdm_mid && saw_cdm_ta);
+
+         /* Rollback must restore q byte-for-byte (including recent_cdm). */
+         hk_sync_queue_undo_rollback(q, &undo);
+         assert(memcmp(q, &q_snapshot, sizeof(*q)) == 0);
+      }
+   }
+}
+
+static void
 test_sync_strip_transitive_cdm_ta_split_and_fused_compose(void)
 {
    struct hk_device dev;
@@ -1639,6 +1823,7 @@ int
 main(void)
 {
    test_sync_strip_leading_and_pre_vdm_clamp();
+   test_sync_strip_preserves_prior_submit_wait_across_cdm_and_tails();
    test_sync_strip_transitive_cdm_ta_split_and_fused_compose();
    test_select_multi_rt_split_consumers_and_post_barrier();
    test_select_cubemap_color_depth_stencil();
