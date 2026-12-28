@@ -3763,6 +3763,8 @@ hk_cmd_finish_sparse_ro_xfer_write(struct hk_cmd_buffer *cmd, bool prev_state)
           * barrier even when it was already emitted inline. */
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->rt_batch_end = NULL;
+         cs->rt_batch_count = 0;
          if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
             hk_cdm_ensure_flush_space(cmd, cs);
             if (!vk_command_buffer_has_error(&cmd->vk))
@@ -5617,6 +5619,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          if (cmd->current_cs.cs) {
             cmd->current_cs.cs->app_dispatch_end = NULL;
             cmd->current_cs.cs->overlap_precomp_end = NULL;
+            cmd->current_cs.cs->rt_batch_end = NULL;
+            cmd->current_cs.cs->rt_batch_count = 0;
          }
          return;
       }
@@ -6147,6 +6151,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    bool deferred_gfx_vis = false;
    bool coherent_xfer_deferred = false;
    uint64_t fs2cs_bar_bloom = 0;
+   if (cs) {
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
+   }
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
@@ -20862,6 +20870,8 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       if (cs) {
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->rt_batch_end = NULL;
+         cs->rt_batch_count = 0;
       }
       const bool alias_scope = hk_cmd_alias_scope(cmd);
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
