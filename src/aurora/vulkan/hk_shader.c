@@ -13554,6 +13554,79 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* Lower a dynamic inner index into a compact per-vertex/per-primitive mesh
+ * output array (e.g. gl_MeshVerticesEXT[v].gl_ClipDistance[k]) to a small
+ * binary if-else tree on the inner compact index while keeping the outer
+ * vertex/primitive index indirect. Native mesh lowering requires a constant
+ * varying slot/component offset, whereas the outer vertex/primitive index is
+ * already handled natively as an indirect output. */
+static nir_def *
+hk_emit_mesh_compact_inner_tree(nir_builder *b, nir_intrinsic_instr *intr,
+                                nir_deref_instr *outer, nir_def *idx,
+                                unsigned start, unsigned end)
+{
+   if (end - start == 1) {
+      nir_deref_instr *elem = nir_build_deref_array_imm(b, outer, start);
+      if (intr->intrinsic == nir_intrinsic_store_deref) {
+         nir_store_deref_with_access(b, elem, intr->src[1].ssa,
+                                     nir_intrinsic_write_mask(intr),
+                                     nir_intrinsic_access(intr));
+         return NULL;
+      }
+      return nir_load_deref_with_access(b, elem, nir_intrinsic_access(intr));
+   }
+
+   unsigned mid = start + (end - start) / 2;
+   nir_if *nif = nir_push_if(b, nir_ilt_imm(b, idx, mid));
+   nir_def *lo =
+      hk_emit_mesh_compact_inner_tree(b, intr, outer, idx, start, mid);
+   nir_push_else(b, nif);
+   nir_def *hi =
+      hk_emit_mesh_compact_inner_tree(b, intr, outer, idx, mid, end);
+   nir_pop_if(b, nif);
+   return intr->intrinsic == nir_intrinsic_load_deref
+             ? nir_if_phi(b, lo, hi)
+             : NULL;
+}
+
+static bool
+hk_lower_mesh_indirect_compact_output_inner(nir_builder *b,
+                                            nir_intrinsic_instr *intr,
+                                            void *unused)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref &&
+       intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, deref, NULL);
+
+   bool handled = false;
+   if (path.path[0] && path.path[0]->deref_type == nir_deref_type_var &&
+       path.path[0]->var->data.compact && path.path[1] &&
+       path.path[1]->deref_type == nir_deref_type_array && path.path[2] &&
+       path.path[2]->deref_type == nir_deref_type_array && !path.path[3] &&
+       !nir_src_is_const(path.path[2]->arr.index)) {
+      unsigned len = glsl_get_length(path.path[1]->type);
+      if (len > 0) {
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_def *res = hk_emit_mesh_compact_inner_tree(
+            b, intr, path.path[1], path.path[2]->arr.index.ssa, 0, len);
+         if (res)
+            nir_def_rewrite_uses(&intr->def, res);
+         nir_instr_remove(&intr->instr);
+         handled = true;
+      }
+   }
+
+   nir_deref_path_finish(&path);
+   return handled;
+}
+
 /* An absent ViewportIndex or Layer reads as zero. The draw root already
  * records a zero UVS index for outputs missing from the bound producer.
  *
@@ -16120,14 +16193,22 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    /* Mesh outputs are per-vertex/per-primitive arrays, so a component
     * write such as gl_MeshVerticesEXT[i].gl_Position.y reaches here as an
     * array deref of a vector, which nir_lower_io would store to component
-    * 0. Turn those into masked vector accesses first. */
-   if (nir->info.stage == MESA_SHADER_MESH)
+    * 0. Turn those into masked vector accesses first. Also lower any dynamic
+    * inner index into a compact per-vertex/per-primitive output array (such
+    * as gl_MeshVerticesEXT[v].gl_ClipDistance[k]) while keeping the outer
+    * vertex/primitive index indirect, since native mesh lowering requires a
+    * constant varying slot offset. */
+   if (nir->info.stage == MESA_SHADER_MESH) {
       NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
                nir_var_shader_out, NULL,
                nir_lower_direct_array_deref_of_vec_load |
                nir_lower_indirect_array_deref_of_vec_load |
                nir_lower_direct_array_deref_of_vec_store |
                nir_lower_indirect_array_deref_of_vec_store);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               hk_lower_mesh_indirect_compact_output_inner,
+               nir_metadata_none, NULL);
+   }
    else if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
                nir_var_shader_in, NULL,
