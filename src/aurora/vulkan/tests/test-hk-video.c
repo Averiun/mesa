@@ -2037,15 +2037,20 @@ struct mock_dec_state {
    bool saw_10bit_presize;
    struct v4l2_ctrl_hevc_scaling_matrix last_hevc_sm;
    bool saw_hevc_sm;
+   struct v4l2_ctrl_hevc_pps last_hevc_pps;
+   bool saw_hevc_pps;
    struct v4l2_ctrl_h264_scaling_matrix last_h264_sm;
    bool saw_h264_sm;
    struct v4l2_ctrl_h264_decode_params last_h264_dp;
    bool saw_h264_dp;
    struct v4l2_ctrl_av1_frame last_av1_fr;
    bool saw_av1_fr;
+   struct v4l2_ctrl_av1_film_grain last_av1_fg;
+   bool saw_av1_fg;
    bool inject_dqbuf_cap_error;
    bool shrink_s_fmt;
    uint32_t force_cap_num_planes;
+   uint32_t force_cap_y_stride;
    uint32_t force_cap_uv_stride;
    uint32_t force_cap_plane_len;
    uint32_t last_cap_w;
@@ -2276,7 +2281,9 @@ mock_dec_ioctl(void *ctx, int fd, unsigned long req, void *arg)
          uint32_t nplanes = st->force_cap_num_planes ? st->force_cap_num_planes : 1u;
          if (st->force_cap_num_planes == 0xffffffffu)
             nplanes = 0u;
-         fmt->fmt.pix_mp.plane_fmt[0].bytesperline = fmt->fmt.pix_mp.width * bpp;
+         fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
+            st->force_cap_y_stride ? st->force_cap_y_stride
+                                   : (fmt->fmt.pix_mp.width * bpp);
          if (nplanes >= 2 && nplanes <= HK_V4L2_MAX_PLANES) {
             fmt->fmt.pix_mp.plane_fmt[1].bytesperline =
                st->force_cap_uv_stride ? st->force_cap_uv_stride
@@ -2312,6 +2319,9 @@ mock_dec_ioctl(void *ctx, int fd, unsigned long req, void *arg)
          } else if (c->id == V4L2_CID_STATELESS_HEVC_SCALING_MATRIX) {
             memcpy(&st->last_hevc_sm, c->ptr, sizeof(st->last_hevc_sm));
             st->saw_hevc_sm = true;
+         } else if (c->id == V4L2_CID_STATELESS_HEVC_PPS) {
+            memcpy(&st->last_hevc_pps, c->ptr, sizeof(st->last_hevc_pps));
+            st->saw_hevc_pps = true;
          } else if (c->id == V4L2_CID_STATELESS_H264_SCALING_MATRIX) {
             memcpy(&st->last_h264_sm, c->ptr, sizeof(st->last_h264_sm));
             st->saw_h264_sm = true;
@@ -2321,6 +2331,9 @@ mock_dec_ioctl(void *ctx, int fd, unsigned long req, void *arg)
          } else if (c->id == V4L2_CID_STATELESS_AV1_FRAME) {
             memcpy(&st->last_av1_fr, c->ptr, sizeof(st->last_av1_fr));
             st->saw_av1_fr = true;
+         } else if (c->id == V4L2_CID_STATELESS_AV1_FILM_GRAIN) {
+            memcpy(&st->last_av1_fg, c->ptr, sizeof(st->last_av1_fg));
+            st->saw_av1_fg = true;
          }
       }
       return 0;
@@ -2333,11 +2346,13 @@ mock_dec_ioctl(void *ctx, int fd, unsigned long req, void *arg)
       uint32_t w = st->last_cap_w ? st->last_cap_w : 128u;
       uint32_t h = st->last_cap_h ? st->last_cap_h : 128u;
       uint32_t bpp = st->last_cap_bpp ? st->last_cap_bpp : 1u;
+      uint32_t y_stride = st->force_cap_y_stride ? st->force_cap_y_stride
+                                                 : (w * bpp);
       uint32_t uv_stride = st->force_cap_uv_stride ? st->force_cap_uv_stride
                                                    : (w * bpp);
       uint32_t cap_len0 = st->force_cap_plane_len
                              ? st->force_cap_plane_len
-                             : (w * bpp * (h + (h + 1u) / 2u));
+                             : (y_stride * (h + (h + 1u) / 2u));
       if (is_cap) {
          vb->m.planes[0].length = cap_len0;
          vb->m.planes[0].m.mem_offset =
@@ -2845,7 +2860,7 @@ test_v4l2_dec_review_hardening(void)
    hk_av1_apply_film_grain(&bad_fg, 32, 32, false,
                            fy_s, 32, fuv_s, 32, fy_d, 32, fuv_d, 32);
 
-   /* 8. HEVC PPS tile arrays (smaller in Vulkan std than V4L2) must not OOB. */
+   /* 8. HEVC PPS tile arrays must convert uint16_t -> __u8 element-by-element. */
    hk_v4l2_dec_init(&sess, &ops);
    StdVideoH265SequenceParameterSet hevc_sps;
    StdVideoH265PictureParameterSet hevc_pps;
@@ -2857,16 +2872,354 @@ test_v4l2_dec_review_hardening(void)
    hevc_sps.pic_height_in_luma_samples = 64;
    hevc_sps.chroma_format_idc = STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
    hevc_pps.flags.tiles_enabled_flag = 1;
+   hevc_pps.column_width_minus1[0] = 3;
+   hevc_pps.column_width_minus1[1] = 5;
+   hevc_pps.column_width_minus1[2] = 300; /* clamped to 255 */
    hevc_pps.column_width_minus1[18] = 7;
-   hevc_pps.row_height_minus1[20] = 7;
-   /* Minimal non-slice NAL triggers configure + fill_sps_pps cleanly without
-    * needing full entropy-coded slice bitstream. */
-   const uint8_t hevc_bs[] = { 0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x00 };
+   hevc_pps.row_height_minus1[0] = 2;
+   hevc_pps.row_height_minus1[3] = 512; /* clamped to 255 */
+   hevc_pps.row_height_minus1[20] = 9;
+   const uint8_t hevc_bs[] = { 0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x80, 0x80 };
    const uint32_t hevc_offs[1] = { 0 };
-   (void)hk_v4l2_dec_decode_hevc(&sess, &dcaps, &hevc_sps, &hevc_pps, NULL,
+   st.saw_hevc_pps = false;
+   CHECK(hk_v4l2_dec_decode_hevc(&sess, &dcaps, &hevc_sps, &hevc_pps, NULL,
                                  &hevc_pic, hevc_offs, 1, NULL, 0, 0, 64, 64,
-                                 false, 8, hevc_bs, sizeof(hevc_bs), &out_f);
+                                 false, 8, hevc_bs, sizeof(hevc_bs), &out_f) == 0);
+   CHECK(st.saw_hevc_pps);
+   CHECK(st.last_hevc_pps.column_width_minus1[0] == 3);
+   CHECK(st.last_hevc_pps.column_width_minus1[1] == 5);
+   CHECK(st.last_hevc_pps.column_width_minus1[2] == 255);
+   CHECK(st.last_hevc_pps.column_width_minus1[18] == 7);
+   CHECK(st.last_hevc_pps.row_height_minus1[0] == 2);
+   CHECK(st.last_hevc_pps.row_height_minus1[3] == 255);
+   CHECK(st.last_hevc_pps.row_height_minus1[20] == 9);
    hk_v4l2_dec_finish(&sess);
+
+   /* 9. AV1 V4L2 film grain point clamping, exact-length pMi*Starts, and
+    *    negative cb_offset/cr_offset 10-bit FGS (no shift UB). */
+   hk_v4l2_dec_init(&sess, &ops);
+   StdVideoAV1FilmGrain fg_clamp;
+   memset(&fg_clamp, 0, sizeof(fg_clamp));
+   fg_clamp.num_y_points = 255;
+   fg_clamp.num_cb_points = 255;
+   fg_clamp.num_cr_points = 255;
+   fg_clamp.point_y_value[13] = 0xab;
+   fg_clamp.point_cb_value[9] = 0xcd;
+   fg_clamp.point_cr_value[9] = 0xef;
+   fg_clamp.cb_offset = 0;
+   fg_clamp.cr_offset = 0;
+   fg_clamp.cb_mult = 128;
+   fg_clamp.cr_mult = 128;
+
+   uint16_t *mi_cols = malloc(2 * sizeof(uint16_t));
+   uint16_t *mi_rows = malloc(2 * sizeof(uint16_t));
+   CHECK(mi_cols && mi_rows);
+   mi_cols[0] = 0;
+   mi_cols[1] = 16;
+   mi_rows[0] = 0;
+   mi_rows[1] = 16;
+   StdVideoAV1TileInfo ti;
+   memset(&ti, 0, sizeof(ti));
+   ti.TileCols = 2;
+   ti.TileRows = 2;
+   ti.pMiColStarts = mi_cols;
+   ti.pMiRowStarts = mi_rows;
+
+   memset(&av1_seq, 0, sizeof(av1_seq));
+   memset(&av1_pic, 0, sizeof(av1_pic));
+   av1_pic.pFilmGrain = &fg_clamp;
+   av1_pic.pTileInfo = &ti;
+   const uint32_t ok_toffs[1] = { 0 }, ok_tsizes[1] = { 8 };
+   st.saw_av1_fg = false;
+   st.saw_av1_fr = false;
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                ok_toffs, ok_tsizes, 1, NULL, 0, 0, 256, 128,
+                                false, 8, dummy_bs, sizeof(dummy_bs), &out_f) == 0);
+   CHECK(st.saw_av1_fg);
+   CHECK(st.last_av1_fg.num_y_points == STD_VIDEO_AV1_MAX_NUM_Y_POINTS);
+   CHECK(st.last_av1_fg.num_cb_points == STD_VIDEO_AV1_MAX_NUM_CB_POINTS);
+   CHECK(st.last_av1_fg.num_cr_points == STD_VIDEO_AV1_MAX_NUM_CR_POINTS);
+   CHECK(st.last_av1_fg.point_y_value[13] == 0xab);
+   CHECK(st.last_av1_fg.point_y_value[14] == 0);
+   CHECK(st.last_av1_fg.point_cb_value[9] == 0xcd);
+   CHECK(st.last_av1_fg.point_cb_value[10] == 0);
+   CHECK(st.last_av1_fg.point_cr_value[9] == 0xef);
+   CHECK(st.last_av1_fg.point_cr_value[10] == 0);
+   CHECK(st.saw_av1_fr);
+   CHECK(st.last_av1_fr.tile_info.mi_col_starts[0] == 0);
+   CHECK(st.last_av1_fr.tile_info.mi_col_starts[1] == 16);
+   CHECK(st.last_av1_fr.tile_info.mi_col_starts[2] == 64);
+   CHECK(st.last_av1_fr.tile_info.mi_row_starts[0] == 0);
+   CHECK(st.last_av1_fr.tile_info.mi_row_starts[1] == 16);
+   CHECK(st.last_av1_fr.tile_info.mi_row_starts[2] == 32);
+   free(mi_cols);
+   free(mi_rows);
+
+   /* 10. AV1 seq max_frame_width_minus_1 exceeding codec caps must fail. */
+   av1_pic.pTileInfo = NULL;
+   av1_seq.max_frame_width_minus_1 = 65535;
+   CHECK(hk_v4l2_dec_decode_av1(&sess, &dcaps, &av1_seq, &av1_pic, av1_refs, 0,
+                                ok_toffs, ok_tsizes, 1, NULL, 0, 0, 64, 64,
+                                false, 8, dummy_bs, sizeof(dummy_bs), &out_f) == -EINVAL);
+   hk_v4l2_dec_finish(&sess);
+
+   /* 11. 10-bit FGS with cb_offset/cr_offset < 256 (negative * (1 << bd_shift)). */
+   uint16_t fy10_s[32 * 32], fy10_d[32 * 32], fuv10_s[32 * 16], fuv10_d[32 * 16];
+   for (uint32_t i = 0; i < 32 * 32; i++)
+      fy10_s[i] = 512u << 6;
+   for (uint32_t i = 0; i < 32 * 16; i++)
+      fuv10_s[i] = 512u << 6;
+   fg_clamp.point_cb_scaling[0] = 32;
+   fg_clamp.point_cr_scaling[0] = 32;
+   hk_av1_apply_film_grain(&fg_clamp, 32, 32, true,
+                           (const uint8_t *)fy10_s, 32 * 2,
+                           (const uint8_t *)fuv10_s, 32 * 2,
+                           (uint8_t *)fy10_d, 32 * 2,
+                           (uint8_t *)fuv10_d, 32 * 2);
+
+   /* 12. Odd-width UV stride validation (width = 63, height = 63). */
+   hk_v4l2_dec_init(&sess, &ops);
+   st.force_cap_y_stride = 63u;
+   CHECK(hk_v4l2_dec_configure(&sess, &dcaps, V4L2_PIX_FMT_AV1_FRAME,
+                               63, 63, false, 8, NULL) == -EINVAL);
+   st.force_cap_y_stride = 64u;
+   CHECK(hk_v4l2_dec_configure(&sess, &dcaps, V4L2_PIX_FMT_AV1_FRAME,
+                               63, 63, false, 8, NULL) == 0);
+   CHECK(hk_v4l2_dec_submit(&sess, dummy_bs, sizeof(dummy_bs), NULL, 0,
+                            0, 0, &out_f) == 0);
+   CHECK(out_f.y_row_bytes == 63u);
+   CHECK(out_f.uv_row_bytes == 64u);
+   CHECK(out_f.uv_stride == 64u);
+   hk_v4l2_dec_finish(&sess);
+   st.force_cap_y_stride = 0;
+
+   /* Odd-width FGS with uv_stride = 64. */
+   uint8_t oy_s[63 * 63], oy_d[63 * 63], ouv_s[64 * 32], ouv_d[64 * 32];
+   memset(oy_s, 128, sizeof(oy_s));
+   memset(ouv_s, 128, sizeof(ouv_s));
+   hk_av1_apply_film_grain(&fg_clamp, 63, 63, false,
+                           oy_s, 63, ouv_s, 64, oy_d, 63, ouv_d, 64);
+
+   /* 13. VP9 header deltas > UINT16_MAX must fail -EINVAL. */
+   hk_v4l2_dec_init(&sess, &ops);
+   StdVideoDecodeVP9PictureInfo vp9_pic;
+   memset(&vp9_pic, 0, sizeof(vp9_pic));
+   int32_t vp9_refs[STD_VIDEO_VP9_REFS_PER_FRAME] = { -1, -1, -1 };
+   static uint8_t vp9_big[70016];
+   CHECK(hk_v4l2_dec_decode_vp9(&sess, &dcaps, &vp9_pic, vp9_refs,
+                                0, 70000, 70008, NULL, 0, 0, 64, 64,
+                                false, 8, vp9_big, sizeof(vp9_big),
+                                &out_f) == -EINVAL);
+   hk_v4l2_dec_finish(&sess);
+}
+
+static void
+test_v4l2_dec_cmd_validation(void)
+{
+   struct mock_dec_state st;
+   memset(&st, 0, sizeof(st));
+   st.present = true;
+   st.has_requests = true;
+   st.next_fd = 200;
+   struct hk_v4l2_ops ops = {
+      .ctx = &st,
+      .open = mock_dec_open,
+      .close = mock_dec_close,
+      .ioctl = mock_dec_ioctl,
+      .mmap = mock_dec_mmap,
+      .munmap = mock_dec_munmap,
+      .poll = mock_dec_poll,
+      .enum_devices = mock_dec_enum_devices,
+   };
+
+   struct hk_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.dev.chip = AGX_CHIP_G17P;
+   vk_object_base_init(NULL, &pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   CHECK(hk_video_v4l2_dec_probe(&ops, &pdev.video_decode));
+   pdev.queue_family_count = 2;
+   pdev.queue_families[0] = (struct hk_queue_family){
+      .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                     VK_QUEUE_TRANSFER_BIT,
+      .queue_count = 1,
+   };
+   pdev.queue_families[1] = (struct hk_queue_family){
+      .queue_flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+      .queue_count = 1,
+   };
+
+   struct hk_device dev;
+   memset(&dev, 0, sizeof(dev));
+   dev.vk.physical = &pdev.vk;
+   dev.vk.alloc = *vk_default_allocator();
+   dev.dev.chip = AGX_CHIP_G17P;
+   dev.v4l2_ops = &ops;
+   vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
+   VkDevice dev_h = hk_device_to_handle(&dev);
+
+   VkCommandPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 1,
+   };
+   VkCommandPool cpool_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateCommandPool(dev_h, &pool_ci, NULL, &cpool_h) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_pool, cpool, cpool_h);
+
+   /* Minimal H.264 and AV1 decode sessions. */
+   struct hk_video_session h264_sess, av1_sess;
+   memset(&h264_sess, 0, sizeof(h264_sess));
+   memset(&av1_sess, 0, sizeof(av1_sess));
+   h264_sess.vk.base.type = VK_OBJECT_TYPE_VIDEO_SESSION_KHR;
+   h264_sess.vk.base.device = &dev.vk;
+   h264_sess.vk.op = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+   h264_sess.vk.max_coded = (VkExtent2D){ 256, 256 };
+   h264_sess.vk.luma_bit_depth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+   h264_sess.vk.max_dpb_slots = 4;
+   h264_sess.is_decode = true;
+   simple_mtx_init(&h264_sess.lock, mtx_plain);
+   hk_v4l2_dec_init(&h264_sess.v4l2_dec, &ops);
+
+   av1_sess.vk.base.type = VK_OBJECT_TYPE_VIDEO_SESSION_KHR;
+   av1_sess.vk.base.device = &dev.vk;
+   av1_sess.vk.op = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+   av1_sess.vk.max_coded = (VkExtent2D){ 256, 256 };
+   av1_sess.vk.luma_bit_depth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+   av1_sess.vk.max_dpb_slots = 4;
+   av1_sess.is_decode = true;
+   simple_mtx_init(&av1_sess.lock, mtx_plain);
+   hk_v4l2_dec_init(&av1_sess.v4l2_dec, &ops);
+
+   struct vk_video_session_parameters bad_params;
+   memset(&bad_params, 0, sizeof(bad_params));
+   bad_params.base.type = VK_OBJECT_TYPE_VIDEO_SESSION_PARAMETERS_KHR;
+   bad_params.base.device = &dev.vk;
+   bad_params.op = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+
+   VkQueryPoolCreateInfo qp_ci = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR,
+      .queryCount = 3,
+   };
+   VkQueryPool qp_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateQueryPool(dev_h, &qp_ci, NULL, &qp_h) == VK_SUCCESS);
+
+   uint8_t src_mem_storage[64] = { 0 };
+   struct hk_device_memory src_mem = {
+      .vk = { .base = { .type = VK_OBJECT_TYPE_DEVICE_MEMORY, .device = &dev.vk },
+              .size = sizeof(src_mem_storage) },
+      .copy_map = src_mem_storage,
+   };
+   struct hk_buffer src_buf = {
+      .vk = { .base = { .type = VK_OBJECT_TYPE_BUFFER, .device = &dev.vk },
+              .size = 64,
+              .usage = VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR },
+      .bound_mem = &src_mem,
+      .bound_offset = 0,
+   };
+   struct hk_buffer oob_buf = {
+      .vk = { .base = { .type = VK_OBJECT_TYPE_BUFFER, .device = &dev.vk },
+              .size = 64,
+              .usage = VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR },
+      .bound_mem = &src_mem,
+      .bound_offset = 48, /* bound_offset + range(32) > mem.size(64) */
+   };
+
+   struct vk_command_buffer *vk_cmd = NULL;
+   CHECK(hk_cmd_buffer_ops.create(&cpool->vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                  &vk_cmd) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+   VkCommandBuffer cmd_h = hk_cmd_buffer_to_handle(cmd);
+   VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(hk_BeginCommandBuffer(cmd_h, &bi) == VK_SUCCESS);
+   hk_CmdResetQueryPool(cmd_h, qp_h, 0, 3);
+
+   /* Case A: H.264 decode session + mismatched AV1 picture info pNext. */
+   VkVideoBeginCodingInfoKHR vb_h264 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
+      .videoSession = hk_video_session_to_handle(&h264_sess),
+      .videoSessionParameters =
+         vk_video_session_parameters_to_handle(&bad_params),
+   };
+   hk_CmdBeginVideoCodingKHR(cmd_h, &vb_h264);
+   StdVideoDecodeAV1PictureInfo av1_std;
+   memset(&av1_std, 0, sizeof(av1_std));
+   VkVideoInlineQueryInfoKHR iq0 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp_h,
+      .firstQuery = 0,
+      .queryCount = 1,
+   };
+   VkVideoDecodeAV1PictureInfoKHR av1_pinfo = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR,
+      .pNext = &iq0,
+      .pStdPictureInfo = &av1_std,
+   };
+   VkVideoDecodeInfoKHR dec0 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR,
+      .pNext = &av1_pinfo,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .srcBufferOffset = 0,
+      .srcBufferRange = 16,
+      .dstPictureResource = {
+         .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+         .codedExtent = { 64, 64 },
+      },
+   };
+   hk_CmdDecodeVideoKHR(cmd_h, &dec0);
+   hk_CmdEndVideoCodingKHR(cmd_h, NULL);
+
+   /* Case B: AV1 decode session + H.264 session parameters (union mismatch). */
+   VkVideoBeginCodingInfoKHR vb_av1 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
+      .videoSession = hk_video_session_to_handle(&av1_sess),
+      .videoSessionParameters =
+         vk_video_session_parameters_to_handle(&bad_params),
+   };
+   hk_CmdBeginVideoCodingKHR(cmd_h, &vb_av1);
+   VkVideoInlineQueryInfoKHR iq1 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp_h,
+      .firstQuery = 1,
+      .queryCount = 1,
+   };
+   av1_pinfo.pNext = &iq1;
+   hk_CmdDecodeVideoKHR(cmd_h, &dec0);
+
+   /* Case C: source buffer bound_offset + range exceeds backing memory. */
+   VkVideoInlineQueryInfoKHR iq2 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
+      .queryPool = qp_h,
+      .firstQuery = 2,
+      .queryCount = 1,
+   };
+   av1_pinfo.pNext = &iq2;
+   dec0.srcBuffer = hk_buffer_to_handle(&oob_buf);
+   dec0.srcBufferRange = 32;
+   hk_CmdDecodeVideoKHR(cmd_h, &dec0);
+   hk_CmdEndVideoCodingKHR(cmd_h, NULL);
+
+   CHECK(hk_EndCommandBuffer(cmd_h) == VK_SUCCESS);
+   CHECK(hk_video_execute_cmd_buffer(&dev, cmd) == VK_SUCCESS);
+
+   int32_t statuses[3] = { 0, 0, 0 };
+   CHECK(hk_GetQueryPoolResults(dev_h, qp_h, 0, 3, sizeof(statuses), statuses,
+                                sizeof(statuses[0]),
+                                VK_QUERY_RESULT_WITH_STATUS_BIT_KHR) ==
+         VK_SUCCESS);
+   CHECK(statuses[0] == VK_QUERY_RESULT_STATUS_ERROR_KHR);
+   CHECK(statuses[1] == VK_QUERY_RESULT_STATUS_ERROR_KHR);
+   CHECK(statuses[2] == VK_QUERY_RESULT_STATUS_ERROR_KHR);
+
+   hk_cmd_buffer_ops.destroy(vk_cmd);
+   hk_DestroyQueryPool(dev_h, qp_h, NULL);
+   hk_DestroyCommandPool(dev_h, cpool_h, NULL);
+   hk_v4l2_dec_finish(&h264_sess.v4l2_dec);
+   hk_v4l2_dec_finish(&av1_sess.v4l2_dec);
+   simple_mtx_destroy(&h264_sess.lock);
+   simple_mtx_destroy(&av1_sess.lock);
 }
 
 int
@@ -2881,6 +3234,7 @@ main(void)
    test_v4l2_dec_fixes();
    test_av1_dpb_and_fgs();
    test_v4l2_dec_review_hardening();
+   test_v4l2_dec_cmd_validation();
    printf("PASS hk_video_test\n");
    return 0;
 }

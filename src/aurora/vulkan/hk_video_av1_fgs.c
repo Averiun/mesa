@@ -501,6 +501,14 @@ hk_av1_apply_film_grain(const StdVideoAV1FilmGrain *fg,
    if (!fg || !width || !height || !src_y || !src_uv || !dst_y || !dst_uv)
       return;
 
+   const uint32_t sample_bytes = is_10bit ? 2u : 1u;
+   const uint32_t uv_w = (width + 1u) >> 1;
+   if (src_y_stride < (uint64_t)width * sample_bytes ||
+       dst_y_stride < (uint64_t)width * sample_bytes ||
+       src_uv_stride < (uint64_t)uv_w * 2u * sample_bytes ||
+       dst_uv_stride < (uint64_t)uv_w * 2u * sample_bytes)
+      return;
+
    const int bit_depth = is_10bit ? 10 : 8;
    const int bd_shift = bit_depth - 8;
    const int max_sample = (1 << bit_depth) - 1;
@@ -543,7 +551,6 @@ hk_av1_apply_film_grain(const StdVideoAV1FilmGrain *fg,
    const bool has_cb = num_cb_points > 0 || (csl && has_y);
    const bool has_cr = num_cr_points > 0 || (csl && has_y);
 
-   const uint32_t uv_w = (width + 1u) >> 1;
    const uint32_t uv_h = (height + 1u) >> 1;
    const uint32_t nbx = (width + 31u) >> 5;
    const uint32_t nby = (height + 31u) >> 5;
@@ -692,7 +699,7 @@ hk_av1_apply_film_grain(const StdVideoAV1FilmGrain *fg,
                                   : av1_clip3(0, max_sample,
                                               ((((int)fg->cb_mult - 128) * u +
                                                 ((int)fg->cb_luma_mult - 128) * avg_luma) >> 6) +
-                                              (((int)fg->cb_offset - 256) << bd_shift));
+                                              (((int)fg->cb_offset - 256) * (1 << bd_shift)));
                      int scale = av1_fgs_lookup_scale(lut_cb, idx, is_10bit);
                      int noise = av1_round2((int)cur_cb[cy][cx] * scale, scaling_shift);
                      u = av1_clip3(min_c, max_c, u + noise);
@@ -703,7 +710,7 @@ hk_av1_apply_film_grain(const StdVideoAV1FilmGrain *fg,
                                   : av1_clip3(0, max_sample,
                                               ((((int)fg->cr_mult - 128) * v +
                                                 ((int)fg->cr_luma_mult - 128) * avg_luma) >> 6) +
-                                              (((int)fg->cr_offset - 256) << bd_shift));
+                                              (((int)fg->cr_offset - 256) * (1 << bd_shift)));
                      int scale = av1_fgs_lookup_scale(lut_cr, idx, is_10bit);
                      int noise = av1_round2((int)cur_cr[cy][cx] * scale, scaling_shift);
                      v = av1_clip3(min_c, max_c, v + noise);

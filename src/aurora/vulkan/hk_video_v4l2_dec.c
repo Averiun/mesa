@@ -776,7 +776,8 @@ hk_v4l2_dec_configure(struct hk_v4l2_dec_session *sess,
                       bool is_10bit, uint32_t max_dpb_slots,
                       const struct v4l2_ext_control *presize_ctrl)
 {
-   if (!caps || !caps->supported || !width || !height)
+   if (!caps || !caps->supported || !width || !height ||
+       width > 65536u || height > 65536u)
       return -EINVAL;
 
    const uint32_t cap_pixfmt = is_10bit ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
@@ -819,9 +820,11 @@ hk_v4l2_dec_configure(struct hk_v4l2_dec_session *sess,
    struct v4l2_format out_fmt;
    hk_dec_set_fmt(&out_fmt, out_type, coded_pixfmt, width, height,
                   sess->is_mplane);
-   if (sess->is_mplane)
-      out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage =
-         MAX2(align(width, 64u) * align(height, 64u), 2u * 1024u * 1024u);
+   if (sess->is_mplane) {
+      uint64_t sz = (uint64_t)align(width, 64u) * (uint64_t)align(height, 64u);
+      sz = CLAMP(sz, 2ull * 1024ull * 1024ull, 64ull * 1024ull * 1024ull);
+      out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (uint32_t)sz;
+   }
 
    int ret = hk_dec_xioctl(ops, video_fd, VIDIOC_S_FMT, &out_fmt);
    if (ret != 0 || hk_dec_fmt_pixfmt(&out_fmt) != coded_pixfmt) {
@@ -894,18 +897,23 @@ hk_v4l2_dec_configure(struct hk_v4l2_dec_session *sess,
       ret = -EINVAL;
       goto fail;
    }
-   const uint32_t min_stride = is_10bit ? width * 2u : width;
+   const uint32_t sample_bytes = is_10bit ? 2u : 1u;
+   const uint32_t min_y_stride = width * sample_bytes;
+   const uint32_t min_uv_stride = align(width, 2u) * sample_bytes;
+   const uint32_t min_plane0_stride =
+      (sess->is_mplane && sess->cap_num_planes >= 2) ? min_y_stride
+                                                     : min_uv_stride;
    if (sess->cap_stride == 0)
-      sess->cap_stride = min_stride;
-   if (sess->cap_stride < min_stride) {
+      sess->cap_stride = min_plane0_stride;
+   if (sess->cap_stride < min_plane0_stride) {
       ret = -EINVAL;
       goto fail;
    }
    if (sess->is_mplane && sess->cap_num_planes >= 2) {
       sess->cap_uv_stride = cap_fmt.fmt.pix_mp.plane_fmt[1].bytesperline;
       if (sess->cap_uv_stride == 0)
-         sess->cap_uv_stride = sess->cap_stride;
-      if (sess->cap_uv_stride < min_stride) {
+         sess->cap_uv_stride = MAX2(sess->cap_stride, min_uv_stride);
+      if (sess->cap_uv_stride < min_uv_stride) {
          ret = -EINVAL;
          goto fail;
       }
@@ -1237,6 +1245,7 @@ hk_v4l2_dec_submit(struct hk_v4l2_dec_session *sess,
       const struct hk_v4l2_mmap_buf *cbuf = &sess->caps[done_idx].buf;
       const uint32_t sample_bytes = sess->is_10bit ? 2u : 1u;
       const uint32_t row_bytes = sess->width * sample_bytes;
+      const uint32_t uv_row_bytes = align(sess->width, 2u) * sample_bytes;
       const uint32_t uv_rows = DIV_ROUND_UP(sess->height, 2u);
 
       out_frame->y_data = cbuf->ptrs[0];
@@ -1246,6 +1255,8 @@ hk_v4l2_dec_submit(struct hk_v4l2_dec_session *sess,
 
       if (sess->cap_num_planes >= 2) {
          if (!cbuf->ptrs[0] || !cbuf->ptrs[1] ||
+             row_bytes > sess->cap_stride ||
+             uv_row_bytes > sess->cap_uv_stride ||
              (uint64_t)sess->cap_stride * sess->height > cbuf->lengths[0] ||
              (uint64_t)sess->cap_uv_stride * uv_rows > cbuf->lengths[1]) {
             hk_v4l2_dec_reset(sess);
@@ -1255,6 +1266,7 @@ hk_v4l2_dec_submit(struct hk_v4l2_dec_session *sess,
          out_frame->uv_stride = sess->cap_uv_stride;
       } else {
          if (!cbuf->ptrs[0] ||
+             uv_row_bytes > sess->cap_stride ||
              (uint64_t)sess->cap_stride *
                 ((uint64_t)sess->cap_coded_height + uv_rows) > cbuf->lengths[0]) {
             hk_v4l2_dec_reset(sess);
@@ -1264,7 +1276,7 @@ hk_v4l2_dec_submit(struct hk_v4l2_dec_session *sess,
             cbuf->ptrs[0] + (uint64_t)sess->cap_stride * sess->cap_coded_height;
          out_frame->uv_stride = sess->cap_stride;
       }
-      out_frame->uv_row_bytes = row_bytes;
+      out_frame->uv_row_bytes = uv_row_bytes;
       out_frame->uv_rows = uv_rows;
       out_frame->cap_index = done_idx;
       out_frame->cap_timestamp = sess->caps[done_idx].timestamp;
@@ -2108,12 +2120,20 @@ hk_hevc_fill_sps_pps(const StdVideoH265SequenceParameterSet *sps,
    v_pps->pps_cr_qp_offset = pps->pps_cr_qp_offset;
    v_pps->num_tile_columns_minus1 = pps->num_tile_columns_minus1;
    v_pps->num_tile_rows_minus1 = pps->num_tile_rows_minus1;
-   memcpy(v_pps->column_width_minus1, pps->column_width_minus1,
-          MIN2(sizeof(v_pps->column_width_minus1),
-               sizeof(pps->column_width_minus1)));
-   memcpy(v_pps->row_height_minus1, pps->row_height_minus1,
-          MIN2(sizeof(v_pps->row_height_minus1),
-               sizeof(pps->row_height_minus1)));
+   for (unsigned i = 0;
+        i < MIN2(ARRAY_SIZE(v_pps->column_width_minus1),
+                 ARRAY_SIZE(pps->column_width_minus1));
+        i++) {
+      v_pps->column_width_minus1[i] =
+         (uint8_t)MIN2(pps->column_width_minus1[i], (uint16_t)UINT8_MAX);
+   }
+   for (unsigned i = 0;
+        i < MIN2(ARRAY_SIZE(v_pps->row_height_minus1),
+                 ARRAY_SIZE(pps->row_height_minus1));
+        i++) {
+      v_pps->row_height_minus1[i] =
+         (uint8_t)MIN2(pps->row_height_minus1[i], (uint16_t)UINT8_MAX);
+   }
    v_pps->pps_beta_offset_div2 = pps->pps_beta_offset_div2;
    v_pps->pps_tc_offset_div2 = pps->pps_tc_offset_div2;
    v_pps->log2_parallel_merge_level_minus2 = pps->log2_parallel_merge_level_minus2;
@@ -2292,6 +2312,10 @@ hk_v4l2_dec_decode_hevc(
       }
    }
 
+   if (src_size > UINT32_MAX / 8u ||
+       (sess->out_buf_count > 0 && src_size > sess->out_bufs[0].lengths[0]))
+      return -ENOSPC;
+
    const uint32_t max_slices =
       caps->hevc_max_slice_params ? caps->hevc_max_slice_params
                                   : HK_V4L2_DEC_MAX_SLICE_LIMIT;
@@ -2315,7 +2339,7 @@ hk_v4l2_dec_decode_hevc(
       return -ENOMEM;
    }
 
-   uint32_t packed_size = 0;
+   size_t packed_size = 0;
    uint32_t ep_count = 0;
    bool no_output_of_prior = false;
    const struct v4l2_ctrl_hevc_slice_params *prev_indep = NULL;
@@ -2341,7 +2365,9 @@ hk_v4l2_dec_decode_hevc(
 
       const uint8_t *copy_src = strip_sc ? nal_no_sc : nal;
       size_t copy_len = strip_sc ? nal_no_sc_size : nal_size;
-      if (packed_size + copy_len > src_size) {
+      if (copy_len > src_size - packed_size ||
+          packed_size > UINT32_MAX ||
+          copy_len > UINT32_MAX / 8u) {
          ret = -ENOSPC;
          goto out_free;
       }
@@ -2532,6 +2558,9 @@ hk_v4l2_dec_decode_av1(
       if (max_h > cfg_h)
          cfg_h = max_h;
    }
+   if ((caps->av1.max_width && cfg_w > caps->av1.max_width) ||
+       (caps->av1.max_height && cfg_h > caps->av1.max_height))
+      return -EINVAL;
    int ret = hk_v4l2_dec_configure(sess, caps, V4L2_PIX_FMT_AV1_FRAME, cfg_w,
                                    cfg_h, is_10bit, max_dpb_slots,
                                    is_10bit ? &presize : NULL);
@@ -2570,27 +2599,33 @@ hk_v4l2_dec_decode_av1(
 
    if (pic->pTileInfo) {
       const StdVideoAV1TileInfo *ti = pic->pTileInfo;
-      v_fr.tile_info.tile_cols = ti->TileCols;
-      v_fr.tile_info.tile_rows = ti->TileRows;
+      const unsigned tile_cols = MIN2((unsigned)ti->TileCols, V4L2_AV1_MAX_TILE_COLS);
+      const unsigned tile_rows = MIN2((unsigned)ti->TileRows, V4L2_AV1_MAX_TILE_ROWS);
+      const uint32_t mi_cols = 2u * ((frame_width + 7u) >> 3);
+      const uint32_t mi_rows = 2u * ((height + 7u) >> 3);
+      v_fr.tile_info.tile_cols = (uint8_t)tile_cols;
+      v_fr.tile_info.tile_rows = (uint8_t)tile_rows;
       v_fr.tile_info.context_update_tile_id = ti->context_update_tile_id;
       v_fr.tile_info.tile_size_bytes =
-         (ti->TileCols * ti->TileRows > 1) ? (uint8_t)(ti->tile_size_bytes_minus_1 + 1u) : 0;
+         (tile_cols * tile_rows > 1) ? (uint8_t)(ti->tile_size_bytes_minus_1 + 1u) : 0;
       if (ti->flags.uniform_tile_spacing_flag)
          v_fr.tile_info.flags |= V4L2_AV1_TILE_INFO_FLAG_UNIFORM_TILE_SPACING;
       if (ti->pMiColStarts) {
-         for (unsigned i = 0; i <= ti->TileCols && i < V4L2_AV1_MAX_TILE_COLS + 1u; i++)
+         for (unsigned i = 0; i < tile_cols; i++)
             v_fr.tile_info.mi_col_starts[i] = ti->pMiColStarts[i];
+         v_fr.tile_info.mi_col_starts[tile_cols] = mi_cols;
       }
       if (ti->pMiRowStarts) {
-         for (unsigned i = 0; i <= ti->TileRows && i < V4L2_AV1_MAX_TILE_ROWS + 1u; i++)
+         for (unsigned i = 0; i < tile_rows; i++)
             v_fr.tile_info.mi_row_starts[i] = ti->pMiRowStarts[i];
+         v_fr.tile_info.mi_row_starts[tile_rows] = mi_rows;
       }
       if (ti->pWidthInSbsMinus1) {
-         for (unsigned i = 0; i < ti->TileCols && i < V4L2_AV1_MAX_TILE_COLS; i++)
+         for (unsigned i = 0; i < tile_cols; i++)
             v_fr.tile_info.width_in_sbs_minus_1[i] = ti->pWidthInSbsMinus1[i];
       }
       if (ti->pHeightInSbsMinus1) {
-         for (unsigned i = 0; i < ti->TileRows && i < V4L2_AV1_MAX_TILE_ROWS; i++)
+         for (unsigned i = 0; i < tile_rows; i++)
             v_fr.tile_info.height_in_sbs_minus_1[i] = ti->pHeightInSbsMinus1[i];
       }
    }
@@ -2811,9 +2846,15 @@ hk_v4l2_dec_decode_av1(
       v_fg.ar_coeff_lag = fg->ar_coeff_lag;
       v_fg.ar_coeff_shift_minus_6 = fg->ar_coeff_shift_minus_6;
       v_fg.grain_scale_shift = fg->grain_scale_shift;
-      v_fg.num_y_points = MIN2(fg->num_y_points, V4L2_AV1_MAX_NUM_Y_POINTS);
-      v_fg.num_cb_points = MIN2(fg->num_cb_points, V4L2_AV1_MAX_NUM_CB_POINTS);
-      v_fg.num_cr_points = MIN2(fg->num_cr_points, V4L2_AV1_MAX_NUM_CR_POINTS);
+      v_fg.num_y_points = MIN2(fg->num_y_points,
+                               MIN2(STD_VIDEO_AV1_MAX_NUM_Y_POINTS,
+                                    V4L2_AV1_MAX_NUM_Y_POINTS));
+      v_fg.num_cb_points = MIN2(fg->num_cb_points,
+                                MIN2(STD_VIDEO_AV1_MAX_NUM_CB_POINTS,
+                                     V4L2_AV1_MAX_NUM_CB_POINTS));
+      v_fg.num_cr_points = MIN2(fg->num_cr_points,
+                                MIN2(STD_VIDEO_AV1_MAX_NUM_CR_POINTS,
+                                     V4L2_AV1_MAX_NUM_CR_POINTS));
       v_fg.cb_mult = fg->cb_mult;
       v_fg.cb_luma_mult = fg->cb_luma_mult;
       v_fg.cb_offset = fg->cb_offset;
@@ -2831,12 +2872,18 @@ hk_v4l2_dec_decode_av1(
          v_fg.flags |= V4L2_AV1_FILM_GRAIN_FLAG_OVERLAP;
       if (fg->flags.clip_to_restricted_range)
          v_fg.flags |= V4L2_AV1_FILM_GRAIN_FLAG_CLIP_TO_RESTRICTED_RANGE;
-      memcpy(v_fg.point_y_value, fg->point_y_value, sizeof(v_fg.point_y_value));
-      memcpy(v_fg.point_y_scaling, fg->point_y_scaling, sizeof(v_fg.point_y_scaling));
-      memcpy(v_fg.point_cb_value, fg->point_cb_value, sizeof(v_fg.point_cb_value));
-      memcpy(v_fg.point_cb_scaling, fg->point_cb_scaling, sizeof(v_fg.point_cb_scaling));
-      memcpy(v_fg.point_cr_value, fg->point_cr_value, sizeof(v_fg.point_cr_value));
-      memcpy(v_fg.point_cr_scaling, fg->point_cr_scaling, sizeof(v_fg.point_cr_scaling));
+      memcpy(v_fg.point_y_value, fg->point_y_value,
+             MIN2(sizeof(v_fg.point_y_value), sizeof(fg->point_y_value)));
+      memcpy(v_fg.point_y_scaling, fg->point_y_scaling,
+             MIN2(sizeof(v_fg.point_y_scaling), sizeof(fg->point_y_scaling)));
+      memcpy(v_fg.point_cb_value, fg->point_cb_value,
+             MIN2(sizeof(v_fg.point_cb_value), sizeof(fg->point_cb_value)));
+      memcpy(v_fg.point_cb_scaling, fg->point_cb_scaling,
+             MIN2(sizeof(v_fg.point_cb_scaling), sizeof(fg->point_cb_scaling)));
+      memcpy(v_fg.point_cr_value, fg->point_cr_value,
+             MIN2(sizeof(v_fg.point_cr_value), sizeof(fg->point_cr_value)));
+      memcpy(v_fg.point_cr_scaling, fg->point_cr_scaling,
+             MIN2(sizeof(v_fg.point_cr_scaling), sizeof(fg->point_cr_scaling)));
       memcpy(v_fg.ar_coeffs_y_plus_128, fg->ar_coeffs_y_plus_128,
              MIN2(sizeof(v_fg.ar_coeffs_y_plus_128),
                   sizeof(fg->ar_coeffs_y_plus_128)));
@@ -2887,10 +2934,15 @@ hk_v4l2_dec_decode_av1(
       out_ptr->y_rows = height;
       out_ptr->uv_row_bytes = DIV_ROUND_UP(width, 2u) * 2u * sample_bytes;
       out_ptr->uv_rows = DIV_ROUND_UP(height, 2u);
-      for (int b = 0; b < 8; b++) {
-         if (refresh & (1u << b)) {
-            sess->av1_slot_dpb[b] = setup_slot;
-            sess->av1_slot_ts[b] = out_ptr->cap_timestamp;
+      if (out_ptr->y_row_bytes > out_ptr->y_stride ||
+          out_ptr->uv_row_bytes > out_ptr->uv_stride) {
+         ret = -EIO;
+      } else {
+         for (int b = 0; b < 8; b++) {
+            if (refresh & (1u << b)) {
+               sess->av1_slot_dpb[b] = setup_slot;
+               sess->av1_slot_ts[b] = out_ptr->cap_timestamp;
+            }
          }
       }
    }
@@ -3167,6 +3219,12 @@ hk_v4l2_dec_decode_vp9(
        tiles_offset > src_size)
       return -EINVAL;
 
+   const uint32_t uncomp_hdr_sz =
+      compressed_header_offset - uncompressed_header_offset;
+   const uint32_t comp_hdr_sz = tiles_offset - compressed_header_offset;
+   if (uncomp_hdr_sz > UINT16_MAX || comp_hdr_sz > UINT16_MAX)
+      return -EINVAL;
+
    struct v4l2_ctrl_vp9_frame v_fr;
    memset(&v_fr, 0, sizeof(v_fr));
    v_fr.profile = (uint8_t)pic->profile;
@@ -3175,9 +3233,8 @@ hk_v4l2_dec_decode_vp9(
    v_fr.frame_height_minus_1 = height - 1u;
    v_fr.render_width_minus_1 = width - 1u;
    v_fr.render_height_minus_1 = height - 1u;
-   v_fr.uncompressed_header_size =
-      compressed_header_offset - uncompressed_header_offset;
-   v_fr.compressed_header_size = tiles_offset - compressed_header_offset;
+   v_fr.uncompressed_header_size = (uint16_t)uncomp_hdr_sz;
+   v_fr.compressed_header_size = (uint16_t)comp_hdr_sz;
    v_fr.frame_context_idx = pic->frame_context_idx;
    if (pic->reset_frame_context == 2)
       v_fr.reset_frame_context = V4L2_VP9_RESET_FRAME_CTX_SPEC;
