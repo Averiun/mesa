@@ -1274,6 +1274,25 @@ test_refits(struct context *ctx, enum family family)
    }
 }
 
+static void
+test_gen1_null_blas_instance(struct context *ctx)
+{
+   set_scope("GEN1 TLAS build with null BLAS instance");
+   ctx->used = 0;
+   struct as tlas = create_as(ctx, GEN1, INSTANCES);
+   const struct leaf inst = {unit, 0, 0.0f};
+   build(ctx, &tlas, &inst, 1, 1, false);
+   check_as(ctx, &tlas, FITS);
+   /* Single-node TLAS places its first instance record at slot 3 (offset 192). */
+   const uint32_t *rec = tlas.image + 3 * 16;
+   check(rec[0] == 26u, "record marker is %u, not 26", rec[0]);
+   check(rec[1] == 0u, "null BLAS root_flags is %u, not 0", rec[1]);
+   check(rec[3] == 0u, "null BLAS inst_mask is %u, not 0", rec[3]);
+   for (unsigned i = 0; i < 6; ++i)
+      check(rec[16 + i] == 0u, "null BLAS bounds[%u] is 0x%x, not 0", i, rec[16 + i]);
+   check(rec[22] == 0u && rec[23] == 0u, "null BLAS address words are non-zero");
+}
+
 int
 main(void)
 {
@@ -1290,6 +1309,7 @@ main(void)
          test_refits(&ctx, family);
    }
    if (ctx.can_encode) {
+      test_gen1_null_blas_instance(&ctx);
       test_gen1_refit_grids(&ctx);
       test_gen1_prepare_writes(&ctx, true);
       test_gen1_prepare_writes(&ctx, false);
