@@ -939,6 +939,9 @@ hk_lazy_twin_patch_build_root(
       }
       if (const_va)
          copy.draw.vs_constant_data_addr = const_va;
+   } else if (stage == MESA_SHADER_MESH) {
+      if (const_va)
+         copy.draw.vs_constant_data_addr = const_va;
    } else if (stage == MESA_SHADER_FRAGMENT) {
       if (site->fs.blend_cpu)
          memcpy(copy.draw.blend_constant, site->fs.blend_cpu,

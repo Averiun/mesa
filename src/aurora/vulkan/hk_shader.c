@@ -914,10 +914,13 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
       } else if ((nir->info.stage == MESA_SHADER_VERTEX ||
+                  nir->info.stage == MESA_SHADER_MESH ||
                   nir->info.stage == MESA_SHADER_FRAGMENT) &&
                  hk_has_scratch_sized_array(nir)) {
-         /* Vertex and fragment arrays within the scratch threshold keep their
-          * csel ladders, so leave shaders without a larger array untouched.
+         /* Vertex, mesh and fragment arrays within the scratch threshold keep
+          * their csel ladders, so leave shaders without a larger array
+          * untouched. A mesh shader's read-only table left in scratch can
+          * alone exceed the 4 KiB G17P graphics scratch frame.
           * nir_opt_large_constants cannot lower a whole-array copy_deref. */
          NIR_PASS(_, nir, nir_lower_var_copies);
          NIR_PASS(_, nir, nir_opt_large_constants, NULL,
