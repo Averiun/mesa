@@ -2177,10 +2177,10 @@ TEST_F(AGX3PackBinary, GtkNegatedMinifloatSelectRefusesUngroundedForms)
        *                   did for a zero comparator
        */
       const bool grounded =
-         form == FULL_DEST || form == COMPARE_HALF || form == COMPARE_ABS ||
-         form == COMPARE_ABS_NEG || form == THRESHOLD_ABS ||
-         form == THRESHOLD_NEG || form == NAN_CONDITION_LT ||
-         form == NAN_CONDITION_GT;
+         form == WRONG_ARCH || form == FULL_DEST || form == COMPARE_HALF ||
+         form == COMPARE_ABS || form == COMPARE_ABS_NEG ||
+         form == THRESHOLD_ABS || form == THRESHOLD_NEG ||
+         form == NAN_CONDITION_LT || form == NAN_CONDITION_GT;
       if (grounded)
          EXPECT_FALSE(pack(b).empty());
       else
@@ -3327,9 +3327,9 @@ TEST_F(AGX3PackBinary, GtkConvertCicpAbsoluteMinifloatRefusesModifiers)
       agx_fcmpsel_to(b, dest, threshold, compare, if_true, if_false,
                      AGX_FCOND_GE);
       /* The result width is its own field (f11, or f25 on the shifted
-       * destination block) and composes with an absolute comparator; the
-       * ledger already carried the pair. */
-      if (mode == 1)
+       * destination block) and composes with an absolute comparator; AGX3C
+       * also encodes comparand abs/neg natively on fseli32 (mode == 0). */
+      if (mode == 0 || mode == 1)
          EXPECT_FALSE(pack(b).empty()) << "mode=" << mode;
       else
          EXPECT_TRUE(pack(b, false).empty()) << "mode=" << mode;
@@ -39771,5 +39771,502 @@ TEST_F(AGX3PackBinary, ShadowCompareInlineAndDirectStagingAcrossAgx3)
          }
          util_dynarray_fini(&bin);
       }
+   }
+}
+
+/* Apple G17S corpus witness exact-byte checks for fseli32 (fid951, 14B) and
+ * fseli16 (fid961, 16B) with both f28 (cmp0_abs) and f45 (cmp1_abs) set. */
+TEST_F(AGX3PackBinary, AGX3CFcmpselAbsNegMatchesAppleCorpusWitnesses)
+{
+   /* fid951: fseli32_ep4 (14B) r6.cache = (|r17.discard| < |r6.discard|) ?
+    * r6.discard : r17.discard */
+   {
+      const uint8_t want[] = {34, 2, 7, 11, 43, 128, 160, 26, 22, 3, 161, 96, 8, 52};
+      struct agx3_fsel32_gpu1_desc d = {};
+      d.dest = 12;
+      d.dest_cache = true;
+      d.condition = AGX_FCOND_LT;
+      d.cmp0 = 34;
+      d.cmp0_hint = AGX3_ALU_HINT_DISCARD;
+      d.cmp0_abs = true;
+      d.cmp1 = 12;
+      d.cmp1_hint = AGX3_ALU_HINT_DISCARD;
+      d.cmp1_abs = true;
+      d.sel[0] = 12;
+      d.sel_hint[0] = AGX3_ALU_HINT_DISCARD;
+      d.sel[1] = 34;
+      d.sel_hint[1] = AGX3_ALU_HINT_DISCARD;
+      uint8_t got[AGX3_ALU_MAX_LENGTH] = {};
+      uint8_t len = 0;
+      ASSERT_TRUE(agx3_alu_fcmp_select32_gpu1(&d, got, &len));
+      ASSERT_EQ(len, sizeof(want));
+      EXPECT_EQ(std::vector<uint8_t>(got, got + len),
+                std::vector<uint8_t>(want, want + sizeof(want)));
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G17S;
+      b->shader->max_reg = 64;
+      agx_index dst = agx_register(12, AGX_SIZE_32);
+      dst.cache = true;
+      agx_index c0 = agx_abs(agx_register(34, AGX_SIZE_32));
+      c0.discard = true;
+      agx_index c1 = agx_abs(agx_register(12, AGX_SIZE_32));
+      c1.discard = true;
+      agx_index s0 = agx_register(12, AGX_SIZE_32);
+      s0.discard = true;
+      agx_index s1 = agx_register(34, AGX_SIZE_32);
+      s1.discard = true;
+      agx_fcmpsel_to(b, dst, c0, c1, s0, s1, AGX_FCOND_LT);
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_GE(code.size(), sizeof(want));
+      EXPECT_EQ(std::vector<uint8_t>(code.begin(), code.begin() + sizeof(want)),
+                std::vector<uint8_t>(want, want + sizeof(want)));
+   }
+
+   /* fid961: fseli16_ep8 (16B) h40.cache = (|r38.discard| < |r39.discard|) ?
+    * 1 : 0 */
+   {
+      const uint8_t want[] = {34, 0, 5, 106, 43, 0, 160, 50, 149, 19, 101, 88, 1, 192, 0, 0};
+      struct agx3_fsel32_gpu1_desc d = {};
+      d.dest = 40;
+      d.dest_cache = true;
+      d.condition = AGX_FCOND_LT;
+      d.cmp0 = 76;
+      d.cmp0_hint = AGX3_ALU_HINT_DISCARD;
+      d.cmp0_abs = true;
+      d.cmp1 = 78;
+      d.cmp1_hint = AGX3_ALU_HINT_DISCARD;
+      d.cmp1_abs = true;
+      d.sel_immediate[0] = true;
+      d.sel[0] = 1;
+      d.sel_immediate[1] = true;
+      d.sel[1] = 0;
+      d.sel_integer = true;
+      uint8_t got[AGX3_ALU_MAX_LENGTH] = {};
+      uint8_t len = 0;
+      ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, got, &len));
+      ASSERT_EQ(len, sizeof(want));
+      EXPECT_EQ(std::vector<uint8_t>(got, got + len),
+                std::vector<uint8_t>(want, want + sizeof(want)));
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G17S;
+      b->shader->max_reg = 96;
+      agx_index dst = agx_register(40, AGX_SIZE_16);
+      dst.cache = true;
+      agx_index c0 = agx_abs(agx_register(76, AGX_SIZE_32));
+      c0.discard = true;
+      agx_index c1 = agx_abs(agx_register(78, AGX_SIZE_32));
+      c1.discard = true;
+      agx_fcmpsel_to(b, dst, c0, c1, agx_immediate(1), agx_immediate(0),
+                     AGX_FCOND_LT);
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_GE(code.size(), sizeof(want));
+      EXPECT_EQ(std::vector<uint8_t>(code.begin(), code.begin() + sizeof(want)),
+                std::vector<uint8_t>(want, want + sizeof(want)));
+   }
+}
+
+/* Exhaustively test all 16 (cmp0_abs, cmp0_neg, cmp1_abs, cmp1_neg) modifier
+ * combinations on AGX3C (G17S) and AGX3D (G18G) for fseli32, fself32 (guarding
+ * against the fself32_ep0 bit-43 f48/f82 collision), and fseli16, across f32
+ * and f16 comparands, plus AGX3B abs parity, immediate/uniform partners, and
+ * inline-staged FCMPSEL. */
+TEST_F(AGX3PackBinary, AGX3CFcmpselAbsNegAll16ModifierCombosAcrossEncodings)
+{
+   const struct {
+      enum agx_chip chip;
+      const char *name;
+   } targets[] = {
+      {AGX_CHIP_G17P, "G17P"},
+      {AGX_CHIP_G17S, "G17S"},
+      {AGX_CHIP_G18G, "G18G"},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.name);
+      const bool agx3b = t.chip == AGX_CHIP_G17P;
+      const bool agx3d = t.chip == AGX_CHIP_G18G;
+      const agx3_table *tbl = agx3b ? &agx3b_table
+                            : agx3d ? &agx3d_table
+                                    : &agx3c_table;
+      auto instr_len = [&](const uint8_t *p, size_t n) {
+         return agx3b ? agx3b_instr_length(p, n, nullptr)
+              : agx3d ? agx3d_instr_length(p, n, nullptr)
+                      : agx3c_instr_length(p, n, nullptr);
+      };
+
+      /* Shapes:
+       * 0: fseli32 f32/f32 -> f32 reg/reg
+       * 1: fseli32 f16/f16 -> f32 reg/reg (AGX3C/AGX3D)
+       * 2: fself32 f32/f32 -> sel0=1.0f / sel1=r10 (AGX3C/AGX3D)
+       * 3: fself32 f32/f32 -> sel0=r8 / sel1=2.0f (AGX3C/AGX3D)
+       * 4: fseli16 f32/f32 -> bool 1/0 (AGX3C/AGX3D)
+       * 5: fseli16 f32/f32 -> h16 reg/reg (AGX3C/AGX3D)
+       * 6: fseli16 f32/f32 -> imm7/h16 (AGX3C/AGX3D)
+       * 7: fseli16 f16/f16 -> h16 reg/reg (AGX3C/AGX3D)
+       */
+      for (unsigned shape = 0; shape < 8; ++shape) {
+         if (agx3b && shape != 0)
+            continue;
+         SCOPED_TRACE(testing::Message() << "shape=" << shape);
+
+         for (unsigned mask = 0; mask < 16; ++mask) {
+            const bool a0 = (mask & 1) != 0;
+            const bool n0 = (mask & 2) != 0;
+            const bool a1 = (mask & 4) != 0;
+            const bool n1 = (mask & 8) != 0;
+            if (agx3b && (n0 || n1))
+               continue;
+            SCOPED_TRACE(testing::Message() << "mask=" << mask);
+
+            agx_device_key_set_target(&key.dev, t.chip);
+            agx_builder *b = builder(key.dev.encoding);
+            b->shader->stage = MESA_SHADER_COMPUTE;
+            b->shader->max_reg = 64;
+
+            const bool cmp_half = (shape == 1 || shape == 7);
+            const enum agx_size cmp_sz = cmp_half ? AGX_SIZE_16 : AGX_SIZE_32;
+            agx_index c0 = agx_register(4, cmp_sz);
+            agx_index c1 = agx_register(6, cmp_sz);
+            c0.abs = a0;
+            c0.neg = n0;
+            c1.abs = a1;
+            c1.neg = n1;
+
+            const bool is_h16_dest = shape >= 4;
+            agx_index dst = agx_register(2, is_h16_dest ? AGX_SIZE_16 : AGX_SIZE_32);
+            agx_index s0, s1;
+            bool minifloat_sel = false;
+            if (shape == 0 || shape == 1) {
+               s0 = agx_register(8, AGX_SIZE_32);
+               s1 = agx_register(10, AGX_SIZE_32);
+            } else if (shape == 2) {
+               s0 = agx_immediate_f(1.0f);
+               s1 = agx_register(10, AGX_SIZE_32);
+               minifloat_sel = true;
+            } else if (shape == 3) {
+               s0 = agx_register(8, AGX_SIZE_32);
+               s1 = agx_immediate_f(2.0f);
+               minifloat_sel = true;
+            } else if (shape == 4) {
+               s0 = agx_immediate(1);
+               s1 = agx_immediate(0);
+            } else if (shape == 5 || shape == 7) {
+               s0 = agx_register(8, AGX_SIZE_16);
+               s1 = agx_register(9, AGX_SIZE_16);
+            } else {
+               s0 = agx_immediate(7);
+               s1 = agx_register(9, AGX_SIZE_16);
+            }
+
+            agx_instr *I = agx_fcmpsel_to(b, dst, c0, c1, s0, s1, AGX_FCOND_LT);
+            I->fcmpsel_minifloat_select = minifloat_sel;
+            agx_stop(b);
+
+            util_dynarray bin = UTIL_DYNARRAY_INIT;
+            ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+               << agx3_last_pack_refusal();
+            if (agx3d) {
+               const char *why = nullptr;
+               unsigned off = 0;
+               ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+                  << (why ? why : "?") << " at " << off;
+            }
+
+            const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+            const int len = instr_len(code, bin.size);
+            ASSERT_GT(len, 0);
+            const enum agx3_mnemonic mn = agx3b ? AGX3_MN_fsel
+                                        : is_h16_dest ? AGX3_MN_fseli16
+                                        : minifloat_sel ? AGX3_MN_fself32
+                                                        : AGX3_MN_fseli32;
+            uint64_t f[AGX3_MAX_FIELDS] = {};
+            ASSERT_GE(agx3_decode(tbl, code, len, mn, f), 0);
+
+            if (agx3b) {
+               EXPECT_EQ(f[47], a0 ? 1u : 0u);
+               EXPECT_EQ(f[64], a1 ? 1u : 0u);
+            } else if (minifloat_sel) {
+               /* fself32_ep0 is 6 bytes and aliases f48 (cmp1_neg) onto bit 43
+                * (f82 sel1_neg); verify ep0 is NEVER selected when any
+                * comparand modifier is active. */
+               if (mask != 0) {
+                  EXPECT_GT(len, 6);
+               }
+               EXPECT_EQ(f[30], a0 ? 1u : 0u);
+               EXPECT_EQ(f[31], n0 ? 1u : 0u);
+               EXPECT_EQ(f[47], a1 ? 1u : 0u);
+               EXPECT_EQ(f[48], n1 ? 1u : 0u);
+            } else {
+               EXPECT_EQ(f[28], a0 ? 1u : 0u);
+               EXPECT_EQ(f[29], n0 ? 1u : 0u);
+               EXPECT_EQ(f[45], a1 ? 1u : 0u);
+               EXPECT_EQ(f[46], n1 ? 1u : 0u);
+            }
+            util_dynarray_fini(&bin);
+         }
+      }
+
+      /* Immediate 0.0 and uniform partner alongside modified reg comparand
+       * (both operand positions) on AGX3C and AGX3D. */
+      if (!agx3b) {
+         for (bool use_uni : {false, true}) {
+            for (bool reg_first : {true, false}) {
+               for (unsigned m = 1; m < 4; ++m) {
+                  SCOPED_TRACE(testing::Message()
+                               << "uni=" << use_uni
+                               << " reg_first=" << reg_first << " m=" << m);
+                  agx_device_key_set_target(&key.dev, t.chip);
+                  agx_builder *b = builder(key.dev.encoding);
+                  b->shader->stage = MESA_SHADER_COMPUTE;
+                  b->shader->max_reg = 64;
+
+                  agx_index reg = agx_register(4, AGX_SIZE_32);
+                  reg.abs = (m & 1) != 0;
+                  reg.neg = (m & 2) != 0;
+                  agx_index partner = use_uni ? agx_uniform(12, AGX_SIZE_32)
+                                              : agx_immediate(0);
+                  agx_index c0 = reg_first ? reg : partner;
+                  agx_index c1 = reg_first ? partner : reg;
+                  agx_fcmpsel_to(b, agx_register(2, AGX_SIZE_32), c0, c1,
+                                 agx_register(8, AGX_SIZE_32),
+                                 agx_register(10, AGX_SIZE_32), AGX_FCOND_LT);
+                  agx_stop(b);
+
+                  util_dynarray bin = UTIL_DYNARRAY_INIT;
+                  ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+                     << agx3_last_pack_refusal();
+                  if (agx3d) {
+                     const char *why = nullptr;
+                     unsigned off = 0;
+                     ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+                        << (why ? why : "?") << " at " << off;
+                  }
+                  const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+                  const int len = instr_len(code, bin.size);
+                  ASSERT_GT(len, 0);
+                  uint64_t f[AGX3_MAX_FIELDS] = {};
+                  ASSERT_GE(agx3_decode(tbl, code, len, AGX3_MN_fseli32, f), 0);
+                  /* agx3_m5_fcmpsel_gpu1_desc canonicalizes reg/partner by
+                   * swapping cmp0/cmp1 and mirroring cond when partner is in
+                   * src[0], placing the register in cmp0 (f28/f29) and partner
+                   * in cmp1. */
+                  EXPECT_EQ(f[28], reg.abs ? 1u : 0u);
+                  EXPECT_EQ(f[29], reg.neg ? 1u : 0u);
+                  EXPECT_EQ(f[45], 0u);
+                  EXPECT_EQ(f[46], 0u);
+                  EXPECT_EQ(f[86], reg_first ? (uint64_t)AGX_FCOND_LT
+                                             : (uint64_t)AGX_FCOND_GT);
+                  util_dynarray_fini(&bin);
+               }
+            }
+         }
+
+         /* Inline-staged FCMPSEL (agx3_m5_fcmpsel_stage_desc) with comparand
+          * modifiers on AGX3C and AGX3D. */
+         agx_device_key_set_target(&key.dev, t.chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 64;
+         agx_index c0 = agx_abs(agx_register(4, AGX_SIZE_32));
+         agx_index c1 = agx_neg(agx_register(6, AGX_SIZE_32));
+         agx_instr *I = agx_fcmpsel_to(b, agx_null(), c0, c1,
+                                       agx_register(8, AGX_SIZE_32),
+                                       agx_register(10, AGX_SIZE_32),
+                                       AGX_FCOND_LT);
+         I->dest[0].size = AGX_SIZE_32;
+         struct agx3_fsel32_gpu1_desc desc = {};
+         ASSERT_TRUE(agx3_m5_fcmpsel_stage_desc(b->shader, I, false, 0, 2, &desc));
+         EXPECT_TRUE(desc.cmp0_abs);
+         EXPECT_FALSE(desc.cmp0_neg);
+         EXPECT_FALSE(desc.cmp1_abs);
+         EXPECT_TRUE(desc.cmp1_neg);
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH] = {};
+         uint8_t len = 0;
+         ASSERT_TRUE(agx3_alu_fcmp_select32_gpu1(&desc, bytes, &len));
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(&agx3c_table, bytes, len, AGX3_MN_fseli32, f), 0);
+         EXPECT_EQ(f[28], 1u);
+         EXPECT_EQ(f[29], 0u);
+         EXPECT_EQ(f[45], 0u);
+         EXPECT_EQ(f[46], 1u);
+      }
+   }
+   key.dev.emit_agx3d = false;
+}
+
+/* Negative refusal guards and tied-minmax disambiguation on AGX3C/AGX3D. */
+TEST_F(AGX3PackBinary, AGX3CFcmpselAbsNegRefusalAndTiedGuards)
+{
+   /* 1. Direct encoder refusals on agx3_alu_fcmp_select32_gpu1 and 16_gpu1. */
+   {
+      uint8_t bytes[AGX3_ALU_MAX_LENGTH] = {};
+      uint8_t len = 0;
+
+      /* tied LTN/GTN + cmp_mod refused directly */
+      struct agx3_fsel32_gpu1_desc d = {};
+      d.dest = 2;
+      d.cmp0 = 4;
+      d.cmp1 = 6;
+      d.sel[0] = 4;
+      d.sel[1] = 6;
+      d.condition = AGX_FCOND_LTN;
+      d.cmp0_abs = true;
+      EXPECT_FALSE(agx3_alu_fcmp_select32_gpu1(&d, bytes, &len));
+      d.condition = AGX_FCOND_GTN;
+      EXPECT_FALSE(agx3_alu_fcmp_select32_gpu1(&d, bytes, &len));
+
+      /* cmp_mod on uniform comparand refused on both 32 and 16 */
+      d = {};
+      d.dest = 2;
+      d.cmp0 = 4;
+      d.cmp0_uniform = true;
+      d.cmp0_abs = true;
+      d.cmp1 = 6;
+      d.sel[0] = 8;
+      d.sel[1] = 10;
+      d.condition = AGX_FCOND_LT;
+      EXPECT_FALSE(agx3_alu_fcmp_select32_gpu1(&d, bytes, &len));
+      EXPECT_FALSE(agx3_alu_fcmp_select16_gpu1(&d, bytes, &len));
+
+      /* cmp_mod on immediate comparand refused on both 32 and 16 */
+      d = {};
+      d.dest = 2;
+      d.cmp0 = 4;
+      d.cmp1 = 0;
+      d.cmp1_immediate = true;
+      d.cmp1_neg = true;
+      d.sel[0] = 8;
+      d.sel[1] = 10;
+      d.condition = AGX_FCOND_LT;
+      EXPECT_FALSE(agx3_alu_fcmp_select32_gpu1(&d, bytes, &len));
+      EXPECT_FALSE(agx3_alu_fcmp_select16_gpu1(&d, bytes, &len));
+   }
+
+   /* 2. Tied-minmax guard: (|a| < b) ? a : b and (-a < b) ? a : b must NOT
+    * classify as tied fmin/fmax and must pack via untied fseli32 with the
+    * comparand modifier bit set. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      SCOPED_TRACE(mode);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 64;
+      agx_index a = agx_register(4, AGX_SIZE_32);
+      agx_index c = agx_register(6, AGX_SIZE_32);
+      agx_index ma = mode == 0 ? agx_abs(a) : agx_neg(a);
+      agx_instr *I = agx_fcmpsel_to(b, agx_register(2, AGX_SIZE_32), ma, c,
+                                    a, c, AGX_FCOND_LTN);
+      EXPECT_FALSE(agx_fcmpsel_is_tied_minmax(I));
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+      const int len = agx3c_instr_length(code.data(), code.size(), nullptr);
+      ASSERT_GT(len, 0);
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      ASSERT_GE(agx3_decode(&agx3c_table, code.data(), len, AGX3_MN_fseli32, f), 0);
+      EXPECT_EQ(f[28], mode == 0 ? 1u : 0u);
+      EXPECT_EQ(f[29], mode == 1 ? 1u : 0u);
+      /* Untied LTN reverses to GE with swapped select arms, never cond=3. */
+      EXPECT_NE(f[86], 3u);
+   }
+
+   /* 3. Saturated FCMPSEL with comparand modifiers refuses direct descriptor
+    * packing. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      agx_device_key_set_target(&key.dev, chip);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 64;
+      agx_instr *I = agx_fcmpsel_to(
+         b, agx_register(2, AGX_SIZE_32),
+         agx_abs(agx_register(4, AGX_SIZE_32)),
+         agx_register(6, AGX_SIZE_32), agx_register(8, AGX_SIZE_32),
+         agx_register(10, AGX_SIZE_32), AGX_FCOND_LT);
+      I->saturate = true;
+      agx_stop(b);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+   key.dev.emit_agx3d = false;
+}
+
+/* End-to-end NIR compilation on G17S and G18G verifying that fabs/fneg
+ * compare-selects AND agx_nir_reduce_finite_checks emit native fseli32/fseli16
+ * modifier bits without falling back to bit_and 0x7fffffff. */
+TEST_F(AGX3PackBinary, AGX3CFcmpselAbsNegAndFiniteChecksEndToEndNir)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_fcmpsel_abs_neg");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *buf = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *base = nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4)));
+      nir_def *v = nir_load_global(&b, 4, 32, base, .align_mul = 16);
+      nir_def *a = nir_channel(&b, v, 0);
+      nir_def *c = nir_channel(&b, v, 1);
+      nir_def *t = nir_channel(&b, v, 2);
+      nir_def *f = nir_channel(&b, v, 3);
+
+      /* 1. (|a| < c) ? t : f -> fseli32 f28=1 */
+      nir_def *r0 = nir_bcsel(&b, nir_flt(&b, nir_fabs(&b, a), c), t, f);
+      /* 2. (-a < c) ? t : f -> fseli32 f29=1 */
+      nir_def *r1 = nir_bcsel(&b, nir_flt(&b, nir_fneg(&b, a), c), t, f);
+      /* 3. (|a| < |c|) ? t : f -> fseli32 f28=1, f45=1 */
+      nir_def *r2 =
+         nir_bcsel(&b, nir_flt(&b, nir_fabs(&b, a), nir_fabs(&b, c)), t, f);
+      /* 4. Finite check (|a| < +inf && |c| < +inf) exercising
+       *    agx_nir_reduce_finite_checks on AGX3C/AGX3D. */
+      nir_def *fin_a = nir_flt(&b, nir_fabs(&b, a), nir_imm_float(&b, INFINITY));
+      nir_def *fin_c = nir_flt(&b, nir_fabs(&b, c), nir_imm_float(&b, INFINITY));
+      nir_def *r3 = nir_bcsel(&b, nir_iand(&b, fin_a, fin_c), r0, r1);
+
+      nir_store_global(&b, nir_vec4(&b, r0, r1, r2, r3),
+                       nir_iadd_imm(&b, base, 16), .align_mul = 16);
+
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key sk = {};
+      agx_device_key_set_target(&sk.dev, chip);
+      sk.reserved_preamble = 16;
+      sk.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &sk, &part))
+         << agx_last_compile_refusal();
+      ASSERT_GT(part.info.binary_size, 0u);
+
+      const bool agx3d = chip == AGX_CHIP_G18G;
+      const agx3_table *tbl = agx3d ? &agx3d_table : &agx3c_table;
+      const uint8_t *bin = static_cast<const uint8_t *>(part.binary);
+      bool saw_abs0 = false, saw_neg0 = false, saw_abs1 = false;
+      for (size_t off = 0; off < part.info.binary_size;) {
+         const int len = agx3d
+            ? agx3d_instr_length(bin + off, part.info.binary_size - off, nullptr)
+            : agx3c_instr_length(bin + off, part.info.binary_size - off, nullptr);
+         ASSERT_GT(len, 0);
+         uint64_t fields[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(tbl, bin + off, len, AGX3_MN_fseli32, fields) >= 0) {
+            saw_abs0 |= fields[28] != 0;
+            saw_neg0 |= fields[29] != 0;
+            saw_abs1 |= fields[45] != 0;
+         }
+         off += (unsigned)len;
+      }
+      EXPECT_TRUE(saw_abs0);
+      EXPECT_TRUE(saw_neg0);
+      EXPECT_TRUE(saw_abs1);
+
+      free(part.binary);
+      ralloc_free(b.shader);
    }
 }

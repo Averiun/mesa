@@ -6204,11 +6204,11 @@ agx_lower_m5_alu_operands(agx_context *ctx)
    agx_block *comparand_block = NULL;
 
    agx_foreach_instr_global_safe(ctx, I) {
-      /* M5 has no grounded compare-select whose compared operands carry |x|
-       * or -x: the AGX3C packer refuses every such FCMPSEL form, and FCMP and
-       * BREAK_IF_FCMP become FCMPSEL after register allocation. Mirror
-       * non-tied negated comparisons before materializing remaining modifiers
-       * as moves, as the agx3c series did. */
+      /* Mirror non-tied negated comparisons on FCMP/FCMPSEL/BREAK_IF_FCMP
+       * (avoiding modifier bits where exact reversal is free), and materialize
+       * any remaining comparand modifiers on BREAK_IF_FCMP, whose branch form
+       * does not accept arbitrary abs/neg. FCMP and FCMPSEL encode comparand
+       * abs/neg natively on AGX3C/AGX3D. */
       if (I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL ||
           I->op == AGX_OPCODE_BREAK_IF_FCMP) {
          if (comparand_block != v_block) {
@@ -6250,20 +6250,22 @@ agx_lower_m5_alu_operands(agx_context *ctx)
             }
          }
 
-         for (unsigned s = 0; s < 2 && s < I->nr_srcs; ++s) {
-            const agx_index src = I->src[s];
-            if (src.type == AGX_INDEX_IMMEDIATE || !(src.abs || src.neg))
-               continue;
-            agx_index plain = agx_m5_find_comparand(&comparands, src);
-            if (agx_is_null(plain)) {
-               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-               plain = agx_temp(ctx, src.size);
-               agx_m5_sign_move_to(&b, plain, src);
-               util_dynarray_append(
-                  &comparands,
-                  ((struct agx_m5_comparand){.source = src, .plain = plain}));
+         if (I->op == AGX_OPCODE_BREAK_IF_FCMP) {
+            for (unsigned s = 0; s < 2 && s < I->nr_srcs; ++s) {
+               const agx_index src = I->src[s];
+               if (src.type == AGX_INDEX_IMMEDIATE || !(src.abs || src.neg))
+                  continue;
+               agx_index plain = agx_m5_find_comparand(&comparands, src);
+               if (agx_is_null(plain)) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  plain = agx_temp(ctx, src.size);
+                  agx_m5_sign_move_to(&b, plain, src);
+                  util_dynarray_append(
+                     &comparands,
+                     ((struct agx_m5_comparand){.source = src, .plain = plain}));
+               }
+               I->src[s] = plain;
             }
-            I->src[s] = plain;
          }
       }
 
@@ -7532,9 +7534,9 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
           I->op == AGX_OPCODE_FCMP) {
          if (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) {
             const bool tied_minmax =
-               I->op == AGX_OPCODE_FCMPSEL && !I->invert_cond && !I->saturate &&
-               agx_is_equiv(I->src[0], I->src[2]) &&
-               agx_is_equiv(I->src[1], I->src[3]) &&
+               I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I) &&
+               !I->src[0].abs && !I->src[0].neg &&
+               !I->src[1].abs && !I->src[1].neg &&
                (I->src[0].type == AGX_INDEX_IMMEDIATE ||
                 I->src[0].size == I->dest[0].size) &&
                (I->src[1].type == AGX_INDEX_IMMEDIATE ||
@@ -7872,10 +7874,9 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
 
       /* Unfused FCMP: nonzero minifloat comparands were materialized earlier
        * (or could have been -0.0 after folding above). Materialize any
-       * remaining nonzero minifloat comparand, widen half comparands, and
-       * strip register .abs/.neg modifiers (AGX3C/G18G boolean-select encoders
-       * do not carry comparand modifiers) so post-RA lowering to FCMPSEL hits
-       * native zero/register encodings on both M5 and G18G. */
+       * remaining nonzero minifloat comparand and widen half comparands
+       * (preserving register .abs/.neg on the widened f32) so post-RA lowering
+       * to FCMPSEL hits native zero/register encodings on both M5 and G18G. */
       if (I->op == AGX_OPCODE_FCMP && I->nr_srcs == 2) {
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
          for (unsigned s = 0; s < 2; ++s) {
@@ -7887,13 +7888,6 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
                         I->src[s].type == AGX_INDEX_UNIFORM) &&
                        I->src[s].size == AGX_SIZE_16) {
                I->src[s] = agx3c_widen_f16_to_f32(&b, I->src[s]);
-               progress = true;
-            }
-            if ((I->src[s].type == AGX_INDEX_NORMAL ||
-                 I->src[s].type == AGX_INDEX_UNIFORM) &&
-                I->src[s].size == AGX_SIZE_32 &&
-                (I->src[s].abs || I->src[s].neg)) {
-               I->src[s] = agx3_materialize_f32_source(&b, I->src[s]);
                progress = true;
             }
          }
@@ -8004,11 +7998,9 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
           * select path handles it). */
          if (g18g) {
             const bool tied_half_minmax =
-               I->dest[0].size == AGX_SIZE_16 && !I->invert_cond &&
-               !I->saturate &&
-               (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
-               agx_is_equiv(I->src[0], I->src[2]) &&
-               agx_is_equiv(I->src[1], I->src[3]);
+               I->dest[0].size == AGX_SIZE_16 && agx_fcmpsel_is_tied_minmax(I) &&
+               !I->src[0].abs && !I->src[0].neg &&
+               !I->src[1].abs && !I->src[1].neg;
             const bool bool_sel =
                sel_both_imm && I->src[2].value + I->src[3].value == 1;
             const bool both_half_cmp =
@@ -8044,17 +8036,19 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
             }
          }
 
-         /* Strip .abs/.neg on FCMPSEL comparands: AGX3C/G18G compare-select
-          * encoders do not carry comparand modifiers. */
-         for (unsigned s = 0; s < 2; ++s) {
-            if ((I->src[s].type == AGX_INDEX_NORMAL ||
-                 I->src[s].type == AGX_INDEX_UNIFORM) &&
-                (I->src[s].abs || I->src[s].neg)) {
-               if (I->src[s].size == AGX_SIZE_32)
-                  I->src[s] = agx3_materialize_f32_source(&b, I->src[s]);
-               else if (I->src[s].size == AGX_SIZE_16)
-                  I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
-               progress = true;
+         /* Clamp/saturate on AGX3C/AGX3D FCMPSEL does not combine with
+          * comparand modifiers; materialize comparand abs/neg when saturated. */
+         if (I->saturate) {
+            for (unsigned s = 0; s < 2; ++s) {
+               if ((I->src[s].type == AGX_INDEX_NORMAL ||
+                    I->src[s].type == AGX_INDEX_UNIFORM) &&
+                   (I->src[s].abs || I->src[s].neg)) {
+                  if (I->src[s].size == AGX_SIZE_32)
+                     I->src[s] = agx3_materialize_f32_source(&b, I->src[s]);
+                  else if (I->src[s].size == AGX_SIZE_16)
+                     I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
+                  progress = true;
+               }
             }
          }
          continue;
@@ -8962,20 +8956,21 @@ agx_agx3_bitop_immediate_ok(const agx_context *ctx, const agx_instr *I)
           !reg.neg && agx_channels(reg) == 1 && reg.size == I->dest[0].size;
 }
 
-/* The long AGX3B FCMPSEL endpoint has an absolute bit on each f32 register
- * comparand, for every ordered relation (agx3_alu_fcmp_select()). The other
- * comparand may be a register, a uniform or a minifloat. */
+/* The long AGX3B and AGX3C/AGX3D FCMPSEL endpoints have modifier bits on
+ * register comparands for every ordered relation. */
 static bool
 agx3b_fcmpsel_encodes_abs(const struct agx_device_key *dev, const agx_instr *I)
 {
-   if (dev->encoding != AGX_ISA_ENCODING_AGX3B)
+   if (!agx_isa_is_agx3(dev->encoding))
       return false;
 
+   const bool agx3c = dev->encoding == AGX_ISA_ENCODING_AGX3C;
    for (unsigned s = 0; s < 2; ++s) {
       const agx_index src = I->src[s];
       const bool reg = src.type == AGX_INDEX_NORMAL;
 
-      if (src.neg || src.memory || (src.abs && !reg))
+      if ((!agx3c && src.neg) || src.memory ||
+          ((src.abs || src.neg) && !reg))
          return false;
       if (src.type == AGX_INDEX_IMMEDIATE ? src.value > UINT8_MAX
                                           : src.size != AGX_SIZE_32 ||
@@ -9011,8 +9006,11 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
       return true;
 
    for (unsigned s = 0; s < 4; ++s) {
-      if (I->src[s].abs || I->src[s].neg || I->src[s].memory ||
-          agx_channels(I->src[s]) != 1)
+      const bool allow_mod =
+         s < 2 && I->src[s].type != AGX_INDEX_IMMEDIATE &&
+         I->src[s].type != AGX_INDEX_UNIFORM;
+      if ((!allow_mod && (I->src[s].abs || I->src[s].neg)) ||
+          I->src[s].memory || agx_channels(I->src[s]) != 1)
          return false;
    }
 
@@ -9037,10 +9035,9 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
          /* A raw integer can have the same bits as a comparison minifloat.
           * Preserve the immediate unless the packer would read the whole
           * instruction as the special tied min/max form. */
-         if (!I->invert_cond &&
-             (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
-             agx_is_equiv(I->src[0], I->src[2]) &&
-             agx_is_equiv(I->src[1], I->src[3]))
+         if (agx_fcmpsel_is_tied_minmax(I) &&
+             !I->src[0].abs && !I->src[0].neg &&
+             !I->src[1].abs && !I->src[1].neg)
             return false;
       } else if ((I->src[s].type != AGX_INDEX_NORMAL &&
                   I->src[s].type != AGX_INDEX_REGISTER) ||
@@ -9428,6 +9425,10 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           (half_add && enc != AGX_ISA_ENCODING_AGX3C)) {
          const unsigned source_count = half_fsel ? 4 : half_add ? 2 : 1;
          for (unsigned s = 0; s < source_count; ++s) {
+            if (half_fsel && s < 2 &&
+                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !I->saturate)
+               continue;
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].size != AGX_SIZE_16 ||
                 (!I->src[s].abs && !I->src[s].neg))
@@ -9471,8 +9472,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       /* frexp's full-precision path compares zero against fabs(x) and
        * selects two full floats.  G17P's zero-comparison FSEL is grounded
        * only without source modifiers, so make fabs/fneg exact with integer
-       * sign-bit operations while the modified comparator is still SSA. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       * sign-bit operations while the modified comparator is still SSA.
+       * AGX3C/AGX3D encode comparand abs/neg natively beside implicit zero. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
           I->dest[0].size == AGX_SIZE_32) {
          const bool zero_first =
@@ -9512,12 +9514,11 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
       /* Chromium/Skia compares a negated f32 register for equality and then
-       * selects two unrelated f32 registers. The only native FSEL negate bit
-       * is grounded for a different half-mask endpoint, so do not infer that
-       * modifier across result shapes. Materialize IEEE fneg exactly by
-       * flipping the sign bit, using the already-grounded MOV-immediate and
-       * BITOP XOR forms, before register allocation. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       * selects two unrelated f32 registers. On AGX3B, the only native FSEL
+       * negate bit is grounded for a different half-mask endpoint, so
+       * materialize IEEE fneg by flipping the sign bit before RA. AGX3C/AGX3D
+       * encode comparand neg natively on fseli32/fself32. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
           I->dest[0].size == AGX_SIZE_32 && !I->invert_cond && !I->saturate &&
           I->fcond == AGX_FCOND_EQ && I->src[0].size == AGX_SIZE_32 &&
@@ -9615,12 +9616,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           I->src[0].type != AGX_INDEX_IMMEDIATE &&
           I->src[1].type != AGX_INDEX_IMMEDIATE &&
           I->src[0].size == AGX_SIZE_16 && I->src[1].size == AGX_SIZE_16 &&
-          !I->src[0].memory && !I->src[1].memory &&
-          !I->src[0].abs && !I->src[0].neg &&
-          !I->src[1].abs && !I->src[1].neg) {
-         agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-         agx_fmov_to(&b, wide, I->src[0]);
-         I->src[0] = wide;
+          !I->src[0].memory && !I->src[1].memory) {
+         I->src[0] = agx3c_widen_f16_to_f32(&b, I->src[0]);
       }
 
       /* A native G17G/G18G half-result FSEL accepts a full comparator
@@ -9633,9 +9630,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           I->src[0].type != AGX_INDEX_IMMEDIATE &&
           I->src[1].type != AGX_INDEX_IMMEDIATE &&
           I->src[0].size == AGX_SIZE_16 && I->src[1].size == AGX_SIZE_16 &&
-          !I->src[0].memory && !I->src[1].memory &&
-          !I->src[0].abs && !I->src[0].neg &&
-          !I->src[1].abs && !I->src[1].neg) {
+          !I->src[0].memory && !I->src[1].memory) {
          bool zero_half_choice = false;
          for (unsigned s = 2; s < 4; ++s) {
             const agx_index zero = I->src[s];
@@ -9655,11 +9650,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             yes.value <= 1 && no.value <= 1 && yes.value + no.value == 1 &&
             !yes.abs && !yes.neg && !yes.memory &&
             !no.abs && !no.neg && !no.memory;
-         if (zero_half_choice || boolean_choice) {
-            agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-            agx_fmov_to(&b, wide, I->src[0]);
-            I->src[0] = wide;
-         }
+         if (zero_half_choice || boolean_choice)
+            I->src[0] = agx3c_widen_f16_to_f32(&b, I->src[0]);
       }
 
    /* G18G's full-result FCMPSEL routes 16-bit comparands natively through
@@ -9674,7 +9666,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_dests == 1 &&
           I->nr_srcs == 4 && I->dest[0].size == AGX_SIZE_32 &&
-          agx_fcmpsel_is_tied_minmax(I)) {
+          agx_fcmpsel_is_tied_minmax(I) &&
+          !I->src[0].abs && !I->src[0].neg &&
+          !I->src[1].abs && !I->src[1].neg) {
          for (unsigned c = 0; c < 2; ++c) {
             if (I->src[c].type != AGX_INDEX_IMMEDIATE ||
                 (!I->fcmpsel_minifloat_select && I->src[c].value != 0))
@@ -9702,11 +9696,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
              * pass; that form also needs full-width comparators. */
             for (unsigned s = 0; s < 2; ++s) {
                if (I->src[s].type != AGX_INDEX_IMMEDIATE &&
-                   I->src[s].size == AGX_SIZE_16) {
-                  agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-                  agx_fmov_to(&b, wide, I->src[s]);
-                  I->src[s] = wide;
-               }
+                   I->src[s].size == AGX_SIZE_16)
+                  I->src[s] = agx3c_widen_f16_to_f32(&b, I->src[s]);
             }
          }
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
@@ -9766,10 +9757,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMPSEL &&
              I->dest[0].size == AGX_SIZE_16 &&
-             !(agx_is_equiv(I->src[0], I->src[2]) &&
-               agx_is_equiv(I->src[1], I->src[3]) &&
-               !I->invert_cond &&
-               (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN))) {
+             !(agx_fcmpsel_is_tied_minmax(I) &&
+               !I->src[0].abs && !I->src[0].neg &&
+               !I->src[1].abs && !I->src[1].neg)) {
             /* Only the tied native half min/max form accepts two half
              * comparators. Widen general comparisons exactly, independently
              * of the bit-pattern width of their selected alternatives. */
@@ -9778,13 +9768,13 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                    I->src[c].type == AGX_INDEX_UNIFORM ||
                    I->src[c].size != AGX_SIZE_16)
                   continue;
-               agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-               agx_fmov_to(&b, wide, I->src[c]);
-               I->src[c] = wide;
+               I->src[c] = agx3c_widen_f16_to_f32(&b, I->src[c]);
             }
          }
-         const bool modified = I->src[0].abs || I->src[0].neg ||
-                               I->src[1].abs || I->src[1].neg;
+         const bool modified =
+            ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
+            (I->src[0].abs || I->src[0].neg ||
+             I->src[1].abs || I->src[1].neg);
          for (unsigned s = 0; s < 2; ++s) {
             agx_index src = I->src[s];
             if (src.type != AGX_INDEX_IMMEDIATE &&
@@ -9813,11 +9803,11 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
              * register. */
             const bool tied_uniform_minmax =
                I->op == AGX_OPCODE_FCMPSEL &&
-               I->dest[0].size == AGX_SIZE_32 && !I->invert_cond &&
-               (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
-               I->src[s ^ 1].type == AGX_INDEX_UNIFORM &&
-               agx_is_equiv(I->src[0], I->src[2]) &&
-               agx_is_equiv(I->src[1], I->src[3]);
+               I->dest[0].size == AGX_SIZE_32 &&
+               agx_fcmpsel_is_tied_minmax(I) &&
+               !I->src[0].abs && !I->src[0].neg &&
+               !I->src[1].abs && !I->src[1].neg &&
+               I->src[s ^ 1].type == AGX_INDEX_UNIFORM;
             if (src.type != AGX_INDEX_IMMEDIATE ||
                 (src.value == 0 && !tied_uniform_minmax))
                continue;
@@ -9964,35 +9954,53 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
 
       /* G18G uses the G17G encoding before transcoding, so it does not run
        * the AGX3B-only control-flow source legalizer. Its native register
-       * equality has no negate operand. Materialize floating-CF modifiers
-       * with exact sign-bit operations before RA, keeping the comparison
-       * and execution-mask semantics unchanged. */
+       * equality has no negate operand, and its 16-bit branch form accepts
+       * .abs and single -h vs immediate (plus mirrored -a < -b) but not
+       * arbitrary single-sided 16-bit .neg. Materialize unsupported
+       * floating-CF modifiers with exact sign-bit operations before RA,
+       * keeping the comparison and execution-mask semantics unchanged. */
       if (ctx->key->dev.emit_agx3d && I->nr_srcs == 2 &&
           (I->op == AGX_OPCODE_IF_FCMP ||
            I->op == AGX_OPCODE_WHILE_FCMP ||
            I->op == AGX_OPCODE_BREAK_IF_FCMP)) {
+         if (I->src[0].type != AGX_INDEX_IMMEDIATE &&
+             I->src[1].type != AGX_INDEX_IMMEDIATE &&
+             I->src[0].size == AGX_SIZE_16 &&
+             I->src[1].size == AGX_SIZE_16 &&
+             I->src[0].neg && I->src[1].neg) {
+            I->src[0].neg = I->src[1].neg = false;
+            I->fcond = agx_fcond_mirror(I->fcond);
+         }
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                I->src[s].size != AGX_SIZE_32 ||
-                agx_channels(I->src[s]) != 1 ||
-                (!I->src[s].abs && !I->src[s].neg))
+                agx_channels(I->src[s]) != 1)
                continue;
-            I->src[s] = agx3_materialize_f32_source(&b, I->src[s]);
+            if (I->src[s].size == AGX_SIZE_32) {
+               if (!I->src[s].abs && !I->src[s].neg)
+                  continue;
+               I->src[s] = agx3_materialize_f32_source(&b, I->src[s]);
+            } else if (I->src[s].size == AGX_SIZE_16 &&
+                       (I->src[s].neg ||
+                        (I->src[s].abs &&
+                         I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE))) {
+               if (I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE && !I->src[s].abs)
+                  continue;
+               I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
+            }
          }
       }
 
-      /* G18G's full-register select (fseli32) accepts plain f16 and f32
-       * comparands natively, but has no abs/neg comparator modifiers and does
-       * not carry saturate with mixed comparators. Materialize modified or
-       * saturated comparators while leaving plain f16 comparators intact. */
+      /* G18G's full-register select (fseli32) accepts f16 and f32 comparands
+       * with abs/neg natively, but does not carry saturate with mixed or
+       * modified comparators. Materialize comparators when saturated while
+       * leaving unsaturated comparators intact. */
       if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 && I->nr_dests == 1 &&
-          I->dest[0].size == AGX_SIZE_32 &&
+          I->dest[0].size == AGX_SIZE_32 && I->saturate &&
           I->src[2].size == AGX_SIZE_32 && I->src[3].size == AGX_SIZE_32) {
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                (I->src[s].size != AGX_SIZE_16 && I->src[s].size != AGX_SIZE_32) ||
-                (!I->saturate && !I->src[s].abs && !I->src[s].neg))
+                (I->src[s].size != AGX_SIZE_16 && I->src[s].size != AGX_SIZE_32))
                continue;
             I->src[s] = agx3_materialize_f32_source(&b, I->src[s]);
          }
@@ -18843,14 +18851,14 @@ pre_preamble:
                                             : AGX_KEEP_U8_NONE;
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8);
 
-   /* Reduce multi-channel finite checks into zero-product FMA chains and
-    * avoid fabs/+inf comparisons on targets without compare-select abs
+   /* Reduce multi-channel finite checks into zero-product FMA chains. All
+    * AGX targets (AGX2, AGX3B, AGX3C/AGX3D) carry native compare-select .abs
     * modifiers. Runs after RTZ/FTZ lowerings because finite-check zero
     * products are invariant to rounding mode and denormal flushing, and
     * before late select fusion so the reduced scalar check fuses cleanly.
     */
    bool reduced_finite = false;
-   NIR_PASS(reduced_finite, nir, agx_nir_reduce_finite_checks, !m5);
+   NIR_PASS(reduced_finite, nir, agx_nir_reduce_finite_checks, true);
    if (reduced_finite) {
       late_progress = true;
       NIR_PASS(_, nir, nir_opt_constant_folding);

@@ -1845,10 +1845,9 @@ agx3c_fsel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
    if (!avail)
       return;
 
-   const bool tied = is_fcmpsel && !I->invert_cond &&
-                     (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
-                     agx_is_equiv(I->src[0], I->src[2]) &&
-                     agx_is_equiv(I->src[1], I->src[3]);
+   const bool tied = is_fcmpsel && agx_fcmpsel_is_tied_minmax(I) &&
+                     !I->src[0].abs && !I->src[0].neg &&
+                     !I->src[1].abs && !I->src[1].neg;
    if (tied) {
       bool all[4] = {
          (avail & 1u) != 0, (avail & 2u) != 0,

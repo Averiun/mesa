@@ -280,15 +280,14 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       if (ins->op == AGX_OPCODE_FCMPSEL && s >= 2)
          continue;
 
-      /* AGX3C/AGX3D compare and compare-select have no grounded abs/neg
-       * modifier on comparands; folding a preheader fabs/fneg into a loop
-       * FCMP/FCMPSEL/BREAK_IF_FCMP forces agx_lower_m5_alu_operands() to
-       * re-materialize it inside the loop on every iteration. Keep single-neg
-       * folding only when agx_lower_m5_alu_operands() can mirror it away
-       * without materializing a move. */
+      /* AGX3C/AGX3D BREAK_IF_FCMP has no general abs/neg modifier on
+       * comparands; folding a preheader fabs/fneg into a loop BREAK_IF_FCMP
+       * forces agx_lower_m5_alu_operands() to re-materialize it inside the
+       * loop on every iteration. Keep single-neg folding only when
+       * agx_lower_m5_alu_operands() can mirror it away without materializing a
+       * move. FCMP and FCMPSEL encode comparand abs/neg natively on AGX3C/D. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          (ins->op == AGX_OPCODE_FCMPSEL || ins->op == AGX_OPCODE_FCMP ||
-           ins->op == AGX_OPCODE_BREAK_IF_FCMP) &&
+          ins->op == AGX_OPCODE_BREAK_IF_FCMP &&
           s < 2 && (def->src[0].abs || def->src[0].neg || src.abs || src.neg)) {
          const bool has_abs = def->src[0].abs || src.abs;
          const agx_index other = ins->src[1 - s];
@@ -305,8 +304,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             lhs.size == src.size && rhs.size == other.size &&
             !lhs.memory && !rhs.memory && !lhs.abs && !rhs.abs &&
             lhs.neg && rhs.neg;
-         if (ins->op == AGX_OPCODE_FCMPSEL ||
-             !(mirrorable_imm || mirrorable_pair))
+         if (!(mirrorable_imm || mirrorable_pair))
             continue;
       }
 
