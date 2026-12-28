@@ -126,6 +126,9 @@
 #define HK_NIR_TB_IMG_DIMS_RECORDED 2
 #define HK_NIR_TB_READS_DIM_SHIFT   3 /* 3 bits: HK_IMG_DIM_{1D,2D,3D} */
 #define HK_NIR_TB_WRITES_DIM_SHIFT  6 /* 3 bits: HK_IMG_DIM_{1D,2D,3D} */
+#define HK_NIR_TB_IMG_SETS_RECORDED 9
+#define HK_NIR_TB_IMG_READ_SET_SHIFT  10 /* HK_MAX_SETS (<= 16) bits */
+#define HK_NIR_TB_IMG_WRITE_SET_SHIFT 26 /* HK_MAX_SETS (<= 16) bits */
 #include "aurora/lib/agx_uvs.h"
 #include "compiler/spirv/nir_spirv.h"
 
@@ -15209,6 +15212,27 @@ hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
 static void
 hk_nir_record_img_dims(nir_shader *nir)
 {
+   static_assert(HK_MAX_SETS <= 16,
+                 "HK_NIR_TB_IMG_*_SET_SHIFT assumes HK_MAX_SETS <= 16");
+   if (!BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED)) {
+      const uint16_t rsets = hk_shader_img_read_sets_mask(nir);
+      const uint16_t wsets = hk_shader_img_write_sets_mask(nir);
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (rsets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_IMG_READ_SET_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_IMG_READ_SET_SHIFT + s);
+         if (wsets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_IMG_WRITE_SET_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_IMG_WRITE_SET_SHIFT + s);
+      }
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED);
+   }
    if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED))
       return;
    if (hk_shader_reads_texel_buffers(nir))
@@ -18794,6 +18818,147 @@ hk_shader_writes_img_dims(const nir_shader *nir)
    return dims;
 }
 
+static uint16_t
+hk_nir_deref_img_set_mask(const nir_deref_instr *deref)
+{
+   while (deref && (deref->deref_type == nir_deref_type_array ||
+                    deref->deref_type == nir_deref_type_struct))
+      deref = nir_deref_instr_parent(deref);
+
+   if (!deref || deref->deref_type != nir_deref_type_var || !deref->var)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   const uint32_t set = deref->var->data.descriptor_set;
+   if (set >= HK_MAX_SETS)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   return (uint16_t)BITFIELD_BIT(set);
+}
+
+static uint16_t
+hk_nir_tex_img_set_mask(const nir_tex_instr *tex)
+{
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (idx < 0)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   return hk_nir_deref_img_set_mask(nir_src_as_deref(tex->src[idx].src));
+}
+
+static uint16_t
+hk_nir_image_intr_set_mask(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_samples_identical:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_store_block_agx:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_texel_address:
+      return hk_nir_deref_img_set_mask(nir_src_as_deref(intr->src[0]));
+   default:
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   }
+}
+
+/* Bitmask of descriptor sets (0..HK_MAX_SETS-1) accessed by non-buffer VkImage
+ * reads/writes in this shader. Recorded before hk_nir_lower_descriptors_ex();
+ * fails closed to BITFIELD_MASK(HK_MAX_SETS) on bindless/indirect/non-deref
+ * ops, uninlined external calls, or use_lowered_image_to_global. */
+uint16_t
+hk_shader_img_read_sets_mask(const nir_shader *nir)
+{
+   const uint16_t all_sets = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return all_sets;
+
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED)) {
+      uint16_t mask = 0;
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (BITSET_TEST(nir->info.texture_buffers,
+                         HK_NIR_TB_IMG_READ_SET_SHIFT + s))
+            mask |= (uint16_t)BITFIELD_BIT(s);
+      }
+      return mask;
+   }
+
+   uint16_t mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call) {
+               const nir_function *callee = nir_instr_as_call(instr)->callee;
+               if (!callee || !callee->impl)
+                  return all_sets;
+               continue;
+            }
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               const nir_texop op = tex->op;
+               if (op != nir_texop_txs && op != nir_texop_query_levels &&
+                   op != nir_texop_texture_samples &&
+                   tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+                  mask |= hk_nir_tex_img_set_mask(tex);
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (hk_nir_intrinsic_is_image_access(intr) &&
+                   !hk_nir_intrinsic_is_texel_buffer(intr))
+                  mask |= hk_nir_image_intr_set_mask(intr);
+            }
+            if (mask == all_sets)
+               return all_sets;
+         }
+      }
+   }
+   return mask;
+}
+
+/* Bitmask of descriptor sets (0..HK_MAX_SETS-1) written or atomically modified
+ * by non-buffer VkImage ops in this shader. Fails closed to
+ * BITFIELD_MASK(HK_MAX_SETS) on bindless/indirect/non-deref writes, uninlined
+ * external calls, or use_lowered_image_to_global. */
+uint16_t
+hk_shader_img_write_sets_mask(const nir_shader *nir)
+{
+   const uint16_t all_sets = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return all_sets;
+
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED)) {
+      uint16_t mask = 0;
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (BITSET_TEST(nir->info.texture_buffers,
+                         HK_NIR_TB_IMG_WRITE_SET_SHIFT + s))
+            mask |= (uint16_t)BITFIELD_BIT(s);
+      }
+      return mask;
+   }
+
+   uint16_t mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call) {
+               const nir_function *callee = nir_instr_as_call(instr)->callee;
+               if (!callee || !callee->impl)
+                  return all_sets;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (hk_nir_intrinsic_is_image_write(intr) &&
+                !hk_nir_intrinsic_is_texel_buffer(intr))
+               mask |= hk_nir_image_intr_set_mask(intr);
+            if (mask == all_sets)
+               return all_sets;
+         }
+      }
+   }
+   return mask;
+}
+
 /* Whether a shader accesses VkImage texel data: a non-buffer texture
  * instruction other than a size or sample-count query, or any non-buffer image
  * intrinsic other than those queries. Bindless handles count, so the answer
@@ -20264,6 +20429,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
    const uint8_t reads_img_dims = hk_shader_reads_img_dims(nir);
    const uint8_t writes_img_dims = hk_shader_writes_img_dims(nir);
+   const uint16_t img_read_sets_mask = hk_shader_img_read_sets_mask(nir);
+   const uint16_t img_write_sets_mask = hk_shader_img_write_sets_mask(nir);
    const bool reads_images = reads_img_dims != 0;
    const bool reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    const bool writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
@@ -21577,6 +21744,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.writes_optimal_images_only = writes_optimal_images_only;
    shader->info.reads_img_dims = reads_img_dims;
    shader->info.writes_img_dims = writes_img_dims;
+   shader->info.img_read_sets_mask = img_read_sets_mask;
+   shader->info.img_write_sets_mask = img_write_sets_mask;
    shader->info.reads_storage_images = reads_storage_images;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
@@ -21967,6 +22136,8 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.writes_images = meta->writes_images;
    s->info.reads_img_dims = meta->reads_img_dims;
    s->info.writes_img_dims = meta->writes_img_dims;
+   s->info.img_read_sets_mask = meta->img_read_sets_mask;
+   s->info.img_write_sets_mask = meta->img_write_sets_mask;
    s->info.reads_storage_images = meta->reads_storage_images;
    s->info.set_count = meta->set_count;
    s->info.agx3_uses_root = meta->agx3_uses_root;
@@ -22660,6 +22831,8 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_external_memory = hk_shader_writes_external_memory(nir);
    meta.reads_img_dims = hk_shader_reads_img_dims(nir);
    meta.writes_img_dims = hk_shader_writes_img_dims(nir);
+   meta.img_read_sets_mask = hk_shader_img_read_sets_mask(nir);
+   meta.img_write_sets_mask = hk_shader_img_write_sets_mask(nir);
    meta.reads_images = meta.reads_img_dims != 0;
    meta.reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    meta.writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
