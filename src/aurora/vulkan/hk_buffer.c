@@ -345,6 +345,9 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                       VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT))
       alignment = MAX2(alignment, HK_MIN_UBO_ALIGNMENT);
 
+   if (usage_flags & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR)
+      alignment = MAX2(alignment, 64);
+
    if (create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
                        VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
       alignment = MAX2(alignment, 16384);
@@ -932,10 +935,20 @@ hk_GetDeviceBufferMemoryRequirements(
    const uint32_t alignment =
       hk_get_buffer_alignment(pdev, usage, pInfo->pCreateInfo->flags);
 
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR) {
+      memory_types = 0;
+      for (unsigned i = 0; i < pdev->mem_type_count; i++) {
+         if (pdev->mem_types[i].propertyFlags &
+             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            memory_types |= BITFIELD_BIT(i);
+      }
+   }
+
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = memory_types,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -1225,6 +1238,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       } else {
          VK_FROM_HANDLE(hk_device, dev, device);
          assert(buffer->vk.device_address == 0);
+         buffer->bound_mem = mem;
+         buffer->bound_offset = pBindInfos[i].memoryOffset;
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
          buffer->gpu_cached =

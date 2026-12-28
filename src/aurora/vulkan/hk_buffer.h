@@ -28,6 +28,12 @@ struct hk_buffer {
     * hk_device_memory_copy_map() without touching vkMapMemory state. */
    struct hk_device_memory *qcopy_dst_mem;
 
+   /* Direct non-sparse backing memory and byte offset, populated in
+    * hk_BindBufferMemory2() for CPU-accessible Vulkan Video bitstream writes
+    * and video query copies. */
+   struct hk_device_memory *bound_mem;
+   uint64_t bound_offset;
+
    /* True if this TRANSFER_DST-only private buffer was bound to memory with
     * no GPU-readable buffer or image bindings at bind time. */
    bool qcopy_dst_mem_safe;
