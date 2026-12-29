@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <gtest/gtest.h>
+#include "agx3_matrix_core.h"
 #include "agx_test.h"
 
 /* try_kill_early_sources() checks whether the free tail [region_end, dest_end)
@@ -479,5 +480,267 @@ TEST(RAEarlyKill, Agx2LoopPhiWithTwoUsesKeepsChainInPhiRegister)
          copies++;
    }
    EXPECT_EQ(copies, 0u);
+   ralloc_free(mem);
+}
+
+TEST(RAEarlyKill, Matmad16VectorSplitCoalescesWithoutMoves)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 128;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   /* Reserve an odd 4-half slot (r0..r1) so naive vec4 allocation would place
+    * V0 at r2..r3 (half 4, NOT 8-half aligned) and separate V0/V1 across an
+    * intervening live value, forcing 4 mov1 copies at the 8-half collect.
+    */
+   agx_index live_prefix = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+   agx_index phys_prefix = agx_register(0, AGX_SIZE_16);
+   phys_prefix.channels_m1 = 3;
+   agx_preload_to(b, live_prefix, phys_prefix);
+
+   agx_index addr = agx_preload(b, agx_register(4, AGX_SIZE_16));
+
+   agx_index a_lo = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+   agx_local_load_to(b, a_lo, agx_immediate(0), addr, AGX_FORMAT_I16, 0xf);
+   /* Intervening live vec4 between a_lo and a_hi: without vector-split
+    * matrix_group placement, this grabs the slot immediately after a_lo. */
+   agx_index mid = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+   agx_local_load_to(b, mid, agx_immediate(32), addr, AGX_FORMAT_I16, 0xf);
+   agx_index a_hi = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+   agx_local_load_to(b, a_hi, agx_immediate(16), addr, AGX_FORMAT_I16, 0xf);
+
+   agx_index b_lo = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+   agx_local_load_to(b, b_lo, agx_immediate(48), addr, AGX_FORMAT_I16, 0xf);
+   agx_index b_hi = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+   agx_local_load_to(b, b_hi, agx_immediate(64), addr, AGX_FORMAT_I16, 0xf);
+
+   auto split4 = [&](agx_index vec, agx_index out[4]) {
+      agx_instr *sp = agx_split(b, 4, vec);
+      for (unsigned i = 0; i < 4; ++i) {
+         out[i] = agx_temp(b->shader, AGX_SIZE_16);
+         sp->dest[i] = out[i];
+      }
+   };
+
+   agx_index as0[4], as1[4], bs0[4], bs1[4];
+   split4(a_lo, as0);
+   split4(a_hi, as1);
+   split4(b_lo, bs0);
+   split4(b_hi, bs1);
+
+   agx_index mat_a = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+   agx_instr *ca = agx_collect_to(b, mat_a, 8);
+   agx_index mat_b = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+   agx_instr *cb = agx_collect_to(b, mat_b, 8);
+   for (unsigned i = 0; i < 4; ++i) {
+      ca->src[i] = as0[i];
+      ca->src[i + 4] = as1[i];
+      cb->src[i] = bs0[i];
+      cb->src[i + 4] = bs1[i];
+   }
+
+   agx_index acc = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(b, acc, mat_a, mat_b, agx_null(),
+                        AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+   agx_unit_test(b, acc);
+   agx_unit_test(b, mid);
+   agx_unit_test(b, live_prefix);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned movs = 0;
+   unsigned mm_a = ~0u, mm_b = ~0u;
+   unsigned ld_regs[5] = {};
+   unsigned ld_idx = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV)
+         movs++;
+      else if (I->op == AGX_OPCODE_LOCAL_LOAD && ld_idx < 5)
+         ld_regs[ld_idx++] = I->dest[0].value;
+      else if (I->op == AGX_OPCODE_MATMAD16_AGX3) {
+         mm_a = I->src[0].value;
+         mm_b = I->src[1].value;
+      }
+   }
+
+   EXPECT_EQ(movs, 0u);
+   EXPECT_EQ(ld_regs[0] % 8u, 0u);
+   EXPECT_EQ(ld_regs[2], ld_regs[0] + 4u);
+   EXPECT_EQ(ld_regs[3] % 8u, 0u);
+   EXPECT_EQ(ld_regs[4], ld_regs[3] + 4u);
+   EXPECT_EQ(mm_a, ld_regs[0]);
+   EXPECT_EQ(mm_b, ld_regs[3]);
+   ralloc_free(mem);
+}
+
+TEST(RAEarlyKill, Matmad16CooldownAvoidsImmediateWarReuse)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 128;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_index addr = agx_preload(b, agx_register(0, AGX_SIZE_16));
+
+   auto load_operand = [&](unsigned off0, unsigned off1) -> agx_index {
+      agx_index v0 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_index v1 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_local_load_to(b, v0, agx_immediate(off0), addr, AGX_FORMAT_I16, 0xf);
+      agx_local_load_to(b, v1, agx_immediate(off1), addr, AGX_FORMAT_I16, 0xf);
+      agx_instr *s0 = agx_split(b, 4, v0);
+      agx_instr *s1 = agx_split(b, 4, v1);
+      agx_index mat = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+      agx_instr *col = agx_collect_to(b, mat, 8);
+      for (unsigned i = 0; i < 4; ++i) {
+         s0->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         s1->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         col->src[i] = s0->dest[i];
+         col->src[i + 4] = s1->dest[i];
+      }
+      return mat;
+   };
+
+   /* First matmad16 kills a0; the immediately following local_load pair for a1
+    * must pick a distinct 8-half slot so it does not stall on the in-flight
+    * matmad16 read of a0. */
+   agx_index a0 = load_operand(0, 16);
+   agx_index b0 = load_operand(32, 48);
+   agx_index acc0 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(b, acc0, a0, b0, agx_null(),
+                        AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+
+   agx_index a1 = load_operand(64, 80);
+   agx_index acc1 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(b, acc1, a1, b0, acc0, AGX3_MATRIX_INPUT_F16);
+   agx_unit_test(b, acc1);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned movs = 0;
+   unsigned mm_a[2] = {~0u, ~0u};
+   unsigned mm_idx = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV)
+         movs++;
+      else if (I->op == AGX_OPCODE_MATMAD16_AGX3 && mm_idx < 2)
+         mm_a[mm_idx++] = I->src[0].value;
+   }
+
+   EXPECT_EQ(movs, 0u);
+   ASSERT_EQ(mm_idx, 2u);
+   EXPECT_NE(mm_a[0], mm_a[1]);
+   ralloc_free(mem);
+}
+
+TEST(RAEarlyKill, Matmad16SharedOperandDoesNotPoisonCooldown)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 128;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_index addr = agx_preload(b, agx_register(0, AGX_SIZE_16));
+
+   auto load_hi_lo = [&](unsigned off_hi, unsigned off_lo) -> agx_index {
+      agx_index v_hi = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_index v_lo = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_local_load_to(b, v_hi, agx_immediate(off_hi), addr, AGX_FORMAT_I16,
+                        0xf);
+      agx_instr *s_hi = agx_split(b, 4, v_hi);
+      agx_local_load_to(b, v_lo, agx_immediate(off_lo), addr, AGX_FORMAT_I16,
+                        0xf);
+      agx_instr *s_lo = agx_split(b, 4, v_lo);
+      agx_index mat = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+      agx_instr *col = agx_collect_to(b, mat, 8);
+      for (unsigned i = 0; i < 4; ++i) {
+         s_lo->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         s_hi->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         col->src[i] = s_lo->dest[i];
+         col->src[i + 4] = s_hi->dest[i];
+      }
+      return mat;
+   };
+
+   /* 2x2 tile where a0, b0, b1 are each shared by two matmad16 instructions:
+    * revisiting a shared collect must not create a duplicate scalar
+    * matrix_group that poisons matrix_reserved and forces a1 onto a0's
+    * just-read registers. */
+   agx_index b0 = load_hi_lo(16, 0);
+   agx_index a0 = load_hi_lo(48, 32);
+   agx_index b1 = load_hi_lo(80, 64);
+
+   agx_index acc0 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_index acc1 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(b, acc0, a0, b0, agx_null(),
+                        AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+   agx_matmad16_agx3_to(b, acc1, a0, b1, agx_null(),
+                        AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+
+   agx_index a1 = load_hi_lo(112, 96);
+   agx_index acc2 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_index acc3 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(b, acc2, a1, b0, agx_null(),
+                        AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+   agx_matmad16_agx3_to(b, acc3, a1, b1, agx_null(),
+                        AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+   agx_unit_test(b, acc0);
+   agx_unit_test(b, acc1);
+   agx_unit_test(b, acc2);
+   agx_unit_test(b, acc3);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned movs = 0;
+   unsigned mm_a[4] = {~0u, ~0u, ~0u, ~0u};
+   unsigned mm_b[4] = {~0u, ~0u, ~0u, ~0u};
+   unsigned mm_idx = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV)
+         movs++;
+      else if (I->op == AGX_OPCODE_MATMAD16_AGX3 && mm_idx < 4) {
+         mm_a[mm_idx] = I->src[0].value;
+         mm_b[mm_idx] = I->src[1].value;
+         mm_idx++;
+      }
+   }
+
+   EXPECT_EQ(movs, 0u);
+   ASSERT_EQ(mm_idx, 4u);
+   EXPECT_EQ(mm_a[0], mm_a[1]);
+   EXPECT_EQ(mm_a[2], mm_a[3]);
+   EXPECT_NE(mm_a[0], mm_a[2]);
+   /* No gaps wasted by phantom scalar matrix_groups between b0, a0, b1. */
+   EXPECT_LE(b->shader->max_reg + 1u, 104u);
    ralloc_free(mem);
 }
