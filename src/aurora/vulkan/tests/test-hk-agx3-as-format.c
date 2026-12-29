@@ -1479,7 +1479,7 @@ check_mixed_direct_refits(void)
           * launch exactly via the GPU grid pass. */
          assert(count == updates && prepares == 0);
          const bool grid = hk_agx3_refit_uses_direct_grid(count, groups);
-         assert(grid == (count > 1 || groups > 1));
+         assert(grid == (count > 0 && groups > HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS));
       }
    }
 }
@@ -2337,6 +2337,12 @@ check_gen1_direct_refit_compile(void)
       hk_gen1_leaf_programs(true),
    };
    const enum agx_chip chips[2] = { AGX_CHIP_G17P, AGX_CHIP_G15S };
+   struct nir_spirv_specialization *tiny_spec = vtn_alloc_specialization(1);
+   assert(tiny_spec);
+   const uint32_t tiny_true = 1u;
+   const bool added = vtn_add_specialization_entry(
+      tiny_spec, 0, HK_AGX3_REFIT_TINY_ID, sizeof(tiny_true), &tiny_true, true);
+   assert(added);
    glsl_type_singleton_init_or_ref();
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       const struct hk_gen1_leaf_programs *leaf = sets[c];
@@ -2346,8 +2352,13 @@ check_gen1_direct_refit_compile(void)
          const struct compiled compiled =
             compile_spirv(chips[c], prog->name, prog->code, prog->size_B, NULL);
          assert(compiled.scratch_size == 0 && compiled.spill_ops == 0);
+         const struct compiled compiled_tiny =
+            compile_spirv(chips[c], prog->name, prog->code, prog->size_B,
+                          tiny_spec);
+         assert(compiled_tiny.scratch_size == 0 && compiled_tiny.spill_ops == 0);
       }
    }
+   vtn_free_specialization(tiny_spec);
    glsl_type_singleton_decref();
 }
 
@@ -2556,13 +2567,15 @@ main(void)
    assert(!hk_agx3_refit_needs_prepare(true, 1u << 20));
    assert(hk_agx3_refit_needs_prepare(false, 1));
    assert(hk_agx3_refit_needs_prepare(false, 1u << 20));
-   /* Every multi-BLAS or multi-workgroup direct batch sizes its launch via
-    * direct_grid; only a single tiny (<= 4-triangle, 1-WG) update skips it. */
+   /* Direct-refit batches up to HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS skip
+    * direct_grid; larger batches size their launch via direct_grid. */
    assert(!hk_agx3_refit_uses_direct_grid(0, 0));
    assert(!hk_agx3_refit_uses_direct_grid(1, 1));
-   assert(hk_agx3_refit_uses_direct_grid(1, 2));
-   assert(hk_agx3_refit_uses_direct_grid(1, 4096));
-   assert(hk_agx3_refit_uses_direct_grid(2, 2));
+   assert(!hk_agx3_refit_uses_direct_grid(1, 2));
+   assert(!hk_agx3_refit_uses_direct_grid(1, HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS));
+   assert(!hk_agx3_refit_uses_direct_grid(2, HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS));
+   assert(hk_agx3_refit_uses_direct_grid(1, HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS + 1u));
+   assert(hk_agx3_refit_uses_direct_grid(2, HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS + 1u));
    check_mixed_direct_refits();
 
    /* The layouts differ exactly where the formats do. */

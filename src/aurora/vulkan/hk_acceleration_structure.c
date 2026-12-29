@@ -3504,12 +3504,11 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
       if (!direct_count[m] || direct_uses_grid[m])
          continue;
-      assert(direct_count[m] == 1u && direct_total_groups[m] == 1u);
       const struct hk_gen1_program *prog = hk_gen1_direct_refit_program(leaf, m);
       VkPipeline direct_pipe;
       VkPipelineLayout direct_layout;
-      /* Keep the live metadata lookup and workgroup barrier out of the
-       * regular encoder. Only this one-workgroup variant skips grid sizing. */
+      /* Keep the live metadata lookup out of the grid-sized encoder; only the
+       * direct no-grid variant reads retained-job source from metadata. */
       const VkBool32 tiny = VK_TRUE;
       const VkSpecializationMapEntry entry = {
          .constantID = HK_AGX3_REFIT_TINY_ID, .size = sizeof(tiny),
@@ -3526,17 +3525,12 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          &direct_pipe, &direct_layout);
       if (result != VK_SUCCESS)
          goto out;
-      const struct hk_agx3_refit_direct_batch_args push = {
-         .tasks = direct_upload[m].gpu,
-         .group_ends = 0,
-         .count = 1u,
-         .base_group = 0u,
-      };
-      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                direct_pipe);
-      vk_common_CmdPushConstants(commandBuffer, direct_layout,
-         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-      hk_cmd_dispatch_unaligned(commandBuffer, HK_AGX3_GEN1_NODE_GROUP_LANES, 1, 1);
+      hk_agx3_dispatch_batched_groups(
+         commandBuffer, device, direct_pipe, direct_layout,
+         direct_upload[m].gpu,
+         direct_count[m] > 1u ? direct_ends_gpu[m] : 0,
+         direct_count[m], (uint32_t)direct_total_groups[m],
+         HK_AGX3_GEN1_NODE_GROUP_LANES);
    }
 
    /* The first barrier behind prepare and the direct-refit grid pass makes
