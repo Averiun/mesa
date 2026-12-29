@@ -1055,6 +1055,7 @@ if with_tests
          'test/test-licm-cutset.cpp',
          'test/test-vtx-loop-const-split.cpp',
          'test/test-ra-split-phi.cpp',
+         'test/test-ra-split-pack.cpp',
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',

@@ -127,6 +127,7 @@ struct ra_ctx {
 
    /* SSA values read by some instruction; see AGX_OPCODE_ENTER_QUERY_M5. */
    const BITSET_WORD *dest_read;
+   const BITSET_WORD *split_half_ssa;
 
    /* Were any sources killed early this instruction? We assert this is not true
     * when shuffling.
@@ -212,6 +213,7 @@ struct ra_ctx {
    uint32_t block_seq;
    bool has_late_read_cool;
    bool has_vec8;
+   bool pack_single_16bit_splits;
 
    /* GPRs read as A/B inputs by the two most recent matmad instructions in
     * the current block; place_matrix_group() avoids reusing them immediately
@@ -4119,6 +4121,111 @@ done:
    return ok;
 }
 
+/* An ephemeral 16-bit split (e.g. a shared-memory offset consumed and killed
+ * by the immediately following local_load/store) does not leave its odd mate
+ * stranded across subsequent allocations; coalescing it is free and avoids
+ * emitting a mov1 inside hot loops. */
+static bool
+split_dest_is_ephemeral(const agx_block *block, const agx_instr *split,
+                        unsigned dst_ssa)
+{
+   unsigned steps = 0;
+   for (const struct list_head *n = split->link.next;
+        n != &block->instructions && steps < 4; n = n->next) {
+      const agx_instr *next = list_entry(n, agx_instr, link);
+      if (next->op == AGX_OPCODE_SPLIT || next->op == AGX_OPCODE_COLLECT)
+         continue;
+      steps++;
+      agx_foreach_ssa_src(next, s) {
+         if (next->src[s].value == dst_ssa && next->src[s].kill)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+is_single_16bit_killed_split(const agx_instr *I, const uint8_t *ncomps,
+                             unsigned *live_dest_out)
+{
+   if (I->op != AGX_OPCODE_SPLIT || I->nr_srcs < 1 ||
+       I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+       !I->src[0].kill || agx_split_width(I) != AGX_SIZE_16 ||
+       ncomps[I->src[0].value] < 2)
+      return false;
+
+   unsigned live_d = ~0u;
+   agx_foreach_dest(I, d) {
+      if (agx_is_null(I->dest[d]))
+         continue;
+      if (live_d != ~0u || I->dest[d].type != AGX_INDEX_NORMAL ||
+          I->dest[d].memory || ncomps[I->dest[d].value] != 1)
+         return false;
+      live_d = d;
+   }
+   if (live_d == ~0u)
+      return false;
+   if (live_dest_out)
+      *live_dest_out = live_d;
+   return true;
+}
+
+/* Pack a single-live-dest 16-bit killed split into the free half (typically
+ * rNh) of a 32-bit register whose mate already holds another stranded 16-bit
+ * split. This uses zero additional aligned 32-bit pairs while freeing src[0]'s
+ * entire aligned register for subsequent 32-bit/vec4/matrix values. */
+static bool
+pick_packed_split_half(struct ra_ctx *rctx, agx_instr *I, unsigned d,
+                       unsigned *out)
+{
+   const unsigned dst_ssa = I->dest[d].value;
+   const unsigned src_ssa = I->src[0].value;
+   const unsigned src_reg = rctx->ssa_to_reg[src_ssa];
+
+   if (!rctx->split_half_ssa || !BITSET_TEST(rctx->split_half_ssa, dst_ssa))
+      return false;
+
+   if (rctx->pending_async && BITSET_TEST(rctx->pending_async, src_ssa))
+      return false;
+
+   const unsigned root = phi_web_find(rctx->phi_web, dst_ssa);
+   if (rctx->phi_web[root].assigned && rctx->phi_web[root].reg == src_reg + d)
+      return false;
+
+   const agx_instr *affinity = rctx->src_to_collect_phi[dst_ssa];
+   if (affinity && (affinity->op == AGX_OPCODE_EXPORT ||
+                    affinity->op == AGX_OPCODE_COLLECT))
+      return false;
+
+   const unsigned lo =
+      MAX2(dest_minimum(rctx, I, d), reserved_size(rctx->shader));
+   const unsigned hi =
+      MIN2(dest_limit(rctx, I, d),
+           MIN2(rctx->bound[RA_GPR], ALIGN_POT(*rctx->count[RA_GPR], 2u)));
+
+   for (unsigned cand = lo; cand < hi; ++cand) {
+      if (BITSET_TEST(rctx->used_regs[RA_GPR], cand))
+         continue;
+      const unsigned mate = cand ^ 1u;
+      if (!BITSET_TEST(rctx->used_regs[RA_GPR], mate))
+         continue;
+      const uint32_t mate_ssa = rctx->reg_to_ssa[mate];
+      if (mate_ssa == UINT32_MAX ||
+          !BITSET_TEST(rctx->split_half_ssa, mate_ssa))
+         continue;
+      if (BITSET_TEST(rctx->matrix_reserved, cand))
+         continue;
+      if (rctx->loop_phi_targets && BITSET_TEST(rctx->loop_phi_targets, cand))
+         continue;
+      if (rctx->has_late_read_cool && g17p_late_read_recency(rctx, cand, 1))
+         continue;
+      *out = cand;
+      return true;
+   }
+
+   return false;
+}
+
 /** Assign registers to SSA values in a block. */
 
 static void
@@ -4254,6 +4361,18 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       }
       if (coalesce_split) {
          assert(ra_class_for_index(I->src[0]) == RA_GPR);
+         unsigned live_d = 0, packed_reg = 0;
+         if (rctx->pack_single_16bit_splits &&
+             is_single_16bit_killed_split(I, rctx->ncomps, &live_d) &&
+             pick_packed_split_half(rctx, I, live_d, &packed_reg)) {
+            assign_regs(rctx, I->dest[live_d], packed_reg);
+            kill_source(rctx, I, 0);
+            if (rctx->agx3c_late_read)
+               agx3c_late_read_after_instr(rctx, I);
+            agx_set_sources(rctx, I);
+            agx_set_dests(rctx, I);
+            continue;
+         }
          unsigned reg = ssa_to_reg[I->src[0].value];
          unsigned width = agx_size_align_16(agx_split_width(I));
          for (unsigned k = 0; k < rctx->ncomps[I->src[0].value]; ++k)
@@ -6180,7 +6299,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
       ALIGN_POT((size_t)alloc * sizeof(uint16_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
-      10u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
+      11u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
    uint64_t ra_stack_slab[16384 / sizeof(uint64_t)];
    uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
                          ? (uint8_t *)ra_stack_slab
@@ -6213,6 +6332,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    BITSET_WORD *early_scalar_export = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *effectful_use = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *pending_async = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *split_half_ssa = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
 #undef RA_SLAB_TAKE
 
    for (unsigned i = 0; i < alloc; ++i) {
@@ -7344,6 +7464,49 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
 
    const unsigned mem_bound = any_mem ? agx_ra_mem_bound(ctx) : 0;
 
+   unsigned nr_single16_splits = 0;
+   if (!ctx->is_preamble) {
+      agx_foreach_block(ctx, block) {
+         /* A single-dest 16-bit killed split only strands its odd mate rNh
+          * when there is no subsequent 1-half scalar definition in the same
+          * block to fill rNh for free (e.g. f16 accumulator narrows after
+          * matmad16). Match splits backwards against later 1-half scalar
+          * consumers so only truly stranded splits are candidates for packing.
+          */
+         unsigned free_odd_consumers = 0;
+         agx_foreach_instr_in_block_rev(block, I) {
+            unsigned live_d = 0;
+            if (is_single_16bit_killed_split(I, ncomps, &live_d)) {
+               if (!split_dest_is_ephemeral(block, I, I->dest[live_d].value)) {
+                  if (free_odd_consumers > 0) {
+                     free_odd_consumers--;
+                  } else {
+                     BITSET_SET(split_half_ssa, I->dest[live_d].value);
+                     nr_single16_splits++;
+                  }
+               }
+            } else if (I->op != AGX_OPCODE_COLLECT &&
+                       I->op != AGX_OPCODE_PHI &&
+                       I->op != AGX_OPCODE_MOV_IMM && I->nr_dests == 1 &&
+                       I->dest[0].type == AGX_INDEX_NORMAL &&
+                       !I->dest[0].memory && ncomps[I->dest[0].value] == 1) {
+               free_odd_consumers++;
+            }
+         }
+      }
+   }
+   const unsigned occ_tier_regs =
+      agx_occupancy_for_register_count(
+         MIN2(effective_demand, (unsigned)AGX_NUM_REGS))
+         .max_registers;
+   const unsigned pack_ceiling = MIN2(max_regs, occ_tier_regs);
+   const bool pack_single_16bit_splits =
+      nr_single16_splits >= 2 &&
+      (spilling || ctx->occupancy_remat_cap != 0 ||
+       effective_demand + nr_single16_splits * 2u +
+          (max_ncomps >= 8 ? max_ncomps : 0u) >
+          pack_ceiling);
+
    agx_foreach_block(ctx, block) {
       BITSET_DECLARE(enclosing_phi_targets, AGX_NUM_REGS) = {0};
       bool has_enclosing_phis = false;
@@ -7368,6 +7531,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          .touched_ssa = touched_ssa,
          .touched_async = touched_async,
          .dest_read = dest_read,
+         .split_half_ssa = split_half_ssa,
          .src_to_collect_phi = src_to_collect_phi,
          .early_scalar_export = early_scalar_export,
          .phi_web = phi_web,
@@ -7399,6 +7563,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          .any_bank_constrained = any_bank_constrained,
          .agx3c_late_read = agx3c_late_read,
          .has_vec8 = is_agx3 && !ctx->is_preamble && !any_mem && has_vec8,
+         .pack_single_16bit_splits = pack_single_16bit_splits,
          .bound[RA_GPR] = max_regs,
          .bound[RA_MEM] = mem_bound,
          .count[RA_GPR] = &reg_count,
