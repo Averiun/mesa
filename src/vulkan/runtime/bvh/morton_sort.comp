@@ -241,18 +241,84 @@ shared kvs_block
    KEY_T shared_kvs[KEYVALS_PER_WG];
 };
 
-shared wg_id
+/* Alias small workgroup-coordination scalars inside shared_kvs[0..3] so
+ * 512 x 8 x 8-byte tiles stay strictly within 32 KiB of threadgroup memory.
+ * Callers separate reads of these slots from key staging with a barrier(). */
+void
+store_shared_u32(uint32_t slot, uint32_t val)
 {
-   uint32_t shared_wg_id;
-};
+   uint32_t idx = slot >> 1;
+#if defined(MORTON_SORT_PACKED64)
+   if ((slot & 1u) == 0u)
+      shared_kvs[idx].lo = val;
+   else
+      shared_kvs[idx].hi = val;
+#elif defined(MORTON_SORT_KEY64)
+   if ((slot & 1u) == 0u)
+      shared_kvs[idx].id = val;
+   else
+      shared_kvs[idx].key_lo = val;
+#else
+   if ((slot & 1u) == 0u)
+      shared_kvs[idx].id = val;
+   else
+      shared_kvs[idx].key = val;
+#endif
+}
 
-shared per_wg_merge_params
+uint32_t
+load_shared_u32(uint32_t slot)
 {
-   uint32_t shared_first_a_index;
-   uint32_t shared_first_b_index;
-   uint32_t shared_next_a_index;
-   uint32_t shared_next_b_index;
-};
+   uint32_t idx = slot >> 1;
+#if defined(MORTON_SORT_PACKED64)
+   return (slot & 1u) == 0u ? shared_kvs[idx].lo : shared_kvs[idx].hi;
+#elif defined(MORTON_SORT_KEY64)
+   return (slot & 1u) == 0u ? shared_kvs[idx].id : shared_kvs[idx].key_lo;
+#else
+   return (slot & 1u) == 0u ? shared_kvs[idx].id : shared_kvs[idx].key;
+#endif
+}
+
+void
+load_keyvals_split4(out KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], KEY_REF src,
+                    uint32_t base0, uint32_t len0, uint32_t base1, uint32_t len1,
+                    uint32_t base2, uint32_t len2, uint32_t base3, uint32_t len3)
+{
+   uint32_t first_idx = gl_LocalInvocationID.x * MORTON_SORT_KVS_PER_THREAD;
+   uint32_t last_idx = first_idx + (MORTON_SORT_KVS_PER_THREAD - 1u);
+   uint32_t end0 = len0;
+   uint32_t end1 = end0 + len1;
+   uint32_t end2 = end1 + len2;
+   uint32_t end3 = end2 + len3;
+   bool single = (last_idx < end0) ||
+                 (first_idx >= end0 && last_idx < end1) ||
+                 (first_idx >= end1 && last_idx < end2) ||
+                 (first_idx >= end2 && last_idx < end3);
+   if (single) {
+      uint32_t run_base = first_idx < end0 ? (base0 + first_idx)
+                        : first_idx < end1 ? (base1 + (first_idx - end0))
+                        : first_idx < end2 ? (base2 + (first_idx - end1))
+                                           : (base3 + (first_idx - end2));
+      [[unroll]]
+      for (uint32_t i = 0u; i < MORTON_SORT_KVS_PER_THREAD; ++i)
+         local_kvs[i] = DEREF(INDEX(KEY_T, src, run_base + i));
+   } else {
+      [[unroll]]
+      for (uint32_t i = 0u; i < MORTON_SORT_KVS_PER_THREAD; ++i) {
+         uint32_t pos = first_idx + i;
+         if (pos < end0)
+            local_kvs[i] = DEREF(INDEX(KEY_T, src, base0 + pos));
+         else if (pos < end1)
+            local_kvs[i] = DEREF(INDEX(KEY_T, src, base1 + (pos - end0)));
+         else if (pos < end2)
+            local_kvs[i] = DEREF(INDEX(KEY_T, src, base2 + (pos - end1)));
+         else if (pos < end3)
+            local_kvs[i] = DEREF(INDEX(KEY_T, src, base3 + (pos - end2)));
+         else
+            local_kvs[i] = INVALID_KEY;
+      }
+   }
+}
 
 void
 load_keyvals_split(out KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], KEY_REF src, uint32_t start1, uint32_t len1,
@@ -380,28 +446,18 @@ find_first_src_elem(uint32_t src_a_start, uint32_t src_a_len, uint32_t src_b_sta
 }
 
 void
-merge_shared_kv_list(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t dst_threads_per_list,
-                     uint32_t src_a_start, uint32_t src_a_len, uint32_t src_b_start, uint32_t src_b_len)
+merge_shared_kv_range(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD],
+                      uint32_t src_a_start, uint32_t src_a_len,
+                      uint32_t src_b_start, uint32_t src_b_len,
+                      uint32_t first_dst_elem, uint32_t total_len)
 {
-   uint32_t dst_thread_index_in_list = gl_LocalInvocationID.x & (dst_threads_per_list - 1u);
-   uint32_t first_dst_elem = dst_thread_index_in_list * MORTON_SORT_KVS_PER_THREAD;
-   uint32_t total_len = src_a_len + src_b_len;
-
    if (first_dst_elem >= total_len)
       return;
 
    uint32_t first_a_index =
       find_first_src_elem(src_a_start, src_a_len, src_b_start, src_b_len, first_dst_elem, false, KEY_REF(0ul));
-
-   /* An element from A being picked means the corresponding element from B isn't
-    * being picked. The number of elements from b that have been picked by
-    * previous threads is therefore the total number of elements picked by
-    * previous threads, minus the number of elements from A.
-    */
    uint32_t first_b_index = first_dst_elem - first_a_index;
 
-   /* Both runs are nonempty. Once a run is exhausted, keep any
-    * speculative loads inside its initialized shared-memory range. */
    uint32_t last_a = src_a_start + src_a_len - 1u;
    uint32_t last_b = src_b_start + src_b_len - 1u;
    KEY_T a_key = shared_kvs[min(src_a_start + first_a_index, last_a)];
@@ -434,6 +490,16 @@ merge_shared_kv_list(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t
          b_key = pick_a ? b_key : next_key;
       }
    }
+}
+
+void
+merge_shared_kv_list(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t dst_threads_per_list,
+                     uint32_t src_a_start, uint32_t src_a_len, uint32_t src_b_start, uint32_t src_b_len)
+{
+   uint32_t dst_thread_index_in_list = gl_LocalInvocationID.x & (dst_threads_per_list - 1u);
+   uint32_t first_dst_elem = dst_thread_index_in_list * MORTON_SORT_KVS_PER_THREAD;
+   merge_shared_kv_range(local_kvs, src_a_start, src_a_len, src_b_start, src_b_len,
+                         first_dst_elem, src_a_len + src_b_len);
 }
 
 void
@@ -559,19 +625,19 @@ per_wg_merge(uint32_t kv_count, uint32_t wg_id, uint32_t dst_wgs_per_list, KEY_R
       uint32_t a_idx = find_first_src_elem(src_a_start, src_a_len, src_b_start, src_b_len, target, true, src);
       uint32_t b_idx = target - a_idx;
       if (gl_LocalInvocationID.x == 0u) {
-         shared_first_a_index = a_idx;
-         shared_first_b_index = b_idx;
+         store_shared_u32(0u, a_idx);
+         store_shared_u32(1u, b_idx);
       } else {
-         shared_next_a_index = a_idx;
-         shared_next_b_index = b_idx;
+         store_shared_u32(2u, a_idx);
+         store_shared_u32(3u, b_idx);
       }
    }
 
    barrier();
-   uint32_t first_a_index = shared_first_a_index;
-   uint32_t first_b_index = shared_first_b_index;
-   uint32_t next_a_index = shared_next_a_index;
-   uint32_t next_b_index = shared_next_b_index;
+   uint32_t first_a_index = load_shared_u32(0u);
+   uint32_t first_b_index = load_shared_u32(1u);
+   uint32_t next_a_index = load_shared_u32(2u);
+   uint32_t next_b_index = load_shared_u32(3u);
    /* The shared blocks alias: staging keys can overwrite these bounds.
     * Finish every invocation's reads before any invocation stages keys. */
    barrier();
@@ -602,6 +668,249 @@ per_wg_merge(uint32_t kv_count, uint32_t wg_id, uint32_t dst_wgs_per_list, KEY_R
    store_keyvals_to_global(local_kvs, dst, dst_list_start + first_dst_elem, items_to_write);
 }
 
+/* Exact 4-way k-th element partition across sorted runs [start[r]..start[r]+len[r]).
+ * Breaks equal-key ties strictly by lower run index r so adjacent workgroups
+ * partition every input element exactly once with zero duplicates or gaps. */
+void
+find_first_src_elem4(KEY_REF src, uint32_t start[4], uint32_t len[4],
+                     uint32_t target, out uint32_t idx[4])
+{
+   uint32_t total = len[0] + len[1] + len[2] + len[3];
+   if (target >= total) {
+      idx[0] = len[0];
+      idx[1] = len[1];
+      idx[2] = len[2];
+      idx[3] = len[3];
+      return;
+   }
+   idx[0] = 0u;
+   idx[1] = 0u;
+   idx[2] = 0u;
+   idx[3] = 0u;
+   uint32_t rem = target;
+   while (rem > 0u) {
+      uint32_t active_runs = uint32_t(idx[0] < len[0]) + uint32_t(idx[1] < len[1]) +
+                             uint32_t(idx[2] < len[2]) + uint32_t(idx[3] < len[3]);
+      uint32_t step = max(1u, rem / active_runs);
+      uint32_t best_r = 4u;
+      KEY_T best_key = INVALID_KEY;
+      uint32_t best_take = 0u;
+      [[unroll]]
+      for (uint32_t r = 0u; r < 4u; ++r) {
+         if (idx[r] < len[r]) {
+            uint32_t take = min(step, len[r] - idx[r]);
+            KEY_T k = DEREF(INDEX(KEY_T, src, start[r] + idx[r] + take - 1u));
+            if (best_r == 4u || KEY_COMPARE(k, best_key)) {
+               best_r = r;
+               best_key = k;
+               best_take = take;
+            }
+         }
+      }
+      if (best_r == 0u)
+         idx[0] += best_take;
+      else if (best_r == 1u)
+         idx[1] += best_take;
+      else if (best_r == 2u)
+         idx[2] += best_take;
+      else
+         idx[3] += best_take;
+      rem -= best_take;
+   }
+
+   /* Canonicalize equal-key boundaries around the exact target-th key V so
+    * idx[r] is strictly monotonic in target across adjacent workgroups even
+    * when runs contain duplicate keys or INVALID_KEY padding. */
+   uint32_t pivot_r = 4u;
+   KEY_T pivot = INVALID_KEY;
+   [[unroll]]
+   for (uint32_t r = 0u; r < 4u; ++r) {
+      if (idx[r] < len[r]) {
+         KEY_T k = DEREF(INDEX(KEY_T, src, start[r] + idx[r]));
+         if (pivot_r == 4u || KEY_COMPARE(k, pivot)) {
+            pivot_r = r;
+            pivot = k;
+         }
+      }
+   }
+
+   uint32_t lo[4];
+   uint32_t hi[4];
+   [[unroll]]
+   for (uint32_t r = 0u; r < 4u; ++r) {
+      uint32_t l = idx[r];
+      if (l > 0u && !KEY_COMPARE(DEREF(INDEX(KEY_T, src, start[r] + l - 1u)), pivot)) {
+         uint32_t a = 0u;
+         uint32_t b = l;
+         while (a < b) {
+            uint32_t m = (a + b) >> 1;
+            if (KEY_COMPARE(DEREF(INDEX(KEY_T, src, start[r] + m)), pivot))
+               a = m + 1u;
+            else
+               b = m;
+         }
+         l = a;
+      }
+      lo[r] = l;
+
+      uint32_t h = idx[r];
+      if (h < len[r] && !KEY_COMPARE(pivot, DEREF(INDEX(KEY_T, src, start[r] + h)))) {
+         uint32_t a = h;
+         uint32_t b = len[r];
+         while (a < b) {
+            uint32_t m = (a + b) >> 1;
+            if (!KEY_COMPARE(pivot, DEREF(INDEX(KEY_T, src, start[r] + m))))
+               a = m + 1u;
+            else
+               b = m;
+         }
+         h = a;
+      }
+      hi[r] = h;
+   }
+
+   uint32_t rem_eq = target - (lo[0] + lo[1] + lo[2] + lo[3]);
+   [[unroll]]
+   for (uint32_t r = 0u; r < 4u; ++r) {
+      uint32_t take = min(rem_eq, hi[r] - lo[r]);
+      idx[r] = lo[r] + take;
+      rem_eq -= take;
+   }
+}
+
+void
+per_wg_merge4(uint32_t kv_count, uint32_t wg_id, uint32_t dst_wgs_per_list, KEY_REF src, KEY_REF dst)
+{
+   uint32_t src_list_len = (dst_wgs_per_list >> 2) * KEYVALS_PER_WG;
+   uint32_t dst_list_start = (wg_id & ~(dst_wgs_per_list - 1u)) * KEYVALS_PER_WG;
+
+   uint32_t dst_wg_index_in_list = wg_id & (dst_wgs_per_list - 1u);
+   uint32_t first_dst_elem = dst_wg_index_in_list * KEYVALS_PER_WG;
+   uint32_t elem_start_idx = min(dst_list_start + first_dst_elem, kv_count);
+   uint32_t items_to_write = min(KEYVALS_PER_WG, kv_count - elem_start_idx);
+   if (items_to_write == 0u)
+      return;
+
+   uint32_t src_start[4];
+   uint32_t src_len[4];
+   src_start[0] = dst_list_start;
+   src_len[0] = min(src_list_len, kv_count - src_start[0]);
+   src_start[1] = src_start[0] + src_len[0];
+   src_len[1] = min(src_list_len, kv_count - src_start[1]);
+   src_start[2] = src_start[1] + src_len[1];
+   src_len[2] = min(src_list_len, kv_count - src_start[2]);
+   src_start[3] = src_start[2] + src_len[2];
+   src_len[3] = min(src_list_len, kv_count - src_start[3]);
+
+   /* Lanes 0 and 1 run the start-of-WG and end-of-WG 4-way partitions in
+    * lockstep within subgroup 0, halving global-memory search latency. */
+   if (gl_LocalInvocationID.x < 2u) {
+      uint32_t target = gl_LocalInvocationID.x == 0u ? first_dst_elem : (first_dst_elem + items_to_write);
+      uint32_t bound[4];
+      find_first_src_elem4(src, src_start, src_len, target, bound);
+      uint32_t base_slot = gl_LocalInvocationID.x * 4u;
+      store_shared_u32(base_slot + 0u, bound[0]);
+      store_shared_u32(base_slot + 1u, bound[1]);
+      store_shared_u32(base_slot + 2u, bound[2]);
+      store_shared_u32(base_slot + 3u, bound[3]);
+   }
+
+   barrier();
+   uint32_t first0 = load_shared_u32(0u);
+   uint32_t first1 = load_shared_u32(1u);
+   uint32_t first2 = load_shared_u32(2u);
+   uint32_t first3 = load_shared_u32(3u);
+   uint32_t len0 = load_shared_u32(4u) - first0;
+   uint32_t len1 = load_shared_u32(5u) - first1;
+   uint32_t len2 = load_shared_u32(6u) - first2;
+   uint32_t len3 = load_shared_u32(7u) - first3;
+   barrier();
+
+   KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD];
+   load_keyvals_split4(local_kvs, src,
+                       src_start[0] + first0, len0,
+                       src_start[1] + first1, len1,
+                       src_start[2] + first2, len2,
+                       src_start[3] + first3, len3);
+
+   uint32_t nonempty = uint32_t(len0 > 0u) + uint32_t(len1 > 0u) +
+                       uint32_t(len2 > 0u) + uint32_t(len3 > 0u);
+   if (nonempty == 2u) {
+      uint32_t l0 = len0 > 0u ? len0 : (len1 > 0u ? len1 : len2);
+      uint32_t l1 = items_to_write - l0;
+      store_keyvals_to_shared(local_kvs, items_to_write);
+      barrier();
+      merge_shared_kv_list(local_kvs, MORTON_SORT_WORKGROUP_SIZE, 0u, l0, l0, l1);
+   } else if (nonempty >= 3u) {
+      uint32_t ab_len = len0 + len1;
+      uint32_t cd_len = len2 + len3;
+      store_keyvals_to_shared(local_kvs, items_to_write);
+      barrier();
+
+      /* Round 1: merge (A, B) into [0..ab_len) and (C, D) into [ab_len..total)
+       * in local registers, handling the at most one thread straddling ab_len
+       * with constant-indexed local_kvs[i] accesses so keys stay in registers. */
+      uint32_t first_dst = gl_LocalInvocationID.x * MORTON_SORT_KVS_PER_THREAD;
+      if (first_dst + MORTON_SORT_KVS_PER_THREAD <= ab_len) {
+         if (len0 > 0u && len1 > 0u)
+            merge_shared_kv_range(local_kvs, 0u, len0, len0, len1, first_dst, ab_len);
+      } else if (first_dst >= ab_len) {
+         if (len2 > 0u && len3 > 0u)
+            merge_shared_kv_range(local_kvs, ab_len, len2, ab_len + len2, len3,
+                                  first_dst - ab_len, cd_len);
+      } else if (first_dst < items_to_write) {
+         bool merge_ab = len0 > 0u && len1 > 0u;
+         bool merge_cd = len2 > 0u && len3 > 0u;
+         uint32_t ab_a = merge_ab
+            ? find_first_src_elem(0u, len0, len0, len1, first_dst, false, KEY_REF(0ul))
+            : 0u;
+         uint32_t ab_b = first_dst - ab_a;
+         uint32_t cd_a = 0u;
+         uint32_t cd_b = 0u;
+         uint32_t ab_last_a = len0 > 0u ? len0 - 1u : 0u;
+         uint32_t ab_last_b = ab_len > 0u ? ab_len - 1u : 0u;
+         uint32_t cd_last_a = len2 > 0u ? ab_len + len2 - 1u : ab_len;
+         uint32_t cd_last_b = items_to_write > 0u ? items_to_write - 1u : 0u;
+         [[unroll]]
+         for (uint32_t i = 0u; i < MORTON_SORT_KVS_PER_THREAD; ++i) {
+            uint32_t pos = first_dst + i;
+            if (pos < ab_len) {
+               if (merge_ab) {
+                  KEY_T ak = shared_kvs[min(ab_a, ab_last_a)];
+                  KEY_T bk = shared_kvs[min(len0 + ab_b, ab_last_b)];
+                  bool pick_a = ab_b >= len1 || (ab_a < len0 && KEY_COMPARE(ak, bk));
+                  local_kvs[i] = pick_a ? ak : bk;
+                  if (pick_a)
+                     ++ab_a;
+                  else
+                     ++ab_b;
+               }
+            } else if (pos < items_to_write) {
+               if (merge_cd) {
+                  KEY_T ak = shared_kvs[min(ab_len + cd_a, cd_last_a)];
+                  KEY_T bk = shared_kvs[min(ab_len + len2 + cd_b, cd_last_b)];
+                  bool pick_a = cd_b >= len3 || (cd_a < len2 && KEY_COMPARE(ak, bk));
+                  local_kvs[i] = pick_a ? ak : bk;
+                  if (pick_a)
+                     ++cd_a;
+                  else
+                     ++cd_b;
+               }
+            }
+         }
+      }
+
+      barrier();
+      store_keyvals_to_shared(local_kvs, items_to_write);
+      barrier();
+
+      /* Round 2: merge sorted AB and CD into final sorted workgroup slice. */
+      merge_shared_kv_list(local_kvs, MORTON_SORT_WORKGROUP_SIZE, 0u, ab_len, ab_len, cd_len);
+   }
+
+   store_keyvals_to_global(local_kvs, dst, dst_list_start + first_dst_elem, items_to_write);
+}
+
 void
 main()
 {
@@ -616,12 +925,12 @@ main()
             break;
       } else {
          if (gl_LocalInvocationID.x == 0) {
-            shared_wg_id = atomicAdd(DEREF(INDEX(morton_ready_count, args.counts, 0)).ready, 1);
+            store_shared_u32(0u, atomicAdd(DEREF(INDEX(morton_ready_count, args.counts, 0)).ready, 1));
          }
 
          barrier();
 
-         cur_wg_id = shared_wg_id;
+         cur_wg_id = load_shared_u32(0u);
 
          if (cur_wg_id >= gl_NumWorkGroups.x)
             break;
@@ -702,7 +1011,7 @@ main()
          bool pass_even = (args.pass & 1u) == 0;
          KEY_REF cur_in = pass_even ? KEY_REF(args.ids_even) : KEY_REF(args.ids_odd);
          KEY_REF cur_out = pass_even ? KEY_REF(args.ids_odd) : KEY_REF(args.ids_even);
-         per_wg_merge(kv_count, gl_WorkGroupID.x, 1u << args.pass, cur_in, cur_out);
+         per_wg_merge4(kv_count, gl_WorkGroupID.x, 1u << (2u * args.pass), cur_in, cur_out);
       }
       return;
    }
@@ -725,13 +1034,13 @@ main()
             atomicAdd(DEREF(INDEX(morton_ready_count, args.counts, last_log2_multiplier)).done, num_wgs_done);
             num_wgs_done = 0;
          }
-         shared_wg_id = atomicAdd(DEREF(INDEX(morton_ready_count, args.counts, log2_multiplier)).ready, 1);
+         store_shared_u32(0u, atomicAdd(DEREF(INDEX(morton_ready_count, args.counts, log2_multiplier)).ready, 1));
       }
 
       barrier();
 
       last_log2_multiplier = log2_multiplier;
-      uint32_t cur_wg_id = shared_wg_id;
+      uint32_t cur_wg_id = load_shared_u32(0u);
 
       if (cur_wg_id >= gl_NumWorkGroups.x) {
          ++log2_multiplier;

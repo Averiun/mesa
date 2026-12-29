@@ -49,6 +49,15 @@ static const uint32_t presplit_analyze_spv[] = {
 static const uint32_t presplit_triangles_spv[] = {
 #include "vulkan/runtime/bvh/presplit_triangles.spv.h"
 };
+static const uint32_t morton_sort_32_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_32.spv.h"
+};
+static const uint32_t morton_sort_64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_64.spv.h"
+};
+static const uint32_t morton_sort_packed64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_packed64.spv.h"
+};
 
 /* x of the LocalSize execution mode of a SPIR-V compute module. */
 static unsigned
@@ -357,12 +366,13 @@ probe_m5_as_size(VkDevice _device,
    m5_build_config_probe = state->config;
    if (state->leaf_node_count == 65536 &&
        state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
-      /* A legacy 64-workgroup sort writes its seventh pass to the odd
-       * buffer. Neither key format may truncate the leaf count or shrink
-       * either scratch buffer at the 16-bit boundary. */
+      /* A 64-workgroup phase-dispatched 4-way sort runs four passes (initial
+       * local sort plus three 4-way merge passes). Neither key format may
+       * truncate the leaf count or shrink either scratch buffer at the 16-bit
+       * boundary. */
       assert(!state->config.packed_u64_keys);
       assert(state->morton_sort_dispatch_size == 64);
-      assert(state->morton_sort_passes == 7);
+      assert(state->morton_sort_passes == 4);
       const unsigned key_size = state->config.u64_keys
          ? sizeof(struct key64_id_pair) : sizeof(struct key32_id_pair);
       assert(state->scratch.sort_buffer_offset[1] -
@@ -704,6 +714,8 @@ check_agx3b_updateable_hploc_config(void)
          .bvh_bounds_offset = 0x50,
          .morton_sort_workgroup_size = 512,
          .morton_sort_kvs_per_thread = 4,
+         .morton_sort_kvs_per_thread_8b = 8,
+         .morton_sort_workgroup_size_8b_multi = 256,
          .morton_phase_dispatch = true,
          .hploc_shuffle_max_leaves = 4096,
          .hploc_short_search_tlas = true,
@@ -824,12 +836,17 @@ check_agx3b_updateable_hploc_config(void)
       assert(agx3b_build_config_probe.hploc_merge_credit ==
              (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(sizes.accelerationStructureSize > 0);
-      /* 2048 keys per workgroup, then one pass for each doubling. */
-      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
+      /* 4096 keys/WG for single-WG 8-byte builds (<= 4096 leaves), 1024
+       * keys/WG (256x4) for multi-WG 8-byte builds, and 2048 keys/WG (512x4)
+       * for 12-byte u64 keys, then one 4-way merge pass per 4x span. */
+      const uint32_t kvs_per_wg = agx3b_build_config_probe.u64_keys
+         ? 2048
+         : (cases[i].leaves <= 4096 ? 4096 : 1024);
+      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, kvs_per_wg);
+      const uint32_t expect_passes =
+         (util_logbase2_ceil(sort_workgroups) + 1) / 2 + 1;
       assert(agx3b_sort_workgroups_probe == sort_workgroups);
-      assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
-      assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1
-                                  : 1u << (agx3b_sort_passes_probe - 2) < sort_workgroups);
+      assert(agx3b_sort_passes_probe == expect_passes);
    }
 }
 
@@ -1125,6 +1142,7 @@ struct compiled {
    unsigned threads;
    unsigned scratch_size;
    unsigned spill_ops;
+   unsigned shared_size;
    uint32_t hash;
 };
 
@@ -1242,6 +1260,7 @@ compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
       .threads = occ.max_threads,
       .scratch_size = part.info.scratch_size,
       .spill_ops = part.info.ra_spill_ops,
+      .shared_size = nir->info.shared_size,
       .hash = _mesa_hash_data(part.binary, part.info.binary_size),
    };
    free(part.binary);
@@ -1633,6 +1652,8 @@ check_triangle_presplit_config(void)
          .bvh_bounds_offset = 0x50,
          .morton_sort_workgroup_size = 512,
          .morton_sort_kvs_per_thread = 4,
+         .morton_sort_kvs_per_thread_8b = 8,
+         .morton_sort_workgroup_size_8b_multi = 256,
          .morton_phase_dispatch = true,
          .hploc_shuffle_max_leaves = 4096,
          .has_update = true,
@@ -1648,6 +1669,8 @@ check_triangle_presplit_config(void)
          .bvh_bounds_offset = 0x50,
          .morton_sort_workgroup_size = 512,
          .morton_sort_kvs_per_thread = 4,
+         .morton_sort_kvs_per_thread_8b = 8,
+         .morton_sort_workgroup_size_8b_multi = 256,
          .morton_phase_dispatch = true,
          .hploc_shuffle_max_leaves = 4096,
          .has_update = true,
@@ -2362,6 +2385,65 @@ check_gen1_direct_refit_compile(void)
    glsl_type_singleton_decref();
 }
 
+static void
+check_morton_sort_compile(void)
+{
+   static const struct {
+      const char *name;
+      const uint32_t *code;
+      size_t size_B;
+      uint32_t flags;
+      uint32_t wg;
+      uint32_t kvs;
+   } variants[] = {
+      { "morton_sort_32_512x8", morton_sort_32_spv, sizeof(morton_sort_32_spv),
+        0, 512, 8 },
+      { "morton_sort_32_256x4", morton_sort_32_spv, sizeof(morton_sort_32_spv),
+        0, 256, 4 },
+      { "morton_sort_packed64_512x8", morton_sort_packed64_spv,
+        sizeof(morton_sort_packed64_spv),
+        VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON, 512, 8 },
+      { "morton_sort_packed64_256x4", morton_sort_packed64_spv,
+        sizeof(morton_sort_packed64_spv),
+        VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON, 256, 4 },
+      { "morton_sort_64_512x4", morton_sort_64_spv, sizeof(morton_sort_64_spv),
+        VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON, 512, 4 },
+   };
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
+   };
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned v = 0; v < ARRAY_SIZE(variants); ++v) {
+         const uint32_t constants[][2] = {
+            {SUBGROUP_SIZE_ID, 32},
+            {BVH_BOUNDS_OFFSET_ID, 0x50},
+            {BUILD_FLAGS_ID, variants[v].flags},
+            {ROOT_FLAGS_OFFSET_ID, 0},
+            {MORTON_SORT_WORKGROUP_SIZE_ID, variants[v].wg},
+            {MORTON_SORT_KVS_PER_THREAD_ID, variants[v].kvs},
+            {MORTON_PHASE_DISPATCH_ID, 1},
+         };
+         struct nir_spirv_specialization *spec =
+            vtn_alloc_specialization(ARRAY_SIZE(constants));
+         assert(spec);
+         for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+            const bool added = vtn_add_specialization_entry(
+               spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1],
+               constants[k][0] == MORTON_PHASE_DISPATCH_ID);
+            assert(added);
+         }
+         const struct compiled out = compile_spirv(
+            chips[c], variants[v].name, variants[v].code, variants[v].size_B,
+            spec);
+         assert(out.hash != 0);
+         assert(out.shared_size <= HK_MAX_SHARED_SIZE);
+         vtn_free_specialization(spec);
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
 int
 main(void)
 {
@@ -2636,6 +2718,7 @@ main(void)
    check_agx3b_updateable_hploc_config();
    check_triangle_presplit_config();
    check_triangle_presplit_thin_axis_coverage();
+   check_morton_sort_compile();
 
    return 0;
 }

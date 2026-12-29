@@ -299,6 +299,8 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
               dev->accel_struct_args.has_update &&
               dev->accel_struct_args.morton_phase_dispatch &&
               dev->accel_struct_args.morton_sort_kvs_per_thread == 4 &&
+              dev->accel_struct_args.morton_sort_kvs_per_thread_8b == 8 &&
+              dev->accel_struct_args.morton_sort_workgroup_size_8b_multi == 256 &&
               dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&
               dev->accel_struct_args.hploc_short_search_tlas);
    hk_device_finish_accel_struct_state(dev);
@@ -377,9 +379,17 @@ test_device_with_rt(const char *name, const struct vk_features *features)
               dev->accel_struct_args.hploc_short_search_tlas);
    snprintf(what, sizeof(what), "%s: Morton keys fit threadgroup memory", name);
    T(what, dev->accel_struct_args.morton_sort_kvs_per_thread == 4 &&
+              dev->accel_struct_args.morton_sort_kvs_per_thread_8b == 8 &&
+              dev->accel_struct_args.morton_sort_workgroup_size_8b_multi == 256 &&
               dev->accel_struct_args.morton_sort_workgroup_size *
                     dev->accel_struct_args.morton_sort_kvs_per_thread *
-                    sizeof(struct key64_id_pair) <= HK_MAX_SHARED_SIZE);
+                    sizeof(struct key64_id_pair) <= HK_MAX_SHARED_SIZE &&
+              dev->accel_struct_args.morton_sort_workgroup_size *
+                    dev->accel_struct_args.morton_sort_kvs_per_thread_8b *
+                    sizeof(struct key_packed64_pair) <= HK_MAX_SHARED_SIZE &&
+              dev->accel_struct_args.morton_sort_workgroup_size_8b_multi *
+                    dev->accel_struct_args.morton_sort_kvs_per_thread *
+                    sizeof(struct key_packed64_pair) <= HK_MAX_SHARED_SIZE);
    snprintf(what, sizeof(what), "%s: candidate and compact SCS layouts", name);
    T(what, hk_gen1_ray_query_scs_layout() ==
               UINT64_C(0x0130000060010070) &&

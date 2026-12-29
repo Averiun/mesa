@@ -4683,10 +4683,13 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       /* This software node format does not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      /* Workgroups that sort more keys leave fewer passes over all of them.
-       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory,
-       * within HK_MAX_SHARED_SIZE (32 KiB) across every Apple GPU family. */
+      /* Single-WG 8-byte builds (<= 4096 leaves) use 512x8 (32 KiB) to finish
+       * in 1 pass with 0 merge barriers. Multi-WG 8-byte builds switch to
+       * 256x4 (8 KiB shared, 1024 keys/WG) so 4-way merge passes fill every
+       * GPU core at high occupancy instead of under-filling with 10 WGs. */
       .morton_sort_kvs_per_thread = 4,
+      .morton_sort_kvs_per_thread_8b = 8,
+      .morton_sort_workgroup_size_8b_multi = 256,
       .propagate_cull_flags = false,
       .has_update = true,
       /* One dispatch per sort pass. The single-dispatch sort has later
