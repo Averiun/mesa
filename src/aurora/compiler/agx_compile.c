@@ -10949,8 +10949,8 @@ agx_g17p_ishl_imm(agx_builder *b, agx_index value, unsigned shift)
 }
 
 /* nir_op_interleave is the exact 16+16 -> 32 Morton permutation.
- * No G17P/G18G INTL encoding is established. Expand before RA using the same
- * grounded shifts and bitwise operations as the bit-reversal lowering.
+ * No G17P/G18G INTL encoding is established. Expand before RA using
+ * grounded shifts and bitwise operations.
  */
 static agx_index
 agx_g17p_dilate_u16(agx_builder *b, agx_index value)
@@ -10984,37 +10984,6 @@ agx_emit_g17p_interleave(agx_builder *b, agx_index dst,
    agx_index x = agx_g17p_dilate_u16(b, even);
    agx_index y = agx_g17p_dilate_u16(b, odd);
    return agx_or_to(b, dst, x, agx_g17p_ishl_imm(b, y, 1));
-}
-
-static agx_instr *
-agx_emit_g17p_bitrev(agx_builder *b, agx_index dst, agx_index value)
-{
-   /* AGX3's BITREV opcode is not grounded. Express GLSL
-    * bitfieldReverse() with the ordinary G17P shifts and bitwise operations
-    * instead. Every shift below is a compile-time constant and every mask is
-    * exact, so this is the conventional five-stage 32-bit permutation rather
-    * than an approximation of an unknown native instruction. */
-   static const struct {
-      uint8_t shift;
-      uint32_t mask;
-   } stages[] = {
-      {1, UINT32_C(0x55555555)},
-      {2, UINT32_C(0x33333333)},
-      {4, UINT32_C(0x0f0f0f0f)},
-      {8, UINT32_C(0x00ff00ff)},
-   };
-
-   agx_index x = value;
-   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
-      agx_index lo = agx_g17p_and_imm(b, x, stages[i].mask);
-      lo = agx_g17p_ishl_imm(b, lo, stages[i].shift);
-      agx_index hi = agx_g17p_and_imm(
-         b, agx_g17p_ushr_imm(b, x, stages[i].shift), stages[i].mask);
-      x = agx_or(b, lo, hi);
-   }
-
-   return agx_or_to(b, dst, agx_g17p_ushr_imm(b, x, 16),
-                    agx_g17p_ishl_imm(b, x, 16));
 }
 
 /* Whether def is iand(a, ineg(a)) (lower_find_lsb's form): zero or one bit. */
@@ -11381,11 +11350,6 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       }
       return agx_mov_to(b, dst, s0);
    case nir_op_bitfield_reverse:
-      /* AGX3B only: G17P's emulated sequence uses an immediate+immediate IADD
-       * that AGX3C cannot encode; AGX3C keeps its native BITREV. */
-      if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          src_sz == 32)
-         return agx_emit_g17p_bitrev(b, dst, s0);
       return agx_bitrev_to(b, dst, s0);
    case nir_op_bit_count:
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
