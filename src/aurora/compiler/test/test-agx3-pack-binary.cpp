@@ -10314,7 +10314,7 @@ TEST_F(AGX3PackBinary, ArrayGradReuseBoundaries)
       EXPECT_EQ(samples[0].kill, m5 && mode != SAME);
       EXPECT_EQ(samples[1].kill, m5 || mode == SAME);
       EXPECT_EQ(samples[0].coord, 0u);
-      if (!m5 || mode == SAME) {
+      if (mode == SAME) {
          EXPECT_EQ(samples[1].coord, 0u);
       }
       EXPECT_EQ(samples[1].wait == 0, mode == SAME);
@@ -10323,9 +10323,9 @@ TEST_F(AGX3PackBinary, ArrayGradReuseBoundaries)
    }
 }
 
-/* AGX3B stages every gradient sample at bank 0, so a sample with new operands
- * has to retire the readers of the previous ones first. Samples that share X,
- * Y, the layer and all four gradients stage them once and run side by side. */
+/* AGX3B shares bank 0 across identical 2D_ARRAY gradient samples and allocates
+ * a disjoint 16-half bank (bank 16) for a second distinct gradient group with
+ * zero bank-conflict stall. */
 TEST_F(AGX3PackBinary, Agx3bArrayGradSharesBankZero)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3B;
@@ -10347,11 +10347,11 @@ TEST_F(AGX3PackBinary, Agx3bArrayGradSharesBankZero)
             decode_tex_ops(enc, code.data(), code.size(), true);
          ASSERT_EQ(samples.size(), 5u);
          EXPECT_EQ(agx3_native_stats.staging_copies, 2u * 6);
-         EXPECT_EQ(b->shader->agx3_staging_halfs, 16u);
+         EXPECT_EQ(b->shader->agx3_staging_halfs, 32u);
          for (unsigned i = 0; i < samples.size(); ++i) {
             SCOPED_TRACE(i);
             const bool stages = i == 0 || i == 3;
-            EXPECT_EQ(samples[i].coord, 0u);
+            EXPECT_EQ(samples[i].coord, i < 3 ? 0u : 16u);
             EXPECT_EQ(samples[i].lod_mode, 5u);
             EXPECT_EQ(samples[i].layer_mode, 2u);
             EXPECT_EQ(samples[i].layer_packs, unsigned(stages));
@@ -10360,15 +10360,11 @@ TEST_F(AGX3PackBinary, Agx3bArrayGradSharesBankZero)
             EXPECT_EQ(samples[i].wait != 0, stages);
          }
 
-         /* The first sample of the second pair folds the wait for all three
-          * readers directly into its first staging COPY (zero wait carriers). */
+         /* Disjoint bank 16 avoids waiting on the first group's readers. */
          EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
-         const uint16_t readers = (1u << (samples[0].slot - 1)) |
-                                  (1u << (samples[1].slot - 1)) |
-                                  (1u << (samples[2].slot - 1));
          uint8_t stage0[AGX3_TEX_COPY_MAX_LENGTH], len = 0;
-         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 8, samples[3].slot,
-                                               readers, false, false, stage0,
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 16, 8, samples[3].slot,
+                                               0u, false, false, stage0,
                                                &len));
          ASSERT_LE(samples[2].end + len, code.size());
          EXPECT_EQ(memcmp(code.data() + samples[2].end, stage0, len), 0);
@@ -10377,8 +10373,8 @@ TEST_F(AGX3PackBinary, Agx3bArrayGradSharesBankZero)
 }
 
 /* A sample between two readers of a kept bank 0 stages outside it, and new
- * gradients wait for both readers (folded onto the first staging COPY) but not
- * for that sample. */
+ * gradients allocate a disjoint 16-half bank (bank 32) without stalling on
+ * bank 0's readers. */
 TEST_F(AGX3PackBinary, Agx3bArrayGradBankOutlivesOtherReads)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3B;
@@ -10404,15 +10400,13 @@ TEST_F(AGX3PackBinary, Agx3bArrayGradBankOutlivesOtherReads)
    EXPECT_EQ(samples[2].coord, 0u);
    EXPECT_EQ(samples[2].kill, 1u);
    EXPECT_EQ(samples[2].wait, 0u);
-   EXPECT_EQ(samples[3].coord, 0u);
+   EXPECT_EQ(samples[3].coord, 32u);
    EXPECT_NE(samples[3].wait, 0u);
    EXPECT_EQ(agx3_native_stats.staging_copies, 6u + 2 + 6);
    EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
 
-   const uint16_t readers =
-      (1u << (samples[0].slot - 1)) | (1u << (samples[2].slot - 1));
    uint8_t stage0[AGX3_TEX_COPY_MAX_LENGTH], len = 0;
-   ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 8, samples[3].slot, readers,
+   ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 32, 8, samples[3].slot, 0u,
                                          false, false, stage0, &len));
    ASSERT_LE(samples[2].end + len, code.size());
    EXPECT_EQ(memcmp(code.data() + samples[2].end, stage0, len), 0);
@@ -28957,21 +28951,18 @@ TEST_F(AGX3PackBinary, StagedSampleUsesOneCarrierForRegisterAndBankWaits)
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
 
-      /* AGX3B fixes 2D gradients at bank 0, so the second sample needs both
-       * slot 1 (bank 0) and slot 2 (the coordinate load), which now fold
-       * directly onto its first staging COPY (wait mask 3) with zero wait
-       * carriers. Non-G18G AGX3C relocates the second 2D gradient to bank 16,
-       * leaving only single-slot wait 2 on its first staging COPY. */
+      /* Both AGX3B and non-G18G AGX3C relocate the second 2D gradient to
+       * bank 16, leaving only single-slot wait 2 (the coordinate load) on its
+       * first staging COPY with zero wait carriers. */
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
       uint8_t carrier[AGX3_ALU_MAX_LENGTH], len;
-      ASSERT_TRUE(agx3_alu_band_identity_wait(
-         enc, dst.value, enc == AGX_ISA_ENCODING_AGX3B ? 3u : 2u, carrier,
-         &len));
+      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, dst.value, 2u, carrier,
+                                              &len));
       EXPECT_EQ(std::search(code.begin(), code.end(), carrier, carrier + len),
                 code.end()) << "enc=" << enc;
       if (enc == AGX_ISA_ENCODING_AGX3B) {
          uint8_t stage0[AGX3_TEX_COPY_MAX_LENGTH], slen = 0;
-         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 24, 3, 3u, false, false,
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 16, 24, 3, 2u, false, false,
                                                stage0, &slen));
          EXPECT_NE(std::search(code.begin(), code.end(), stage0, stage0 + slen),
                    code.end());
@@ -40861,10 +40852,11 @@ TEST_F(AGX3PackBinary, AGX3BFragmentFixedGradientStagingAvoidsBank0Conflict)
       b->shader->stage = MESA_SHADER_FRAGMENT;
       b->shader->max_reg = 64;
 
-      /* First: relocatable 2D AUTO_LOD sample. Because a fixed bank-0 2D
-       * LOD_GRAD sample follows in the same block, fixed_gradient_staging
-       * reserves banks 0..DDY_Y+1 so the relocatable sample allocates above
-       * bank 0 and the gradient sample's staging COPY needs zero wait. */
+      /* First: relocatable 2D AUTO_LOD sample. Because a fixed bank-0 shadow
+       * 2D LOD_GRAD sample follows in the same block, fixed_gradient_staging
+       * reserves banks 0..DDY_Y+1 (16 halves) so the relocatable sample
+       * allocates above bank 0 and the gradient sample's staging COPY needs
+       * zero wait. */
       agx_index coord0 = agx_register(16, AGX_SIZE_32);
       coord0.channels_m1 = 1;
       agx_index dst0 = agx_register(32, AGX_SIZE_32);
@@ -40877,13 +40869,14 @@ TEST_F(AGX3PackBinary, AGX3BFragmentFixedGradientStagingAvoidsBank0Conflict)
 
       agx_index coord1 = agx_register(20, AGX_SIZE_32);
       coord1.channels_m1 = 1;
-      agx_index grad = agx_register(24, AGX_SIZE_32);
+      agx_index grad = agx_register(48, AGX_SIZE_32);
       grad.channels_m1 = 3;
+      agx_index cmp = agx_register(28, AGX_SIZE_32);
       agx_index dst1 = agx_register(40, AGX_SIZE_32);
       dst1.channels_m1 = 3;
       agx_texture_sample_to(b, dst1, coord1, grad, agx_immediate(0),
-                            agx_immediate(0), agx_immediate(0), agx_null(),
-                            AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 15, false, false,
+                            agx_immediate(0), agx_immediate(0), cmp,
+                            AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 1, false, true,
                             false, AGX_GATHER_NONE, false);
       agx_stop(b);
 
@@ -40920,6 +40913,57 @@ TEST_F(AGX3PackBinary, AGX3BFragmentFixedGradientStagingAvoidsBank0Conflict)
       }
       EXPECT_TRUE(found_stage0_nowait);
       EXPECT_FALSE(found_stage0_wait);
+   }
+}
+
+TEST_F(AGX3PackBinary, AGX3BBanked2DGradAllocatesDisjoint16HalfBanks)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G15S}) {
+      for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY}) {
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) +
+                      (dim == AGX_DIM_2D_ARRAY ? " 2d_array" : " 2d"));
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->max_reg = 112;
+
+         const bool is_array = dim == AGX_DIM_2D_ARRAY;
+         for (unsigned i = 0; i < 4; ++i) {
+            agx_index coord = agx_register(8 + 8 * i, AGX_SIZE_32);
+            coord.channels_m1 = is_array ? 2 : 1;
+            agx_index grad = agx_register(40 + 8 * i, AGX_SIZE_32);
+            grad.channels_m1 = 3;
+            agx_index dst = agx_register(72 + 8 * i, AGX_SIZE_32);
+            dst.channels_m1 = 3;
+            agx_texture_sample_to(b, dst, coord, grad, agx_immediate(0),
+                                  agx_immediate(0), agx_immediate(0),
+                                  agx_null(), dim, AGX_LOD_MODE_LOD_GRAD, 15,
+                                  false, false, false, AGX_GATHER_NONE, false);
+         }
+         agx_stop(b);
+
+         agx3_native_stats = {};
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         EXPECT_EQ(b->shader->agx3_staging_halfs, 64u);
+
+         for (unsigned i = 0; i < 4; ++i) {
+            uint8_t copy[AGX3_TEX_COPY_MAX_LENGTH], len = 0;
+            bool found = false;
+            for (uint8_t slot = 1; slot <= 6; ++slot) {
+               if (agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B,
+                                             16 * i, 8 + 8 * i, slot, 0u,
+                                             false, false, copy, &len) &&
+                   std::search(code.begin(), code.end(), copy, copy + len) !=
+                      code.end()) {
+                  found = true;
+                  break;
+               }
+            }
+            EXPECT_TRUE(found) << "missing bank " << (16 * i);
+         }
+      }
    }
 }
 
