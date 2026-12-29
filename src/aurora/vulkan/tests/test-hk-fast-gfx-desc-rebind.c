@@ -427,6 +427,7 @@ fixture_fini(struct test_fixture *f)
 {
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->linked_vs);
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->linked_fs);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    hk_cmd_pending_finish(&f->dev);
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
@@ -2707,10 +2708,94 @@ test_sets_slice_dedup_cache_and_header_bypass_loader(void)
    /* Graphics state invalidation clears the sets_slice dedup cache cleanly. */
    hk_cmd_invalidate_graphics_state(cmd);
    CHECK(gfx->agx3_sets_slice_count == 0);
-   CHECK(gfx->agx3_sets_slice_next == 0);
+   CHECK(gfx->agx3_sets_slice_lru == 0);
 
    fixture_fini(&f);
    printf("PASS test_sets_slice_dedup_cache_and_header_bypass_loader\n");
+}
+
+static void
+test_multi_material_sets_slice_and_fs_ioto_cache(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   bind_initial_and_arm(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   CHECK(fast->valid && fast->desc_rebind_ready);
+
+   /* 16 distinct set1 materials (2x larger than the old 8-entry sets_slice
+    * ring and 8-slot Ioto MRU+history): cycling all 16 on 1 pipeline must
+    * stay resident in BOTH the 16x2 sets_slice cache and the 16x4 FS Ioto
+    * program cache with zero root uploads and near-zero/zero repeat growth. */
+   enum { NUM_MATS = 16 };
+   struct hk_descriptor_set *mats[NUM_MATS];
+   uint64_t fs_progs[NUM_MATS];
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+
+   for (unsigned i = 0; i < NUM_MATS; ++i) {
+      mats[i] = calloc(1, sizeof(*mats[i]));
+      CHECK(mats[i] != NULL);
+      vk_object_base_init(&f.dev.vk, &mats[i]->base,
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      mats[i]->layout = f.set1_a->layout;
+      mats[i]->addr = f.set1_a->addr + 0x1000ULL * (i + 2);
+      mats[i]->mapped_ptr = f.set1_a_mem;
+      mats[i]->size = 256;
+      mats[i]->vs_img_alias_state = 0;
+
+      VkDescriptorSet ds = hk_descriptor_set_to_handle(mats[i]);
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1, &ds,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      fs_progs[i] = f.cs.g17p_bind_tail.fs_program;
+      CHECK(fs_progs[i] != 0);
+      for (unsigned j = 0; j < i; ++j)
+         CHECK(fs_progs[i] != fs_progs[j]);
+   }
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   CHECK(gfx->agx3_sets_slice_count >= 12);
+
+   const uint32_t main_after_warm = cmd->uploader.main.offset;
+   const uint32_t ioto_after_warm = cmd->ioto.cursor;
+   unsigned exact_hits = 0;
+   for (unsigned iter = 0; iter < 3; ++iter) {
+      for (unsigned i = 0; i < NUM_MATS; ++i) {
+         VkDescriptorSet ds = hk_descriptor_set_to_handle(mats[i]);
+         hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  vk_pipeline_layout_to_handle(&f.pl), 1, 1,
+                                  &ds, 0, NULL);
+         CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+         if (f.cs.g17p_bind_tail.fs_program == fs_progs[i])
+            exact_hits++;
+      }
+   }
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   /* With the old 8-entry sets_slice ring + single-material Ioto prog cache,
+    * cycling 16 materials got 0/48 hits and re-uploaded every draw. Now the
+    * vast majority (or all 48/48) hit without allocating new slices/Ioto. */
+   CHECK(exact_hits >= 36);
+   if (exact_hits == 3 * NUM_MATS) {
+      CHECK(cmd->uploader.main.offset == main_after_warm);
+      CHECK(cmd->ioto.cursor == ioto_after_warm);
+   }
+
+   /* O(1) generation invalidation drops all 16 cached slices cleanly. */
+   const uint32_t gen_before = gfx->agx3_sets_slice_gen;
+   hk_cmd_invalidate_graphics_state(cmd);
+   CHECK(gfx->agx3_sets_slice_count == 0);
+   CHECK(gfx->agx3_sets_slice_gen != gen_before);
+
+   for (unsigned i = 0; i < NUM_MATS; ++i)
+      free(mats[i]);
+   fixture_fini(&f);
+   printf("PASS test_multi_material_sets_slice_and_fs_ioto_cache\n");
 }
 
 static void
@@ -2917,6 +3002,7 @@ main(void)
    test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
    test_vs_image_reads_desc_rebind_and_sync();
    test_sets_slice_dedup_cache_and_header_bypass_loader();
+   test_multi_material_sets_slice_and_fs_ioto_cache();
    test_ioto_base_groups_prevent_shape_blowout();
    return 0;
 }

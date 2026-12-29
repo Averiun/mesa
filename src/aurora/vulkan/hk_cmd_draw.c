@@ -453,8 +453,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
       hk_gfx_invalidate_ioto_prog_cache(gfx);
       gfx->g17p_combined_sampler_valid_mask = 0;
       gfx->g17p_vdm_update_cache_valid_mask = 0;
-      gfx->agx3_sets_slice_count = 0;
-      gfx->agx3_sets_slice_next = 0;
+      hk_gfx_invalidate_sets_slice_cache(gfx);
       gfx->g17p_spilled_rt_descs.valid = false;
    }
    memset(&cmd->sync.xfer_clean, 0, sizeof(cmd->sync.xfer_clean));

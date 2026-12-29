@@ -2107,12 +2107,14 @@ hk_ioto_launch_slot_index(const struct hk_linked_shader *linked,
  * uploads the root. */
 #define HK_FS_ROOT_COPY_MAX_B 512
 
-/* Compact 4-way set-associative per-stage cache of recently published Ioto
+/* Compact 16-set x 4-way (64-slot) per-stage cache of recently published Ioto
  * programs (<= 16 ranges per entry). Keyed by (linked, loader, range addresses)
- * so cycling > 8 pipelines (up to 32 per stage) reuses CB-owned programs even
- * when direct-mapped g17p_launch[] slots collide, without thrashing the 7-entry
- * shared history ring. Guarded by g17p_ioto_prog_cache_gen[] (O(1) reset). */
-#define HK_IOTO_PROG_CACHE_SETS       8u
+ * with range addresses mixed into the set index so both multi-pipeline cycling
+ * (16+ pipelines) and single-pipeline multi-material cycling (32-64 descriptor
+ * sets / dynbuf offsets) hit without overwriting each other or paying memmove.
+ * Compact SoA per-set headers keep miss probes in a single cache line.
+ * Guarded by g17p_ioto_prog_cache_gen[] (O(1) reset). */
+#define HK_IOTO_PROG_CACHE_SETS       16u
 #define HK_IOTO_PROG_CACHE_WAYS       4u
 #define HK_IOTO_PROG_CACHE_SLOTS      (HK_IOTO_PROG_CACHE_SETS * HK_IOTO_PROG_CACHE_WAYS)
 #define HK_IOTO_PROG_CACHE_MAX_RANGES 16u
@@ -2129,17 +2131,24 @@ hk_ioto_prog_cache_set_index(const struct hk_linked_shader *linked)
                  "HK_IOTO_PROG_CACHE_SETS must be a power of two");
    return (unsigned)(((uint64_t)(uintptr_t)linked *
                       UINT64_C(0x9e3779b97f4a7c15)) >>
-                     61) &
+                     60) &
           (HK_IOTO_PROG_CACHE_SETS - 1u);
 }
 
-struct hk_ioto_prog_cache_entry {
+struct hk_ioto_prog_cache_way {
    const struct hk_linked_shader *linked;
    const struct hk_ioto_gfx_loader *loader;
    uint64_t program;
    uint64_t addrs[HK_IOTO_PROG_CACHE_MAX_RANGES];
-   uint32_t gen;
-   uint8_t count;
+};
+
+struct hk_ioto_prog_cache_set {
+   uint32_t gen[HK_IOTO_PROG_CACHE_WAYS];
+   uint32_t tag[HK_IOTO_PROG_CACHE_WAYS];
+   uint8_t count[HK_IOTO_PROG_CACHE_WAYS];
+   uint8_t order[HK_IOTO_PROG_CACHE_WAYS];
+   uint32_t order_gen;
+   struct hk_ioto_prog_cache_way ways[HK_IOTO_PROG_CACHE_WAYS];
 };
 
 struct hk_ioto_launch {
@@ -2801,9 +2810,11 @@ struct hk_graphics_state {
     * cache. */
    struct hk_graphics_ioto_cache_entry g17p_ioto[3];
    uint32_t g17p_ioto_prog_cache_gen[2];
-   uint8_t g17p_ioto_prog_cache_next[2][HK_IOTO_PROG_CACHE_SETS];
-   struct hk_ioto_prog_cache_entry
-      g17p_ioto_prog_cache[2][HK_IOTO_PROG_CACHE_SLOTS];
+   /* Lazily heap-allocated [2][HK_IOTO_PROG_CACHE_SETS] array, retained warm
+    * across normal resets and freed on destroy / RELEASE_RESOURCES reset so
+    * compute/transfer CBs and tests do not pay its ~21 KiB footprint. */
+   struct hk_ioto_prog_cache_set
+      (*g17p_ioto_prog_cache)[HK_IOTO_PROG_CACHE_SETS];
    uint64_t g17p_launch_valid_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
    uint64_t g17p_smooth_memo_valid_mask;
@@ -2980,14 +2991,24 @@ struct hk_graphics_state {
       bool generate_primitive_id;
    } varying_link_cache[HK_VARYING_LINK_CACHE_SLOTS];
 
-#define HK_AGX3_SETS_SLICE_CACHE_SLOTS 8u
-   /* 8-entry deduplication ring for narrow [root, sets[]] header slices
-    * uploaded by hk_agx3_fast_desc_rebind_programs(). Reusing an immutable
-    * slice VA lets alternating descriptor rebinds hit the VS/FS Ioto caches.
-    * Guarded by agx3_sets_slice_count (cleared on reset/invalidation). */
+#define HK_AGX3_SETS_SLICE_CACHE_SETS  16u
+#define HK_AGX3_SETS_SLICE_CACHE_WAYS  2u
+#define HK_AGX3_SETS_SLICE_CACHE_SLOTS \
+   (HK_AGX3_SETS_SLICE_CACHE_SETS * HK_AGX3_SETS_SLICE_CACHE_WAYS)
+   static_assert(HK_AGX3_SETS_SLICE_CACHE_SETS <= 16u,
+                 "agx3_sets_slice_lru bitmask requires <= 16 sets");
+   /* 16-set x 2-way (32-slot) tag-filtered deduplication cache for narrow
+    * [root, sets[]] header slices uploaded by
+    * hk_agx3_fast_desc_rebind_programs(). Reusing immutable slice VAs lets
+    * multi-material descriptor rebinds hit the VS/FS Ioto caches without
+    * linear scans or duplicate pool uploads. Guarded by agx3_sets_slice_gen
+    * (O(1) reset). */
+   uint32_t agx3_sets_slice_gen;
+   uint16_t agx3_sets_slice_lru;
    uint8_t agx3_sets_slice_count;
-   uint8_t agx3_sets_slice_next;
    struct {
+      uint32_t gen;
+      uint32_t tag;
       uint64_t va;
       uint64_t root;
       uint64_t sets[HK_MAX_SETS];
@@ -3100,12 +3121,17 @@ hk_gfx_invalidate_ioto_prog_cache_stage(struct hk_graphics_state *gfx,
 {
    assert(stage < ARRAY_SIZE(gfx->g17p_ioto_prog_cache_gen));
    if (++gfx->g17p_ioto_prog_cache_gen[stage] == 0) {
-      for (unsigned i = 0; i < HK_IOTO_PROG_CACHE_SLOTS; ++i)
-         gfx->g17p_ioto_prog_cache[stage][i].gen = 0;
+      if (gfx->g17p_ioto_prog_cache) {
+         for (unsigned s = 0; s < HK_IOTO_PROG_CACHE_SETS; ++s) {
+            struct hk_ioto_prog_cache_set *set =
+               &gfx->g17p_ioto_prog_cache[stage][s];
+            for (unsigned w = 0; w < HK_IOTO_PROG_CACHE_WAYS; ++w)
+               set->gen[w] = 0;
+            set->order_gen = 0;
+         }
+      }
       gfx->g17p_ioto_prog_cache_gen[stage] = 1;
    }
-   memset(gfx->g17p_ioto_prog_cache_next[stage], 0,
-          sizeof(gfx->g17p_ioto_prog_cache_next[stage]));
    gfx->g17p_ioto[stage].history_miss_streak = 0;
 }
 
@@ -3116,6 +3142,40 @@ hk_gfx_invalidate_ioto_prog_cache(struct hk_graphics_state *gfx)
         ++stage)
       hk_gfx_invalidate_ioto_prog_cache_stage(gfx, stage);
 }
+
+static inline void
+hk_gfx_invalidate_sets_slice_cache(struct hk_graphics_state *gfx)
+{
+   gfx->agx3_sets_slice_count = 0;
+   gfx->agx3_sets_slice_lru = 0;
+   if (++gfx->agx3_sets_slice_gen == 0) {
+      for (unsigned i = 0; i < HK_AGX3_SETS_SLICE_CACHE_SLOTS; ++i)
+         gfx->agx3_sets_slice[i].gen = 0;
+      gfx->agx3_sets_slice_gen = 1;
+   }
+}
+
+static inline void
+hk_gfx_free_caches(struct hk_graphics_state *gfx)
+{
+   free(gfx->g17p_ioto_prog_cache);
+   gfx->g17p_ioto_prog_cache = NULL;
+   gfx->g17p_ioto_prog_cache_gen[0] = 0;
+   gfx->g17p_ioto_prog_cache_gen[1] = 0;
+}
+
+uint64_t hk_ioto_prog_cache_lookup(struct hk_graphics_state *gfx,
+                                   unsigned stage,
+                                   const struct hk_linked_shader *linked,
+                                   const struct hk_ioto_gfx_loader *l,
+                                   const struct agx3_ioto_uniform_range *ranges,
+                                   size_t count, uint64_t *addrs_hash_out);
+void hk_ioto_prog_cache_insert(struct hk_cmd_buffer *cmd, unsigned stage,
+                               const struct hk_linked_shader *linked,
+                               const struct hk_ioto_gfx_loader *l,
+                               uint64_t program,
+                               const struct agx3_ioto_uniform_range *ranges,
+                               size_t count, bool have_hash, uint64_t addrs_h);
 
 static inline void
 hk_gfx_invalidate_link_caches(struct hk_graphics_state *gfx)
