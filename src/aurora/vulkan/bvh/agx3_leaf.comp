@@ -489,7 +489,15 @@ main()
     * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure).
     * For non-refit triangle leaves, QTB covers the full record vertices while
     * the root word uses the IR node's clipped bounds (which may be narrower
-    * after spatial pre-splitting). */
+    * after spatial pre-splitting). G15 (HK_AGX3_RECORDS_FIRST) reads triangle
+    * records directly and never reads QTB slots, so skip QTB fitting and
+    * emission completely. */
+#if HK_AGX3_RECORDS_FIRST
+   vec3 quad_lo = subgroupClusteredMin(my_lo, 4u);
+   vec3 quad_hi = subgroupClusteredMax(my_hi, 4u);
+   vec3 node_lo = min(quad_lo, subgroupShuffleXor(quad_lo, 4u));
+   vec3 node_hi = max(quad_hi, subgroupShuffleXor(quad_hi, 4u));
+#else
 #ifdef HK_AGX3_REFIT
    vec3 block_lo = subgroupClusteredMin(my_lo, 4u);
    vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
@@ -530,6 +538,7 @@ main()
    vec3 quad_hi = subgroupClusteredMax(my_hi, 4u);
    vec3 node_lo = min(quad_lo, subgroupShuffleXor(quad_lo, 4u));
    vec3 node_hi = max(quad_hi, subgroupShuffleXor(quad_hi, 4u));
+#endif
 #endif
    vec3 base;
    uvec3 exponent;
@@ -618,11 +627,11 @@ main()
    } else if (mine && leaf) {
       /* The record: its header, the four x, y and z coordinates, then the
        * geometry and the two primitive words, as four 16-byte stores. */
-      uint blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
 #if HK_AGX3_RECORDS_FIRST
       uint64_t geometry = children +
-         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, lane)) * 64ul;
+         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(0u, lane)) * 64ul;
 #else
+      uint blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
       uint64_t geometry = children +
          uint64_t(HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, lane)) * 64ul;
 #endif
@@ -640,15 +649,12 @@ main()
       store128(geometry + 32ul, uvec4(p3.y, p0.z, p1.z, p2.z));
       store128(geometry + 48ul, uvec4(p3.z, my_geometry_id, my_primitive, second));
 
+#if !HK_AGX3_RECORDS_FIRST
       /* QTB block: the first lane of a block writes its header and clears
        * the slots of triangles it does not have; each lane writes its own
        * triangle's three words. */
       uint block = HK_AGX3_M5_QTB_BLOCK(lane), in_block = HK_AGX3_M5_QTB_LANE(lane);
-#if HK_AGX3_RECORDS_FIRST
-      uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block)) * 64ul;
-#else
       uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block)) * 64ul;
-#endif
       if (in_block == 0u) {
          store128(qtb, uvec4(qtb_hdr, 0u));
          uint present = min(4u, count - block * 4u);
@@ -675,5 +681,6 @@ main()
                            HK_AGX3_M5_QTB_WORD1(v2, v1),
                            HK_AGX3_M5_QTB_WORD2(v1, v0));
       store96(qtb + 16ul + uint64_t(in_block * 12u), packed);
+#endif
    }
 }

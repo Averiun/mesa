@@ -71,33 +71,34 @@ spirv_local_size_x(const uint32_t *code, size_t size_B)
    return x;
 }
 
-/* A triangle leaf of `count` children fills the same slots in both leaf
- * layouts, each slot once: records then quantized blocks (records first,
- * G15) or blocks then records. */
+/* A triangle leaf of `count` children fills its slots once: `count` records
+ * with zero QTB blocks on G15 (`records_first`), or `blocks` QTBs then `count`
+ * records on G16/G17 (`blocks_first`). */
 static void
 check_leaf_slots(unsigned records_first)
 {
    for (unsigned count = 1; count <= 8; ++count) {
       const unsigned capacity = count < 4 ? count : 4;
-      const unsigned blocks = (count + capacity - 1) / capacity;
+      const unsigned blocks = records_first ? 0 : (count + capacity - 1) / capacity;
+      const unsigned total = records_first ? HK_AGX3_LEAF_SLOTS_RECORDS_FIRST(count)
+                                           : HK_AGX3_LEAF_SLOTS_BLOCKS_FIRST(count);
+      assert(total == count + blocks);
       unsigned used = 0;
       for (unsigned c = 0; c < count; ++c) {
          const unsigned slot =
             records_first ? HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, c)
                           : HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, c);
-         assert(slot < count + blocks && !(used & (1u << slot)));
+         assert(slot < total && !(used & (1u << slot)));
          assert(slot == (records_first ? c : blocks + c));
          used |= 1u << slot;
       }
       for (unsigned b = 0; b < blocks; ++b) {
-         const unsigned slot =
-            records_first ? HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, b)
-                          : HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, b);
-         assert(slot < count + blocks && !(used & (1u << slot)));
-         assert(slot == (records_first ? count + b : b));
+         const unsigned slot = HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, b);
+         assert(slot < total && !(used & (1u << slot)));
+         assert(slot == b);
          used |= 1u << slot;
       }
-      assert(used == (1u << (count + blocks)) - 1);
+      assert(used == (1u << total) - 1);
    }
 }
 
@@ -2516,9 +2517,16 @@ main(void)
    check_mixed_direct_refits();
 
    /* The layouts differ exactly where the formats do. */
-   struct hk_agx3_as_layout g, m;
+   struct hk_agx3_as_layout g, m, g_no_qtb;
    assert(hk_gen1_as_layout_init(64, &g) && hk_agx3_as_layout_init(64, &m));
+   assert(hk_gen1_as_layout_init_no_qtb(64, true, &g_no_qtb));
    assert(g.state == m.state && g.node_status == m.node_status);
+   assert(g_no_qtb.encode_bytes == g.encode_bytes &&
+          g_no_qtb.node_bound == g.node_bound &&
+          g_no_qtb.slot_bound == 64u * 3u + 1u &&
+          g_no_qtb.as_bytes < g.as_bytes);
+   struct hk_agx3_as_layout g1;
+   assert(hk_gen1_as_layout_init_no_qtb(1, true, &g1) && g1.slot_bound == 5u);
    assert(m.as_bytes == g.as_bytes + 16 + 1023);
 
    printf("hk_agx3_as_format: %u M5 and %u GEN1 chips, each with its own "

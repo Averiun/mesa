@@ -2577,6 +2577,97 @@ test_refit_far_one_sided(struct context *ctx)
    }
 }
 
+/* G15 records-first builds omit QTB slots from triangle leaves in both the
+ * fused and multi-phase planners, saving ceil(child_count / 4) slots per leaf
+ * cluster while keeping instances at 2 * child_count slots. */
+static void
+test_records_first_no_qtb(struct context *ctx)
+{
+   const uint32_t sizes[] = {1, 2, 8, 33, 256};
+   for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+      const uint32_t leaf_count = sizes[s];
+      for (unsigned mixed = 0; mixed < 2; ++mixed) {
+         ctx->used = 0;
+         struct hk_agx3_as_layout qtb_layout, noqtb_layout;
+         assert(hk_gen1_as_layout_init(leaf_count, &qtb_layout));
+         assert(hk_gen1_as_layout_init_no_qtb(leaf_count, true, &noqtb_layout));
+
+         const size_t ir_bytes =
+            (size_t)leaf_count * sizeof(struct vk_ir_instance_node) +
+            (size_t)(leaf_count + 1) * sizeof(struct vk_ir_box_node) + 256u;
+         uint64_t ir_gpu, hdr_gpu;
+         uint8_t *ir = alloc_arena(ctx, ir_bytes, 64, &ir_gpu);
+         struct vk_ir_header *hdr = alloc_arena(ctx, sizeof(*hdr), 64, &hdr_gpu);
+         memset(ir, 0, ir_bytes);
+         memset(hdr, 0, sizeof(*hdr));
+
+         uint32_t root_off = 0;
+         const uint32_t internal_count = build_binary_ir(
+            ir, leaf_count, VK_GEOMETRY_TYPE_TRIANGLES_KHR, mixed != 0, false,
+            &root_off);
+         hdr->active_leaf_count = leaf_count;
+         hdr->ir_internal_node_count = internal_count;
+
+         struct hk_agx3_plan_args base = {
+            .intermediate_bvh = ir_gpu,
+            .header = hdr_gpu,
+            .root_offset = root_off,
+            .leaf_bound = leaf_count,
+            .node_bound = noqtb_layout.node_bound,
+            .slot_bound = noqtb_layout.slot_bound,
+            .resource_id = 7,
+            .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+            .homogeneous_opacity = mixed ? 0u : 1u,
+            .records_first = 1u,
+         };
+
+         struct plan_output qtb_out, ref_out, fused_out;
+         struct hk_agx3_plan_args qtb_args = base;
+         qtb_args.slot_bound = qtb_layout.slot_bound;
+         qtb_args.records_first = 0u;
+         struct hk_agx3_plan_args ref_args = base;
+         struct hk_agx3_plan_args fused_args = base;
+         alloc_plan_output(ctx, &qtb_layout, leaf_count,
+                           VK_GEOMETRY_TYPE_TRIANGLES_KHR, &qtb_out, &qtb_args);
+         alloc_plan_output(ctx, &noqtb_layout, leaf_count,
+                           VK_GEOMETRY_TYPE_TRIANGLES_KHR, &ref_out, &ref_args);
+         alloc_plan_output(ctx, &noqtb_layout, leaf_count,
+                           VK_GEOMETRY_TYPE_TRIANGLES_KHR, &fused_out,
+                           &fused_args);
+
+         run_plan(ctx, false, false, &qtb_args);
+         run_plan(ctx, false, false, &ref_args);
+         run_plan(ctx, true, false, &fused_args);
+
+         assert(qtb_out.state->error == 0 && ref_out.state->error == 0 &&
+                fused_out.state->error == 0);
+         assert(ref_out.state->job_count == qtb_out.state->job_count &&
+                fused_out.state->job_count == qtb_out.state->job_count);
+         assert(ref_out.state->next_slot == fused_out.state->next_slot);
+         assert(ref_out.state->next_slot <= noqtb_layout.slot_bound);
+
+         uint32_t saved_qtb_slots = 0;
+         bool *used = calloc(noqtb_layout.slot_bound, sizeof(bool));
+         assert(used);
+         for (uint32_t j = 0; j < ref_out.state->job_count; ++j) {
+            const struct hk_agx3_leaf_job *job = &ref_out.jobs[j];
+            if (job->node_kind == HK_AGX3_NODE_LEAF)
+               saved_qtb_slots += (job->child_count + 3u) / 4u;
+            assert(job->child_slot >= 3u &&
+                   job->child_slot + job->child_count <= ref_out.state->next_slot);
+            for (uint32_t c = 0; c < job->child_count; ++c) {
+               assert(!used[job->child_slot + c]);
+               used[job->child_slot + c] = true;
+            }
+         }
+         free(used);
+         assert(saved_qtb_slots > 0);
+         assert(qtb_out.state->next_slot ==
+                ref_out.state->next_slot + saved_qtb_slots);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -2602,6 +2693,7 @@ main(void)
              false);
    test_case(&ctx, 384, VK_GEOMETRY_TYPE_INSTANCES_KHR, false, true, false,
              false);
+   test_records_first_no_qtb(&ctx);
    test_reference(&ctx);
    test_forests(&ctx);
    test_unfused_instance_pointers(&ctx);

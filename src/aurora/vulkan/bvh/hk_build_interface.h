@@ -131,13 +131,15 @@ TYPE(hk_agx3_retained_job, 4);
 /* The 64-byte slots of a GEN1 triangle leaf's children, counted from its
  * child slot: `blocks` quantized triangle blocks (QTB) and one record per
  * child. The G16 and G17 RT units find a leaf's QTBs at its child slot and
- * its records after them. The G15 unit hands the triangle program
- * child slot + child for each candidate, so G15 leaves put the records
- * first and the QTBs after them, in the same slots. */
+ * its records after them. The G15 RT unit hands the triangle program child
+ * slot + child for each candidate and never reads QTB slots, so G15 leaves
+ * store only their `count` full-precision triangle records (`blocks = 0`). */
 #define HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, child) ((blocks) + (child))
 #define HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block) (block)
 #define HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, child) (child)
 #define HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block) ((count) + (block))
+#define HK_AGX3_LEAF_SLOTS_BLOCKS_FIRST(count) ((count) + HK_AGX3_M5_QTB_BLOCK_COUNT(count))
+#define HK_AGX3_LEAF_SLOTS_RECORDS_FIRST(count) (count)
 
 #define HK_AGX3_RETAINED_STATE_BYTES 32u
 #define HK_AGX3_RETAINED_JOB_BYTES 24u
@@ -990,6 +992,10 @@ struct hk_agx3_plan_args {
     * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting the planner skip per-triangle
     * opacity reads. */
    uint32_t homogeneous_opacity;
+   /* Nonzero when GEN1 triangle leaves omit QTB blocks (G15 records-first
+    * layout, hk_agx3_gen1_records_first()), allocating only `count` slots. */
+   uint32_t records_first;
+   uint32_t pad;
 };
 
 #ifdef VULKAN

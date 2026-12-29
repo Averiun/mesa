@@ -923,7 +923,8 @@ emit_fused(uint id)
             } else {
                slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
                                   ? 2u * count
-                                  : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                                  : (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ||
+                                     args.records_first != 0u)
                                      ? count : count + (count + 3u) / 4u) : count;
                active_emit = true;
             }
@@ -1472,7 +1473,8 @@ emit(uint job_id)
       } else {
          slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
                             ? 2u * count
-                            : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                            : (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ||
+                               args.records_first != 0u)
                                ? count : count + (count + 3u) / 4u) : count;
          active_emit = true;
       }

@@ -2003,11 +2003,22 @@ hk_as_size(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count,
           (uint64_t)(internal_node_count + leaf_node_count) * sizeof(uint32_t);
 }
 
+static inline bool
+hk_gen1_state_no_qtb(const struct hk_device *dev,
+                     const struct vk_acceleration_structure_build_state *state)
+{
+   return dev->gen1_records_first &&
+          vk_get_as_geometry_type(state->build_info) !=
+             VK_GEOMETRY_TYPE_INSTANCES_KHR;
+}
+
 static VkDeviceSize
-hk_agx3_retained_offset(const struct vk_acceleration_structure_build_state *state)
+hk_agx3_retained_offset(const struct hk_device *dev,
+                        const struct vk_acceleration_structure_build_state *state)
 {
    struct hk_agx3_as_layout layout;
-   if (!hk_gen1_as_layout_init(state->leaf_node_count, &layout))
+   if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
+                                      hk_gen1_state_no_qtb(dev, state), &layout))
       return 0;
    return ALIGN_POT(layout.as_bytes +
       (vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_INSTANCES_KHR
@@ -2015,14 +2026,16 @@ hk_agx3_retained_offset(const struct vk_acceleration_structure_build_state *stat
 }
 
 static VkDeviceSize
-hk_get_native_as_size(const struct vk_acceleration_structure_build_state *state)
+hk_get_native_as_size(const struct hk_device *dev,
+                      const struct vk_acceleration_structure_build_state *state)
 {
    struct hk_agx3_as_layout layout;
-   if (!hk_gen1_as_layout_init(state->leaf_node_count, &layout))
+   if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
+                                      hk_gen1_state_no_qtb(dev, state), &layout))
       return 0;
    /* The retained jobs, for as many jobs as there can be. */
    if (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
-      return hk_agx3_retained_offset(state) +
+      return hk_agx3_retained_offset(dev, state) +
              HK_AGX3_RETAINED_BYTES((uint64_t)layout.node_bound,
                                     (uint64_t)state->leaf_node_count);
    return layout.as_bytes +
@@ -2036,7 +2049,7 @@ hk_get_as_size(VkDevice _device,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (dev->g17p_native_as)
-      return hk_get_native_as_size(state);
+      return hk_get_native_as_size(dev, state);
    return hk_as_size(vk_get_as_geometry_type(state->build_info),
                      state->leaf_node_count, hk_soft_as_updateable(state));
 }
@@ -2444,7 +2457,9 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 
          struct hk_agx3_as_layout native;
-         if (!hk_gen1_as_layout_init(state->leaf_node_count, &native)) {
+         if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
+                                            hk_gen1_state_no_qtb(dev, state),
+                                            &native)) {
             if (dev->gen1_as_lock_ready)
                simple_mtx_unlock(&dev->gen1_as_lock);
             if (items != stack_items)
@@ -2515,7 +2530,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                .node_bound = native.node_bound, .slot_bound = native.slot_bound,
                .resource_id = resource_id,
                .geometry_type = geom_type,
-               .retained_offset = hk_agx3_retained_offset(state),
+               .retained_offset = hk_agx3_retained_offset(dev, state),
                .build_flags = state->build_info->flags,
                /* An update re-encodes the retained jobs, which refit one
                 * triangle per record, so only triangle structures that cannot
@@ -2526,6 +2541,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                         !(state->build_info->flags &
                           VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR),
                .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
+               .records_first = dev->gen1_records_first ? 1u : 0u,
                .metadata = metadata,
             },
             .node_status = 0,
@@ -2608,7 +2624,7 @@ hk_agx3_fill_refit_args(struct hk_cmd_buffer *cmd, struct hk_device *dev,
    const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
                                      sizeof(struct vk_ir_header), UINT64_C(8));
    *args_out = (struct hk_agx3_refit_args){
-      .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(state),
+      .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(dev, state),
       /* The source may be a compacted copy: its metadata finds its jobs. */
       .metadata = prepare ? hk_gen1_as_metadata_addr(cmd, src) : 0,
       .intermediate_bvh = scratch + state->scratch.ir_offset,
@@ -2852,7 +2868,7 @@ hk_agx3_refit_save_batch(VkCommandBuffer commandBuffer,
          const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
                                            sizeof(struct vk_ir_header), UINT64_C(8));
          tasks[t] = (struct hk_agx3_refit_args){
-            .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(state),
+            .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(dev, state),
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .header = scratch + state->scratch.header_offset,
             .plan_nodes = encode + layout.nodes,
@@ -3786,7 +3802,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .envelope_status = encode + layout.envelope_status,
             .metadata = items[i].dst_meta,
             .header = scratch + state->scratch.header_offset,
-            .retained_offset = hk_agx3_retained_offset(state),
+            .retained_offset = hk_agx3_retained_offset(dev, state),
             .leaf_bound = state->leaf_node_count,
             .node_bound = layout.node_bound,
             .slot_bias = items[i].slot_bias,
@@ -3844,7 +3860,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .envelope_status = encode + layout.envelope_status,
             .metadata = items[i].dst_meta,
             .header = scratch + state->scratch.header_offset,
-            .retained_offset = hk_agx3_retained_offset(state),
+            .retained_offset = hk_agx3_retained_offset(dev, state),
             .leaf_bound = state->leaf_node_count,
             .node_bound = layout.node_bound,
             .slot_bias = items[i].slot_bias,
@@ -4752,7 +4768,9 @@ hk_cmd_build_acceleration_structures(
          if ((pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
               pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) ||
              !compatible || (!triangles && !instances && !aabbs) || primitives > UINT32_MAX ||
-             !hk_gen1_as_layout_init(primitives, &native)) {
+             !hk_gen1_as_layout_init_no_qtb(primitives,
+                                            dev->gen1_records_first && !instances,
+                                            &native)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }

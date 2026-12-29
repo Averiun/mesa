@@ -452,7 +452,7 @@ static_assert(sizeof(struct hk_agx3_plan_forest) == sizeof(struct hk_agx3_leaf_j
                  offsetof(struct hk_agx3_leaf_job, root_slot),
               "plan_forest budgets/links must not overlap job words written in classify");
 static_assert(sizeof(struct hk_agx3_plan_state) == 32, "native planner state ABI");
-static_assert(sizeof(struct hk_agx3_plan_args) == 120, "native planner push ABI");
+static_assert(sizeof(struct hk_agx3_plan_args) == 128, "native planner push ABI");
 /* The M5 layout: the plan state, then the node encoding dispatch arguments
  * the plan writes for the indirect encode (bvh/agx3_m5_legacy_plan.comp),
  * 48-byte bounding-box records within the 64-byte child slots, 1 KiB images,
@@ -3303,7 +3303,8 @@ hk_m5_as_build_collect_call_intervals(
          info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
          first_geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const bool layout_ok = dev->g17p_native_as
-         ? hk_gen1_as_layout_init(primitives, &layout)
+         ? hk_gen1_as_layout_init_no_qtb(
+              primitives, dev->gen1_records_first && !instances, &layout)
          : hk_agx3_as_layout_init(primitives, &layout);
       if (!compatible || (!triangles && !instances) ||
           primitives > UINT32_MAX || !layout_ok) {
