@@ -180,6 +180,8 @@ hk_files = files(
   'hk_shader.h',
   'hk_sync.c',
   'hk_sync.h',
+  'hk_sync_dag.c',
+  'hk_sync_dag.h',
   'hk_tess_batch.c',
   'hk_tess_batch.h',
   'hk_video.c',
@@ -517,7 +519,7 @@ if with_tests
       'hk_sync_prior',
       executable(
         'hk_sync_prior_test',
-        files('tests/test-hk-sync-prior.c', 'hk_sync.c'),
+        files('tests/test-hk-sync-prior.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -539,7 +541,7 @@ if with_tests
       'hk_sync_chain',
       executable(
         'hk_sync_chain_test',
-        files('tests/test-hk-sync-chain.c', 'hk_sync.c'),
+        files('tests/test-hk-sync-chain.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -562,7 +564,7 @@ if with_tests
       'hk_sync_stamps',
       executable(
         'hk_sync_stamps_test',
-        files('tests/test-hk-sync-stamps.c', 'hk_sync.c'),
+        files('tests/test-hk-sync-stamps.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -585,7 +587,7 @@ if with_tests
       'hk_host_flush',
       executable(
         'hk_host_flush_test',
-        files('tests/test-hk-host-flush.c', 'hk_sync.c'),
+        files('tests/test-hk-host-flush.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -654,7 +656,7 @@ if with_tests
       'hk_pack',
       executable(
         'hk_pack_test',
-        files('tests/test-hk-pack.c', 'hk_pack.c', 'hk_sync.c'),
+        files('tests/test-hk-pack.c', 'hk_pack.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -679,7 +681,7 @@ if with_tests
       executable(
         'hk_render_pack_test',
         files('tests/test-hk-render-pack.c', 'hk_render_pack.c',
-              'hk_drm_render_core.c', 'hk_sync.c'),
+              'hk_drm_render_core.c', 'hk_sync.c', 'hk_sync_dag.c'),
         link_with : [libasahi_lib],
         include_directories : [
           include_directories('.'),
@@ -709,7 +711,7 @@ if with_tests
       executable(
         'hk_vdm_hoist_pack_test',
         files('tests/test-hk-vdm-hoist-pack.c', 'hk_render_pack.c',
-              'hk_drm_render_core.c', 'hk_sync.c'),
+              'hk_drm_render_core.c', 'hk_sync.c', 'hk_sync_dag.c'),
         link_with : [libasahi_lib],
         include_directories : [
           include_directories('.'),
@@ -733,7 +735,7 @@ if with_tests
       'hk_query_oq',
       executable(
         'hk_query_oq_test',
-        files('tests/test-hk-query-oq.c', 'hk_query_oq.c', 'hk_sync.c',
+        files('tests/test-hk-query-oq.c', 'hk_query_oq.c', 'hk_sync.c', 'hk_sync_dag.c',
               'hk_event.c'),
         hk_entrypoints[0],
         include_directories : [
@@ -1297,6 +1299,13 @@ libhk = static_library(
 hk_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
+  test('hk_sync_dag', executable('test-hk-sync-dag',
+    files('tests/test-hk-sync-dag.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
+
   # These run on a device under the no-op DRM shim (src/aurora/meson.build).
   hk_query_final_device_test = executable('hk_query_final_device_test',
     files('tests/test-hk-query-final-device.c'),

@@ -134,10 +134,8 @@ test_submit_stream_count(void)
      !hk_sync_submit_stream_count_fits(wrapped_64));
 }
 
-/* On an exact-prior queue, a tile hazard against a possibly still running
- * earlier submission names everything before the submission by its starting
- * ordinal, in both halves of a render, and no relative barrier: a relative
- * zero would name everything before a later ioctl of a split submission. */
+/* Both halves of the render must name this exact earlier ordinal. A
+ * relative zero would also include unrelated work in a split submission. */
 static bool
 waits_on_history(const struct hk_cs *cs, unsigned sq, uint64_t start)
 {
@@ -18411,9 +18409,8 @@ test_split_plane_tile_hazard(void)
       hk_sync_end_rendering(s3, false);
       q2->drm.timeline_value = 3;
       T("cross-submit depth load resolves", submit(q2, s3));
-      T("cross-submit depth load waits on prior depth write",
-        rs3->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
-        rs3->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+      T("cross-submit depth load waits on depth write, skips intervening stencil",
+        waits_on_history(rs3, HK_SYNC_VDM, 1));
    }
 }
 
@@ -24617,12 +24614,13 @@ main(void)
       /* 11 live preserving footprints (<= 16 -> live_recent fast path). */
       tq->drm.timeline_value = 40;
       struct hk_cmd_buffer *live11 = new_cmd();
-      render_pass(live11, img_hit, 1, true);
+      const uint64_t live_base = tq->sync.submitted[HK_SYNC_VDM];
+      struct hk_cs *hit = render_pass(live11, img_hit, 1, true);
       for (unsigned i = 0; i < 10; ++i)
          render_pass(live11, (const void *)(uintptr_t)(0x50000 + i * 0x100), 1, true);
       T("recent-fast live11",
         hk_sync_resolve_submit(tq, &live11, 1, false, false, 39, NULL));
-      const uint64_t expected_ord = tq->sync.submitted[HK_SYNC_VDM];
+      const uint64_t expected_ord = live_base + hit->sync.resolved.index;
 
       /* Matching footprint at completed=39 hits live_recent fast path. */
       tq->drm.timeline_value = 41;
@@ -24630,8 +24628,10 @@ main(void)
       struct hk_cs *ph = render_pass(probe_hit, img_hit, 1, true);
       T("recent-fast probe hit",
         hk_sync_resolve_submit(tq, &probe_hit, 1, false, false, 39, NULL));
-      T("recent-fast detects live conflict",
-        ph->sync.resolved.prior[HK_SYNC_VDM] == expected_ord);
+      T("recent-fast waits on the matching producer, skips ten unrelated renders",
+        expected_ord == live_base + 1 &&
+        waits_on_history(ph, HK_SYNC_VDM, expected_ord));
+      const uint64_t probe_ord = tq->sync.submitted[HK_SYNC_VDM];
 
       /* Non-matching footprint at completed=39 sees no conflict. */
       tq->drm.timeline_value = 42;
@@ -24649,15 +24649,14 @@ main(void)
          render_pass(live20, (const void *)(uintptr_t)(0x60000 + i * 0x100), 1, true);
       T("recent-fast live20",
         hk_sync_resolve_submit(tq, &live20, 1, false, false, 39, NULL));
-      const uint64_t expected_ord2 = tq->sync.submitted[HK_SYNC_VDM];
 
       tq->drm.timeline_value = 44;
       struct hk_cmd_buffer *probe_spill = new_cmd();
       struct hk_cs *ps = render_pass(probe_spill, img_hit, 1, true);
       T("recent-fast spill probe",
         hk_sync_resolve_submit(tq, &probe_spill, 1, false, false, 39, NULL));
-      T("recent-fast spill detects conflict",
-        ps->sync.resolved.prior[HK_SYNC_VDM] == expected_ord2);
+      T("recent-fast spill selects the latest matching producer after hashing",
+        probe_ord > expected_ord && waits_on_history(ps, HK_SYNC_VDM, probe_ord));
 
       /* Non-monotonic timeline point falls back to full scan safely. */
       tq->drm.timeline_value = 41;

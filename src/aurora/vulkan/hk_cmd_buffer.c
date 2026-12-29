@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_cmd_buffer.h"
+#include "hk_sync_dag.h"
 #include "hk_compute_pair.h"
 #include "hk_identity_copy4.h"
 #include "hk_nir_vertex_preamble.h"
@@ -3585,29 +3586,7 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          hk_render_pack_find_tail_vdm(cmd, NULL, NULL) != NULL;
    }
 
-   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      uint16_t rm = 0, lm = 0;
-      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-         if (cmd->sync.req[k][sq].cut || cmd->sync.req[k][sq].prior)
-            rm |= BITFIELD_BIT(k);
-         if (cmd->sync.last[k][sq])
-            lm |= BITFIELD_BIT(k);
-      }
-      if (sq == HK_SYNC_VDM && cmd->sync.att_barrier_vdm)
-         rm |= HK_SYNC_GFX_FRAG;
-      if (sq == HK_SYNC_VDM && cmd->sync.frag_img_barrier_vtx_max_vdm)
-         rm |= HK_SYNC_GFX_IMG;
-      if (sq == HK_SYNC_CDM &&
-          (cmd->sync.cdm_ro_img_barrier_frag_count ||
-           cmd->sync.cdm_ro_img_barrier_exec_count))
-         rm |= HK_SYNC_GFX_FRAG;
-      if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_vtx_count)
-         rm |= HK_SYNC_GFX_IMG;
-      if (cmd->sync.def_buf_barrier_vb_mask)
-         rm |= HK_SYNC_GFX_VTX_VB;
-      summary.req_mask[sq] = rm;
-      summary.last_mask[sq] = lm;
-   }
+   hk_sync_dag_summarize(cmd, &summary);
 
    if (cmd->cover_copies.size != 0)
       flags |= HK_CMD_SUBMIT_HAS_COVER_COPIES |

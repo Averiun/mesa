@@ -610,6 +610,9 @@ struct hk_sync_pass_record {
  * point that submission signals. */
 struct hk_sync_recent {
    struct hk_sync_footprint fp;
+   /* Last packet touching this footprint. Stripping can only move the
+    * packet earlier. Zero means the producing ordinal was not available. */
+   uint64_t ordinal;
    uint64_t point;
    enum hk_sync_sq sq;
 };
@@ -830,7 +833,7 @@ struct hk_sync_vdm_att {
 struct hk_sync_cdm_rec {
    uint64_t ordinal;
    /* Highest VDM ordinal this CDM command depended on (for transitive
-    * VDM -> CDM -> VDM execution-chain checks in resolve_exact_cdm_ta()). */
+    * VDM -> CDM -> VDM execution-chain checks in ta_compute_images()). */
    uint64_t vdm_wait;
    /* Bloom of optimal storage images written when pure_opt_img is true
     * (UINT64_MAX if unknown/unsafe). */
@@ -1166,6 +1169,20 @@ static inline bool
 hk_sync_stream_readonly_ta_ok(const struct hk_sync_stream *stream)
 {
    return hk_sync_stream_excl_ok(stream) || hk_sync_stream_dim_ok(stream);
+}
+
+/* For a 3D transfer render (HK_SYNC_XFER without HK_SYNC_GFX, e.g. meta
+ * blit/resolve/clear renders), the vertex/tiling half only projects the
+ * driver-uploaded blit quad while the transfer source read and destination
+ * write execute in the fragment/attachment half. When stage-prefix splitting
+ * is available (image_class), omit HK_SYNC_XFER from the vertex half so TA
+ * overlaps prior transfer producers while FRAG still waits on HK_SYNC_XFER. */
+static inline uint16_t
+hk_sync_render_ta_kind(uint16_t kind, bool image_class)
+{
+   if (image_class && (kind & HK_SYNC_XFER) && !(kind & HK_SYNC_GFX))
+      return kind & ~HK_SYNC_XFER;
+   return kind;
 }
 
 static inline uint16_t
@@ -1595,6 +1612,18 @@ struct hk_sync_retired {
    uint64_t ord[HK_SYNC_NUM_SQ];
 };
 
+/* A compute prefix through a packet completes at least 'covers' renders.
+ * These are final physical ordinals, never pre-pack indices or pointers.
+ * Losing an entry can only cost an optimization. */
+#define HK_SYNC_DAG_HISTORY 8
+struct hk_sync_dag_proof {
+   uint64_t through, covers;
+};
+struct hk_sync_dag_reduction {
+   struct hk_sync_dag_proof prefix[HK_SYNC_DAG_HISTORY];
+   unsigned newest;
+};
+
 struct hk_sync_queue_undo;
 
 /* Per-queue state: kinds of streams ever submitted on each subqueue. A
@@ -1694,6 +1723,9 @@ struct hk_sync_queue {
    uint64_t recent_cdm_evicted;
    uint64_t retired_ord[HK_SYNC_NUM_SQ];
    uint64_t retired_checked_completed;
+
+   /* Part of the scalar rollback snapshot, including failed kick retries. */
+   struct hk_sync_dag_reduction reduction;
 
    /* Active per-submit undo log while hk_sync_resolve_submit_ex() mutates
     * the tail rings below; NULL at all other times. */

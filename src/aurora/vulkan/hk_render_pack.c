@@ -2044,7 +2044,7 @@ render_pack_cdm_img_bloom(const struct hk_cmd_buffer *source,
 
 /* Adds what HK_SYNC_GFX_IMG asks of subqueue sq to the vertex half of a packet
  * whose vertex shaders read images. The resolver narrows dep_ta_img_prior to
- * the renders they can read from (resolve_exact_vdm_ta_bloom()): by the bloom
+ * the renders they can read from (ta_render_images()): by the bloom
  * of the images they read or, where those are not known, by the attachments
  * that every member excludes from descriptors. In the second case a requirement
  * that image barriers narrowed to the renders of their own images keeps that
