@@ -3802,8 +3802,13 @@ hk_build_agx2_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
             (key->resolve_mask & BITFIELD_BIT(rt))
                ? render->color_att[rt].g17p_uncompressed_resolve_eot
                : render->color_att[rt].g17p_uncompressed_eot;
-         const struct hk_native_pbe_descriptor desc =
+         struct hk_native_pbe_descriptor desc =
             hk_render_view_eot_pbe(dev, iview, key->tib.layered, uncomp);
+         if ((key->resolve_mask & BITFIELD_BIT(rt)) &&
+             util_format_is_srgb(hk_format_to_pipe_format(iview->vk.format)) &&
+             !(render->color_att[rt].flags &
+               VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR))
+            ((uint8_t *)&desc)[15] |= 0x20;
 
          agx_usc_pack(&b, TEXTURE, cfg) {
             cfg.start = rt;
@@ -12546,7 +12551,53 @@ hk_agx3_decompress_attachment(struct hk_cmd_buffer *cmd,
       cmd, image, image_plane, level, layer, layer_count, discard, barrier);
 }
 
-/* A 2D block store resolves four tile samples through the destination
+/* Hardware-verified AGX2 in-tile direct color resolve allowlist.
+ *
+ * Unlike G17P (which stores R11G11B10_FLOAT tiles as raw R32_UINT words),
+ * AGX2 stores R11G11B10_FLOAT in native packed-float tile format and resolves
+ * all three float channels in hardware. For 4-byte sRGB formats, AGX2
+ * block_image_store natively encodes AIL_ISA_FORMAT_SRGBA8 and PBE bit 125
+ * (0x20) controls linear-space vs raw-byte averaging (matching
+ * hk_build_store_and_resolve_eot()). Keep 1/2-channel sRGB, raw 32-bit float,
+ * RGB9E5, integer, and unverified formats on the shader resolve path.
+ */
+static bool
+hk_agx2_format_supports_direct_resolve(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_R5G6B5_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_A4B4G4R4_UNORM:
+   case PIPE_FORMAT_A4R4G4B4_UNORM:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* A 2D block store resolves two or four tile samples through the destination
  * PBE. A partial render still needs a multisample store to the source for
  * reload, and a subrect resolve must preserve destination pixels outside it.
  */
@@ -12557,9 +12608,15 @@ hk_agx2_color_resolve_mask(const struct hk_device *dev,
    if (agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 ||
        agx_chip_command_stream_generation(dev->dev.chip) != AGX_CS_GENERATION_AGX2 ||
        !render->cr.whole_attachments || render->cr.layers != 1 ||
-       render->view_mask || render->tilebuffer.nr_samples != 4 ||
+       render->view_mask ||
+       (render->tilebuffer.nr_samples != 2 &&
+        render->tilebuffer.nr_samples != 4) ||
        (render->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
       return 0;
+
+   const VkRenderingAttachmentFlagsKHR supported_flags =
+      VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR |
+      VK_RENDERING_ATTACHMENT_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR;
 
    uint8_t mask = 0;
    for (unsigned i = 0; i < render->color_att_count; ++i) {
@@ -12567,13 +12624,17 @@ hk_agx2_color_resolve_mask(const struct hk_device *dev,
       const struct hk_image_view *dst = att->resolve_iview;
       enum pipe_format format = render->tilebuffer.logical_format[i];
       if (att->iview && dst && !render->tilebuffer.spilled[i] &&
-          att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+          (att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+           att->store_op == VK_ATTACHMENT_STORE_OP_NONE) &&
           att->resolve_mode == VK_RESOLVE_MODE_AVERAGE_BIT &&
-          att->iview->vk.image->samples == VK_SAMPLE_COUNT_4_BIT &&
-          (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-           format == PIPE_FORMAT_R16G16B16A16_FLOAT) &&
+          !(att->flags & ~supported_flags) &&
+          att->iview->vk.image->samples == render->tilebuffer.nr_samples &&
+          !vk_format_is_int(att->vk_format) &&
+          vk_format_is_color(att->vk_format) &&
+          hk_agx2_format_supports_direct_resolve(format) &&
           dst->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
-          vk_format_to_pipe_format(dst->vk.format) == format &&
+          dst->vk.image->samples == VK_SAMPLE_COUNT_1_BIT &&
+          dst->vk.format == att->vk_format &&
           dst->planes[0].eot_pbe_valid)
          mask |= BITFIELD_BIT(i);
    }
