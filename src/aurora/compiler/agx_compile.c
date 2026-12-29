@@ -5506,9 +5506,6 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    }
 
    case nir_intrinsic_read_invocation: {
-      /* TODO: Check if we're actually inside divergent control flow */
-      b->shader->any_quad_divergent_shuffle |= b->shader->any_cf;
-
       /* Lane ID guaranteed to be uniform */
       agx_index lane = agx_src_index(&instr->src[1]);
 
@@ -5541,9 +5538,6 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    }
 
    case nir_intrinsic_quad_broadcast: {
-      /* TODO: Check if we're actually inside divergent control flow */
-      b->shader->any_quad_divergent_shuffle |= b->shader->any_cf;
-
       const agx_index data = agx_src_index(&instr->src[0]);
       const agx_index lane = agx_src_index(&instr->src[1]);
 
@@ -12720,6 +12714,11 @@ static void
 agx_emit_jump(agx_builder *b, nir_jump_instr *instr)
 {
    if (instr->type == nir_jump_halt) {
+      if (b->shader->divergent_nesting > 0) {
+         b->shader->has_divergent_halt = true;
+         if (b->shader->break_block)
+            b->shader->break_block->cf_divergent = true;
+      }
       agx_stop(b);
    } else {
       assert(instr->type == nir_jump_break);
@@ -12845,7 +12844,7 @@ agx_create_block(agx_context *ctx)
 
    /* This is conservative, TODO: divergence analysis */
    blk->divergent = ctx->total_nesting > 0;
-   blk->cf_divergent = ctx->divergent_nesting > 0;
+   blk->cf_divergent = ctx->divergent_nesting > 0 || ctx->has_divergent_halt;
 
    util_dynarray_init(&blk->predecessors, blk);
 
@@ -13130,9 +13129,24 @@ emit_loop(agx_context *ctx, nir_loop *nloop)
    agx_block_add_successor(ctx->current_block, loop_header);
 
    /* Emit the loop */
+   const bool had_divergent_halt = ctx->has_divergent_halt;
    ctx->after_block = loop_header;
    loop_header->loop_header = true;
    agx_block *start_block = emit_cf_list(ctx, &nloop->body);
+
+   if (ctx->has_divergent_halt) {
+      /* NIR divergence analysis ignores nir_jump_halt, so a uniform loop
+       * containing a divergent halt leaves its pre-created break_block and
+       * loop_header unmarked. Propagate cf_divergent to break_block (including
+       * outer loops as recursion unwinds) and, when the halt originated inside
+       * this loop, to every block in the loop body since back-edge iterations
+       * re-execute with halted lanes permanently inactive. */
+      ctx->break_block->cf_divergent = true;
+      if (!had_divergent_halt) {
+         agx_foreach_block_from(ctx, loop_header, blk)
+            blk->cf_divergent = true;
+      }
+   }
 
    _b.cursor = agx_after_block(ctx->current_block);
    agx_jmp_exec_any(&_b, start_block);
@@ -25831,6 +25845,26 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
          AGX_PASS(ctx, agx_opt_cse);
    }
 
+   /* Determine whether any register-lane shuffle actually survives inside
+    * divergent control flow after constant folding and DCE. Immediate-lane
+    * shuffles and shuffles in convergent blocks do not need a reserved
+    * zero-filled scratch register. */
+   ctx->any_quad_divergent_shuffle = false;
+   if (ctx->any_cf) {
+      agx_foreach_block(ctx, block) {
+         if (!block->cf_divergent)
+            continue;
+         agx_foreach_instr_in_block(block, I) {
+            if (agx_is_shuffle(I) && I->src[1].type != AGX_INDEX_IMMEDIATE) {
+               ctx->any_quad_divergent_shuffle = true;
+               break;
+            }
+         }
+         if (ctx->any_quad_divergent_shuffle)
+            break;
+      }
+   }
+
    AGX_PASS(ctx, agx_lower_uniform_sources);
 
    /* Source legalization materializes the M5 float immediates no native form
@@ -26480,8 +26514,21 @@ after_schedule:
    agx_opt_break_if(ctx);
    agx_opt_jmp_none(ctx);
 
-   if (ctx->any_quad_divergent_shuffle)
+   if (ctx->any_quad_divergent_shuffle) {
       agx_lower_divergent_shuffle(ctx);
+   }
+#ifndef NDEBUG
+   else if (ctx->any_cf) {
+      agx_foreach_block(ctx, block) {
+         if (!block->cf_divergent)
+            continue;
+         agx_foreach_instr_in_block(block, I) {
+            assert(!(agx_is_shuffle(I) && I->src[1].type == AGX_INDEX_REGISTER) &&
+                   "register-lane shuffle in divergent block without scratch reservation");
+         }
+      }
+   }
+#endif
 
    agx_count_loop_copies(ctx);
    agx_lower_pseudo(ctx);
@@ -41652,7 +41699,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          nir->info.fs.needs_full_quad_helper_invocations;
 
       info->msaa_tri_merge_safe =
-         agx_chip_native_agx3(key->dev.chip) && !info->disable_tri_merging &&
+         agx_chip_agx3_path(key->dev.chip) && !info->disable_tri_merging &&
          !info->needs_full_quads && !nir->info.fs.uses_sample_shading &&
          !info->writes_sample_mask &&
          agx_nir_msaa_tri_merge_safe(nir, key->fs.generated_blend);
