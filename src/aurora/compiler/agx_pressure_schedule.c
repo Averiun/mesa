@@ -6294,9 +6294,9 @@ ilp_schedule_agx3_frag_dense_sample_block(
 
 static bool
 value_is_direct_device_load(agx_index v, agx_instr *const *defs, unsigned alloc,
-                            unsigned depth)
+                            unsigned depth, bool allow_f2f16)
 {
-   if (depth > 4 || v.type != AGX_INDEX_NORMAL || v.value >= alloc)
+   if (depth > 6 || v.type != AGX_INDEX_NORMAL || v.value >= alloc)
       return false;
 
    const agx_instr *def = defs[v.value];
@@ -6306,10 +6306,35 @@ value_is_direct_device_load(agx_index v, agx_instr *const *defs, unsigned alloc,
       return true;
    if (def->op == AGX_OPCODE_SPLIT || def->op == AGX_OPCODE_MOV)
       return def->nr_srcs >= 1 &&
-             value_is_direct_device_load(def->src[0], defs, alloc, depth + 1);
+             value_is_direct_device_load(def->src[0], defs, alloc, depth + 1,
+                                         allow_f2f16);
+   /* Soft-fault robustness zero-select (icmpsel cond, thresh, #0, load_val)
+    * wraps a direct device_load without dequantization math. */
+   if (def->op == AGX_OPCODE_ICMPSEL && def->nr_srcs >= 4) {
+      const bool s2_zero =
+         def->src[2].type == AGX_INDEX_IMMEDIATE && def->src[2].value == 0;
+      const bool s3_zero =
+         def->src[3].type == AGX_INDEX_IMMEDIATE && def->src[3].value == 0;
+      if (s2_zero && !s3_zero)
+         return value_is_direct_device_load(def->src[3], defs, alloc, depth + 1,
+                                            allow_f2f16);
+      if (s3_zero && !s2_zero)
+         return value_is_direct_device_load(def->src[2], defs, alloc, depth + 1,
+                                            allow_f2f16);
+   }
+   /* Narrowing f2f16 (fadd.16 dst, src32, -0.0) in f32 GEMM tile loads is a
+    * trivial copy-convert rather than multi-op dequantization. */
+   if (allow_f2f16 && def->op == AGX_OPCODE_FADD && def->nr_dests == 1 &&
+       def->nr_srcs == 2 && def->dest[0].size == AGX_SIZE_16 &&
+       def->src[0].size == AGX_SIZE_32 && !def->src[0].neg &&
+       !def->src[0].abs && !def->saturate &&
+       agx_is_equiv(def->src[1], agx_negzero()))
+      return value_is_direct_device_load(def->src[0], defs, alloc, depth + 1,
+                                         allow_f2f16);
    if (def->op == AGX_OPCODE_COLLECT && def->nr_srcs > 0) {
       agx_foreach_src(def, s) {
-         if (!value_is_direct_device_load(def->src[s], defs, alloc, depth + 1))
+         if (!value_is_direct_device_load(def->src[s], defs, alloc, depth + 1,
+                                          allow_f2f16))
             return false;
       }
       return true;
@@ -6319,15 +6344,12 @@ value_is_direct_device_load(agx_index v, agx_instr *const *defs, unsigned alloc,
 
 /* Return true for G18G cooperative-matrix compute blocks where at least half of
  * threadgroup tile stores write device_load results directly to shared memory
- * (e.g. f16/bf16 GEMMs without dequantization). Hoisting later device_loads
- * across earlier tile local_stores in these blocks delays shared-memory
- * publication and inflates live load state across the copy wave, whereas f32
- * and quantized GEMMs convert/dequantize in ALU before local_store and benefit
- * from hoisting across local_stores. */
+ * (or through a trivial f32->f16 narrowing move when allow_f2f16 is true). */
 static bool
 g18_block_has_direct_matmad_local_stores(agx_context *ctx,
                                          const agx_block *block, void *memctx,
-                                         agx_instr ***direct_defs)
+                                         agx_instr ***direct_defs,
+                                         bool allow_f2f16)
 {
    if (!ctx->key || !ctx->key->dev.emit_agx3d ||
        ctx->stage != MESA_SHADER_COMPUTE || !ctx->alloc)
@@ -6361,7 +6383,8 @@ g18_block_has_direct_matmad_local_stores(agx_context *ctx,
    unsigned direct_local_stores = 0;
    agx_foreach_instr_in_block(block, I) {
       if (I->op == AGX_OPCODE_LOCAL_STORE && I->nr_srcs >= 1 &&
-          value_is_direct_device_load(I->src[0], *direct_defs, ctx->alloc, 0))
+          value_is_direct_device_load(I->src[0], *direct_defs, ctx->alloc, 0,
+                                      allow_f2f16))
          direct_local_stores++;
    }
    return direct_local_stores > 0 &&
@@ -7215,11 +7238,15 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
              * alignment group below the next step, strictly below the 256-half
              * spill ceiling), schedule the loop under that RA cap; loops
              * without headroom stay on the fallback path untouched. */
+            const bool g18_direct_matmad_stores =
+               g18_compute && in_loop[block->index] && loads &&
+               g18_block_has_direct_matmad_local_stores(
+                  ctx, block, memctx, &g18_direct_defs, true);
             signed g18_matmad_ra_cap = 0;
             signed g18_matmad_ra_peak = 0;
             if (g18_compute && in_loop[block->index] && loads &&
                 load_cap == 0 && !ctx->ra_budget_cut && ra_size16 &&
-                device_loads >= 2) {
+                device_loads >= 2 && !g18_direct_matmad_stores) {
                bool has_matmad = false;
                agx_foreach_instr_in_block(block, I) {
                   if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
@@ -7228,9 +7255,7 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      break;
                   }
                }
-               if (has_matmad &&
-                   !g18_block_has_direct_matmad_local_stores(
-                      ctx, block, memctx, &g18_direct_defs)) {
+               if (has_matmad) {
                   g18_matmad_ra_peak =
                      ilp_block_ra_demand(ctx, block, ra_size16, memctx);
                   if (g18_matmad_ra_peak > 128 &&
@@ -7253,8 +7278,9 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                }
             }
             const bool g18_matmad_loop = g18_matmad_ra_cap > 0;
-            if (loads && (dynamic || load_cap > 0 || g18_subpeak_load_enter ||
-                          g18_matmad_loop)) {
+            if (loads && !g18_direct_matmad_stores &&
+                (dynamic || load_cap > 0 || g18_subpeak_load_enter ||
+                 g18_matmad_loop)) {
                /* Prefer to hoist a bounded window of loads ahead of the oldest
                 * one no instruction has read yet, whichever first fits the
                 * register budget. This ranks candidates; register
@@ -10469,7 +10495,7 @@ agx_hoist_loads(agx_context *ctx)
                                           consumed_in_block);
       const bool block_no_hoist_past_local_store =
          g18_block_has_direct_matmad_local_stores(ctx, block, NULL,
-                                                  &direct_defs);
+                                                  &direct_defs, false);
       if (ra_size16 && agx3 && hoist_tex && !block->no_hoist_tex) {
          if (agx3_hoist_shared_grad_sample_groups(
                 ctx, block, ra_size16, ra_cap, orig_demand, prog_ra_peak,
