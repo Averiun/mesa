@@ -645,8 +645,8 @@ typedef struct {
    bool no_contraction : 1;
 
    /* NIR forbids algebraic reassociation or Inf/NaN-changing rewrites on this
-    * floating add or comparison (nir_fp_no_reassoc, nir_fp_no_transform,
-    * nir_fp_preserve_inf, or nir_fp_preserve_nan). */
+    * floating add, multiply, FMA, or comparison (nir_fp_no_reassoc,
+    * nir_fp_no_transform, nir_fp_preserve_inf, or nir_fp_preserve_nan). */
    bool no_reassoc : 1;
 
    /* An f32-to-f16 narrowing (FADD of exact -0.0 into a 16-bit destination,
