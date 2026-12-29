@@ -6280,6 +6280,82 @@ ilp_schedule_agx3_frag_dense_sample_block(
    return scheduled;
 }
 
+static bool
+value_is_direct_device_load(agx_index v, agx_instr *const *defs, unsigned alloc,
+                            unsigned depth)
+{
+   if (depth > 4 || v.type != AGX_INDEX_NORMAL || v.value >= alloc)
+      return false;
+
+   const agx_instr *def = defs[v.value];
+   if (!def)
+      return false;
+   if (def->op == AGX_OPCODE_DEVICE_LOAD)
+      return true;
+   if (def->op == AGX_OPCODE_SPLIT || def->op == AGX_OPCODE_MOV)
+      return def->nr_srcs >= 1 &&
+             value_is_direct_device_load(def->src[0], defs, alloc, depth + 1);
+   if (def->op == AGX_OPCODE_COLLECT && def->nr_srcs > 0) {
+      agx_foreach_src(def, s) {
+         if (!value_is_direct_device_load(def->src[s], defs, alloc, depth + 1))
+            return false;
+      }
+      return true;
+   }
+   return false;
+}
+
+/* Return true for G18G cooperative-matrix compute blocks where at least half of
+ * threadgroup tile stores write device_load results directly to shared memory
+ * (e.g. f16/bf16 GEMMs without dequantization). Hoisting later device_loads
+ * across earlier tile local_stores in these blocks delays shared-memory
+ * publication and inflates live load state across the copy wave, whereas f32
+ * and quantized GEMMs convert/dequantize in ALU before local_store and benefit
+ * from hoisting across local_stores. */
+static bool
+g18_block_has_direct_matmad_local_stores(agx_context *ctx,
+                                         const agx_block *block, void *memctx,
+                                         agx_instr ***direct_defs)
+{
+   if (!ctx->key || !ctx->key->dev.emit_agx3d ||
+       ctx->stage != MESA_SHADER_COMPUTE || !ctx->alloc)
+      return false;
+
+   bool has_matmad = false;
+   unsigned total_local_stores = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+          I->op == AGX_OPCODE_MATMAD8_AGX3)
+         has_matmad = true;
+      else if (I->op == AGX_OPCODE_LOCAL_STORE)
+         total_local_stores++;
+   }
+   if (!has_matmad || total_local_stores == 0)
+      return false;
+
+   if (!*direct_defs) {
+      *direct_defs = memctx ? rzalloc_array(memctx, agx_instr *, ctx->alloc)
+                            : calloc(ctx->alloc, sizeof(**direct_defs));
+      if (!*direct_defs)
+         return false;
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_dest(I, d) {
+            if (I->dest[d].value < ctx->alloc)
+               (*direct_defs)[I->dest[d].value] = I;
+         }
+      }
+   }
+
+   unsigned direct_local_stores = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_LOCAL_STORE && I->nr_srcs >= 1 &&
+          value_is_direct_device_load(I->src[0], *direct_defs, ctx->alloc, 0))
+         direct_local_stores++;
+   }
+   return direct_local_stores > 0 &&
+          direct_local_stores * 2u >= total_local_stores;
+}
+
 void
 agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
 {
@@ -6294,6 +6370,7 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
    bool agx3b_frag_cap_ready = false;
    signed agx3b_frag_cap = 0;
    signed agx3b_frag_program_peak = 0;
+   agx_instr **g18_direct_defs = NULL;
    agx_foreach_instr_global(ctx, I) {
       native_uniforms |= native_uniform_write(I) ||
                          I->op == AGX_OPCODE_UNIFORM_STORE;
@@ -7139,7 +7216,9 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      break;
                   }
                }
-               if (has_matmad) {
+               if (has_matmad &&
+                   !g18_block_has_direct_matmad_local_stores(
+                      ctx, block, memctx, &g18_direct_defs)) {
                   g18_matmad_ra_peak =
                      ilp_block_ra_demand(ctx, block, ra_size16, memctx);
                   if (g18_matmad_ra_peak > 128 &&
@@ -10257,6 +10336,7 @@ agx_hoist_loads(agx_context *ctx)
       (agx3 && ctx->stage == MESA_SHADER_VERTEX && ctx->alloc)
          ? BITSET_CALLOC(ctx->alloc)
          : NULL;
+   agx_instr **direct_defs = NULL;
 
    /* Never let load hoisting undo an explicit occupancy_remat_cap target. */
    unsigned eff_hoist_ra_cap =
@@ -10375,6 +10455,9 @@ agx_hoist_loads(agx_context *ctx)
          branch_cone_ssa && consumed_in_block &&
          agx3_block_has_load_dependent_if(ctx, block, branch_cone_ssa,
                                           consumed_in_block);
+      const bool block_no_hoist_past_local_store =
+         g18_block_has_direct_matmad_local_stores(ctx, block, NULL,
+                                                  &direct_defs);
       if (ra_size16 && agx3 && hoist_tex && !block->no_hoist_tex) {
          if (agx3_hoist_shared_grad_sample_groups(
                 ctx, block, ra_size16, ra_cap, orig_demand, prog_ra_peak,
@@ -10509,7 +10592,10 @@ agx_hoist_loads(agx_context *ctx)
             const bool keep_order = keep_other_base_order || instr_from_load;
             bool can_cross_all = true;
             for (unsigned ci = 0; ci < chain_len; ++ci) {
-               if (!hoist_can_cross(P, chain[ci], agx3, keep_order,
+               if ((block_no_hoist_past_local_store &&
+                    P->op == AGX_OPCODE_LOCAL_STORE &&
+                    chain[ci]->op == AGX_OPCODE_DEVICE_LOAD) ||
+                   !hoist_can_cross(P, chain[ci], agx3, keep_order,
                                     allow_narrow_cross_wide)) {
                   can_cross_all = false;
                   break;
@@ -10611,6 +10697,7 @@ agx_hoist_loads(agx_context *ctx)
    free(branch_cone_ssa);
    free(consumed_in_block);
    free(vtx_from_load);
+   free(direct_defs);
    return moved;
 }
 
