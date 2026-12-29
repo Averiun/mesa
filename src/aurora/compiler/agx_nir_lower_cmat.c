@@ -114,13 +114,13 @@ k_relabel_candidate(struct glsl_cmat_description desc, unsigned sizes)
 
 /* The element sizes K is relabelled for in the 16x16 A and B operands
  * (k_relabel_candidate()) of the shader agx_nir_lower_cmat() is lowering,
- * which k_relabel_legal() decides, and those whose B operands also take the
- * transpose_b layout (b_transposed()). Set only while that shader is lowered;
- * every other pass sees the usual layouts.
+ * which k_relabel_legal() decides, and the per-instruction set of B loads and
+ * products that take the transpose_b layout (layout_16_btk). Set only while
+ * that shader is lowered; every other pass sees the usual layouts.
  */
 static _Thread_local struct {
    unsigned sizes;
-   unsigned b_transposed;
+   struct set *bt_instrs;
 } cmatk;
 
 static bool
@@ -145,14 +145,13 @@ layout_from_table(struct glsl_cmat_description desc)
    return k_relabelled(desc) || (tiled16 && desc.rows == 16);
 }
 
-/* Whether a K-relabelled B operand is kept in the register layout a 16x16
- * GEMM with transpose_b reads (layout_16_btk), where K is placed as in A.
+/* Whether this cmat_load or cmat_muladd uses the transpose_b layout
+ * (layout_16_btk) for its K-relabelled B operand.
  */
 static bool
-b_transposed(struct glsl_cmat_description desc)
+b_transposed(const nir_intrinsic_instr *intr)
 {
-   return desc.use == GLSL_CMAT_USE_B &&
-          k_relabel_candidate(desc, cmatk.b_transposed);
+   return cmatk.bt_instrs && _mesa_set_search(cmatk.bt_instrs, intr) != NULL;
 }
 
 struct cmat_layout;
@@ -277,11 +276,8 @@ matrix_layout(struct glsl_cmat_description desc)
       return &layout_8;
    if (tiled16)
       return &layout_16_tiled;
-   if (k_relabelled(desc)) {
-      if (desc.use == GLSL_CMAT_USE_A)
-         return &layout_16_ak;
-      return b_transposed(desc) ? &layout_16_btk : &layout_16_bk;
-   }
+   if (k_relabelled(desc))
+      return desc.use == GLSL_CMAT_USE_A ? &layout_16_ak : &layout_16_bk;
    return desc.use == GLSL_CMAT_USE_A ? &layout_16_a : &layout_16;
 }
 
@@ -446,8 +442,11 @@ matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
    struct glsl_cmat_description desc = matrix_desc(intr->src[store ? 1 : 0]);
    nir_deref_instr *ptr = nir_src_as_deref(intr->src[store ? 0 : 1]);
    nir_def *lane = nir_load_subgroup_invocation(b);
-   nir_def *row = matrix_row(b, lane, desc, element),
-           *col = matrix_col(b, lane, desc, element);
+   const bool bt = b_transposed(intr);
+   nir_def *row = bt ? layout_coord(b, &layout_16_btk, lane, element, false)
+                     : matrix_row(b, lane, desc, element);
+   nir_def *col = bt ? layout_coord(b, &layout_16_btk, lane, element, true)
+                     : matrix_col(b, lane, desc, element);
    if (nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) {
       nir_def *tmp = row; row = col; col = tmp;
    }
@@ -705,8 +704,8 @@ src_has_k_candidate(nir_src *src, void *data)
 
 /*
  * Whether K may be relabelled in the 16x16 A and B operands of a shader with
- * elements of the bit sizes in `sizes` (k_relabelled()), and for which of the
- * sizes the B operands are then better in the transpose_b layout (*b_bt).
+ * elements of the bit sizes in `sizes` (k_relabelled()), and which of those
+ * bit sizes have any column-major B load (*b_col_out).
  *
  * A relabelling of K is a renaming of the bits of K in the layouts, so every
  * access that goes through matrix_layout() still finds each element where it
@@ -718,17 +717,12 @@ src_has_k_candidate(nir_src *src, void *data)
  * elementwise operations, none of which tells K order: no store, element
  * access, conversion, transpose, bitcast, reduction, tensor access or call,
  * and every product has both operands candidates or neither.
- *
- * B takes the transpose_b layout, where a column is four consecutive K like
- * a row of A, where all loads of its element size are column-major; otherwise
- * the usual layout, where a row is four consecutive N. Which of the two B
- * takes does not change A's.
  */
 static bool
-k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_bt)
+k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_col_out)
 {
    bool any = false;
-   unsigned b_col = 0, b_row = 0;
+   unsigned b_col = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -745,14 +739,10 @@ k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_bt)
             switch (intr->intrinsic) {
             case nir_intrinsic_cmat_load: {
                struct glsl_cmat_description d = matrix_desc(intr->src[0]);
-               if (d.use == GLSL_CMAT_USE_B) {
-                  unsigned size = glsl_base_type_bit_size(d.element_type);
-                  if (nir_intrinsic_matrix_layout(intr) ==
+               if (d.use == GLSL_CMAT_USE_B &&
+                   nir_intrinsic_matrix_layout(intr) ==
                       GLSL_MATRIX_LAYOUT_COLUMN_MAJOR)
-                     b_col |= size;
-                  else
-                     b_row |= size;
-               }
+                  b_col |= glsl_base_type_bit_size(d.element_type);
                break;
             }
             case nir_intrinsic_cmat_muladd:
@@ -776,8 +766,475 @@ k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_bt)
          }
       }
    }
-   *b_bt = b_col & ~b_row;
+   *b_col_out = b_col;
    return any;
+}
+
+static bool
+cmat_b_candidate(struct glsl_cmat_description desc, unsigned sizes)
+{
+   return desc.use == GLSL_CMAT_USE_B && k_relabel_candidate(desc, sizes);
+}
+
+static bool
+type_has_b_candidate(const struct glsl_type *type, unsigned sizes)
+{
+   type = glsl_without_array(type);
+   if (glsl_type_is_struct(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); ++i) {
+         if (type_has_b_candidate(glsl_get_struct_field(type, i), sizes))
+            return true;
+      }
+      return false;
+   }
+   return glsl_type_is_cmat(type) &&
+          cmat_b_candidate(*glsl_get_cmat_description(type), sizes);
+}
+
+static nir_variable *
+cmat_b_deref_var(nir_deref_instr *deref, bool *whole)
+{
+   *whole = true;
+   while (deref->deref_type == nir_deref_type_array ||
+          deref->deref_type == nir_deref_type_struct) {
+      *whole = false;
+      deref = nir_deref_instr_parent(deref);
+   }
+   if (deref->deref_type != nir_deref_type_var)
+      return NULL;
+   if (!(deref->var->data.mode & (nir_var_function_temp | nir_var_shader_temp)))
+      return NULL;
+   return deref->var;
+}
+
+static int
+cmat_b_src_var_id(nir_src src, struct hash_table *var_ids, bool *whole)
+{
+   nir_variable *var = cmat_b_deref_var(nir_src_as_deref(src), whole);
+   if (!var)
+      return -1;
+   struct hash_entry *e = _mesa_hash_table_search(var_ids, var);
+   return e ? (int)((uintptr_t)e->data - 1) : -1;
+}
+
+struct b_var_collect {
+   unsigned sizes;
+   struct hash_table *var_ids;
+   unsigned num_vars;
+   bool invalid;
+};
+
+static bool
+collect_b_var_src(nir_src *src, void *data)
+{
+   struct b_var_collect *c = data;
+   if (!nir_src_is_deref(*src))
+      return true;
+   nir_deref_instr *deref = nir_src_as_deref(*src);
+   if (!type_has_b_candidate(deref->type, c->sizes))
+      return true;
+   bool whole;
+   nir_variable *var = cmat_b_deref_var(deref, &whole);
+   if (!var) {
+      c->invalid = true;
+      return false;
+   }
+   if (!_mesa_hash_table_search(c->var_ids, var)) {
+      _mesa_hash_table_insert(c->var_ids, var,
+                              (void *)(uintptr_t)(++c->num_vars));
+   }
+   return true;
+}
+
+enum cmat_b_layout_state {
+   CMAT_B_BTK = 1,
+   CMAT_B_BK = 2,
+};
+
+static void
+step_b_fwd_instr(nir_instr *instr, unsigned b_sizes,
+                 struct hash_table *var_ids, struct hash_table *load_ids,
+                 const bool *use_btk, uint8_t *cur, struct set *bk_uses)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   bool wd, ws;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_cmat_load: {
+      if (!cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes))
+         break;
+      int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+      struct hash_entry *le = _mesa_hash_table_search(load_ids, intr);
+      uint8_t lay =
+         (le && use_btk[(uintptr_t)le->data - 1]) ? CMAT_B_BTK : CMAT_B_BK;
+      if (wd)
+         cur[vd] = lay;
+      else
+         cur[vd] |= lay;
+      break;
+   }
+   case nir_intrinsic_cmat_construct: {
+      if (!cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes))
+         break;
+      int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+      if (wd)
+         cur[vd] = 0;
+      break;
+   }
+   case nir_intrinsic_cmat_copy:
+   case nir_intrinsic_cmat_unary_op:
+   case nir_intrinsic_cmat_scalar_op: {
+      if (!cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes))
+         break;
+      int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+      int vs = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
+      uint8_t lay = cur[vs];
+      if (wd)
+         cur[vd] = lay;
+      else
+         cur[vd] |= lay;
+      break;
+   }
+   case nir_intrinsic_cmat_binary_op: {
+      if (!cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes))
+         break;
+      int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+      int vs1 = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
+      int vs2 = cmat_b_src_var_id(intr->src[2], var_ids, &ws);
+      uint8_t lay = cur[vs1] | cur[vs2];
+      if (bk_uses && lay == (CMAT_B_BTK | CMAT_B_BK))
+         _mesa_set_add(bk_uses, intr);
+      if (wd)
+         cur[vd] = lay;
+      else
+         cur[vd] |= lay;
+      break;
+   }
+   case nir_intrinsic_copy_deref: {
+      nir_deref_instr *dst_d = nir_src_as_deref(intr->src[0]);
+      if (!type_has_b_candidate(dst_d->type, b_sizes))
+         break;
+      int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+      int vs = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
+      if (glsl_type_is_cmat(dst_d->type)) {
+         uint8_t lay = cur[vs];
+         if (wd)
+            cur[vd] = lay;
+         else
+            cur[vd] |= lay;
+      } else {
+         if (bk_uses)
+            _mesa_set_add(bk_uses, intr);
+         cur[vd] |= CMAT_B_BK;
+      }
+      break;
+   }
+   case nir_intrinsic_store_deref: {
+      nir_deref_instr *dst_d = nir_src_as_deref(intr->src[0]);
+      if (!type_has_b_candidate(dst_d->type, b_sizes))
+         break;
+      int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+      if (wd)
+         cur[vd] = CMAT_B_BK;
+      else
+         cur[vd] |= CMAT_B_BK;
+      break;
+   }
+   case nir_intrinsic_cmat_muladd: {
+      if (!bk_uses || !cmat_b_candidate(matrix_desc(intr->src[2]), b_sizes))
+         break;
+      int vs = cmat_b_src_var_id(intr->src[2], var_ids, &ws);
+      if (cur[vs] != CMAT_B_BTK)
+         _mesa_set_add(bk_uses, intr);
+      break;
+   }
+   case nir_intrinsic_load_deref: {
+      if (!bk_uses)
+         break;
+      nir_deref_instr *src_d = nir_src_as_deref(intr->src[0]);
+      if (type_has_b_candidate(src_d->type, b_sizes))
+         _mesa_set_add(bk_uses, intr);
+      break;
+   }
+   default:
+      break;
+   }
+}
+
+/*
+ * Decide per-def/use which K-relabelled B cmat_loads and cmat_muladds take the
+ * transpose_b layout (layout_16_btk) independently of row-major B loads
+ * elsewhere in the same shader (or even in disjoint live ranges of the same
+ * local variable, such as QMat reused between K*Q^T and P*V in flash
+ * attention).
+ *
+ * Iterated forward/backward reaching-layout dataflow over B variables:
+ *   - Forward pass tracks per variable whether reaching defs are BTK (1),
+ *     BK (2), both (3), or layout-neutral/undef (0). Whole-variable writes
+ *     kill prior state; array/struct writes OR into it.
+ *   - Backward pass propagates demand for BK from any cmat_muladd whose
+ *     forward state is not strictly BTK, any load_deref, any conflicting
+ *     cmat_binary_op, or any whole-aggregate copy_deref, demoting any
+ *     column-major cmat_load that reaches such a use back to BK.
+ *   - Repeats until no column-major load is demoted (guaranteed monotone).
+ */
+static void
+collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
+                       struct set *bt_instrs)
+{
+   void *memctx = ralloc_context(NULL);
+   struct hash_table *var_ids = _mesa_pointer_hash_table_create(memctx);
+   struct hash_table *load_ids = _mesa_pointer_hash_table_create(memctx);
+   struct util_dynarray col_loads;
+   util_dynarray_init(&col_loads, memctx);
+
+   struct b_var_collect vc = {.sizes = b_sizes, .var_ids = var_ids};
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref)
+            continue;
+         nir_foreach_src(instr, collect_b_var_src, &vc);
+         if (vc.invalid) {
+            ralloc_free(memctx);
+            return;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_load &&
+             cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes) &&
+             nir_intrinsic_matrix_layout(intr) ==
+                GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) {
+            util_dynarray_append(&col_loads, intr);
+            _mesa_hash_table_insert(
+               load_ids, intr,
+               (void *)(uintptr_t)util_dynarray_num_elements(
+                  &col_loads, nir_intrinsic_instr *));
+         }
+      }
+   }
+
+   const unsigned num_vars = vc.num_vars;
+   const unsigned num_loads =
+      util_dynarray_num_elements(&col_loads, nir_intrinsic_instr *);
+   if (!num_vars || !num_loads) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   nir_index_blocks(impl);
+   const unsigned num_blocks = impl->num_blocks;
+   nir_intrinsic_instr **loads = util_dynarray_begin(&col_loads);
+   bool *use_btk = rzalloc_array(memctx, bool, num_loads);
+   for (unsigned i = 0; i < num_loads; ++i)
+      use_btk[i] = true;
+
+   uint8_t *fwd_in = rzalloc_array(memctx, uint8_t, num_blocks * num_vars);
+   uint8_t *fwd_out = rzalloc_array(memctx, uint8_t, num_blocks * num_vars);
+   uint8_t *cur = rzalloc_array(memctx, uint8_t, num_vars);
+   bool *need_in = rzalloc_array(memctx, bool, num_blocks * num_vars);
+   bool *need_out = rzalloc_array(memctx, bool, num_blocks * num_vars);
+   bool *ncur = rzalloc_array(memctx, bool, num_vars);
+   struct set *bk_uses = _mesa_pointer_set_create(memctx);
+
+   bool demoted;
+   do {
+      demoted = false;
+      memset(fwd_in, 0, num_blocks * num_vars * sizeof(uint8_t));
+      memset(fwd_out, 0, num_blocks * num_vars * sizeof(uint8_t));
+
+      bool changed = true;
+      while (changed) {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            memset(cur, 0, num_vars * sizeof(uint8_t));
+            util_dynarray_foreach(&block->predecessors, nir_block *, pred_ptr) {
+               const nir_block *pred = *pred_ptr;
+               const uint8_t *pout = &fwd_out[pred->index * num_vars];
+               for (unsigned v = 0; v < num_vars; ++v)
+                  cur[v] |= pout[v];
+            }
+            memcpy(&fwd_in[block->index * num_vars], cur,
+                   num_vars * sizeof(uint8_t));
+
+            nir_foreach_instr(instr, block)
+               step_b_fwd_instr(instr, b_sizes, var_ids, load_ids, use_btk, cur,
+                                NULL);
+
+            uint8_t *bout = &fwd_out[block->index * num_vars];
+            if (memcmp(bout, cur, num_vars * sizeof(uint8_t)) != 0) {
+               memcpy(bout, cur, num_vars * sizeof(uint8_t));
+               changed = true;
+            }
+         }
+      }
+
+      /* Identify every use whose converged forward state cannot take BTK. */
+      _mesa_set_clear(bk_uses, NULL);
+      nir_foreach_block(block, impl) {
+         memcpy(cur, &fwd_in[block->index * num_vars],
+                num_vars * sizeof(uint8_t));
+         nir_foreach_instr(instr, block)
+            step_b_fwd_instr(instr, b_sizes, var_ids, load_ids, use_btk, cur,
+                             bk_uses);
+      }
+
+      /* Propagate BK demand backwards and demote any reaching BTK load. */
+      memset(need_in, 0, num_blocks * num_vars * sizeof(bool));
+      memset(need_out, 0, num_blocks * num_vars * sizeof(bool));
+
+      changed = true;
+      while (changed) {
+         changed = false;
+         nir_foreach_block_reverse(block, impl) {
+            memset(ncur, 0, num_vars * sizeof(bool));
+            for (unsigned s = 0; s < 2; ++s) {
+               nir_block *succ = block->successors[s];
+               if (!succ || succ == impl->end_block)
+                  continue;
+               const bool *sin = &need_in[succ->index * num_vars];
+               for (unsigned v = 0; v < num_vars; ++v)
+                  ncur[v] |= sin[v];
+            }
+            memcpy(&need_out[block->index * num_vars], ncur,
+                   num_vars * sizeof(bool));
+
+            nir_foreach_instr_reverse(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               bool wd, ws;
+               switch (intr->intrinsic) {
+               case nir_intrinsic_cmat_muladd: {
+                  if (!cmat_b_candidate(matrix_desc(intr->src[2]), b_sizes))
+                     break;
+                  if (_mesa_set_search(bk_uses, intr)) {
+                     int vs = cmat_b_src_var_id(intr->src[2], var_ids, &ws);
+                     ncur[vs] = true;
+                  }
+                  break;
+               }
+               case nir_intrinsic_load_deref: {
+                  if (_mesa_set_search(bk_uses, intr)) {
+                     int vs = cmat_b_src_var_id(intr->src[0], var_ids, &ws);
+                     ncur[vs] = true;
+                  }
+                  break;
+               }
+               case nir_intrinsic_cmat_copy:
+               case nir_intrinsic_cmat_unary_op:
+               case nir_intrinsic_cmat_scalar_op: {
+                  if (!cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes))
+                     break;
+                  int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+                  int vs = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
+                  bool dn = ncur[vd];
+                  if (wd)
+                     ncur[vd] = false;
+                  if (dn)
+                     ncur[vs] = true;
+                  break;
+               }
+               case nir_intrinsic_cmat_binary_op: {
+                  if (!cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes))
+                     break;
+                  int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+                  int vs1 = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
+                  int vs2 = cmat_b_src_var_id(intr->src[2], var_ids, &ws);
+                  bool dn = ncur[vd] || _mesa_set_search(bk_uses, intr) != NULL;
+                  if (wd)
+                     ncur[vd] = false;
+                  if (dn) {
+                     ncur[vs1] = true;
+                     ncur[vs2] = true;
+                  }
+                  break;
+               }
+               case nir_intrinsic_copy_deref: {
+                  nir_deref_instr *dst_d = nir_src_as_deref(intr->src[0]);
+                  if (!type_has_b_candidate(dst_d->type, b_sizes))
+                     break;
+                  int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+                  int vs = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
+                  if (glsl_type_is_cmat(dst_d->type)) {
+                     bool dn = ncur[vd];
+                     if (wd)
+                        ncur[vd] = false;
+                     if (dn)
+                        ncur[vs] = true;
+                  } else {
+                     ncur[vs] = true;
+                  }
+                  break;
+               }
+               case nir_intrinsic_cmat_load: {
+                  if (!cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes))
+                     break;
+                  int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+                  if (ncur[vd]) {
+                     struct hash_entry *le =
+                        _mesa_hash_table_search(load_ids, intr);
+                     if (le && use_btk[(uintptr_t)le->data - 1]) {
+                        use_btk[(uintptr_t)le->data - 1] = false;
+                        demoted = true;
+                     }
+                  }
+                  if (wd)
+                     ncur[vd] = false;
+                  break;
+               }
+               case nir_intrinsic_cmat_construct:
+               case nir_intrinsic_store_deref: {
+                  nir_deref_instr *dst_d = nir_src_as_deref(intr->src[0]);
+                  if (!type_has_b_candidate(dst_d->type, b_sizes))
+                     break;
+                  int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+                  if (wd)
+                     ncur[vd] = false;
+                  break;
+               }
+               default:
+                  break;
+               }
+            }
+
+            bool *bin = &need_in[block->index * num_vars];
+            if (memcmp(bin, ncur, num_vars * sizeof(bool)) != 0) {
+               memcpy(bin, ncur, num_vars * sizeof(bool));
+               changed = true;
+            }
+         }
+      }
+   } while (demoted);
+
+   for (unsigned i = 0; i < num_loads; ++i) {
+      if (use_btk[i])
+         _mesa_set_add(bt_instrs, loads[i]);
+   }
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_muladd &&
+             cmat_b_candidate(matrix_desc(intr->src[2]), b_sizes) &&
+             !_mesa_set_search(bk_uses, intr))
+            _mesa_set_add(bt_instrs, intr);
+      }
+   }
+
+   ralloc_free(memctx);
+}
+
+static struct set *
+collect_bt_instrs(nir_shader *nir, unsigned b_sizes)
+{
+   struct set *bt_instrs = _mesa_pointer_set_create(NULL);
+   nir_foreach_function_impl(impl, nir)
+      collect_bt_instrs_impl(impl, b_sizes, bt_instrs);
+   return bt_instrs;
 }
 
 /* How many elements of a matrix each of the 32 lanes holds. */
@@ -878,7 +1335,8 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * pairs of a row like layout_8 does.
        */
       if (layout_from_table(desc))
-         layout_run(matrix_layout(desc), row_major, &width, &component_step);
+         layout_run(b_transposed(intr) ? &layout_16_btk : matrix_layout(desc),
+                    row_major, &width, &component_step);
       /* With robust storage buffer access, keep every SSBO load/store scalar
        * in the matrix element type so nir_lower_explicit_io bounds-checks each
        * element individually and never widens a 16-bit pair to a 32-bit word
@@ -1021,7 +1479,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
             .src_type = input == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8,
             .src_type2 = input_b == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8,
             .saturate = nir_intrinsic_saturate(intr) |
-                        (b_transposed(matrix_desc(intr->src[2]))
+                        (b_transposed(intr)
                             ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0));
          store_matrix(b, intr->src[0], value);
          break;
@@ -1095,7 +1553,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          ? tiled_muladd(b, a, bb, c, src_type, src_type2)
          : nir_cmat_muladd_agx(b, a, bb, c, .src_type = src_type,
                                .src_type2 = src_type2,
-                               .saturate = b_transposed(matrix_desc(intr->src[2]))
+                               .saturate = b_transposed(intr)
                                               ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
       if (!native)
          value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result, false);
@@ -1200,10 +1658,11 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
     * the other size that need the usual layout do not hold these back. */
    static const uint8_t k_sizes[] = {8 | 16, 16, 8};
    for (unsigned i = 0; gemm16 && !cmatk.sizes && i < ARRAY_SIZE(k_sizes); ++i) {
-      unsigned b_bt;
-      if (k_relabel_legal(nir, k_sizes[i], &b_bt)) {
+      unsigned b_col;
+      if (k_relabel_legal(nir, k_sizes[i], &b_col)) {
          cmatk.sizes = k_sizes[i];
-         cmatk.b_transposed = b_bt;
+         if (b_col)
+            cmatk.bt_instrs = collect_bt_instrs(nir, b_col);
       }
    }
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
@@ -1221,7 +1680,10 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       nir_progress(true, impl, nir_metadata_control_flow);
    }
    cmatk.sizes = 0;
-   cmatk.b_transposed = 0;
+   if (cmatk.bt_instrs) {
+      _mesa_set_destroy(cmatk.bt_instrs, NULL);
+      cmatk.bt_instrs = NULL;
+   }
    tiled16 = false;
    _mesa_hash_table_destroy(types, NULL);
    return true;
