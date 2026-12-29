@@ -30925,7 +30925,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          __atomic_load_n(&dev->reopt.pending_bytes, __ATOMIC_RELAXED) <
             dev->reopt.max_bytes;
 
-      /* A cached shader needs no background job slot. */
+      /* A cached shader needs no background job slot. Cooperative-matrix
+       * compute kernels compile directly at Tier 1 so first-prompt inference
+       * and pre-recorded command buffers do not run unscheduled Tier-0 GEMM
+       * code while waiting for background re-optimization. */
       const bool try_tier1 =
          reopt_enabled &&
          (reopt_room || hk_device_physical(dev)->vk.disk_cache) &&
@@ -30933,6 +30936,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          !bs_cand && !s2d_cand && !co_cand && !lr_nir && !sample_variants &&
          (sw_stage == MESA_SHADER_COMPUTE || sw_stage == MESA_SHADER_FRAGMENT) &&
          hk_nir_instr_count_exceeds(nir, 256) &&
+         !(sw_stage == MESA_SHADER_COMPUTE &&
+           nir->info.cs.has_cooperative_matrix) &&
          !(agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C &&
            hk_compute_has_texture_loop(nir));
 
