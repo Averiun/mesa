@@ -6623,12 +6623,12 @@ TEST_F(AGX3PackBinary, M5PlainFloatAddPreservesWaitAndLiveness)
 
 TEST_F(AGX3PackBinary, RefusesUnmappedOp)
 {
-   /* BITREV remains unmapped; the backend must fail the shader rather than
-    * treating it like the now-grounded tied-register FT1 operation. */
+   /* INTL is lowered before register allocation on AGX3B; the backend must
+    * fail a shader that still has one. */
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
    agx_index w0 = agx_register(0, AGX_SIZE_32);
-   agx_instr *I = agx_ffs_to(b, w0, w0);
-   I->op = AGX_OPCODE_BITREV;
+   agx_intl_to(b, w0, agx_register(0, AGX_SIZE_16),
+               agx_register(1, AGX_SIZE_16));
    agx_stop(b);
    pack(b, /*expect_ok=*/false);
 }

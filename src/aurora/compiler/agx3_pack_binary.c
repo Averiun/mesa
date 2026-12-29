@@ -31688,13 +31688,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             continue;
          }
 
-         if (enc == AGX_ISA_ENCODING_AGX3C && I->op == AGX_OPCODE_BITREV &&
-             I->nr_dests == 1 && I->nr_srcs == 1 &&
-             agx3_vary_reg32(I->dest[0]) &&
+         if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+             I->op == AGX_OPCODE_BITREV && I->nr_dests == 1 &&
+             I->nr_srcs == 1 && agx3_vary_reg32(I->dest[0]) &&
              (agx3_vary_reg32(I->src[0]) || agx3_half_reg(I->src[0])) &&
              !I->src[0].abs && !I->src[0].neg) {
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
-            if (!agx3_alu_bitrev_m5(I->dest[0].value, I->src[0].value,
+            if (!agx3_alu_bitrev(enc, I->dest[0].value, I->src[0].value,
                     I->src[0].size == AGX_SIZE_16,
                     agx3_post_ra_hint(I->src[0]), I->dest[0].cache, wait,
                     bytes, &length) || !agx3_append(emission, bytes, length))
