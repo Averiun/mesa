@@ -18523,17 +18523,16 @@ pre_preamble_resumed:
          }
       }
 
-      /* AGX3: collapse surviving 64-byte UBO granule bounds_agx groups in main
-       * and non-DMA @preamble into one zero-page pointer mux per granule. */
-      if (byte_indices || m5) {
-         bool collapsed = false;
-         NIR_PASS(collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
-         if (collapsed) {
-            pre_fuse_dirty = true;
-            NIR_PASS(_, nir, nir_opt_copy_prop);
-            NIR_PASS(_, nir, nir_opt_cse);
-            NIR_PASS(_, nir, nir_opt_dce);
-         }
+      /* All targets bind the read-only zero page. Collapse marked 64-byte
+       * UBO bounds groups in main and @preamble to one mux per granule.
+       */
+      bool collapsed = false;
+      NIR_PASS(collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
+      if (collapsed) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
       }
 
       /* AGX3: check surviving constant-program constant-offset buffer reads
