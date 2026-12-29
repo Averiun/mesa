@@ -441,6 +441,9 @@ struct hk_m5_refit_batch_args {
 struct hk_m5_leaf_task {
    VOID_REF jobs;
    REF(uint32_t) status;
+   /* HK_M5_LEAF_FLAG_*, on top of those of the batch. */
+   uint32_t flags;
+   uint32_t pad;
 };
 
 #ifdef VULKAN
@@ -795,6 +798,8 @@ struct hk_agx3_leaf_args {
 /* M6 (AGX3D) hardware traversal accepts full float32 BLAS bounds in instance
  * records up to FLT_MAX without overflowing its ray error margin. */
 #define HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS  (1u << 1)
+/* The jobs are those of a structure of instances (agx3_as_margin.h). */
+#define HK_M5_LEAF_FLAG_TOP_LEVEL             (1u << 2)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
