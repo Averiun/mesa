@@ -982,6 +982,11 @@ typedef struct {
    /* Enclosing ifs/loops that may diverge; see agx_block::cf_divergent. */
    unsigned divergent_nesting;
 
+   /* True if a nir_jump_halt (agx_stop) executed inside divergent control flow,
+    * so subsequent blocks may have permanently inactive lanes even after
+    * divergent_nesting returns to zero. */
+   bool has_divergent_halt;
+
    /* During instruction selection, for inserting control flow */
    agx_block *current_block;
    agx_block *break_block;

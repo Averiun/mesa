@@ -27134,7 +27134,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          !linked->fast_key.fs.epilog.attachmentless_sidefx;
       fields.fragment_pass = gfx->effective_fragment_pass_type;
       fields.disable_tri_merging =
-         fc.disable_tri_merging ||
+         fs->b.info.needs_quad_derivatives ||
+         (!agx_chip_tri_merge_across_side_effects(dev->dev.chip) &&
+          fc.disable_tri_merging) ||
          agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
                                     &linked->b, &fs->info.fs.epilog_key);
       fields.front_face_ccw = hk_front_face_ccw(cmd);
@@ -27496,7 +27498,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.tag_write_disable =
             (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(21)) != 0;
       fields.disable_tri_merging =
-            (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0 ||
+            fs->b.info.needs_quad_derivatives ||
+            (!agx_chip_tri_merge_across_side_effects(dev->dev.chip) &&
+             (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0) ||
             agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
                                        &linked->b, &fs->info.fs.epilog_key);
       fields.fragment_writes_depth =

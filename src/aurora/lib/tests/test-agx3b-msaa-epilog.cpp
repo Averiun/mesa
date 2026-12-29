@@ -180,7 +180,36 @@ TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMergingHal300AndAgx2)
 
       /* Invariant multisample shaders keep triangle merging unless sample
        * shading or Z/S export forces per-primitive shading. */
-      linked.msaa_tri_merge_safe = true;
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "hal300 msaa merge");
+         nir_def *c = nir_imm_float(&b, 0.5f);
+         nir_store_output(&b, nir_vec4(&b, c, c, c, c), nir_imm_int(&b, 0),
+                          .write_mask = 15, .src_type = nir_type_float32,
+                          .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                           .num_slots = 1});
+         b.shader->info.io_lowered = true;
+         nir_shader_gather_info(b.shader, b.impl);
+         if (agx_chip_is_agx3d(chip))
+            agx_preprocess_nir_g18g(b.shader);
+         else
+            agx_preprocess_nir_m5_chip(b.shader, chip);
+         agx_nir_lower_discard_zs_emit(b.shader);
+         agx_fs_epilog_link_info elink = {};
+         agx_nir_lower_fs_output_to_epilog_for_device(b.shader, chip, &elink);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.no_stop = true;
+         key.fs.nr_samples = 4;
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         EXPECT_TRUE(part.info.msaa_tri_merge_safe);
+         linked.msaa_tri_merge_safe = part.info.msaa_tri_merge_safe;
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
       base.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
       EXPECT_FALSE(base.disable_tri_merging);
       ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
