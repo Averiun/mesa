@@ -22520,7 +22520,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                            wait | outstanding_here))
                   AGX3_REFUSE(I);
                outstanding &= (uint16_t)~outstanding_here;
-               agx3_staging_forget(&staging_banks, outstanding_here);
+               agx3_staging_forget(&staging_banks, wait | outstanding_here);
             }
             uint16_t fetch_wait =
                g18_fixed_fetch_record ? 0 :
@@ -22574,7 +22574,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !(fetch_wait & (1u << (slot - 1))))
                   staging_wait |= (uint16_t)(1u << (slot - 1));
                if (staging_wait) {
-                  if (!register_fetch_lod) {
+                  const bool fetch_reg_lod =
+                     I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                     agx3_tex_plain_reg(I->src[1]);
+                  if (!fetch_reg_lod) {
                      fetch_wait |= staging_wait;
                   } else {
                      if (!agx3_retire_result_wait(emission, enc, I,
@@ -22583,7 +22586,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      fetch_wait = 0;
                   }
                   outstanding &= (uint16_t)~staging_wait;
+                  if (slot)
+                     outstanding |= (uint16_t)(1u << (slot - 1));
                   agx3_staging_forget(&staging_banks, staging_wait);
+               }
+            } else if (g18g_rotated_fetch && fetch_group.reuse) {
+               agx3_staging_release(&staging_banks, outstanding_here);
+               if (slot && (outstanding_here & (1u << (slot - 1))) &&
+                   !(fetch_wait & (1u << (slot - 1)))) {
+                  const uint16_t wrapped = (uint16_t)(1u << (slot - 1));
+                  fetch_wait |= wrapped;
+                  agx3_staging_forget(&staging_banks, wrapped);
                }
             }
             uint16_t staged_end = 0;
@@ -22716,9 +22729,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
             if (ctx->key->dev.emit_agx3d && g18g_rotated_fetch && slot &&
                 !is_inline_fetch) {
+               const uint16_t hold_base =
+                  fetch_group.reuse ? fetch_group.coord
+                                    : (uint16_t)(8u * (slot - 1));
                agx3_staging_release(&staging_banks, outstanding);
-               if (!agx3_staging_hold(&staging_banks, fetch_group.coord, 8u,
-                                      slot))
+               if (!agx3_staging_hold(&staging_banks, hold_base, 8u, slot))
                   AGX3_REFUSE(I);
             }
             if (g18_fixed_fetch_record) {

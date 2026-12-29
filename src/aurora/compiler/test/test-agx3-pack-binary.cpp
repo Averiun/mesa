@@ -41064,3 +41064,265 @@ TEST_F(AGX3PackBinary, ReadsOfOwnDepthAreWaitedForBeforeZsAndCoverage)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, G18GRotatedFetchStagingBanksAndSlotRetirement)
+{
+   auto decode_agx3d_copy_waits = [](const util_dynarray &bin,
+                                     std::vector<uint32_t> &waits) {
+      const uint8_t *p = static_cast<const uint8_t *>(bin.data);
+      for (size_t off = 0; off < bin.size;) {
+         const int len = agx3d_instr_length(p + off, bin.size - off, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         if (agx3_decode(&agx3d_table, p + off, (unsigned)len, AGX3_MN_copy,
+                         f) >= 0) {
+            uint32_t wmask = 0;
+            for (unsigned bit = 0; bit < 8; ++bit)
+               if (f[30 + bit])
+                  wmask |= 1u << bit;
+            waits.push_back(wmask);
+         }
+         off += (size_t)len;
+      }
+   };
+
+   /* 1. IMAGE_WRITE (slot 1, [64..80)) -> rotated TEXTURE_LOAD (slot 1, [0..8),
+    *    retires slot 1 via staging_wait) -> plain 2D constant-bias sample
+    *    (direct coord bank r0:r1 = [0..4), overlaps slot 1's fetch bank).
+    *    The fetch must keep bit 0 set in outstanding so the sample waits on
+    *    slot 1 before overwriting [0..4). */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index wdata = agx_register(40, AGX_SIZE_32);
+      wdata.channels_m1 = 3;
+      agx_index wcoord = agx_register(16, AGX_SIZE_32);
+      wcoord.channels_m1 = 1;
+      agx_instr *w = agx_image_write(b, wdata, wcoord, agx_immediate(0),
+                                     agx_uniform(0, AGX_SIZE_64),
+                                     agx_immediate(0), AGX_DIM_2D, false);
+      w->format = AGX_FORMAT_I32;
+
+      agx_index fcoord = agx_register(20, AGX_SIZE_32);
+      fcoord.channels_m1 = 1;
+      agx_index fdst = agx_register(48, AGX_SIZE_32);
+      fdst.channels_m1 = 3;
+      agx_instr *f = agx_texture_load_to(
+         b, fdst, fcoord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false);
+      f->mask = 0xf;
+
+      agx_index scoord = agx_register(0, AGX_SIZE_32);
+      scoord.channels_m1 = 1;
+      agx_index sdst = agx_register(56, AGX_SIZE_32);
+      sdst.channels_m1 = 3;
+      agx_instr *s = agx_texture_sample_to(
+         b, sdst, scoord, agx_immediate(0xb0), agx_immediate(0),
+         agx_immediate(1), agx_immediate(0), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD_BIAS, 0xf, false, false, false, AGX_GATHER_NONE,
+         false);
+      s->mask = 0xf;
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      const char *why = nullptr;
+      unsigned off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+         << (why ? why : "transcode failed");
+
+      std::vector<uint32_t> waits;
+      decode_agx3d_copy_waits(bin, waits);
+      /* 3 COPYs for IMAGE_WRITE (coord x,y + 1 data) + 2 for fetch + 2 for sample. */
+      ASSERT_EQ(waits.size(), 7u);
+      EXPECT_EQ(waits[3], 0x1u); /* fetch retires slot 1 (image write) */
+      EXPECT_EQ(waits[5], 0x1u); /* biased sample waits on slot 1 (fetch) */
+      util_dynarray_fini(&bin);
+   }
+
+   /* 2. Non-stage-cached stage (fragment preamble, use_stage_cache == false):
+    *    fetch 0 (slot 1, [0..8)) and fetch 1 (slot 2, [8..16)) followed by a
+    *    plain 2D constant-bias sample with coords at r4:r5 (direct bank
+    *    [8..12)). Fetch 1 must hold [8..16) rather than [0..8) so the sample
+    *    waits on slot 2. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->is_preamble = true;
+
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index fc = agx_register(16 + 4 * i, AGX_SIZE_32);
+         fc.channels_m1 = 1;
+         agx_index fd = agx_register(32 + 8 * i, AGX_SIZE_32);
+         fd.channels_m1 = 3;
+         agx_instr *f = agx_texture_load_to(
+            b, fd, fc, agx_immediate(0), agx_immediate(0), agx_immediate(i),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+            false, false);
+         f->mask = 0xf;
+      }
+
+      agx_index sc = agx_register(8, AGX_SIZE_32);
+      sc.channels_m1 = 1;
+      agx_index sd = agx_register(48, AGX_SIZE_32);
+      sd.channels_m1 = 3;
+      agx_instr *s = agx_texture_sample_to(
+         b, sd, sc, agx_immediate(0xb0), agx_immediate(0), agx_immediate(2),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS,
+         0xf, false, false, false, AGX_GATHER_NONE, false);
+      s->mask = 0xf;
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      const char *why = nullptr;
+      unsigned off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+         << (why ? why : "transcode failed");
+
+      std::vector<uint32_t> waits;
+      decode_agx3d_copy_waits(bin, waits);
+      ASSERT_EQ(waits.size(), 6u);
+      EXPECT_EQ(waits[0], 0u);
+      EXPECT_EQ(waits[2], 0u);
+      EXPECT_EQ(waits[4], 0x2u);
+      util_dynarray_fini(&bin);
+   }
+
+   /* 3. Stage-cached rotated fetch reuse across intervening disjoint
+    *    IMAGE_WRITEs: fetch 0 (slot 1, caches [0..8)), IMAGE_WRITE 0 (slot 1,
+    *    [80..96)), IMAGE_WRITE 1 (slot 2, [96..112)), fetch 1 (slot 2, reuses
+    *    [0..8)), IMAGE_WRITE 2 (slot 3, reuses [96..112) once fetch 1 retires
+    *    slot 2 instead of leaking to 128). Fetch 1's SMP must wait on slot 2. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index fc = agx_register(4, AGX_SIZE_32);
+      fc.channels_m1 = 1;
+      fc.cache = true;
+      agx_index fd0 = agx_register(32, AGX_SIZE_32);
+      fd0.channels_m1 = 3;
+      agx_instr *f0 = agx_texture_load_to(
+         b, fd0, fc, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false);
+      f0->mask = 0xf;
+
+      agx_index wdata = agx_register(12, AGX_SIZE_32);
+      wdata.channels_m1 = 3;
+      agx_index wcoord = agx_register(8, AGX_SIZE_32);
+      wcoord.channels_m1 = 1;
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_instr *w = agx_image_write(b, wdata, wcoord, agx_immediate(0),
+                                        agx_uniform(0, AGX_SIZE_64),
+                                        agx_immediate(i), AGX_DIM_2D, false);
+         w->format = AGX_FORMAT_I32;
+      }
+
+      agx_index fd1 = agx_register(40, AGX_SIZE_32);
+      fd1.channels_m1 = 3;
+      agx_instr *f1 = agx_texture_load_to(
+         b, fd1, fc, agx_immediate(0), agx_immediate(0), agx_immediate(1),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false);
+      f1->mask = 0xf;
+
+      agx_instr *w2 = agx_image_write(b, wdata, wcoord, agx_immediate(0),
+                                      agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(2), AGX_DIM_2D, false);
+      w2->format = AGX_FORMAT_I32;
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 112u);
+
+      /* Check fetch 1's AGX3C SMP wait mask before AGX3D transcoding. */
+      std::vector<uint32_t> smp_waits;
+      const uint8_t *p = static_cast<const uint8_t *>(bin.data);
+      for (size_t off = 0; off < bin.size;) {
+         const int len = agx3c_instr_length(p + off, bin.size - off, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         if (agx3_decode(&agx3c_table, p + off, (unsigned)len, AGX3_MN_smp,
+                         f) >= 0) {
+            uint32_t wmask = 0;
+            for (unsigned bit = 0; bit < 8; ++bit)
+               if (f[62 + bit])
+                  wmask |= 1u << bit;
+            smp_waits.push_back(wmask);
+         }
+         off += (size_t)len;
+      }
+      ASSERT_EQ(smp_waits.size(), 2u);
+      EXPECT_EQ(smp_waits[0], 0x1u);
+      EXPECT_EQ(smp_waits[1], 0x2u);
+
+      const char *why = nullptr;
+      unsigned off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+         << (why ? why : "transcode failed");
+      util_dynarray_fini(&bin);
+   }
+
+   /* 4. IMAGE_LOAD with register LOD and staging-bank conflict must retire
+    *    the bank conflict on the result register, matching TEXTURE_LOAD. */
+   for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_LOAD, AGX_OPCODE_IMAGE_LOAD}) {
+      SCOPED_TRACE(testing::Message() << "op=" << op);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      /* Slot 1 biased 2D sample with direct coord bank at r4:r5 = [8..12). */
+      agx_index sc = agx_register(8, AGX_SIZE_32);
+      sc.channels_m1 = 1;
+      agx_index sd = agx_register(24, AGX_SIZE_32);
+      sd.channels_m1 = 3;
+      agx_instr *s = agx_texture_sample_to(
+         b, sd, sc, agx_immediate(0xb0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS,
+         0xf, false, false, false, AGX_GATHER_NONE, false);
+      s->mask = 0xf;
+
+      /* Slot 2 register-LOD fetch into [8..16), overlapping [8..12). */
+      agx_index fc = agx_register(16, AGX_SIZE_32);
+      fc.channels_m1 = 1;
+      agx_index lod = agx_register(6, AGX_SIZE_16);
+      agx_index fd = agx_register(32, AGX_SIZE_32);
+      fd.channels_m1 = 3;
+      agx_instr *f = agx_texture_load_to(
+         b, fd, fc, lod, agx_immediate(0), agx_immediate(1), agx_immediate(0),
+         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false);
+      f->op = op;
+      f->mask = 0xf;
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+
+      const char *why = nullptr;
+      unsigned off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+         << (why ? why : "transcode failed");
+      util_dynarray_fini(&bin);
+   }
+}
