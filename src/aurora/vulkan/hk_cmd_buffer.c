@@ -140,45 +140,49 @@ hk_g17p_vdm_lookup_alloc(const struct hk_vdm_allocation *alloc,
       alloc->alias + (primary - alloc->addr), compact);
 }
 
-static bool
-hk_g17p_vdm_lookup_bo(struct hk_cmd_buffer *cmd, struct hk_cmd_bo *bo,
-                      uint64_t primary, bool bind, bool can_cache,
-                      uint64_t *out)
+__attribute__((cold, noinline)) static uint64_t
+hk_g17p_vdm_lookup_bo_alias_slow(struct hk_cmd_buffer *cmd,
+                                 struct hk_cmd_bo *bo, uint64_t primary,
+                                 bool bind)
 {
-   if (!bo || primary < bo->addr || primary - bo->addr >= bo->size)
-      return false;
-
-   if (can_cache)
-      hk_g17p_vdm_cache_insert_bo(cmd, bo);
-
-   uint64_t direct = 0;
-   if (agx_g17p_vdm_payload_compact(primary, &direct)) {
-      *out = direct;
-      return true;
-   }
-
    if (!bo->span) {
       if (bind) {
          const VkResult result =
             hk_cmd_bo_ensure_vdm_alias(hk_cmd_buffer_pool(cmd), bo);
          if (result != VK_SUCCESS) {
             vk_command_buffer_set_error(&cmd->vk, result);
-            *out = 0;
-            return true;
+            return 0;
          }
       }
 
       const uint64_t alias = bo->g17p_vdm_alias + (primary - bo->addr);
       uint32_t compact = 0;
-      if (agx_g17p_vdm_alias_compact_inline(alias, &compact)) {
-         *out = compact;
-         return true;
-      }
+      if (agx_g17p_vdm_alias_compact_inline(alias, &compact))
+         return compact;
    }
 
    mesa_loge("G17P VDM address %#" PRIx64 " has no low command-BO alias",
              primary);
-   *out = 0;
+   return 0;
+}
+
+static inline bool
+hk_g17p_vdm_lookup_bo(struct hk_cmd_buffer *cmd, struct hk_cmd_bo *bo,
+                      uint64_t primary, bool has_direct, uint64_t direct,
+                      bool bind, bool can_cache, uint64_t *out)
+{
+   if (!bo || primary < bo->addr || primary - bo->addr >= bo->size)
+      return false;
+
+   if (can_cache && cmd->g17p_vdm_recent_bos[0] != bo)
+      hk_g17p_vdm_cache_insert_bo(cmd, bo);
+
+   if (likely(has_direct)) {
+      *out = direct;
+      return true;
+   }
+
+   *out = hk_g17p_vdm_lookup_bo_alias_slow(cmd, bo, primary, bind);
    return true;
 }
 
@@ -188,6 +192,16 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!hk_g17p_vdm_low_window_enabled(&dev->dev))
       return primary;
+
+   uint64_t direct = 0;
+   const bool has_direct =
+      agx_g17p_vdm_payload_compact_inline(primary, &direct);
+
+   /* When no VDM alias slabs are leased on this command buffer, any address
+    * inside the lower-root compact VDM aperture names its primary mapping
+    * directly without touching the VDM or BO caches. */
+   if (likely(has_direct && list_is_empty(&cmd->vdm_allocations)))
+      return direct;
 
    /* Recording owns the command buffer, and non-SIMULTANEOUS_USE submission is
     * externally synchronized to one queue at a time. Keep SIMULTANEOUS_USE
@@ -211,23 +225,28 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
    }
 
    /* Main/stream BOs are distinct agx_bo allocations from VDM slabs, so an
-    * address inside one cannot match cmd->vdm_allocations. Checking recent
-    * stream/main BOs avoids walking every leased VDM slab on each stream root
-    * or link translation. */
+    * address inside one cannot match cmd->vdm_allocations. Check the MRU BO
+    * and active stream BO before walking the full VDM allocation list. */
    uint64_t bo_compact = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(cmd->g17p_vdm_recent_bos); ++i) {
-      if (hk_g17p_vdm_lookup_bo(cmd, cmd->g17p_vdm_recent_bos[i], primary, bind,
-                                can_cache, &bo_compact))
+   struct hk_cmd_bo *const recent0 = cmd->g17p_vdm_recent_bos[0];
+   if (hk_g17p_vdm_lookup_bo(cmd, recent0, primary, has_direct, direct, bind,
+                             false, &bo_compact))
+      return bo_compact;
+   if (cmd->uploader.streams.current_bo != recent0 &&
+       hk_g17p_vdm_lookup_bo(cmd, cmd->uploader.streams.current_bo, primary,
+                             has_direct, direct, bind, can_cache, &bo_compact))
+      return bo_compact;
+
+   for (unsigned i = 1; i < ARRAY_SIZE(cmd->g17p_vdm_recent_bos); ++i) {
+      if (hk_g17p_vdm_lookup_bo(cmd, cmd->g17p_vdm_recent_bos[i], primary,
+                                has_direct, direct, bind, can_cache,
+                                &bo_compact))
          return bo_compact;
    }
-   if (cmd->uploader.streams.current_bo != cmd->g17p_vdm_recent_bos[0] &&
-       hk_g17p_vdm_lookup_bo(cmd, cmd->uploader.streams.current_bo, primary,
-                             bind, can_cache, &bo_compact))
-      return bo_compact;
-   if (cmd->uploader.main.current_bo != cmd->g17p_vdm_recent_bos[0] &&
+   if (cmd->uploader.main.current_bo != recent0 &&
        cmd->uploader.main.current_bo != cmd->uploader.streams.current_bo &&
-       hk_g17p_vdm_lookup_bo(cmd, cmd->uploader.main.current_bo, primary, bind,
-                             can_cache, &bo_compact))
+       hk_g17p_vdm_lookup_bo(cmd, cmd->uploader.main.current_bo, primary,
+                             has_direct, direct, bind, can_cache, &bo_compact))
       return bo_compact;
 
    /* Allocations never overlap, so the search order cannot change the
@@ -247,10 +266,8 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
     * VDM aperture. Control-stream roots and links can therefore name their
     * primary mapping directly. Keep the scarce +8..+32 MiB aliases above for
     * draw-state payloads whose independent HAL200 fields are narrower. */
-   uint64_t direct = 0;
-   if (agx_g17p_vdm_payload_compact(primary, &direct)) {
-      if (can_cache && cmd->uploader.main.bos.next &&
-          !list_is_empty(&cmd->vdm_allocations)) {
+   if (has_direct) {
+      if (can_cache && cmd->uploader.main.bos.next) {
          list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos,
                              link) {
             if (primary >= bo->addr && primary - bo->addr < bo->size) {
@@ -2311,6 +2328,12 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->state.fs2cs.holds_secondary_state = false;
    cmd->state.fs2cs.in_secondary_exec = false;
    cmd->state.fs2cs.end_held = false;
+   cmd->state.fs2cs.inline_barrier_count = 0;
+   cmd->state.fs2cs.inline_mem_count = 0;
+   cmd->state.fs2cs.inline_buf_count = 0;
+   cmd->state.fs2cs.inline_img_count = 0;
+   cmd->state.fs2cs.inline_rp_mask = 0;
+   cmd->state.fs2cs.has_cmd_queue_cmds = false;
    if (cmd->used_cs) {
       static_assert(offsetof(struct hk_compute_state, descriptors) == 0,
                     "descriptors must be first in hk_compute_state");

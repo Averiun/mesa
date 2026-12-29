@@ -8090,6 +8090,23 @@ hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
        agx_tilebuffer_spills(&render->tilebuffer))
       return false;
 
+   /* Cheap O(1) pre-screen matching the unconditional geometry/flags/count
+    * guards at the top of hk_pass_merge_eval_subset_ex(), avoiding ~1.4 KiB
+    * of prev_desc/next_desc initialization on trivially incompatible passes. */
+   if ((next->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+       render->area.offset.x != next->renderArea.offset.x ||
+       render->area.offset.y != next->renderArea.offset.y ||
+       render->area.extent.width != next->renderArea.extent.width ||
+       render->area.extent.height != next->renderArea.extent.height ||
+       next->layerCount != render->layer_count ||
+       next->viewMask != render->view_mask || render->view_mask != 0 ||
+       render->color_att_count > HK_PASS_MERGE_MAX_COLOR ||
+       next->colorAttachmentCount > HK_PASS_MERGE_MAX_COLOR ||
+       (!hk_pass_merge_subset_supported(chip) &&
+        next->colorAttachmentCount != render->color_att_count))
+      return false;
+
    struct hk_pass_merge_pass_desc prev_desc, next_desc;
    struct hk_pass_merge_subset_result subset;
    hk_m5_pass_desc_from_render(&prev_desc, render);
@@ -8097,6 +8114,17 @@ hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
    hk_m5_pass_desc_from_info(&next_desc, next);
    if (hk_pass_merge_eval_subset(chip, &prev_desc, &next_desc, &subset))
       return false;
+
+   const struct hk_fs2cs_pending *fs2cs = &cmd->state.fs2cs;
+   const bool use_inline = (between == &cmd->vk.cmd_queue);
+   const uint32_t inline_count = use_inline ? fs2cs->inline_barrier_count : 0;
+   const bool has_queued =
+      between && between->ctx && !list_is_empty(&between->cmds);
+
+   /* With no intervening barriers, cmd->pass_merge stays unordered and open;
+    * avoid copying struct hk_rendering_state into m->render completely. */
+   if (!inline_count && !has_queued)
+      return true;
 
    /* No candidate is in use while a pass is open. Let the barriers change one
     * as they are about to. */
@@ -8113,11 +8141,18 @@ hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
    m->order = cs->m5_order;
    m->render = *render;
    m->valid = true;
-   list_for_each_entry(struct vk_cmd_queue_entry, entry, &between->cmds,
-                       cmd_link) {
-      if (entry->type == VK_CMD_PIPELINE_BARRIER2)
-         hk_m5_pass_merge_barrier(
-            cmd, entry->u.pipeline_barrier2.dependency_info);
+   for (uint32_t i = 0; i < inline_count; ++i) {
+      VkDependencyInfo dep;
+      hk_fs2cs_inline_barrier_dep(fs2cs, i, &dep);
+      hk_m5_pass_merge_barrier(cmd, &dep);
+   }
+   if (has_queued) {
+      list_for_each_entry(struct vk_cmd_queue_entry, entry, &between->cmds,
+                          cmd_link) {
+         if (entry->type == VK_CMD_PIPELINE_BARRIER2)
+            hk_m5_pass_merge_barrier(
+               cmd, entry->u.pipeline_barrier2.dependency_info);
+      }
    }
    const bool open = m->valid;
    m->valid = false;
