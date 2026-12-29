@@ -13373,21 +13373,24 @@ TEST(NativeForms, M5TwoImmFmaNativeSrcAbs)
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
          ASSERT_NE(part.binary, nullptr);
 
-         if (!emit_agx3d) {
+         {
             const uint8_t *bin = (const uint8_t *)part.binary;
             ASSERT_GT(part.info.main_size, 0u);
+            const agx3_table *table = emit_agx3d ? &agx3d_table : &agx3c_table;
             unsigned f32fma_abs_two_imm = 0, ldimm_count = 0;
             size_t off = 0;
             while (off < part.info.main_size) {
                const char *name = NULL;
-               const int len = agx3c_instr_length(
-                  bin + off, part.info.main_size - off, &name);
-               ASSERT_GT(len, 0) << "failed to step AGX3C instr at " << off;
+               const int len = emit_agx3d
+                  ? agx3d_instr_length(bin + off, part.info.main_size - off, &name)
+                  : agx3c_instr_length(bin + off, part.info.main_size - off, &name);
+               ASSERT_GT(len, 0) << "failed to step instr at " << off;
                uint64_t f[AGX3_MAX_FIELDS] = {0};
-               if (agx3_decode(&agx3c_table, bin + off, (unsigned)len,
+               if (agx3_decode(table, bin + off, (unsigned)len,
                                AGX3_MN_f32fma, f) >= 0 &&
-                   f[25] == 2 && f[42] == 1 && f[59] == 1 && f[30] == 1 &&
-                   f[34] == c.expect_mul_imm && f[51] == c.expect_add_imm)
+                   f[10] == 2 && f[25] == 2 && f[42] == 1 && f[59] == 1 &&
+                   f[30] == 1 && f[34] == c.expect_mul_imm &&
+                   f[51] == c.expect_add_imm)
                   f32fma_abs_two_imm++;
                else if (name && strstr(name, "ldimm"))
                   ldimm_count++;
@@ -13400,6 +13403,106 @@ TEST(NativeForms, M5TwoImmFmaNativeSrcAbs)
          free(part.binary);
          ralloc_free(b.shader);
       }
+   }
+}
+
+TEST(NativeForms, G18GTwoImmFmaNativeSrcAbsTranscodeAndContrast)
+{
+   /* Direct transcode check across all 8 scoreboard wait slots and lifetimes:
+    * agx3_falu_fma_two_imm_m5() with f30=1 (src_abs) must transcode cleanly
+    * to AGX3D and preserve dest width, two minifloats, src_abs, and wait bit. */
+   for (unsigned slot = 0; slot < 8; ++slot) {
+      SCOPED_TRACE(slot);
+      void *mem = ralloc_context(NULL);
+      const struct agx3_falu_runtime rt = {
+         .cache = {slot == 0},
+         .discard = {slot != 0},
+         .dest_cache = true,
+         .wait_mask = (uint8_t)(1u << slot),
+      };
+      uint8_t out[AGX3_FALU_MOD_MAX_LENGTH] = {0}, len = 0;
+      ASSERT_TRUE(agx3_falu_fma_two_imm_m5(2, 4, 0xc0, 0x30, true, false, &rt,
+                                           out, &len));
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      memcpy(util_dynarray_grow_bytes(&bin, 1, len), out, len);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "transcode failed") << " at " << fail_off;
+      const uint8_t *code = (const uint8_t *)bin.data;
+      const int dlen = agx3d_instr_length(code, bin.size, NULL);
+      ASSERT_EQ(dlen, (int)bin.size);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      ASSERT_GE(agx3_decode(&agx3d_table, code, (unsigned)dlen, AGX3_MN_f32fma,
+                            f),
+                0);
+      EXPECT_EQ(f[10], 2u);
+      EXPECT_EQ(f[25], 2u);
+      EXPECT_EQ(f[26], 2u);
+      EXPECT_EQ(f[42], 1u);
+      EXPECT_EQ(f[59], 1u);
+      EXPECT_EQ(f[30], 1u);
+      EXPECT_EQ(f[34], 0xc0u);
+      EXPECT_EQ(f[51], 0x30u);
+      EXPECT_EQ(f[97 + slot], 1u);
+      ralloc_free(mem);
+   }
+
+   /* Contrasting case: saturated F32 two-immediate FFMA with src.abs has no
+    * two-immediate saturated F32 form on AGX3C/AGX3D, so it must still
+    * materialize the multiplier and compile/transcode cleanly on G18G. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g_two_imm_abs_sat");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *idx = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+      nir_def *x = _nir_build_load_agx(
+         &b, 1, 32, base, idx,
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+      nir_def *res = nir_fsat(&b, nir_ffma(&b, nir_fabs(&b, x),
+                                           nir_imm_float(&b, -0.5f),
+                                           nir_imm_float(&b, 1.0f)));
+      _nir_build_store_agx(
+         &b, res, base, nir_iadd_imm(&b, idx, 4),
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      ASSERT_GT(part.info.main_size, 0u);
+      const uint8_t *bin = (const uint8_t *)part.binary;
+      unsigned f32fma_sat = 0, ldimm_count = 0;
+      size_t off = 0;
+      while (off < part.info.main_size) {
+         const char *name = NULL;
+         const int len = agx3d_instr_length(bin + off, part.info.main_size - off,
+                                            &name);
+         ASSERT_GT(len, 0) << "failed to step AGX3D instr at " << off;
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         if (agx3_decode(&agx3d_table, bin + off, (unsigned)len,
+                         AGX3_MN_f32fma, f) >= 0 &&
+             f[10] == 2 && f[14] == 1)
+            f32fma_sat++;
+         else if (name && strstr(name, "ldimm"))
+            ldimm_count++;
+         off += (size_t)len;
+      }
+      EXPECT_EQ(f32fma_sat, 1u);
+      EXPECT_EQ(ldimm_count, 1u);
+      free(part.binary);
+      ralloc_free(b.shader);
    }
 }
 
