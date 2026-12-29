@@ -40910,3 +40910,101 @@ TEST_F(AGX3PackBinary, AGX3BFragmentFixedGradientStagingAvoidsBank0Conflict)
       EXPECT_FALSE(found_stage0_wait);
    }
 }
+
+/* A shader that reads the depth attachment it writes waits for those reads
+ * before its depth, stencil and coverage operations, which no register
+ * dependency orders behind them. AGX3B carries that wait on an instruction of
+ * its own. AGX3C carries it in the first staging copy of the operation, which
+ * names every result in flight, so only the scoreboard learns of it. */
+TEST_F(AGX3PackBinary, ReadsOfOwnDepthAreWaitedForBeforeZsAndCoverage)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool zs : {false, true}) {
+         SCOPED_TRACE(std::to_string(chip) + (zs ? " zs" : " mask"));
+         std::vector<uint8_t> code[2];
+         unsigned logical[2] = {0, 0}, slots[2] = {0, 0};
+         bool agx3b = false;
+         for (bool reads_own_zs : {false, true}) {
+            SCOPED_TRACE("reads_own_zs " + std::to_string(reads_own_zs));
+            memset(&key, 0, sizeof(key));
+            agx_device_key_set_target(&key.dev, chip);
+            key.fs.nr_samples = 1;
+            key.fs.reads_own_zs = reads_own_zs;
+            agx3b = key.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+            agx_builder *b = builder(key.dev.encoding);
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+            struct agx_vs_schedule schedule = {};
+            b->shader->vs_schedule = &schedule;
+            agx_wait_pix(b, 1);
+
+            agx_index coord = agx_register(12, AGX_SIZE_32);
+            coord.channels_m1 = 1;
+            for (unsigned i = 0; i < 2; ++i) {
+               agx_index dest = agx_register(24 + 8 * i, AGX_SIZE_32);
+               dest.channels_m1 = 3;
+               agx_instr *read = agx_texture_sample_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_AUTO_LOD, 0, false, false, false,
+                  AGX_GATHER_NONE, false);
+               if (i)
+                  read->op = AGX_OPCODE_TEXTURE_LOAD;
+               read->mask = 15;
+            }
+
+            if (zs) {
+               agx_index value = agx_register(
+                  4, key.dev.emit_agx3d ? AGX_SIZE_16 : AGX_SIZE_32);
+               value.channels_m1 = key.dev.emit_agx3d ? 3 : 1;
+               agx_zs_emit_agx3(b, value, 1);
+            } else {
+               agx_sample_mask_agx3(b, agx_register(0, AGX_SIZE_16),
+                                    agx_register(4, AGX_SIZE_32), 0);
+            }
+            agx_stop(b);
+            code[reads_own_zs] = pack(b);
+            ASSERT_FALSE(code[reads_own_zs].empty())
+               << agx3_last_pack_refusal();
+
+            /* The AGX3B fragment packer records no schedule. */
+            const enum agx_opcode emit =
+               zs ? AGX_OPCODE_ZS_EMIT_AGX3 : AGX_OPCODE_SAMPLE_MASK_AGX3;
+            for (unsigned i = 0; i < schedule.count; ++i) {
+               const struct agx_vs_event *e = &schedule.events[i];
+               if (e->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                   e->op == AGX_OPCODE_TEXTURE_LOAD)
+                  slots[reads_own_zs] |= BITFIELD_BIT(e->slot - 1);
+               else if (e->op == emit)
+                  logical[reads_own_zs] = e->wait;
+            }
+         }
+
+         if (!agx3b) {
+            ASSERT_EQ(util_bitcount(slots[1]), 2u);
+            EXPECT_EQ(logical[0] & slots[0], 0u);
+            EXPECT_EQ(logical[1] & slots[1], slots[1]);
+            EXPECT_EQ(code[0], code[1]);
+            continue;
+         }
+
+         /* The carrier of some two of the six slots. */
+         unsigned carriers[2] = {0, 0};
+         for (unsigned first = 0; first < 6; ++first) {
+            for (unsigned second = first + 1; second < 6; ++second) {
+               uint8_t bytes[AGX3_ALU_MAX_LENGTH], length = 0;
+               ASSERT_TRUE(agx3_alu_band_identity_wait(
+                  key.dev.encoding, 0,
+                  BITFIELD_BIT(first) | BITFIELD_BIT(second), bytes, &length));
+               for (unsigned i = 0; i < 2; ++i) {
+                  carriers[i] +=
+                     std::search(code[i].begin(), code[i].end(), bytes,
+                                 bytes + length) != code[i].end();
+               }
+            }
+         }
+         EXPECT_EQ(carriers[0], 0u);
+         EXPECT_EQ(carriers[1], 1u);
+      }
+   }
+}

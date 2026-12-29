@@ -21456,10 +21456,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        nir->info.fs.uses_sample_shading)
       backend_key.fs.inside_sample_loop = true;
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && key)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && key) {
       backend_key.fs.nr_samples = agx_chip_hal300_path(dev->dev.chip)
                                     ? key->fs.m5_position_samples
                                     : key->fs.g17p_samples;
+      backend_key.fs.reads_own_zs = key->fs.zs_self_dep;
+   }
 
    backend_key.fast_compile = fast_compile;
 

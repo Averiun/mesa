@@ -3656,3 +3656,217 @@ TEST_F(G17PMSAAEpilog, SingleSampleSpillBit0HelperPredicateAndA2C)
       }
    }
 }
+
+TEST(G17PMsaaEpilog, FeedbackLoopMaskedDepthWritesPrecedeColour)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "M5 masked depth writes");
+   const unsigned api_mask = 0x03;
+   for (unsigned s = 0; s < 8; ++s) {
+      const unsigned covered = (1u << s) & api_mask;
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, covered, 16),
+                       nir_channel(&b, nir_load_frag_coord(&b), 2),
+                       nir_undef(&b, 1, 16), .base = 1);
+      if (covered)
+         equiv_test_store_pixel(&b, nir_imm_vec4(&b, 1, 0, 0, 1), 0, 0);
+   }
+
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes_after_reads(b.shader));
+   nir_validate_shader(b.shader, "masked depth before colour");
+
+   unsigned at = 0, writes = 0, written_samples = 0;
+   unsigned last_write = 0, first_colour = 0;
+   nir_foreach_instr(instr, nir_start_block(b.impl)) {
+      ++at;
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_store_zs_agx) {
+         ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+         written_samples |= nir_src_as_uint(intr->src[0]);
+         last_write = at;
+         ++writes;
+      } else if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx &&
+                 !first_colour) {
+         first_colour = at;
+      }
+   }
+   EXPECT_EQ(writes, 2u);
+   EXPECT_EQ(written_samples, api_mask);
+   EXPECT_LT(last_write, first_colour);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
+/* Why a read of a feedback loop shader cannot run first. */
+enum class FeedbackRead {
+   Movable,
+   TileValue,
+   Conditional,
+   MemoryWrite,
+   Interlock
+};
+
+/* The unrolled copies of an eight-sample shader that reads the depth attachment
+ * it writes. Each kills, samples, writes its depth and stores its colour. */
+static nir_shader *
+build_feedback_loop_copies(FeedbackRead last)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "feedback loop copies");
+   b.shader->info.writes_memory = last == FeedbackRead::MemoryWrite;
+   b.shader->info.fs.sample_interlock_ordered = last == FeedbackRead::Interlock;
+   nir_def *zero = nir_imm_intN_t(&b, 0, 16);
+
+   for (unsigned s = 0; s < 8; ++s) {
+      nir_def *mask = nir_imm_intN_t(&b, 1u << s, 16);
+      nir_sample_mask_agx(&b, mask, zero);
+
+      nir_def *xy = nir_u2f32(&b, nir_load_pixel_coord(&b));
+      if (s == 7 && last == FeedbackRead::TileValue) {
+         nir_def *tile = equiv_test_load_pixel(&b, 0, 0);
+         xy = nir_fadd(&b, xy, nir_trim_vector(&b, tile, 2));
+      }
+      if (s == 7 && last == FeedbackRead::Conditional)
+         nir_push_if(&b, nir_load_helper_invocation(&b, 1));
+      if (last == FeedbackRead::Interlock)
+         nir_begin_invocation_interlock(&b);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, xy);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      if (last == FeedbackRead::Interlock)
+         nir_end_invocation_interlock(&b);
+      if (s == 7 && last == FeedbackRead::Conditional)
+         nir_pop_if(&b, NULL);
+
+      nir_store_zs_agx(&b, mask, nir_channel(&b, nir_load_frag_coord(&b), 2),
+                       nir_undef(&b, 1, 16), .base = 1);
+
+      equiv_test_store_pixel(&b, nir_imm_vec4(&b, 1, 0, 0, 1), 0, 0);
+   }
+   return b.shader;
+}
+
+/* Where the reads, depth operations and colour accesses of a shader are. */
+struct FeedbackOrder {
+   unsigned reads = 0, first_read = 0, last_read = 0;
+   unsigned first_depth = 0, last_depth = 0, first_colour = 0;
+};
+
+static FeedbackOrder
+feedback_order(nir_shader *s)
+{
+   FeedbackOrder o;
+   unsigned at = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         ++at;
+         const bool read = instr->type == nir_instr_type_tex;
+         bool depth = false, colour = false;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_sample_mask_agx:
+            case nir_intrinsic_store_zs_agx:
+               depth = true;
+               break;
+            case nir_intrinsic_load_local_pixel_agx:
+            case nir_intrinsic_store_local_pixel_agx:
+               colour = true;
+               break;
+            default:
+               break;
+            }
+         }
+         if (read) {
+            o.reads++;
+            o.first_read = o.first_read ? o.first_read : at;
+            o.last_read = at;
+         }
+         if (depth) {
+            o.first_depth = o.first_depth ? o.first_depth : at;
+            o.last_depth = at;
+         }
+         if (colour && !o.first_colour)
+            o.first_colour = at;
+      }
+   }
+   return o;
+}
+
+TEST(G17PMsaaEpilog, FeedbackLoopReadsPrecedeHoistedDepthWrites)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_shader *s = build_feedback_loop_copies(FeedbackRead::Movable);
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes_after_reads(s));
+   nir_validate_shader(s, "reads before depth writes");
+   const FeedbackOrder o = feedback_order(s);
+   EXPECT_EQ(o.reads, 8u);
+   EXPECT_LT(o.last_read, o.first_depth);
+   EXPECT_LT(o.last_depth, o.first_colour);
+   ralloc_free(s);
+   glsl_type_singleton_decref();
+}
+
+TEST(G17PMsaaEpilog, DepthHoistWithoutFeedbackLoopLeavesReadsInPlace)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_shader *s = build_feedback_loop_copies(FeedbackRead::Movable);
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes(s));
+   const FeedbackOrder o = feedback_order(s);
+   EXPECT_EQ(o.reads, 8u);
+   EXPECT_GT(o.first_read, o.last_depth);
+   ralloc_free(s);
+   glsl_type_singleton_decref();
+}
+
+TEST(G17PMsaaEpilog, FeedbackLoopReadThatCannotMoveKeepsDepthWritesInPlace)
+{
+   glsl_type_singleton_init_or_ref();
+   for (FeedbackRead last :
+        {FeedbackRead::TileValue, FeedbackRead::Conditional,
+         FeedbackRead::MemoryWrite, FeedbackRead::Interlock}) {
+      SCOPED_TRACE((int)last);
+      /* Two clones, so that both print the same SSA indices. */
+      nir_shader *copies = build_feedback_loop_copies(last);
+      nir_shader *before = nir_shader_clone(NULL, copies);
+      nir_shader *after = nir_shader_clone(NULL, copies);
+      EXPECT_FALSE(agx_nir_hoist_m5_zs_writes_after_reads(after));
+      EXPECT_STREQ(nir_shader_as_str(after, after),
+                   nir_shader_as_str(before, before));
+      ralloc_free(before);
+      ralloc_free(after);
+      ralloc_free(copies);
+   }
+   glsl_type_singleton_decref();
+}
+
+TEST(G17PMsaaEpilog, M5MaskedDepthWritesPrecedeColour)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "M5 masked depth writes");
+   const unsigned api_mask = 0x03;
+   for (unsigned s = 0; s < 8; ++s) {
+      const unsigned covered = (1u << s) & api_mask;
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, covered, 16),
+                       nir_channel(&b, nir_load_frag_coord(&b), 2),
+                       nir_undef(&b, 1, 16), .base = 1);
+      if (covered)
+         equiv_test_store_pixel(&b, nir_imm_vec4(&b, 1, 0, 0, 1), 0, 0);
+   }
+
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes(b.shader));
+   nir_validate_shader(b.shader, "masked depth before colour");
+   const FeedbackOrder o = feedback_order(b.shader);
+   EXPECT_LT(o.last_depth, o.first_colour);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}

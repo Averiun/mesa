@@ -21493,7 +21493,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    const char *early_z_skip_why = NULL;
    if (agx_chip_native_agx3(dev->dev.chip) && !inline_samples &&
        !uniform_blend && samples == 1 && !ekey->blend.alpha_to_coverage &&
-       ekey->link.write_z && !ekey->link.write_s) {
+       ekey->link.write_z && !ekey->link.write_s &&
+       !shader->g17p_mono_key.fs.reads_own_zs) {
       early_z_candidate = true;
       early_z_hoisted = hk_g17p_hoist_early_depth_write(
          nir, &early_z_slice, &early_z_total, &early_z_tex, &early_z_skip_why);
@@ -21513,7 +21514,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
          NIR_PASS(progress, nir, nir_opt_algebraic);
          NIR_PASS(progress, nir, nir_opt_dce);
       } while (progress);
-      NIR_PASS(_, nir, agx_nir_hoist_g17p_zs_writes);
+      if (shader->g17p_mono_key.fs.reads_own_zs) {
+         NIR_PASS(_, nir, agx_nir_hoist_m5_zs_writes_after_reads);
+      } else {
+         NIR_PASS(_, nir, agx_nir_hoist_m5_zs_writes);
+      }
       NIR_PASS(_, nir, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
       nir->info.fs.uses_sample_shading = false;
    }

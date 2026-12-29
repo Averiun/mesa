@@ -2502,7 +2502,8 @@ if with_tests
       '-Wl,--wrap=agx3_g17p_compute_program_generate',
       '-Wl,--wrap=hk_agx3_g17p_graphics_program_template_generate',
       '-Wl,--wrap=hk_agx3_g17g_basic_graphics_program_generate',
-      '-Wl,--wrap=hk_agx3_g18g_graphics_program_template_generate'])
+      '-Wl,--wrap=hk_agx3_g18g_graphics_program_template_generate',
+      '-Wl,--wrap=agx_compile_shader_nir'])
   test('hk_late_desc_lazy_twin_patch', lazy_twin_patch_test, suite : ['asahi'])
   test('hk_batch_indirect_late_lazy', lazy_twin_patch_test,
     args : ['batched_indirect'], suite : ['asahi'])
