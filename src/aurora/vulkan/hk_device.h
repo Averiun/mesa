@@ -310,6 +310,11 @@ struct hk_device {
     * aliasing. */
    uint64_t image_va_alias_gen;
 
+   /* Monotonic non-zero allocation ID counter for hk_descriptor_set::alloc_id
+    * so submit-time UAB compute image resolution detects freed or reset/reused
+    * descriptor sets even when pool recycling reuses the struct address. */
+   uint64_t next_desc_set_alloc_id;
+
    /* Monotonic atomic counters and active-writer counts tracking updates,
     * copies, frees, and pool resets on UPDATE_AFTER_BIND descriptor sets.
     * Snapshotted when reading UAB descriptors at draw record time and

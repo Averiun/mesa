@@ -8830,6 +8830,7 @@ hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       it->sync.cdm_write_img_bloom = UINT64_MAX;
       it->sync.cdm_img_access_bloom = UINT64_MAX;
       it->sync.cdm_img_access_cmds = 0;
+      it->sync.cdm_access_uab_poisoned = true;
       it->sync.reads_images = true;
       it->sync.writes_images = true;
       if (it == last)
@@ -9049,6 +9050,7 @@ hk_sync_replace_render_into_cs_ex(struct hk_cmd_buffer *cmd,
    cs->sync.cdm_write_img_bloom = UINT64_MAX;
    cs->sync.cdm_img_access_bloom = UINT64_MAX;
    cs->sync.cdm_img_access_cmds = 0;
+   cs->sync.cdm_access_uab_poisoned = true;
    cs->sync.reads_images = true;
    cs->sync.writes_images = true;
    take_skip_fallback(cmd, cs, from);
@@ -9100,6 +9102,7 @@ hk_sync_flushed_fill_subresource(struct hk_cmd_buffer *cmd,
       it->sync.cdm_write_img_bloom = UINT64_MAX;
       it->sync.cdm_img_access_bloom = UINT64_MAX;
       it->sync.cdm_img_access_cmds = 0;
+      it->sync.cdm_access_uab_poisoned = true;
       it->sync.reads_images = true;
       it->sync.writes_images = true;
       if (it == last)
@@ -9123,6 +9126,62 @@ hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
 {
    cmd->sync.epoch++;
    hk_sync_stream_wait(into, dep);
+}
+
+bool
+hk_sync_resolve_cs_access_img_bloom(uint64_t base_bloom,
+                                    const struct hk_sync_uab_set_list *uab_sets,
+                                    uint64_t *bloom_out)
+{
+   if (!bloom_out || base_bloom == UINT64_MAX)
+      return false;
+   if (!uab_sets || uab_sets->count == 0) {
+      if (uab_sets && uab_sets->overflowed)
+         return false;
+      *bloom_out = base_bloom;
+      return true;
+   }
+   if (uab_sets->overflowed || uab_sets->count > HK_SYNC_MAX_UAB_SETS)
+      return false;
+
+   uint64_t resolved = base_bloom;
+   for (uint8_t i = 0; i < uab_sets->count; ++i) {
+      const struct hk_descriptor_set *set = uab_sets->entries[i].set;
+      const uint64_t expected_alloc_id = uab_sets->entries[i].alloc_id;
+      if (!set || !expected_alloc_id)
+         return false;
+
+      const uint64_t g1 =
+         __atomic_load_n(&set->uab_cs_img_gen, __ATOMIC_SEQ_CST);
+      const uint32_t w1 =
+         __atomic_load_n(&set->uab_cs_img_writers, __ATOMIC_SEQ_CST);
+      const uint64_t alloc1 =
+         __atomic_load_n(&set->alloc_id, __ATOMIC_SEQ_CST);
+      if (w1 != 0 || alloc1 != expected_alloc_id)
+         return false;
+      if (!set->layout || set->layout->has_uab_cs_img_update_unused)
+         return false;
+      if (__atomic_load_n(&set->has_alias_fd, __ATOMIC_SEQ_CST) ||
+          __atomic_load_n(&set->uab_cs_img_unsafe, __ATOMIC_SEQ_CST))
+         return false;
+      const uint64_t set_bloom =
+         __atomic_load_n(&set->uab_cs_img_bloom, __ATOMIC_SEQ_CST);
+      const uint64_t alloc2 =
+         __atomic_load_n(&set->alloc_id, __ATOMIC_SEQ_CST);
+      const uint32_t w2 =
+         __atomic_load_n(&set->uab_cs_img_writers, __ATOMIC_SEQ_CST);
+      const uint64_t g2 =
+         __atomic_load_n(&set->uab_cs_img_gen, __ATOMIC_SEQ_CST);
+      if (w2 != 0 || alloc2 != expected_alloc_id || g1 != g2)
+         return false;
+
+      resolved |= set_bloom;
+      if (resolved == UINT64_MAX)
+         return false;
+   }
+
+   *bloom_out = resolved;
+   return true;
 }
 
 void
@@ -9204,6 +9263,33 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
             into->sync.cdm_write_img_bloom = UINT64_MAX;
          else
             into->sync.cdm_write_img_bloom |= from->sync.cdm_write_img_bloom;
+      }
+      const bool uab_cmds_ok =
+         from->sync.cdm_img_access_cmds == from->stats.cmds &&
+         into->sync.cdm_img_access_cmds == into->stats.cmds;
+      const bool into_unknown_non_uab =
+         into->sync.cdm_img_access_bloom == UINT64_MAX &&
+         into->sync.cdm_access_uab_img_sets.count == 0;
+      const bool from_unknown_non_uab =
+         from->sync.cdm_img_access_bloom == UINT64_MAX &&
+         from->sync.cdm_access_uab_img_sets.count == 0;
+      if (from->sync.cdm_access_uab_poisoned ||
+          into->sync.cdm_access_uab_poisoned || !uab_cmds_ok ||
+          into_unknown_non_uab || from_unknown_non_uab) {
+         into->sync.cdm_access_uab_poisoned = true;
+      } else {
+         if (into->sync.cdm_img_access_bloom != UINT64_MAX)
+            into->sync.cdm_access_uab_base_bloom |=
+               into->sync.cdm_img_access_bloom;
+         if (from->sync.cdm_img_access_bloom != UINT64_MAX)
+            into->sync.cdm_access_uab_base_bloom |=
+               from->sync.cdm_img_access_bloom;
+         into->sync.cdm_access_uab_base_bloom |=
+            from->sync.cdm_access_uab_base_bloom;
+         if (into->sync.cdm_access_uab_base_bloom == UINT64_MAX ||
+             !hk_sync_uab_set_list_merge(&into->sync.cdm_access_uab_img_sets,
+                                         &from->sync.cdm_access_uab_img_sets))
+            into->sync.cdm_access_uab_poisoned = true;
       }
       if (from->sync.cdm_img_access_cmds != from->stats.cmds ||
           into->sync.cdm_img_access_cmds != into->stats.cmds) {
@@ -14705,6 +14791,10 @@ hk_sync_build_lead_ts_detached_cb(
              source->cclear.att_only_expose_ranges,
              source->cclear.att_only_expose_count *
                 sizeof(wrapper->cclear.att_only_expose_ranges[0]));
+      memcpy(wrapper->cclear.att_only_expose_flags,
+             source->cclear.att_only_expose_flags,
+             source->cclear.att_only_expose_count *
+                sizeof(wrapper->cclear.att_only_expose_flags[0]));
    }
    wrapper->zclear.wrote_unknown_gen = source->zclear.wrote_unknown_gen;
    memset(&wrapper->sync, 0, sizeof(wrapper->sync));

@@ -2374,7 +2374,7 @@ static void
 hk_dead_clear_cancel_ranges(struct hk_dead_clear_cand *active,
                             unsigned *active_count,
                             const struct hk_cclear_range *ranges,
-                            unsigned start, unsigned end)
+                            const uint8_t *flags, unsigned start, unsigned end)
 {
    if (start >= end || *active_count == 0)
       return;
@@ -2384,15 +2384,108 @@ hk_dead_clear_cancel_ranges(struct hk_dead_clear_cand *active,
       bool hit = false;
       u_foreach_bit(pi, c->remaining_mask) {
          const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
-         if (hk_cclear_ranges_overlap(ranges + start, count, p->lo, p->hi,
-                                      p->meta_lo, p->meta_hi)) {
-            hit = true;
-            break;
+         if (!p->uab_layout_hidden) {
+            if (hk_cclear_ranges_overlap(ranges + start, count, p->lo, p->hi,
+                                         p->meta_lo, p->meta_hi)) {
+               hit = true;
+               break;
+            }
+         } else {
+            for (unsigned r = start; r < end; ++r) {
+               if (flags && !(flags[r] & HK_ATT_EXPOSE_UAB_HIDDEN))
+                  continue;
+               if (hk_cclear_ranges_overlap(&ranges[r], 1, p->lo, p->hi,
+                                            p->meta_lo, p->meta_hi)) {
+                  hit = true;
+                  break;
+               }
+            }
+            if (hit)
+               break;
          }
       }
       if (hit)
          hk_dead_clear_cand_drop(active, active_count, ci);
    }
+}
+
+static bool
+hk_dead_clear_cdm_resolve_uab_access_bloom(const struct hk_cs *cs,
+                                           bool cb_alias_bloom_stale,
+                                           uint64_t *bloom_out)
+{
+   if (!cs || !bloom_out || cb_alias_bloom_stale ||
+       cs->dead_clear_cdm_unknown || cs->compute_attachments.overflowed ||
+       cs->sync.alias_image_render || cs->sync.brl_transition ||
+       (cs->stats.cmds > 0 && (cs->sync.kind & HK_SYNC_XFER)) ||
+       cs->sync.cdm_access_uab_poisoned ||
+       cs->sync.cdm_img_access_cmds != cs->stats.cmds)
+      return false;
+
+   uint64_t base_bloom = UINT64_MAX;
+   if (cs->sync.cdm_img_access_bloom != UINT64_MAX) {
+      base_bloom =
+         cs->sync.cdm_img_access_bloom | cs->sync.cdm_access_uab_base_bloom;
+   } else if (cs->sync.cdm_access_uab_img_sets.count > 0 &&
+              !cs->sync.cdm_access_uab_img_sets.overflowed) {
+      base_bloom = cs->sync.cdm_access_uab_base_bloom;
+   } else {
+      return false;
+   }
+
+   return hk_sync_resolve_cs_access_img_bloom(
+      base_bloom, &cs->sync.cdm_access_uab_img_sets, bloom_out);
+}
+
+static bool
+hk_dead_clear_vdm_may_read_uab_plane(const struct hk_cs *cs,
+                                     const struct hk_dead_clear_plane *p,
+                                     bool has_pm, bool has_sync_img,
+                                     bool cb_alias_bloom_stale)
+{
+   if (!p->att_bloom || p->att_bloom == UINT64_MAX)
+      return true;
+   if (!has_pm && !has_sync_img)
+      return cs->stats.cmds > 0 || cs->gfx_reads_images;
+   if (has_pm && (cs->m5_read_img_view_bloom == UINT64_MAX ||
+                  (cs->m5_read_img_view_bloom & p->att_bloom) != 0))
+      return true;
+   if (has_sync_img) {
+      if (cb_alias_bloom_stale || cs->sync.read_img_bloom == UINT64_MAX ||
+          (cs->sync.read_img_bloom & p->att_bloom) != 0 || cs->sync.vtx_exec ||
+          cs->sync.vtx_img_unsafe ||
+          (cs->sync.vtx_img_bloom & p->att_bloom) != 0)
+         return true;
+   } else if (cs->gfx_reads_images) {
+      return true;
+   }
+   return false;
+}
+
+static bool
+hk_dead_clear_consumer_vdm_may_pre_read_uab_plane(
+   const struct hk_cs *cs, const struct hk_dead_clear_plane *p, bool has_pm,
+   bool has_sync_img, bool cb_alias_bloom_stale)
+{
+   if (!p->att_bloom || p->att_bloom == UINT64_MAX)
+      return true;
+   if (!has_pm && !has_sync_img)
+      return cs->gfx_reads_images;
+   if (has_pm && cs->m5_read_img_view_bloom != UINT64_MAX &&
+       (cs->m5_read_img_view_bloom & p->att_bloom) != 0)
+      return true;
+   if (has_sync_img) {
+      if (cs->sync.vtx_exec || cs->sync.vtx_img_unsafe ||
+          (cs->sync.vtx_img_bloom & p->att_bloom) != 0 ||
+          (cs->sync.vtx_images && cb_alias_bloom_stale))
+         return true;
+      if (cs->sync.read_img_bloom != UINT64_MAX &&
+          (cs->sync.read_img_bloom & p->att_bloom) != 0)
+         return true;
+   } else if (cs->gfx_reads_images) {
+      return true;
+   }
+   return false;
 }
 
 static bool
@@ -2562,6 +2655,9 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
    const uint64_t alias_gen =
       __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
    const bool has_frag_atts = agx_uses_fragment_attachments(&dev->dev);
+   const bool has_pm = hk_pass_merge_supported(dev->dev.chip);
+   const bool has_sync_img =
+      agx_chip_agx3_path(dev->dev.chip) || dev->dev.aurora_v2 != NULL;
    const bool has_split_empty_tiles =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) != 0;
 
@@ -2584,9 +2680,10 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
       }
 
       const struct hk_cclear_state *cc = &cmdbuf->cclear;
-      const bool alias_att_bloom_stale =
-         !has_frag_atts && cmdbuf->sync.used_alias_att_bloom &&
+      const bool cb_alias_bloom_stale =
+         cmdbuf->sync.used_alias_att_bloom &&
          cmdbuf->sync.alias_att_bloom_gen != alias_gen;
+      const bool alias_att_bloom_stale = !has_frag_atts && cb_alias_bloom_stale;
       uint8_t cb_expose_pos = 0;
       uint32_t cb_expose_gen = 0;
       uint8_t cb_sync_pos = 0;
@@ -2609,6 +2706,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          } else if (cs_mark > cb_expose_pos) {
             hk_dead_clear_cancel_ranges(active, &active_count,
                                         cc->att_only_expose_ranges,
+                                        cc->att_only_expose_flags,
                                         cb_expose_pos, cs_mark);
             cb_expose_pos = cs_mark;
          }
@@ -2645,6 +2743,9 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                    cs->compute_attachments.overflowed) {
                   active_count = 0;
                } else {
+                  bool uab_bloom_checked = false;
+                  bool uab_bloom_ok = false;
+                  uint64_t uab_acc_bloom = UINT64_MAX;
                   for (unsigned ci = active_count; ci-- > 0;) {
                      const struct hk_dead_clear_cand *c = &active[ci];
                      bool hit = false;
@@ -2658,6 +2759,20 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                              (c->plane_reach[pi] & HK_CSYNC_COMPUTE) != 0)) {
                            hit = true;
                            break;
+                        }
+                        if (p->uab_layout_hidden) {
+                           if (!uab_bloom_checked) {
+                              uab_bloom_ok =
+                                 hk_dead_clear_cdm_resolve_uab_access_bloom(
+                                    cs, cb_alias_bloom_stale, &uab_acc_bloom);
+                              uab_bloom_checked = true;
+                           }
+                           if (!uab_bloom_ok || !p->att_bloom ||
+                               p->att_bloom == UINT64_MAX ||
+                               (uab_acc_bloom & p->att_bloom) != 0) {
+                              hit = true;
+                              break;
+                           }
                         }
                      }
                      if (hit)
@@ -2724,10 +2839,24 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                   /* Exact consumption does not consult att_bloom. Never
                    * carry an unmatched plane across a stale bloom. */
                   bool conflict = left_mask && alias_att_bloom_stale;
+                  u_foreach_bit(pi, consumed) {
+                     const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
+                     if (p->uab_layout_hidden &&
+                         hk_dead_clear_consumer_vdm_may_pre_read_uab_plane(
+                            cs, p, has_pm, has_sync_img,
+                            cb_alias_bloom_stale)) {
+                        conflict = true;
+                        break;
+                     }
+                  }
                   u_foreach_bit(pi, left_mask) {
+                     const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
                      if (hk_dead_clear_vdm_touches_plane(cs, has_frag_atts,
-                                                         is_fused_prod,
-                                                         &c->dc->planes[pi])) {
+                                                         is_fused_prod, p) ||
+                         (p->uab_layout_hidden &&
+                          hk_dead_clear_vdm_may_read_uab_plane(
+                             cs, p, has_pm, has_sync_img,
+                             cb_alias_bloom_stale))) {
                         conflict = true;
                         break;
                      }
@@ -2768,6 +2897,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
             } else if (dc_mark > cb_expose_pos) {
                hk_dead_clear_cancel_ranges(active, &active_count,
                                            cc->att_only_expose_ranges,
+                                           cc->att_only_expose_flags,
                                            cb_expose_pos, dc_mark);
                cb_expose_pos = dc_mark;
             }
@@ -2824,7 +2954,8 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          active_count = 0;
       } else if (cc->att_only_expose_count > cb_expose_pos) {
          hk_dead_clear_cancel_ranges(active, &active_count,
-                                     cc->att_only_expose_ranges, cb_expose_pos,
+                                     cc->att_only_expose_ranges,
+                                     cc->att_only_expose_flags, cb_expose_pos,
                                      cc->att_only_expose_count);
       }
       if (cc->sync_event_overflow_gen > cb_sync_gen) {
@@ -16558,9 +16689,11 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                cmd->cclear.att_only_expose_all_gen++;
                break;
             }
-            cmd->cclear
-               .att_only_expose_ranges[cmd->cclear.att_only_expose_count++] =
+            const uint8_t dst_idx = cmd->cclear.att_only_expose_count++;
+            cmd->cclear.att_only_expose_ranges[dst_idx] =
                source->cclear.att_only_expose_ranges[r_exp];
+            cmd->cclear.att_only_expose_flags[dst_idx] =
+               source->cclear.att_only_expose_flags[r_exp];
          }
          if (members[idx].empty) {
             run_has_empty = true;
@@ -18935,6 +19068,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_indirect = pre->sync.vtx_indirect;
             dst->sync.reads_images = pre->sync.reads_images;
             dst->sync.writes_images = pre->sync.writes_images;
+            dst->sync.cdm_access_uab_poisoned = true;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
             dst->sync.indirect_vdm_pre_gfx = pre->sync.indirect_vdm_pre_gfx;
@@ -19006,6 +19140,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.heap_reset_only = post->sync.heap_reset_only;
             dst->sync.reads_images = post->sync.reads_images;
             dst->sync.writes_images = post->sync.writes_images;
+            dst->sync.cdm_access_uab_poisoned = true;
             dst->sync.xfer_img_bloom = post->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = post->sync.dep[sq].prior;

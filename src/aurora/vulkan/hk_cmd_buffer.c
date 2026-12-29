@@ -4827,10 +4827,15 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    const bool saved_retain = cmd->state.deferred_clear_compute_retain;
    const bool saved_bloom_valid = cmd->state.deferred_clear_compute_bloom_valid;
    const uint64_t saved_bloom = cmd->state.deferred_clear_compute_bloom;
+   const bool saved_uab_ok = cmd->state.deferred_clear_compute_bloom_uab_ok;
+   const uint64_t saved_uab_base =
+      cmd->state.deferred_clear_compute_bloom_uab_base;
    if (!cmd->g17p_storage.barrier_buf_alias_flush) {
       cmd->state.deferred_clear_compute_retain = true;
       cmd->state.deferred_clear_compute_bloom_valid = true;
       cmd->state.deferred_clear_compute_bloom = 0;
+      cmd->state.deferred_clear_compute_bloom_uab_ok = false;
+      cmd->state.deferred_clear_compute_bloom_uab_base = 0;
    }
 
    /* The clears get streams of their own, which wait on the transition's
@@ -4934,6 +4939,8 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    cmd->state.deferred_clear_compute_retain = saved_retain;
    cmd->state.deferred_clear_compute_bloom_valid = saved_bloom_valid;
    cmd->state.deferred_clear_compute_bloom = saved_bloom;
+   cmd->state.deferred_clear_compute_bloom_uab_ok = saved_uab_ok;
+   cmd->state.deferred_clear_compute_bloom_uab_base = saved_uab_base;
 }
 
 /* An empty-source UNDEFINED -> TRANSFER_DST_OPTIMAL image layout transition
@@ -20854,6 +20861,13 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
 
    const unsigned count = cmd->state.deferred_clear_count;
    const uint64_t cs_bloom = hk_deferred_clear_active_compute_bloom(cmd);
+   const bool uab_ok = cmd->state.deferred_clear_compute_bloom_valid &&
+                       cs_bloom == UINT64_MAX &&
+                       cmd->state.deferred_clear_compute_bloom_uab_ok &&
+                       cmd->state.deferred_clear_compute_bloom_uab_base !=
+                          UINT64_MAX;
+   const uint64_t uab_base =
+      uab_ok ? cmd->state.deferred_clear_compute_bloom_uab_base : UINT64_MAX;
    bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
    for (unsigned i = 0; i < count; ++i) {
       if (!hk_deferred_clear_can_retain_across_compute_bloom(
@@ -20871,18 +20885,225 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
       }
    }
 
+   /* When the active compute dispatch only failed closed because of eligible
+    * compute UPDATE_AFTER_BIND descriptor sets, keep eligible layout-hidden
+    * clear-only VDMs instead of replacing them with compute fills. Remove
+    * their entries from cmd->state.deferred_clear[] (feeding hk_cclear/zclear
+    * just like a flushed kept VDM) and mark their dead_clear planes
+    * uab_layout_hidden so submit-time selection checks the resolved UAB
+    * compute blooms before stripping the VDM. */
+   bool uab_keep[HK_MAX_DEFERRED_CLEARS] = {false};
+   if (uab_ok && !cmd->sync.in_pass && !vk_command_buffer_has_error(&cmd->vk)) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      for (unsigned i = 0; i < count; ++i) {
+         if (!flush[i] || uab_keep[i])
+            continue;
+         struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
+         if (!vdm || !hk_dead_clear_cs_eligible(vdm))
+            continue;
+
+         bool group_ok = true;
+         unsigned sib_plane_count = 0;
+         for (unsigned j = 0; j < count; ++j) {
+            const struct hk_deferred_clear *e = &cmd->state.deferred_clear[j];
+            if (e->vdm_cs != vdm)
+               continue;
+            if (e->zclear_tainted || e->base_mip_level != 0 ||
+                e->general_layout || !(e->layout_hidden || e->att_layout_only) ||
+                !hk_deferred_clear_can_retain_across_compute_bloom(cmd, e,
+                                                                   uab_base)) {
+               group_ok = false;
+               break;
+            }
+            if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+               if (e->cclear_exposed) {
+                  group_ok = false;
+                  break;
+               }
+               sib_plane_count++;
+            } else {
+               if (e->zclear_exposed) {
+                  group_ok = false;
+                  break;
+               }
+               const VkImageAspectFlags ds_aspects =
+                  e->aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                                VK_IMAGE_ASPECT_STENCIL_BIT);
+               if (!ds_aspects) {
+                  group_ok = false;
+                  break;
+               }
+               sib_plane_count += util_bitcount(ds_aspects);
+            }
+         }
+         if (!group_ok || sib_plane_count == 0 ||
+             sib_plane_count > HK_DEAD_CLEAR_MAX_PLANES)
+            continue;
+
+         struct hk_dead_clear_info *dc = vdm->dead_clear;
+         if (dc) {
+            if (dc->plane_count != sib_plane_count)
+               continue;
+            bool planes_ok = true;
+            for (unsigned pi = 0; pi < dc->plane_count; ++pi) {
+               struct hk_dead_clear_plane *p = &dc->planes[pi];
+               if (p->general_layout) {
+                  planes_ok = false;
+                  break;
+               }
+               if (!p->att_bloom && p->image)
+                  p->att_bloom = hk_image_att_bloom(&p->image->vk);
+               if (!p->att_bloom || p->att_bloom == UINT64_MAX) {
+                  planes_ok = false;
+                  break;
+               }
+            }
+            if (!planes_ok)
+               continue;
+            for (unsigned pi = 0; pi < dc->plane_count; ++pi) {
+               dc->planes[pi].uab_layout_hidden = true;
+               dc->planes[pi].general_layout = false;
+            }
+         } else {
+            struct hk_dead_clear_plane planes[HK_DEAD_CLEAR_MAX_PLANES];
+            unsigned pcount = 0;
+            bool built_ok = true;
+            for (unsigned j = 0; j < count && built_ok; ++j) {
+               const struct hk_deferred_clear *e = &cmd->state.deferred_clear[j];
+               if (e->vdm_cs != vdm)
+                  continue;
+               if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+                  const VkFormat view_fmt =
+                     e->format != VK_FORMAT_UNDEFINED ? e->format
+                                                      : e->image->vk.format;
+                  if (pcount >= HK_DEAD_CLEAR_MAX_PLANES ||
+                      !hk_dead_clear_plane_init_color(
+                         dev, e->image, e->base_array_layer,
+                         hk_format_to_pipe_format(view_fmt), &e->value.color,
+                         e->cclear_alias_gen, e->cclear_alias_gen_valid,
+                         &planes[pcount])) {
+                     built_ok = false;
+                     break;
+                  }
+                  planes[pcount].uab_layout_hidden = true;
+                  planes[pcount].general_layout = false;
+                  planes[pcount].storage_capable =
+                     e->image->vk.usage == 0 ||
+                     (e->image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+                  if (!planes[pcount].att_bloom ||
+                      planes[pcount].att_bloom == UINT64_MAX) {
+                     built_ok = false;
+                     break;
+                  }
+                  pcount++;
+               } else {
+                  if (e->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                     if (pcount >= HK_DEAD_CLEAR_MAX_PLANES ||
+                         !hk_dead_clear_plane_init_zs(
+                            dev, e->image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                            e->base_array_layer, &e->value.depthStencil,
+                            e->cclear_alias_gen, e->cclear_alias_gen_valid,
+                            &planes[pcount])) {
+                        built_ok = false;
+                        break;
+                     }
+                     planes[pcount].uab_layout_hidden = true;
+                     planes[pcount].general_layout = false;
+                     planes[pcount].storage_capable =
+                        e->image->vk.usage == 0 ||
+                        (e->image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+                     if (!planes[pcount].att_bloom ||
+                         planes[pcount].att_bloom == UINT64_MAX) {
+                        built_ok = false;
+                        break;
+                     }
+                     pcount++;
+                  }
+                  if (e->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+                     if (pcount >= HK_DEAD_CLEAR_MAX_PLANES ||
+                         !hk_dead_clear_plane_init_zs(
+                            dev, e->image, VK_IMAGE_ASPECT_STENCIL_BIT,
+                            e->base_array_layer, &e->value.depthStencil,
+                            e->cclear_alias_gen, e->cclear_alias_gen_valid,
+                            &planes[pcount])) {
+                        built_ok = false;
+                        break;
+                     }
+                     planes[pcount].uab_layout_hidden = true;
+                     planes[pcount].general_layout = false;
+                     planes[pcount].storage_capable =
+                        e->image->vk.usage == 0 ||
+                        (e->image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+                     if (!planes[pcount].att_bloom ||
+                         planes[pcount].att_bloom == UINT64_MAX) {
+                        built_ok = false;
+                        break;
+                     }
+                     pcount++;
+                  }
+               }
+            }
+            if (!built_ok || pcount == 0)
+               continue;
+            dc = hk_dead_clear_add(cmd);
+            if (!dc)
+               continue;
+            dc->plane_count = pcount;
+            dc->att_only_expose_mark = vdm->att_only_expose_mark;
+            dc->att_only_expose_gen = vdm->att_only_expose_gen;
+            dc->sync_event_mark = vdm->sync_event_mark;
+            dc->sync_event_overflow_gen = vdm->sync_event_overflow_gen;
+            dc->zclear_unknown_gen = vdm->zclear_unknown_gen;
+            memcpy(dc->planes, planes, pcount * sizeof(planes[0]));
+            vdm->dead_clear = dc;
+         }
+
+         for (unsigned j = 0; j < count; ++j) {
+            if (cmd->state.deferred_clear[j].vdm_cs == vdm) {
+               flush[j] = false;
+               uab_keep[j] = true;
+            }
+         }
+      }
+   }
+
    if (!cmd->sync.in_pass)
       hk_unkeep_deferred_clear_vdms_masked(cmd, flush);
 
    struct hk_deferred_clear to_flush[HK_MAX_DEFERRED_CLEARS];
-   unsigned flush_count = 0, kept = 0;
+   struct hk_deferred_clear uab_kept[HK_MAX_DEFERRED_CLEARS];
+   unsigned flush_count = 0, uab_kept_count = 0, kept = 0;
    for (unsigned i = 0; i < count; ++i) {
       if (flush[i])
          to_flush[flush_count++] = cmd->state.deferred_clear[i];
+      else if (uab_keep[i])
+         uab_kept[uab_kept_count++] = cmd->state.deferred_clear[i];
       else
          cmd->state.deferred_clear[kept++] = cmd->state.deferred_clear[i];
    }
    cmd->state.deferred_clear_count = kept;
+
+   for (unsigned i = 0; i < uab_kept_count; ++i) {
+      const struct hk_deferred_clear *e = &uab_kept[i];
+      const enum pipe_format clear_fmt =
+         (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+          e->format != VK_FORMAT_UNDEFINED)
+            ? vk_format_to_pipe_format(e->format)
+            : PIPE_FORMAT_NONE;
+      if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+         hk_cclear_note_clear_layer_sync(
+            cmd, e->image, e->base_array_layer, clear_fmt, &e->value.color,
+            e->cclear_exposed, e->layout_hidden, e->sync_reach,
+            e->cclear_hidden_shader, e->cclear_alias_gen,
+            e->cclear_alias_gen_valid);
+      } else {
+         hk_zclear_note_clear_aspect_sync(
+            cmd, e->image, e->aspects, e->base_array_layer, 1,
+            &e->value.depthStencil, e->zclear_exposed, e->layout_hidden,
+            e->sync_reach, e->zclear_hidden_shader, e->cclear_alias_gen,
+            e->cclear_alias_gen_valid);
+      }
+   }
 
    bool any_cdm_fill = false;
    for (unsigned i = 0; i < flush_count; ++i)

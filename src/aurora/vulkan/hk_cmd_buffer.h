@@ -6972,6 +6972,8 @@ struct hk_cmd_buffer {
        * (UINT64_MAX = fail closed; invalid = fail closed to UINT64_MAX). */
       bool deferred_clear_compute_bloom_valid;
       uint64_t deferred_clear_compute_bloom;
+      bool deferred_clear_compute_bloom_uab_ok;
+      uint64_t deferred_clear_compute_bloom_uab_base;
       /* Recording a coalesced multi-attachment empty clear render pass: keep
        * its VDM render intact in hk_optimize_empty_vdm(). */
       bool coalescing_clear_vdm;
@@ -8102,6 +8104,124 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
    *write_bloom_out = write_bloom;
 }
 
+/* Variant of hk_cs_compute_image_blooms() that also checks whether an
+ * access_bloom == UINT64_MAX result is solely due to eligible compute
+ * UPDATE_AFTER_BIND descriptor sets. When true, *uab_ok_out is set to true,
+ * *uab_base_out holds the exact union of non-UAB set blooms, and uab_sets_out
+ * (if non-NULL) receives the eligible UAB sets to resolve at submit time. */
+static inline void
+hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
+                               const struct hk_shader *s,
+                               const struct hk_linked_shader *linked,
+                               bool writes_images, bool accesses_images,
+                               uint64_t *access_bloom_out,
+                               uint64_t *write_bloom_out, bool *uab_ok_out,
+                               uint64_t *uab_base_out,
+                               struct hk_sync_uab_set_list *uab_sets_out)
+{
+   hk_cs_compute_image_blooms(cmd, s, linked, writes_images, accesses_images,
+                              access_bloom_out, write_bloom_out);
+   if (uab_ok_out)
+      *uab_ok_out = false;
+   if (uab_base_out)
+      *uab_base_out = *access_bloom_out;
+   if (uab_sets_out)
+      memset(uab_sets_out, 0, sizeof(*uab_sets_out));
+
+   if (*access_bloom_out != UINT64_MAX || (!accesses_images && !writes_images))
+      return;
+
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
+       desc->buffer_active != 0)
+      return;
+
+   const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   const uint32_t read_sets =
+      accesses_images
+         ? (s->info.img_read_sets_mask ? (uint32_t)s->info.img_read_sets_mask
+                                       : all_sets)
+         : 0;
+   const uint32_t write_sets =
+      writes_images
+         ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
+                                        : all_sets)
+         : 0;
+   uint32_t active_sets =
+      (desc->bound_sets_mask | desc->push_active) & (read_sets | write_sets);
+   if (!active_sets)
+      return;
+
+   struct hk_sync_uab_set_list local_sets = {0};
+   uint64_t base_bloom = 0;
+   u_foreach_bit(idx, active_sets) {
+      const uint32_t bit = BITFIELD_BIT(idx);
+      const bool want_read = (read_sets & bit) != 0;
+      const bool want_write = (write_sets & bit) != 0;
+      if (!want_read && !want_write)
+         continue;
+      if (desc->push_active & bit) {
+         const struct hk_push_descriptor_set *push = desc->push[idx];
+         if (!push || push->cs_img_alias_state != HK_VS_IMG_ALIAS_NONE)
+            return;
+         if (want_read) {
+            if (push->cs_img_unsafe)
+               return;
+            base_bloom |= push->cs_img_bloom;
+         }
+         if (want_write) {
+            if (push->cs_storage_img_unsafe)
+               return;
+            base_bloom |= push->cs_storage_img_bloom;
+         }
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[idx];
+         if (!set || !set->layout)
+            return;
+         if (set->layout->has_uab_cs_images) {
+            if (set->layout->has_uab_cs_img_update_unused)
+               return;
+            const uint64_t alloc_id =
+               __atomic_load_n(&set->alloc_id, __ATOMIC_SEQ_CST);
+            if (!alloc_id ||
+                __atomic_load_n(&set->has_alias_fd, __ATOMIC_SEQ_CST) ||
+                __atomic_load_n(&set->uab_cs_img_unsafe, __ATOMIC_SEQ_CST))
+               return;
+            if (!hk_sync_uab_set_list_add(&local_sets, set, alloc_id))
+               return;
+         } else {
+            if (__atomic_load_n(&set->cs_img_alias_state, __ATOMIC_ACQUIRE) !=
+                HK_VS_IMG_ALIAS_NONE)
+               return;
+            if (want_read) {
+               if (__atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
+                  return;
+               base_bloom |=
+                  __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
+            }
+            if (want_write) {
+               if (__atomic_load_n(&set->cs_storage_img_unsafe,
+                                   __ATOMIC_RELAXED))
+                  return;
+               base_bloom |= __atomic_load_n(&set->cs_storage_img_bloom,
+                                             __ATOMIC_RELAXED);
+            }
+         }
+      }
+   }
+
+   if (local_sets.count == 0 || base_bloom == UINT64_MAX)
+      return;
+
+   if (uab_ok_out)
+      *uab_ok_out = true;
+   if (uab_base_out)
+      *uab_base_out = base_bloom;
+   if (uab_sets_out)
+      *uab_sets_out = local_sets;
+}
+
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
  * deferred its visibility flush and this dispatch consumes images/texels/
  * indirect/meta, or consumes ray traversal after an unflushed AS build in the
@@ -8133,9 +8253,14 @@ hk_deferred_clear_active_compute_bloom(const struct hk_cmd_buffer *cmd)
  * compute image layouts, unsafe/aliasing descriptors, or empty blooms on
  * image-accessing shaders. */
 static inline uint64_t
-hk_deferred_clear_compute_dispatch_bloom(const struct hk_cmd_buffer *cmd,
-                                         const struct hk_shader *s)
+hk_deferred_clear_compute_dispatch_bloom_deferred(
+   const struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   bool *uab_ok_out, uint64_t *uab_base_out)
 {
+   if (uab_ok_out)
+      *uab_ok_out = false;
+   if (uab_base_out)
+      *uab_base_out = UINT64_MAX;
    if (!cmd || !s || cmd->in_meta || cmd->sync.xfer_depth ||
        s->info.stage != MESA_SHADER_COMPUTE ||
        cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 ||
@@ -8154,9 +8279,17 @@ hk_deferred_clear_compute_dispatch_bloom(const struct hk_cmd_buffer *cmd,
 
    uint64_t access_bloom = UINT64_MAX;
    uint64_t write_bloom = UINT64_MAX;
-   hk_cs_compute_image_blooms(cmd, s, NULL, writes_images, accesses_images,
-                              &access_bloom, &write_bloom);
+   hk_cs_compute_image_blooms_uab(cmd, s, NULL, writes_images, accesses_images,
+                                  &access_bloom, &write_bloom, uab_ok_out,
+                                  uab_base_out, NULL);
    return access_bloom;
+}
+
+static inline uint64_t
+hk_deferred_clear_compute_dispatch_bloom(const struct hk_cmd_buffer *cmd,
+                                         const struct hk_shader *s)
+{
+   return hk_deferred_clear_compute_dispatch_bloom_deferred(cmd, s, NULL, NULL);
 }
 bool hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
                                           const struct hk_cs *cs,
