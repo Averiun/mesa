@@ -1916,19 +1916,18 @@ movable_read_source(nir_src *src, void *data)
    return true;
 }
 
-/* Move all texture reads with their sources in order if they can all move. */
-static void
+/* Move all texture reads with their sources, in order. Return false, with
+ * nothing moved, if one of them cannot move. */
+static bool
 move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
 {
-   /* A read may see what the shader itself writes to memory. */
+   /* A read may see what the shader itself writes to memory, and it must stay
+    * inside the application's interlock. */
    const shader_info *info = &impl->function->shader->info;
-   if (info->writes_memory)
-      return;
-
-   /* Keep texture reads inside the application's interlock. */
-   if (info->fs.pixel_interlock_ordered || info->fs.pixel_interlock_unordered ||
-       info->fs.sample_interlock_ordered || info->fs.sample_interlock_unordered)
-      return;
+   const bool pinned =
+      info->writes_memory || info->fs.pixel_interlock_ordered ||
+      info->fs.pixel_interlock_unordered || info->fs.sample_interlock_ordered ||
+      info->fs.sample_interlock_unordered;
 
    struct movable_read_state state = {
       .impl = impl,
@@ -1942,7 +1941,7 @@ move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
          if (!movable || instr->type != nir_instr_type_tex)
             continue;
 
-         movable = agx_block_runs_once(impl, block) &&
+         movable = !pinned && agx_block_runs_once(impl, block) &&
                    nir_foreach_src(instr, movable_read_source, &state);
          util_dynarray_append(&reads, instr);
       }
@@ -1953,6 +1952,7 @@ move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
    }
    util_dynarray_fini(&reads);
    _mesa_set_destroy(state.checked, NULL);
+   return movable;
 }
 
 /*
@@ -1971,7 +1971,8 @@ move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
  * (agx_nir_hoist_m5_zs_writes).
  *
  * With `reads_first`, the shader may read the attachment it writes: its reads
- * go ahead of every depth operation that moves here.
+ * go ahead of every depth operation that moves here. If they cannot, nothing
+ * moves, so that no depth write passes a read.
  */
 static bool
 hoist_zs_writes(nir_shader *shader, bool interleave_depth, bool reads_first)
@@ -2068,8 +2069,10 @@ hoist_zs_writes(nir_shader *shader, bool interleave_depth, bool reads_first)
       .cursor = nir_before_impl(impl),
       .moved = _mesa_pointer_set_create(NULL),
    };
-   if (reads_first)
-      move_reads_first(impl, &state);
+   if (reads_first && !move_reads_first(impl, &state)) {
+      _mesa_set_destroy(state.moved, NULL);
+      return nir_progress(progress, impl, nir_metadata_control_flow);
+   }
    nir_def *affected = NULL, *surviving = NULL;
    for (unsigned k = 0; k < kill_count; ++k) {
       nir_foreach_src(&kills[k]->instr, move_zs_source, &state);

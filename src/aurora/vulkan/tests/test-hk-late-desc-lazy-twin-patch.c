@@ -161,6 +161,7 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
 /* The fragment program that the draw-time link merged, while asked for. */
 static bool capture_merged_fs;
 static nir_shader *merged_fs;
+static bool merged_compiled;
 
 bool __real_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                                    struct agx_shader_part *out);
@@ -171,11 +172,17 @@ bool
 __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                               struct agx_shader_part *out)
 {
-   if (capture_merged_fs && nir->info.stage == MESA_SHADER_FRAGMENT) {
+   const bool capture =
+      capture_merged_fs && nir->info.stage == MESA_SHADER_FRAGMENT;
+   if (capture) {
       CHECK(!merged_fs && key->fs.reads_own_zs);
       merged_fs = nir_shader_clone(NULL, nir);
    }
-   return __real_agx_compile_shader_nir(nir, key, out);
+   const bool compiled = __real_agx_compile_shader_nir(nir, key, out);
+   if (capture) {
+      merged_compiled = compiled;
+   }
+   return compiled;
 }
 
 /* What the last generated vertex [0] and fragment [1] programs load. */
@@ -3058,9 +3065,10 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    free(f);
 }
 
-/* Write the texel of this sample, as a feedback loop reads its own depth. */
+/* Write the texel of this sample, as a feedback loop reads its own depth. With
+ * `conditional`, only some pixels read it, so the read cannot run first. */
 static nir_shader *
-build_sample_fetch_fragment_shader(void)
+build_sample_fetch_fragment_shader(bool conditional)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "feedback loop fs");
@@ -3080,22 +3088,31 @@ build_sample_fetch_fragment_shader(void)
    nir_def *coord =
       nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
    nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_def *none = nir_imm_vec4(&b, 0, 0, 0, 0);
+   if (conditional)
+      nir_push_if(&b, nir_ilt_imm(&b, nir_channel(&b, coord, 0), 8));
    nir_def *texel =
       nir_txf_ms(&b, coord, nir_load_sample_id(&b), .texture_deref = deref);
+   if (conditional) {
+      nir_pop_if(&b, NULL);
+      texel = nir_if_phi(&b, texel, none);
+   }
    nir_store_var(&b, out, texel, 0xf);
    return b.shader;
 }
 
 /* The program that M5 merges for eight shaded samples of six targets is one
  * schedule for every sample, so all of them must read the attachment before
- * any of them writes it, and no colour may be accessed before that. */
+ * any of them writes it, and no colour may be accessed before that. With a
+ * read that cannot run first, each sample still reads before its own write. */
 static void
-test_m5_inline_feedback_loop_read_order(bool blend)
+test_m5_inline_feedback_loop_read_order(enum agx_chip chip, bool blend,
+                                        bool conditional)
 {
    const unsigned rt_count = 6, samples = 8;
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
-   fixture_init(f, AGX_CHIP_G17S);
+   fixture_init(f, chip);
 
    struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
       &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
@@ -3107,7 +3124,7 @@ test_m5_inline_feedback_loop_read_order(bool blend)
       compile_stage(&f->dev, MESA_SHADER_VERTEX,
                     build_sampled_2d_vertex_shader(), 1, layouts);
    nir_shader *fs_nir =
-      use_uniform_constants(build_sample_fetch_fragment_shader());
+      use_uniform_constants(build_sample_fetch_fragment_shader(conditional));
    fs_nir->info.fs.uses_sample_shading = true;
    broadcast_colour(fs_nir, rt_count);
    struct hk_api_shader *fs_api =
@@ -3125,10 +3142,12 @@ test_m5_inline_feedback_loop_read_order(bool blend)
                            &fs_key);
    capture_merged_fs = false;
 
-   CHECK(merged_fs);
+   CHECK(merged_fs && merged_compiled);
+   merged_compiled = false;
    unsigned index = 0, reads = 0, writes = 0;
    unsigned last_read = 0, first_write = 0, last_write = 0, first_colour = 0;
    unsigned target_loads = 0;
+   bool read_before_own_write = true;
    nir_foreach_block(block, nir_shader_get_entrypoint(merged_fs)) {
       nir_foreach_instr(instr, block) {
          ++index;
@@ -3140,6 +3159,7 @@ test_m5_inline_feedback_loop_read_order(bool blend)
             continue;
          switch (nir_instr_as_intrinsic(instr)->intrinsic) {
          case nir_intrinsic_store_zs_agx:
+            read_before_own_write &= reads > writes;
             first_write = writes++ ? first_write : index;
             last_write = index;
             break;
@@ -3157,15 +3177,19 @@ test_m5_inline_feedback_loop_read_order(bool blend)
       }
    }
    fprintf(stderr,
-           "M5 merged feedback loop%s: %u reads, last at %u; %u depth writes "
+           "M5 merged feedback loop%s%s: %u reads, last at %u; %u depth writes "
            "at %u..%u; %u target loads, first colour access at %u\n",
+           conditional ? " with a conditional read" : "",
            blend ? " with blending" : "", reads, last_read, writes, first_write,
            last_write, target_loads, first_colour);
    CHECK(reads == samples && writes == samples && first_colour);
    /* Blending loads the spilled targets, and those loads stay where they are. */
    CHECK(!target_loads == !blend);
-   CHECK(last_read < first_write);
-   CHECK(last_write < first_colour);
+   CHECK(read_before_own_write);
+   if (!conditional) {
+      CHECK(last_read < first_write);
+      CHECK(last_write < first_colour);
+   }
 
    ralloc_free(merged_fs);
    merged_fs = NULL;
@@ -7175,8 +7199,10 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
-   test_m5_inline_feedback_loop_read_order(false);
-   test_m5_inline_feedback_loop_read_order(true);
+   for (unsigned i = 0; i < 4; ++i) {
+      test_m5_inline_feedback_loop_read_order(AGX_CHIP_G17S, i & 1, i & 2);
+      test_m5_inline_feedback_loop_read_order(AGX_CHIP_G17G, i & 1, i & 2);
+   }
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G15G);
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G16G);
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G17P);

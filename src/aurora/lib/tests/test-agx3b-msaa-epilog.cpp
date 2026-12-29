@@ -3827,7 +3827,7 @@ TEST(G17PMsaaEpilog, DepthHoistWithoutFeedbackLoopLeavesReadsInPlace)
    glsl_type_singleton_decref();
 }
 
-TEST(G17PMsaaEpilog, FeedbackLoopReadThatCannotMoveKeepsEveryReadInPlace)
+TEST(G17PMsaaEpilog, FeedbackLoopReadThatCannotMoveKeepsDepthWritesInPlace)
 {
    glsl_type_singleton_init_or_ref();
    for (FeedbackRead last :
@@ -3836,14 +3836,13 @@ TEST(G17PMsaaEpilog, FeedbackLoopReadThatCannotMoveKeepsEveryReadInPlace)
       SCOPED_TRACE((int)last);
       /* Two clones, so that both print the same SSA indices. */
       nir_shader *copies = build_feedback_loop_copies(last);
-      nir_shader *plain = nir_shader_clone(NULL, copies);
-      nir_shader *feedback = nir_shader_clone(NULL, copies);
-      ASSERT_TRUE(agx_nir_hoist_m5_zs_writes(plain));
-      ASSERT_TRUE(agx_nir_hoist_m5_zs_writes_after_reads(feedback));
-      EXPECT_STREQ(nir_shader_as_str(feedback, feedback),
-                   nir_shader_as_str(plain, plain));
-      ralloc_free(plain);
-      ralloc_free(feedback);
+      nir_shader *before = nir_shader_clone(NULL, copies);
+      nir_shader *after = nir_shader_clone(NULL, copies);
+      EXPECT_FALSE(agx_nir_hoist_m5_zs_writes_after_reads(after));
+      EXPECT_STREQ(nir_shader_as_str(after, after),
+                   nir_shader_as_str(before, before));
+      ralloc_free(before);
+      ralloc_free(after);
       ralloc_free(copies);
    }
    glsl_type_singleton_decref();
