@@ -11451,6 +11451,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
                                      agx_g17p_coerce_f32_src(b, s1));
          mul->no_contraction = nir_alu_instr_no_contract(instr) ||
                                nir_alu_instr_is_exact(instr);
+         mul->no_reassoc = (instr->fp_math_ctrl &
+                            (nir_fp_no_reassoc | nir_fp_no_transform |
+                             nir_fp_preserve_inf | nir_fp_preserve_nan)) != 0;
          return mul;
       }
 
@@ -11466,6 +11469,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
                                      agx_g17p_coerce_f32_src(b, s2));
          fma->no_contraction = nir_alu_instr_no_contract(instr) ||
                                nir_alu_instr_is_exact(instr);
+         fma->no_reassoc = (instr->fp_math_ctrl &
+                            (nir_fp_no_reassoc | nir_fp_no_transform |
+                             nir_fp_preserve_inf | nir_fp_preserve_nan)) != 0;
          return fma;
       }
 
@@ -26951,7 +26957,7 @@ agx_emit_normflt_u8_pair(agx_context *ctx, agx_index half_src,
                          const uint32_t *uses, const bool *narrow_bad,
                          const bool *has_f16_chain_use,
                          agx_index *narrow_remap, unsigned nalloc,
-                         bool *any_narrow)
+                         bool *any_narrow, bool *any_f32_pair)
 {
    agx_builder b = agx_init_builder(ctx, agx_before_instr(anchor));
    const unsigned lo_v = lo->dest[0].value;
@@ -27015,6 +27021,8 @@ agx_emit_normflt_u8_pair(agx_context *ctx, agx_index half_src,
       agx_builder bhi = agx_init_builder(ctx, agx_before_instr(hi));
       agx_fmul_to(&bhi, hi->dest[0], lanes[1], scale);
       agx_remove_instruction(hi);
+
+      *any_f32_pair = true;
    }
 }
 
@@ -27211,6 +27219,330 @@ agx_loops_accumulate_on_f16_pipe(agx_context *ctx, const bool *in_loop,
    return f16 > f32;
 }
 
+static bool
+agx_normflt_is_scale_255(agx_index idx, const bool *is_mov_imm,
+                         const uint64_t *mov_imm_val, unsigned nalloc)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 ||
+       agx_channels(idx) != 1 || idx.value >= nalloc ||
+       !is_mov_imm[idx.value])
+      return false;
+
+   float f = uif((uint32_t)mov_imm_val[idx.value]);
+   if (idx.abs)
+      f = fabsf(f);
+   if (idx.neg)
+      f = -f;
+   return f == 255.0f;
+}
+
+/* Whether a scale operand is provably bounded well below FLT_MAX / 255.0f so
+ * multiplying it by 255.0f cannot introduce overflow when the scale is finite. */
+static bool
+agx_normflt_scale_bounded(agx_index idx, agx_instr *const *def_instr,
+                          const bool *is_mov_imm, const uint64_t *mov_imm_val,
+                          unsigned nalloc, unsigned depth)
+{
+   if (idx.type == AGX_INDEX_IMMEDIATE)
+      return true;
+   if (idx.type != AGX_INDEX_NORMAL || agx_channels(idx) != 1 ||
+       idx.value >= nalloc)
+      return false;
+   if (idx.size == AGX_SIZE_16)
+      return true;
+   if (idx.size != AGX_SIZE_32)
+      return false;
+   if (is_mov_imm[idx.value]) {
+      float f = uif((uint32_t)mov_imm_val[idx.value]);
+      return isfinite(f) && fabsf(f) <= 1e15f;
+   }
+
+   const agx_instr *D = def_instr[idx.value];
+   if (!D)
+      return false;
+
+   if (agx_normflt_is_fmov(D, AGX_SIZE_16, AGX_SIZE_32))
+      return true;
+
+   if (D->op == AGX_OPCODE_CONVERT && D->nr_srcs == 2 &&
+       D->src[0].type == AGX_INDEX_IMMEDIATE) {
+      switch (D->src[0].value) {
+      case AGX_CONVERT_U8_TO_F:
+      case AGX_CONVERT_S8_TO_F:
+      case AGX_CONVERT_U16_TO_F:
+      case AGX_CONVERT_S16_TO_F:
+      case AGX_CONVERT_U32_TO_F:
+      case AGX_CONVERT_S32_TO_F:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   if (D->op == AGX_OPCODE_NORMFLT_AGX3)
+      return true;
+
+   if (D->op == AGX_OPCODE_SPLIT && D->nr_srcs == 1 &&
+       D->src[0].type == AGX_INDEX_NORMAL && D->src[0].value < nalloc &&
+       def_instr[D->src[0].value] &&
+       def_instr[D->src[0].value]->op == AGX_OPCODE_NORMFLT_AGX3)
+      return true;
+
+   if (depth > 0 && (D->op == AGX_OPCODE_FMUL || D->op == AGX_OPCODE_FADD ||
+                     D->op == AGX_OPCODE_FFMA)) {
+      agx_foreach_src(D, s) {
+         if (!agx_normflt_scale_bounded(D->src[s], def_instr, is_mov_imm,
+                                        mov_imm_val, nalloc, depth - 1))
+            return false;
+      }
+      return true;
+   }
+
+   return false;
+}
+
+/* Fold per-lane `fmul(normflt_u8_lane, 255.0f)` into a shared dequantization
+ * scale `d` when at least two non-exact `ffma`/`fmul` consumers in the same
+ * block multiply distinct normflt lanes by the same `d`:
+ *
+ *   d255 = fmul(d, 255.0f)
+ *   ffma(d, fmul(u_i, 255.0f), c_i) -> ffma(d255, u_i, c_i)
+ *   fmul(d, fmul(u_i, 255.0f))      -> fmul(d255, u_i)
+ *
+ * Overflow-safe when either every matched consumer narrows to f16 (where
+ * |d| > 65504 already overflows f16) or `d` is provably bounded well below
+ * FLT_MAX / 255.0f (e.g. f16 / widened-f16 / integer-scale arithmetic). */
+static void
+agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
+{
+   void *memctx = ralloc_context(NULL);
+   const unsigned nalloc = MAX2(ctx->alloc, 1u);
+   agx_instr **def_instr = rzalloc_array(memctx, agx_instr *, nalloc);
+   uint32_t *uses = rzalloc_array(memctx, uint32_t, nalloc);
+   agx_instr **sole_use = rzalloc_array(memctx, agx_instr *, nalloc);
+   bool *is_mov_imm = rzalloc_array(memctx, bool, nalloc);
+   uint64_t *mov_imm_val = rzalloc_array(memctx, uint64_t, nalloc);
+   bool *is_normflt_lane = rzalloc_array(memctx, bool, nalloc);
+   agx_instr **scale_mul = rzalloc_array(memctx, agx_instr *, nalloc);
+   agx_index *scale_lane = rzalloc_array(memctx, agx_index, nalloc);
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].value < nalloc) {
+            def_instr[I->dest[0].value] = I;
+            if (I->op == AGX_OPCODE_MOV_IMM) {
+               is_mov_imm[I->dest[0].value] = true;
+               mov_imm_val[I->dest[0].value] = I->imm;
+            }
+         }
+         agx_foreach_ssa_src(I, s) {
+            const unsigned v = I->src[s].value;
+            if (v < nalloc) {
+               if (uses[v] == 0)
+                  sole_use[v] = I;
+               else
+                  sole_use[v] = NULL;
+               uses[v]++;
+            }
+         }
+      }
+   }
+
+   bool any_lane = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_SPLIT || I->nr_srcs != 1 ||
+             I->src[0].type != AGX_INDEX_NORMAL ||
+             I->src[0].value >= nalloc)
+            continue;
+         agx_instr *nf = def_instr[I->src[0].value];
+         if (!nf || nf->op != AGX_OPCODE_NORMFLT_AGX3 ||
+             nf->format != AGX_FORMAT_U8NORM || nf->nr_dests != 1 ||
+             nf->dest[0].size != AGX_SIZE_32)
+            continue;
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_NORMAL &&
+                I->dest[d].size == AGX_SIZE_32 &&
+                agx_channels(I->dest[d]) == 1 &&
+                I->dest[d].value < nalloc) {
+               is_normflt_lane[I->dest[d].value] = true;
+               any_lane = true;
+            }
+         }
+      }
+   }
+   if (!any_lane) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   bool any_scale_mul = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_FMUL || I->saturate || I->no_contraction ||
+             I->no_reassoc || I->round_toward_zero || I->nr_dests != 1 ||
+             I->nr_srcs != 2 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+             I->dest[0].value >= nalloc || uses[I->dest[0].value] != 1)
+            continue;
+
+         for (unsigned s = 0; s < 2; ++s) {
+            const agx_index u = I->src[s];
+            const agx_index k = I->src[1 - s];
+            if (u.type == AGX_INDEX_NORMAL && u.size == AGX_SIZE_32 &&
+                agx_channels(u) == 1 && !u.abs && !u.neg &&
+                u.value < nalloc && is_normflt_lane[u.value] &&
+                agx_normflt_is_scale_255(k, is_mov_imm, mov_imm_val, nalloc)) {
+               scale_mul[I->dest[0].value] = I;
+               scale_lane[I->dest[0].value] = u;
+               any_scale_mul = true;
+               break;
+            }
+         }
+      }
+   }
+   if (!any_scale_mul) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   struct normflt_scale_use {
+      agx_instr *consumer;
+      agx_instr *mul255;
+      agx_index lane;
+      agx_index d_bare;
+      uint32_t pos;
+      uint8_t x_slot;
+      uint8_t d_slot;
+      bool narrows_f16;
+      bool visited;
+   };
+
+   struct util_dynarray entries;
+   util_dynarray_init(&entries, memctx);
+
+   agx_foreach_block(ctx, block) {
+      util_dynarray_clear(&entries);
+      agx_index block_scale255 = agx_null();
+      uint32_t block_scale255_pos = UINT32_MAX;
+      uint32_t pos = 0;
+
+      agx_foreach_instr_in_block(block, I) {
+         pos++;
+         if (agx_is_null(block_scale255) && I->op == AGX_OPCODE_MOV_IMM &&
+             I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1 &&
+             uif((uint32_t)I->imm) == 255.0f) {
+            block_scale255 = I->dest[0];
+            block_scale255_pos = pos;
+            continue;
+         }
+
+         if ((I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_FMUL) ||
+             I->no_contraction || I->no_reassoc || I->round_toward_zero ||
+             I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             agx_channels(I->dest[0]) != 1 ||
+             (I->dest[0].size != AGX_SIZE_32 &&
+              I->dest[0].size != AGX_SIZE_16))
+            continue;
+
+         for (unsigned s = 0; s < 2; ++s) {
+            const agx_index x = I->src[s];
+            const agx_index d = I->src[1 - s];
+            if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+                agx_channels(x) != 1 || x.value >= nalloc ||
+                !scale_mul[x.value])
+               continue;
+            if (d.type != AGX_INDEX_NORMAL || agx_channels(d) != 1 ||
+                (d.size != AGX_SIZE_32 && d.size != AGX_SIZE_16) ||
+                d.value >= nalloc || scale_mul[d.value])
+               continue;
+
+            bool narrows_f16 = I->dest[0].size == AGX_SIZE_16;
+            if (!narrows_f16 && I->dest[0].value < nalloc &&
+                uses[I->dest[0].value] == 1 && sole_use[I->dest[0].value] &&
+                agx_normflt_is_fmov(sole_use[I->dest[0].value], AGX_SIZE_32,
+                                    AGX_SIZE_16))
+               narrows_f16 = true;
+
+            agx_index d_bare = d;
+            d_bare.abs = false;
+            d_bare.neg = false;
+            d_bare.kill = false;
+
+            struct normflt_scale_use u = {
+               .consumer = I,
+               .mul255 = scale_mul[x.value],
+               .lane = scale_lane[x.value],
+               .d_bare = d_bare,
+               .pos = pos,
+               .x_slot = s,
+               .d_slot = 1 - s,
+               .narrows_f16 = narrows_f16,
+               .visited = false,
+            };
+            util_dynarray_append(&entries, u);
+            break;
+         }
+      }
+
+      const unsigned nentries =
+         util_dynarray_num_elements(&entries, struct normflt_scale_use);
+      if (nentries < 2)
+         continue;
+
+      struct normflt_scale_use *arr =
+         util_dynarray_begin(&entries);
+
+      for (unsigned i = 0; i < nentries; ++i) {
+         if (arr[i].visited)
+            continue;
+
+         const unsigned d_val = arr[i].d_bare.value;
+         unsigned count = 0;
+         bool all_narrow_f16 = true;
+         for (unsigned j = i; j < nentries; ++j) {
+            if (arr[j].visited || arr[j].d_bare.value != d_val)
+               continue;
+            arr[j].visited = true;
+            count++;
+            all_narrow_f16 &= arr[j].narrows_f16;
+         }
+
+         if (count < 2)
+            continue;
+
+         if (!all_narrow_f16 &&
+             !agx_normflt_scale_bounded(arr[i].d_bare, def_instr, is_mov_imm,
+                                        mov_imm_val, nalloc, 1))
+            continue;
+
+         agx_builder b =
+            agx_init_builder(ctx, agx_before_instr(arr[i].consumer));
+         agx_index s255 =
+            (!agx_is_null(block_scale255) && block_scale255_pos < arr[i].pos)
+               ? block_scale255
+               : agx_mov_imm(&b, 32, fui(255.0f));
+         agx_index d255 = agx_temp(ctx, AGX_SIZE_32);
+         agx_fmul_to(&b, d255, arr[i].d_bare, s255);
+
+         for (unsigned j = i; j < nentries; ++j) {
+            if (arr[j].d_bare.value != d_val)
+               continue;
+            agx_instr *C = arr[j].consumer;
+            C->src[arr[j].d_slot] =
+               agx_replace_index(C->src[arr[j].d_slot], d255);
+            C->src[arr[j].x_slot] =
+               agx_replace_index(C->src[arr[j].x_slot], arr[j].lane);
+            agx_remove_instruction(arr[j].mul255);
+         }
+      }
+   }
+
+   ralloc_free(memctx);
+}
+
 void
 agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
 {
@@ -27227,13 +27559,20 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
     * and running 5 full-IR sweeps on shaders with no byte-unpack patterns. */
    bool has_bfeil = false;
    bool has_conv = false;
+   bool has_normflt = false;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
-         if (!has_bfeil && I->op == AGX_OPCODE_BFEIL && I->nr_dests == 1 &&
-             I->nr_srcs == 3 && I->dest[0].type == AGX_INDEX_NORMAL &&
-             (I->dest[0].size == AGX_SIZE_16 ||
-              I->dest[0].size == AGX_SIZE_32) &&
-             agx_channels(I->dest[0]) == 1) {
+         if (!has_normflt && I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+             I->format == AGX_FORMAT_U8NORM && I->nr_dests == 1 &&
+             I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].size == AGX_SIZE_32) {
+            has_normflt = true;
+         } else if (!has_bfeil && I->op == AGX_OPCODE_BFEIL &&
+                    I->nr_dests == 1 && I->nr_srcs == 3 &&
+                    I->dest[0].type == AGX_INDEX_NORMAL &&
+                    (I->dest[0].size == AGX_SIZE_16 ||
+                     I->dest[0].size == AGX_SIZE_32) &&
+                    agx_channels(I->dest[0]) == 1) {
             has_bfeil = true;
          } else if (!has_conv && I->op == AGX_OPCODE_CONVERT &&
                     !I->saturate && I->nr_dests == 1 && I->nr_srcs == 2 &&
@@ -27251,8 +27590,11 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
       if (has_bfeil && has_conv)
          break;
    }
-   if (!has_bfeil || !has_conv)
+   if (!has_bfeil || !has_conv) {
+      if (has_normflt)
+         agx_opt_agx3_normflt_fold_scale_255(ctx);
       return;
+   }
 
    void *memctx = ralloc_context(NULL);
    const unsigned nalloc = MAX2(ctx->alloc, 1u);
@@ -27482,6 +27824,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
    uint32_t *word_cands = rzalloc_array(memctx, uint32_t, nalloc);
    agx_index *narrow_remap = rzalloc_array(memctx, agx_index, nalloc);
    bool any_narrow = false;
+   bool any_f32_pair = false;
 
    /* On AGX3B, 16-bit float loop operands stay in GPRs rather than uniforms.
     * Hoist the 255.0h scale immediate to the entry block when any loop block
@@ -27671,7 +28014,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          agx_emit_normflt_u8_pair(ctx, half_src, lo, hi, anchor,
                                   scale_f16, scale_f32,
                                   uses, narrow_bad, has_f16_chain_use,
-                                  narrow_remap, nalloc, &any_narrow);
+                                  narrow_remap, nalloc, &any_narrow,
+                                  &any_f32_pair);
          if (lo_and)
             agx_remove_instruction(lo_and);
          agx_remove_instruction(sh);
@@ -27724,7 +28068,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
             agx_emit_normflt_u8_pair(ctx, h0, c[0], c[1], anchor,
                                      scale_f16, scale_f32,
                                      uses, narrow_bad, has_f16_chain_use,
-                                     narrow_remap, nalloc, &any_narrow);
+                                     narrow_remap, nalloc, &any_narrow,
+                                     &any_f32_pair);
             agx_remove_instruction(ext[0]);
             agx_remove_instruction(ext[1]);
          }
@@ -27733,7 +28078,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
             agx_emit_normflt_u8_pair(ctx, h1, c[2], c[3], anchor,
                                      scale_f16, scale_f32,
                                      uses, narrow_bad, has_f16_chain_use,
-                                     narrow_remap, nalloc, &any_narrow);
+                                     narrow_remap, nalloc, &any_narrow,
+                                     &any_f32_pair);
             agx_remove_instruction(ext[2]);
             agx_remove_instruction(ext[3]);
          }
@@ -27859,6 +28205,9 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
    }
 
    ralloc_free(memctx);
+
+   if (has_normflt || any_f32_pair)
+      agx_opt_agx3_normflt_fold_scale_255(ctx);
 }
 
 /*
