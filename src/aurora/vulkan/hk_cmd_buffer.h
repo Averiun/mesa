@@ -1232,7 +1232,39 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
    const uint8_t *src = src_v;
    uint32_t off = 0;
 
-   while (off + 16 <= size) {
+   while (off + 64 <= size) {
+      uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+      memcpy(&a0, src + off, 8);
+      memcpy(&a1, src + off + 8, 8);
+      memcpy(&a2, src + off + 16, 8);
+      memcpy(&a3, src + off + 24, 8);
+      memcpy(&a4, src + off + 32, 8);
+      memcpy(&a5, src + off + 40, 8);
+      memcpy(&a6, src + off + 48, 8);
+      memcpy(&a7, src + off + 56, 8);
+      memcpy(dst + off, &a0, 8);
+      memcpy(dst + off + 8, &a1, 8);
+      memcpy(dst + off + 16, &a2, 8);
+      memcpy(dst + off + 24, &a3, 8);
+      memcpy(dst + off + 32, &a4, 8);
+      memcpy(dst + off + 40, &a5, 8);
+      memcpy(dst + off + 48, &a6, 8);
+      memcpy(dst + off + 56, &a7, 8);
+      off += 64;
+   }
+   if (off + 32 <= size) {
+      uint64_t a0, a1, a2, a3;
+      memcpy(&a0, src + off, 8);
+      memcpy(&a1, src + off + 8, 8);
+      memcpy(&a2, src + off + 16, 8);
+      memcpy(&a3, src + off + 24, 8);
+      memcpy(dst + off, &a0, 8);
+      memcpy(dst + off + 8, &a1, 8);
+      memcpy(dst + off + 16, &a2, 8);
+      memcpy(dst + off + 24, &a3, 8);
+      off += 32;
+   }
+   if (off + 16 <= size) {
       uint64_t a, b;
       memcpy(&a, src + off, 8);
       memcpy(&b, src + off + 8, 8);
@@ -1252,10 +1284,14 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
       memcpy(dst + off, &a, 4);
       off += 4;
    }
-   while (off < size) {
-      dst[off] = src[off];
-      off++;
+   if (off + 2 <= size) {
+      uint16_t a;
+      memcpy(&a, src + off, 2);
+      memcpy(dst + off, &a, 2);
+      off += 2;
    }
+   if (off < size)
+      dst[off] = src[off];
 }
 
 /* Whether root differs from the last uploaded root. */
@@ -2080,6 +2116,11 @@ hk_ioto_launch_slot_index(const struct hk_linked_shader *linked,
 #define HK_IOTO_PROG_CACHE_WAYS       4u
 #define HK_IOTO_PROG_CACHE_SLOTS      (HK_IOTO_PROG_CACHE_SETS * HK_IOTO_PROG_CACHE_WAYS)
 #define HK_IOTO_PROG_CACHE_MAX_RANGES 16u
+/* After HK_IOTO_CACHE_BACKOFF_THRESHOLD consecutive misses (>= prog_cache
+ * capacity so cyclic sets up to 32 pipelines always populate and hit), skip
+ * history/prog_cache lookup, demote, and insert on 15/16 draws and probe 1/16
+ * draws so streaming per-draw workloads avoid L2/SLC thrash. */
+#define HK_IOTO_CACHE_BACKOFF_THRESHOLD 32u
 
 static inline unsigned
 hk_ioto_prog_cache_set_index(const struct hk_linked_shader *linked)
@@ -2142,8 +2183,18 @@ struct hk_ioto_launch {
    /* Fragment launch eligible for narrow 16-byte blend-constant upload bypass. */
    bool blend_const_bypass_ok;
    bool simple_sources;
+   /* True when every range is root/push/attrib/blend/set/draw_params/constant
+    * or BUFFER/BUFFER_PREFIX/BUFFER_ZERO (hoisted per-set lookup fast path). */
+   bool simple_buffer_sources;
+   /* True when a root dynamic-buffer range requires static-binding validation
+    * (BUFFER_PREFIX or BUFFER_ZERO on HK_IOTO_LAUNCH_ROOT_SET). */
+   bool buf_root_static_check;
    /* These ranges must be checked even when the root is clean. */
    bool recheck_ranges;
+   /* Bitmask of descriptor sets (< HK_MAX_SETS) referenced by BUFFER* ranges,
+    * and the subset requiring hk_g17p_static_binding() on replay. */
+   uint16_t buf_set_mask;
+   uint16_t buf_static_check_mask;
    uint64_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
@@ -2206,6 +2257,7 @@ struct hk_graphics_ioto_cache_entry {
    uint8_t inline_push_count;
    bool inline_has_draw_params;
    uint8_t history_count;
+   uint16_t history_miss_streak;
 
    /* If history_count is not 0, history_order[] has all slots of history[]:
     * first those in use, from the most to the least recently used one, then
@@ -2749,6 +2801,7 @@ struct hk_graphics_state {
     * cache. */
    struct hk_graphics_ioto_cache_entry g17p_ioto[3];
    uint32_t g17p_ioto_prog_cache_gen[2];
+   uint8_t g17p_ioto_prog_cache_next[2][HK_IOTO_PROG_CACHE_SETS];
    struct hk_ioto_prog_cache_entry
       g17p_ioto_prog_cache[2][HK_IOTO_PROG_CACHE_SLOTS];
    uint64_t g17p_launch_valid_mask[2];
@@ -3051,6 +3104,9 @@ hk_gfx_invalidate_ioto_prog_cache_stage(struct hk_graphics_state *gfx,
          gfx->g17p_ioto_prog_cache[stage][i].gen = 0;
       gfx->g17p_ioto_prog_cache_gen[stage] = 1;
    }
+   memset(gfx->g17p_ioto_prog_cache_next[stage], 0,
+          sizeof(gfx->g17p_ioto_prog_cache_next[stage]));
+   gfx->g17p_ioto[stage].history_miss_streak = 0;
 }
 
 static inline void
