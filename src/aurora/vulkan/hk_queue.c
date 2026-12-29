@@ -21765,10 +21765,7 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.ta_waits_previous =
       dev->dev.aurora_v2 &&
       agx_aurora_v2_tiling_waits_previous(&dev->dev.aurora_v2->info);
-   queue->sync.serialize =
-      !dev->dev.aurora_v2 &&
-      agx_chip_command_stream_generation(dev->dev.chip) ==
-         AGX_CS_GENERATION_AGX2;
+   queue->sync.serialize = hk_queue_serialized(dev);
    /* A legacy serialized queue orders every command after both engines'
     * complete prefixes, earlier submissions included. The legacy header
     * encodes that exactly (a zero barrier names every earlier command), so

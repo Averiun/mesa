@@ -975,6 +975,9 @@ struct hk_device {
     * heap_slot_users orders their submissions that share a slot.
     */
    bool heap_slot_reuse_enabled;
+   /* The backing graphics queue runs one command after another
+    * (hk_sync_queue::serialize), so its command buffers share one slot. */
+   bool heap_queue_serialized;
    /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
    struct agx_bo *heap_slots[HK_HEAP_SLOTS];
    uint32_t heap_next_slot;
@@ -1452,6 +1455,16 @@ VkResult hk_device_ensure_geometry_heap(struct hk_device *dev);
 struct hk_cmd_buffer;
 /* Whether all application graphics queues share a single backing queue. */
 bool hk_device_has_single_heap_queue(struct hk_device *dev);
+/* The legacy drm/asahi queues of G13 and G14 order every command after all
+ * earlier ones (hk_sync_queue::serialize). */
+static inline bool
+hk_queue_serialized(const struct hk_device *dev)
+{
+   return !dev->dev.aurora_v2 &&
+          agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2;
+}
+
 bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 /* Return the geometry heap ring slots a command buffer leases. Called when it
  * is reset or freed, so no submission of it is pending. */
