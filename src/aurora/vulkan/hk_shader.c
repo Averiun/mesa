@@ -202,6 +202,12 @@ struct hk_fs_key {
     */
    bool static_a2c : 1;
 
+   /** G17P: static pipeline state proves every raster sample is enabled in
+    * pSampleMask, so the API sample mask is never deferred to the epilog and
+    * helper-invocation guards need not read draw.api_sample_mask.
+    */
+   bool static_full_sample_mask : 1;
+
    /** The bound depth/stencil feedback loop is only known at draw time, so
     * keep the NIR to compile the zs_self_dep twin (hk_fbl_twin()).
     */
@@ -1133,6 +1139,18 @@ hk_populate_fs_key(struct hk_fs_key *key,
          state->rs->provoking_vertex ==
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT)))
       key->static_non_first_fan = true;
+
+   if (agx_chip_native_agx3(chip) && state->ms != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
+      const unsigned mask_samples =
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)
+            ? 4u
+            : state->ms->rasterization_samples;
+      if (mask_samples > 1 &&
+          (state->ms->sample_mask & BITFIELD_MASK(mask_samples)) ==
+             BITFIELD_MASK(mask_samples))
+         key->static_full_sample_mask = true;
+   }
 
    if (agx_chip_native_agx3(chip) && state->ms != NULL &&
        !BITSET_TEST(state->dynamic,
@@ -20878,6 +20896,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device,
                dev->dev.chip, &shader->info.fs.epilog_key);
 
+      /* Native AGX3 defers partial API sample masks to the epilog on late-test
+       * multisampled draws so prolog kills do not test surviving samples twice.
+       * Intersect draw.api_sample_mask into helper checks before sample-mask
+       * lowering inserts its own load_sample_mask reads so fully masked pixels
+       * suppress memory writes. Skip 1x (empty masks run in the prolog) and
+       * pipelines whose static pSampleMask enables every sample. */
+      if (agx_chip_native_agx3(dev->dev.chip) &&
+          !nir->info.fs.early_fragment_tests &&
+          (!key || hk_native_fs_samples(dev->dev.chip, &key->fs) != 1) &&
+          !(key && key->fs.static_full_sample_mask))
+         NIR_PASS(_, nir, agx_nir_apply_api_mask_to_deferred_helper);
+
       /* Test before the shading that does not decide coverage. G18G tests at
        * the end of the shader wherever its last demote is, and with
        * alpha-to-coverage in the main part the test waits for alpha. */
@@ -22896,6 +22926,10 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device, dev->dev.chip,
             &meta.epilog_key);
+   if (agx_chip_native_agx3(dev->dev.chip) &&
+       !nir->info.fs.early_fragment_tests && lr_samples != 1 &&
+       !(key && key->fs.static_full_sample_mask))
+      NIR_PASS(_, nir, agx_nir_apply_api_mask_to_deferred_helper);
    if (agx_chip_hal300_path(dev->dev.chip)) {
       NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5,
                agx_chip_g17_m5(dev->dev.chip));
@@ -24385,7 +24419,8 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
             (fs->dynamic_zs_self_dep ? (1u << 6) : 0u) |
             (fs->output_interface_later ? (1u << 7) : 0u) |
             (fs->default_layer ? (1u << 8) : 0u) |
-            (fs->depth_no_signed_zero ? (1u << 9) : 0u);
+            (fs->depth_no_signed_zero ? (1u << 9) : 0u) |
+            (fs->static_full_sample_mask ? (1u << 10) : 0u);
          const uint8_t fs_canon[7] = {
             fs->zs_self_dep ? 1u : 0u,
             fs->force_sample_shading ? 1u : 0u,
@@ -29313,6 +29348,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          if (!key_tmp.fs.zs_self_dep && !key_tmp.fs.dynamic_zs_self_dep)
             key_tmp.fs.static_a2c = false;
       }
+      if (nir->info.fs.early_fragment_tests ||
+          (!nir->info.writes_memory &&
+           !BITSET_TEST(nir->info.system_values_read,
+                        SYSTEM_VALUE_HELPER_INVOCATION) &&
+           !nir->info.fs.uses_sample_shading &&
+           !key_tmp.fs.force_sample_shading))
+         key_tmp.fs.static_full_sample_mask = false;
       if (key_tmp.fs.depth_no_signed_zero || key_tmp.fs.color_no_signed_zero) {
          bool may_preserve_sz = false;
          nir_foreach_function_impl(impl, nir) {
