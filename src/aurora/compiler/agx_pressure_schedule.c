@@ -7260,9 +7260,22 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      ilp_block_ra_demand(ctx, block, ra_size16, memctx);
                   if (g18_matmad_ra_peak > 128 &&
                       g18_matmad_ra_peak < AGX_ILP_M5_MAX_HALVES - 16) {
+                     /* Use the shader's occupancy tier when another block
+                      * (e.g., a loop-versioned fallback path) already puts
+                      * the program in a higher tier than this matmad loop,
+                      * capped to one step above program_peak so borderline
+                      * RA-aligned peaks do not jump an extra tier. */
+                     const signed prog_tier_peak =
+                        program_ra_peak > 0
+                           ? MIN2(program_ra_peak,
+                                  (signed)agx_occupancy_for_register_count(
+                                     MIN2(MAX2(program_peak, 0) + 16, 256))
+                                     .max_registers)
+                           : program_peak;
                      const signed cur_top =
                         (signed)agx_occupancy_for_register_count(
-                           MIN2(g18_matmad_ra_peak, 256)).max_registers;
+                           MIN2(MAX2(g18_matmad_ra_peak, prog_tier_peak), 256))
+                           .max_registers;
                      const signed next_top =
                         (signed)agx_occupancy_for_register_count(
                            MIN2(g18_matmad_ra_peak + 16, 256)).max_registers;

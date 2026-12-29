@@ -3768,3 +3768,115 @@ TEST_F(Agx3bComputeOccupancySchedule,
    /* Non-trivial ALU before local_store still hoists loads past stores. */
    run_case(false, true);
 }
+
+TEST_F(Agx3bComputeOccupancySchedule,
+       G18GMatmadFastLoopUsesSiblingProgramRaTierHeadroom)
+{
+   /* When a loop-versioned fast matmad loop drops into the 137..144 half dead
+    * zone (where cur_top=144 has < 8h headroom and next_top-16=144 also has
+    * < 8h headroom) while a sibling fallback block already puts the shader in
+    * the 160-half occupancy tier, g18_matmad_ra_cap must use the shader's
+    * 160-half tier so the fast loop keeps matmad/load ILP scheduling. */
+   struct agx_shader_key key;
+   struct agx_shader_info out;
+   memset(&out, 0, sizeof(out));
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.has_scratch = true;
+   agx_context *ctx = b->shader;
+   ctx->out = &out;
+
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *fast_loop = agx_test_block(ctx);
+   fast_loop->loop_header = true;
+   agx_block *fast_latch = agx_test_block(ctx);
+   agx_block *slow_blk = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, fast_loop);
+   agx_block_add_successor(entry, slow_blk);
+   agx_block_add_successor(fast_loop, fast_latch);
+   agx_block_add_successor(fast_latch, fast_loop);
+   agx_block_add_successor(fast_loop, exit);
+   agx_block_add_successor(slow_blk, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index laddr = agx_preload(b, agx_register(4, AGX_SIZE_16));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 57; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   /* Fast matmad loop sitting around ~140-144 RA halves (dead zone if judged
+    * only against its own block peak). */
+   b->cursor = agx_after_block(fast_loop);
+   agx_index idx = agx_mov_imm(b, 32, 0);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index off = agx_iadd(b, idx, agx_immediate(i * 16), 0);
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      agx_index st_val =
+         agx_fadd(b, sp->dest[0], agx_mov_imm(b, 32, 0x3f800000u));
+      agx_local_store(b, st_val, agx_immediate(i * 4), laddr, AGX_FORMAT_I32,
+                      0x1);
+      acc = agx_fadd(b, acc, sp->dest[1]);
+   }
+   std::vector<agx_index> a_elems, b_elems;
+   for (unsigned c = 0; c < 8; ++c) {
+      a_elems.push_back(agx_mov_imm(b, 16, 0x3c00u + c));
+      b_elems.push_back(agx_mov_imm(b, 16, 0x3c00u + c));
+   }
+   agx_index mat_a = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+   agx_instr *col_a = agx_collect_to(b, mat_a, 8);
+   agx_index mat_b = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+   agx_instr *col_b = agx_collect_to(b, mat_b, 8);
+   for (unsigned c = 0; c < 8; ++c) {
+      col_a->src[c] = a_elems[c];
+      col_b->src[c] = b_elems[c];
+   }
+   const unsigned f16_type =
+      AGX3_MATRIX_INPUT_F16 | (AGX3_MATRIX_INPUT_F16 << 4) |
+      AGX3_MATRIX_ZERO_ACCUM;
+   agx_index mm_dst = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(b, mm_dst, mat_a, mat_b, agx_null(), f16_type);
+   agx_instr *mm_sp = agx_split(b, 8, mm_dst);
+   for (unsigned c = 0; c < 8; ++c)
+      mm_sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+   acc = agx_fadd(b, acc, mm_sp->dest[0]);
+   for (agx_index h : held)
+      acc = agx_fadd(b, acc, h);
+   agx_unit_test(b, acc);
+
+   /* Sibling fallback block putting the shader in the 160-half tier (~152h). */
+   b->cursor = agx_after_block(slow_blk);
+   std::vector<agx_index> extra;
+   for (unsigned i = 0; i < 16; ++i)
+      extra.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+   agx_index s = agx_mov_imm(b, 32, 0);
+   for (agx_index e : extra)
+      s = agx_fadd(b, s, e);
+   for (agx_index h : held)
+      s = agx_fadd(b, s, h);
+   agx_unit_test(b, s);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, held.front());
+
+   agx_validate(ctx, "before sibling tier matmad check");
+   const int fast_peak = block_peak_halves(ctx, fast_loop);
+   const int slow_peak = block_peak_halves(ctx, slow_blk);
+   ASSERT_GE(fast_peak, 136);
+   ASSERT_LE(fast_peak, 144);
+   ASSERT_GT(slow_peak, 144);
+   ASSERT_LE(slow_peak, 160);
+   ASSERT_EQ(agx_ilp_m5_device_load_cap(slow_peak), 0);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after sibling tier matmad check");
+
+   EXPECT_TRUE(ctx->out->m5_matmad_ilp_capped);
+}

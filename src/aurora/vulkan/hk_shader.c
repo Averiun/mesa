@@ -7059,13 +7059,19 @@ g16_match_break_if(nir_if *nif, struct g16_ub_ctx *ctx, bool bottom_tested,
 {
    nir_block *tb = nir_if_first_then_block(nif);
    nir_block *eb = nir_if_first_else_block(nif);
-   if (tb != nir_if_last_then_block(nif) || eb != nir_if_last_else_block(nif))
-      return false;
+   const bool then_is_break =
+      tb == nir_if_last_then_block(nif) && g16_block_is_single_break(tb);
+   const bool else_is_break =
+      eb == nir_if_last_else_block(nif) && g16_block_is_single_break(eb);
+   const bool then_is_empty =
+      tb == nir_if_last_then_block(nif) && g16_block_is_empty(tb);
+   const bool else_is_empty =
+      eb == nir_if_last_else_block(nif) && g16_block_is_empty(eb);
 
    bool break_on_true = false;
-   if (g16_block_is_single_break(tb) && g16_block_is_empty(eb))
+   if (then_is_break && (else_is_empty || !bottom_tested))
       break_on_true = true;
-   else if (g16_block_is_empty(tb) && g16_block_is_single_break(eb))
+   else if (else_is_break && (then_is_empty || !bottom_tested))
       break_on_true = false;
    else
       return false;
@@ -7504,7 +7510,8 @@ g16_build_ub64(nir_builder *b, nir_scalar s, struct g16_ub_ctx *ctx,
 
 static nir_def *
 g16_emit_unbounded_addr(nir_builder *b, nir_def *base, nir_scalar off,
-                        struct set *loop_blocks, unsigned depth)
+                        struct set *loop_blocks, unsigned elem_bytes,
+                        unsigned depth)
 {
    /* g16_build_ub64() short-circuits workgroup-uniform expressions to their
     * 32-bit wrapped value without proving inner imul/amul/uadd_sat terms do
@@ -7517,15 +7524,22 @@ g16_emit_unbounded_addr(nir_builder *b, nir_def *base, nir_scalar off,
       nir_scalar s1 = nir_scalar_chase_alu_src(off, 1);
       if (nir_scalar_is_const(s1)) {
          return nir_iadd_imm(
-            b, g16_emit_unbounded_addr(b, base, s0, loop_blocks, depth - 1),
+            b, g16_emit_unbounded_addr(b, base, s0, loop_blocks, elem_bytes,
+                                       depth - 1),
             nir_scalar_as_uint(s1));
       }
       if (nir_scalar_is_const(s0)) {
          return nir_iadd_imm(
-            b, g16_emit_unbounded_addr(b, base, s1, loop_blocks, depth - 1),
+            b, g16_emit_unbounded_addr(b, base, s1, loop_blocks, elem_bytes,
+                                       depth - 1),
             nir_scalar_as_uint(s0));
       }
    }
+   /* Only widen stride into a 64-bit shift when AGX device_load can fold the
+    * entire shift (max_shift = log2(elem_bytes) + 2, so stride <= 4*elem_bytes).
+    * Larger strides (e.g. 16B for f16mat2x4) cannot fold into device_load and
+    * would instead force a 64-bit carry and block 128-bit load vectorization. */
+   const uint64_t max_hw_stride = (uint64_t)elem_bytes * 4u;
    if (is_op(off, nir_op_amul) || is_op(off, nir_op_imul)) {
       nir_scalar s0 = nir_scalar_chase_alu_src(off, 0);
       nir_scalar s1 = nir_scalar_chase_alu_src(off, 1);
@@ -7542,7 +7556,7 @@ g16_emit_unbounded_addr(nir_builder *b, nir_def *base, nir_scalar off,
       }
       if (found) {
          uint64_t stride = nir_scalar_as_uint(c);
-         if (stride >= 2 && stride <= 16 &&
+         if (stride >= 2 && stride <= max_hw_stride &&
              util_is_power_of_two_nonzero(stride)) {
             nir_def *idx_val = nir_mov_scalar(b, idx);
             return nir_iadd(b, base,
@@ -7742,9 +7756,48 @@ g16_remap_def(struct hash_table *remap, nir_def *def)
    return he ? (nir_def *)he->data : def;
 }
 
+static void
+g16_insert_loop_escape_phis(nir_shader *nir, nir_if *nif,
+                            const struct set *loop_blocks,
+                            const struct util_dynarray *escaping,
+                            struct hash_table *remap)
+{
+   if (!escaping || util_dynarray_num_elements(escaping, nir_def *) == 0)
+      return;
+
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_block *then_last = nir_if_last_then_block(nif);
+   nir_block *else_last = nir_if_last_else_block(nif);
+   util_dynarray_foreach(escaping, nir_def *, def_ptr) {
+      nir_def *orig = *def_ptr;
+      struct hash_entry *he = _mesa_hash_table_search(remap, orig);
+      assert(he != NULL);
+      nir_def *cloned = he->data;
+      nir_phi_instr *phi = nir_phi_instr_create(nir);
+      nir_def_init(&phi->instr, &phi->def, orig->num_components,
+                   orig->bit_size);
+      nir_phi_instr_add_src(phi, then_last, cloned);
+      nir_phi_instr_add_src(phi, else_last, orig);
+      nir_instr_insert_before_block(merge, &phi->instr);
+
+      nir_foreach_use_including_if_safe(use, orig) {
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use) == &phi->instr)
+            continue;
+         nir_block *use_block = nir_src_is_if(use)
+            ? nir_cf_node_as_block(
+                 nir_cf_node_prev(&nir_src_use_if(use)->cf_node))
+            : nir_src_use_instr(use)->block;
+         if (!_mesa_set_search(loop_blocks, use_block))
+            nir_src_rewrite(use, &phi->def);
+      }
+   }
+}
+
 static bool
 g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
-                             nir_loop *loop, const struct set *loop_blocks)
+                             nir_loop *loop, const struct set *loop_blocks,
+                             const struct util_dynarray *escaping)
 {
    if (nir->info.workgroup_size_variable ||
        nir->info.workgroup_size[0] == 0 ||
@@ -8171,7 +8224,7 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                                           &k_a, &k_b, &stride_u, &sh))
                continue;
 
-            /* Find block-shift B (4 <= B <= 10, B + sh <= 12) from a
+            /* Find block-shift B (2 <= B <= 10, 5 <= B + sh <= 12) from a
              * ushr(idx, B) user paired with at least one low-bit (< B) user. */
             uint8_t best_B = 0;
             nir_foreach_use(use, &alu->def) {
@@ -8188,7 +8241,7 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                if (!nir_scalar_is_const(b_s))
                   continue;
                uint32_t bv = (uint32_t)nir_scalar_as_uint(b_s);
-               if (bv < 4 || bv > 10 || bv + sh > 12)
+               if (bv < 2 || bv > 10 || bv + sh < 5 || bv + sh > 12)
                   continue;
                if (bv > best_B)
                   best_B = (uint8_t)bv;
@@ -8372,6 +8425,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
    nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
    nir_pop_if(&b, nif);
 
+   g16_insert_loop_escape_phis(nir, nif, loop_blocks, escaping, remap);
+
    /* Rewrite aligned-stride index users inside the cloned fast loop only.
     * Place workgroup-uniform stride multiples (s_blk, delta * s_blk * C)
     * BEFORE the if so agx_nir_opt_preamble hoists them into u-regs (0 GPRs). */
@@ -8545,7 +8600,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
 
       nir_def *addr = g16_emit_unbounded_addr(
          &lb, cintr->src[0].ssa,
-         nir_scalar_resolved(cintr->src[1].ssa, 0), cloned_loop_blocks, 4);
+         nir_scalar_resolved(cintr->src[1].ssa, 0), cloned_loop_blocks,
+         cintr->def.bit_size / 8, 4);
       nir_def *val = g16_emit_global_load(
          &lb, is_const, cintr->def.num_components, cintr->def.bit_size, addr,
          nir_intrinsic_align_mul(cintr), nir_intrinsic_align_offset(cintr),
@@ -8707,13 +8763,15 @@ g16_version_aligned_robust_loops(
       const bool has_escaping =
          util_dynarray_num_elements(&escaping, nir_def *) > 0;
 
-      /* On soft-fault targets, also version large compute loops (> 450 instrs,
-       * such as unrolled quantized matmul kernels) to drop per-load
-       * storage_result_select bounds checks and free GPRs in the hot loop,
-       * while leaving small loops on the fast-path alignment/soft-fault path. */
-      if ((!soft_fault || instr_count > 450) && !has_escaping &&
+      /* On soft-fault targets, version larger compute loops (>= 400 instrs,
+       * such as quantized cooperative-matrix matmul K-loops) to drop per-load
+       * robustness bounds checks, factor aligned row strides, and unlock
+       * 128-bit load vectorization, while leaving small loops on the fast-path
+       * alignment/soft-fault path. */
+      if ((!soft_fault || instr_count >= 400) &&
           nir->info.stage == MESA_SHADER_COMPUTE &&
-          g16_try_version_bounded_loop(nir, impl, loop, loop_blocks)) {
+          g16_try_version_bounded_loop(nir, impl, loop, loop_blocks,
+                                       &escaping)) {
          analysed = false;
          for (nir_cf_node *p = loop->cf_node.parent; p; p = p->parent) {
             if (p->type == nir_cf_node_loop)
@@ -8884,36 +8942,8 @@ g16_version_aligned_robust_loops(
       nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
       nir_pop_if(&b, nif);
 
-      if (has_escaping) {
-         nir_block *merge =
-            nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
-         nir_block *then_last = nir_if_last_then_block(nif);
-         nir_block *else_last = nir_if_last_else_block(nif);
-         util_dynarray_foreach(&escaping, nir_def *, def_ptr) {
-            nir_def *orig = *def_ptr;
-            struct hash_entry *he = _mesa_hash_table_search(remap, orig);
-            assert(he != NULL);
-            nir_def *cloned = he->data;
-            nir_phi_instr *phi = nir_phi_instr_create(nir);
-            nir_def_init(&phi->instr, &phi->def, orig->num_components,
-                         orig->bit_size);
-            nir_phi_instr_add_src(phi, then_last, cloned);
-            nir_phi_instr_add_src(phi, else_last, orig);
-            nir_instr_insert_before_block(merge, &phi->instr);
-
-            nir_foreach_use_including_if_safe(use, orig) {
-               if (!nir_src_is_if(use) &&
-                   nir_src_use_instr(use) == &phi->instr)
-                  continue;
-               nir_block *use_block = nir_src_is_if(use)
-                  ? nir_cf_node_as_block(
-                       nir_cf_node_prev(&nir_src_use_if(use)->cf_node))
-                  : nir_src_use_instr(use)->block;
-               if (!_mesa_set_search(loop_blocks, use_block))
-                  nir_src_rewrite(use, &phi->def);
-            }
-         }
-      }
+      if (has_escaping)
+         g16_insert_loop_escape_phis(nir, nif, loop_blocks, &escaping, remap);
 
       /* Restrict fast-loop rewriting to the exact loads analyzed before
        * cloning so re-extraction cannot admit an unguarded offset. */
