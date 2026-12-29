@@ -1094,6 +1094,20 @@ agx3_is_async(const agx_instr *I)
 }
 
 static bool
+agx3_is_texture_read(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
+static bool
+agx3_writes_zs_or_coverage(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_ZS_EMIT || I->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
+          I->op == AGX_OPCODE_SAMPLE_MASK_AGX3;
+}
+
+static bool
 agx3_slot_instr_reads(const struct agx3_slot_instr *consumer,
                       const struct agx3_slot_instr *producer)
 {
@@ -18725,6 +18739,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    const bool split_sample_staging =
       !has_slot8_preferred && own_slot_samples > sample_staging_slot - 1;
 
+   const bool reads_own_zs =
+      ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->fs.reads_own_zs;
+
    unsigned k = 0;
    unsigned vertex_loads_scheduled = 0;
    const bool batch_device_loads =
@@ -18835,11 +18852,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * of this shader can write (memory_can_reorder) and sampled reads,
           * which the scheduler already moves across stores, are not
           * ordered. */
-         e->texture_read = e->is_async && I->op == AGX_OPCODE_IMAGE_LOAD &&
-                           !I->memory_can_reorder;
-         e->after_texture_reads = I->op == AGX_OPCODE_IMAGE_WRITE ||
-                                  I->op == AGX_OPCODE_DEVICE_STORE ||
-                                  I->op == AGX_OPCODE_ATOMIC;
+         /* A shader that reads the depth/stencil attachment it writes also
+          * finishes every texture and image read before its depth, stencil
+          * and coverage operations, which have no register dependency on
+          * them. */
+         e->texture_read =
+            e->is_async &&
+            ((I->op == AGX_OPCODE_IMAGE_LOAD && !I->memory_can_reorder) ||
+             (reads_own_zs && agx3_is_texture_read(I)));
+         e->after_texture_reads =
+            I->op == AGX_OPCODE_IMAGE_WRITE ||
+            I->op == AGX_OPCODE_DEVICE_STORE || I->op == AGX_OPCODE_ATOMIC ||
+            (reads_own_zs && agx3_writes_zs_or_coverage(I));
          /* Release ordering includes reads whose results are used after the
           * fence. Register dependencies alone do not order those reads.
           * On M5, loads still in flight when an invocation stops at a
@@ -20360,6 +20384,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
          }
          r0_waited = wait;
+
+         /* An AGX3B staging COPY does not reliably carry a producer wait
+          * (PUBLISH_TEXTURE below), and a depth, stencil or coverage
+          * operation starts with one. Wait for the reads of the attachment
+          * on a carrier of their own. */
+         if (enc == AGX_ISA_ENCODING_AGX3B && reads_own_zs &&
+             agx3_writes_zs_or_coverage(I) && (wait | outstanding)) {
+            const uint16_t retire = wait | outstanding;
+            if (!agx3_retire_slots_noop(emission, enc, retire))
+               AGX3_REFUSE(I);
+            agx3_staging_forget(&staging_banks, retire);
+            outstanding = 0;
+            r0_waited = retire;
+            wait = 0;
+         }
 
          /* A wait retires its slots before this instruction issues its own. */
          outstanding &= (uint16_t)~wait;
