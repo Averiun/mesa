@@ -1992,6 +1992,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+   dev->heap_queue_serialized =
+      dev->heap_slot_reuse_enabled && hk_queue_serialized(dev);
    dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    dev->heap_slot_max_B = hk_geometry_heap_max_size_B(heap_capacity);
 

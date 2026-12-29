@@ -17468,12 +17468,35 @@ hk_device_trim_heap_slots_locked(struct hk_device *dev, int64_t now_ns)
 }
 
 /*
+ * Work on a serialized queue never overlaps, so more slots would only pin
+ * memory: share the first slot of the current size, held or not. Always the
+ * first, so that a slot added while slot 0 was too small and still held goes
+ * idle, and is trimmed, once slot 0 has grown too. Returns -1 if no slot has
+ * the current size.
+ */
+static int
+hk_device_shared_heap_slot_locked(struct hk_device *dev)
+{
+   simple_mtx_assert_locked(&dev->heap_lock);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+      if (!dev->heap_slots[s])
+         continue;
+      if (!dev->heap_leases[s])
+         hk_device_resize_idle_heap_slot_locked(dev, s);
+      if (dev->heap_slot_bytes[s] >= dev->heap_slot_size_B)
+         return s;
+   }
+   return -1;
+}
+
+/*
  * On a single backing graphics queue, a command buffer leases each slot it
  * uses until reset or free, when its recorded commands can no longer run.
  * Prefer an idle allocated slot, then a new slot. If all slots are leased
  * or an allocation fails, pick an allocated slot in ring order starting
- * past the previous claim. hk_sync_heap_slot_used() orders reuse within
- * the backing queue.
+ * past the previous claim. A serialized queue shares one slot instead
+ * (hk_device_shared_heap_slot_locked()). hk_sync_heap_slot_used() orders
+ * reuse within the backing queue.
  */
 static VkResult
 hk_cmd_lease_heap_slot(struct hk_cmd_buffer *cmd, uint8_t *slot_out)
@@ -17483,6 +17506,8 @@ hk_cmd_lease_heap_slot(struct hk_cmd_buffer *cmd, uint8_t *slot_out)
    int slot = -1;
 
    simple_mtx_lock(&dev->heap_lock);
+   if (dev->heap_queue_serialized)
+      slot = hk_device_shared_heap_slot_locked(dev);
    for (unsigned s = 0; s < HK_HEAP_SLOTS && slot < 0; ++s) {
       if (dev->heap_slots[s] && !dev->heap_leases[s]) {
          hk_device_resize_idle_heap_slot_locked(dev, s);
