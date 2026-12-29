@@ -42,6 +42,7 @@ struct sim_block {
 
 struct licm_estimate {
    enum agx_isa_encoding encoding;
+   unsigned occ_margin;
    uint8_t *halves;
    BITSET_DECLARE(non_load_uniform_pair, AGX_NUM_UNIFORMS / 4);
    unsigned reserve;
@@ -1234,6 +1235,8 @@ demand_fits(const struct licm_estimate *est, unsigned base_peak,
    unsigned occ_max =
       ROUND_DOWN_TO(agx_occupancy_for_register_count(base_demand).max_registers,
                     est->align);
+   if (est->occ_margin)
+      occ_max = occ_max > est->occ_margin ? occ_max - est->occ_margin : 0u;
    return post_demand <= occ_max;
 }
 
@@ -2061,6 +2064,9 @@ simulate_shader_licm(nir_shader *shader, enum agx_isa_encoding encoding,
          spec_mode == LICM_SPEC_AGX2_INTEGER ? AGX_ISA_ENCODING_AGX2 : encoding;
       struct licm_estimate est = {
          .encoding = eff_encoding,
+         .occ_margin =
+            (eff_encoding == AGX_ISA_ENCODING_AGX2 &&
+             spec_mode != LICM_SPEC_AGX2_INTEGER) ? 16u : 0u,
          .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
          .mem_ctx = mem_ctx,
          .live = est_live,
@@ -3881,22 +3887,28 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
       const unsigned limit =
          ROUND_DOWN_TO(MIN2(impl_limit, max_file), est.align);
       const unsigned base_demand = ALIGN_POT(func_base + est.reserve, est.align);
-      const unsigned occ_max =
-         base_demand <= limit
-            ? MIN2(limit,
-                   ROUND_DOWN_TO(
-                      agx_occupancy_for_register_count(base_demand).max_registers,
-                      est.align))
-            : 0u;
+      unsigned occ_max = 0u;
+      if (base_demand <= limit) {
+         const unsigned tier_max = ROUND_DOWN_TO(
+            agx_occupancy_for_register_count(base_demand).max_registers,
+            est.align);
+         const unsigned tier_cap =
+            encoding == AGX_ISA_ENCODING_AGX2
+               ? (tier_max > 16u ? tier_max - 16u : 0u)
+               : tier_max;
+         occ_max = MIN2(limit, tier_cap);
+      }
       ralloc_free(mem_ctx);
 
       /* When baseline demand already exceeds the stage budget (`occ_max == 0`),
-       * skip compute shaders running under a reduced register budget (RT or
-       * workgroup-occupancy cap) and massively spilling shaders well above the
-       * physical register file, where sub-peak hoists can perturb RA spill
-       * coloring without improving occupancy. */
+       * skip compute/kernel shaders (and any reduced-budget AGX2 stage) running
+       * under a reduced register budget (RT, workgroup-occupancy, or vertex
+       * cap) and massively spilling shaders well above the physical register
+       * file, where sub-peak hoists can perturb RA spill coloring without
+       * improving occupancy. */
       if (occ_max == 0 &&
-          ((shader->info.stage == MESA_SHADER_COMPUTE &&
+          (((mesa_shader_stage_is_compute(shader->info.stage) ||
+             encoding == AGX_ISA_ENCODING_AGX2) &&
             (cap_rt_compute || budget < max_file)) ||
            base_demand > max_file + 80u)) {
          nir_no_progress(impl);
