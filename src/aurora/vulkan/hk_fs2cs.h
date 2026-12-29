@@ -104,6 +104,21 @@ hk_fs2cs_max_pixels(enum agx_chip chip)
  * limit is HK_FS2CS_MAX_TRIS triangles at 256x256, or two at 512x512. */
 #define HK_FS2CS_MULTI_TRI_MAX_PIXEL_TRIS (256u * 256u * HK_FS2CS_MAX_TRIS)
 #define HK_FS2CS_NUM_VERTS_MULTI_TRI 0u
+/* A blended quad on a tiny target has almost nothing to shade, so what counts is
+ * the fixed time of a step. On M5 a chain of such steps, each reading what the
+ * step before it wrote, takes about 15 us per step as dispatches with a flush
+ * between them, at 64x64 and at 128x128 alike, and 9 to 12 us as renders. The
+ * limit is the largest target that was measured. */
+#define HK_FS2CS_TINY_BLEND_QUAD_MAX_PIXELS (128u * 128u)
+
+/* Whether a draw is faster as a render although a dispatch can do it. */
+static inline bool
+hk_fs2cs_tiny_blend_quad_prefers_render(enum agx_chip chip, uint32_t num_tris,
+                                        bool blend_or_mask, uint64_t pixels)
+{
+   return agx_chip_g17_m5(chip) && num_tris >= 2 && blend_or_mask &&
+          pixels <= HK_FS2CS_TINY_BLEND_QUAD_MAX_PIXELS;
+}
 
 enum hk_fs2cs_rt_base_type {
    HK_FS2CS_RT_FLOAT = 0,

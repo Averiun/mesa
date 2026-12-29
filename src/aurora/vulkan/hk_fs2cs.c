@@ -110,6 +110,20 @@ hk_fs2cs_stats_enabled(void)
    return v != 0;
 }
 
+/* HK_FS2CS_TINY_QUADS=1 dispatches the draws that
+ * hk_fs2cs_tiny_blend_quad_prefers_render() keeps in renders, to compare both
+ * with one build and to test the dispatches on small targets. */
+static bool
+fs2cs_dispatches_tiny_quads(void)
+{
+   static int cache = -1;
+   int v = p_atomic_read_relaxed(&cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_FS2CS_TINY_QUADS", false) ? 1 : 0;
+      p_atomic_set(&cache, v);
+   }
+   return v != 0;
+}
 static inline void
 fs2cs_stat_refuse(struct hk_device *dev, enum hk_fs2cs_refusal r)
 {
@@ -1869,6 +1883,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                    : hk_fs2cs_max_pixels(dev->dev.chip);
    if (pixels > defer_max_px) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
+      return false;
+   }
+   if (hk_fs2cs_tiny_blend_quad_prefers_render(dev->dev.chip, num_tris,
+                                               any_blend_or_mask, pixels) &&
+       !fs2cs_dispatches_tiny_quads()) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
       return false;
    }
    /* With one triangle, the loop has nothing to repeat. */
