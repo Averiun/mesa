@@ -212,6 +212,17 @@ struct ra_ctx {
    uint32_t block_seq;
    bool has_late_read_cool;
    bool has_vec8;
+
+   /* GPRs read as A/B inputs by the two most recent matmad instructions in
+    * the current block; place_matrix_group() avoids reusing them immediately
+    * so subsequent local_loads do not stall on an in-flight matmad read. */
+   BITSET_DECLARE(matmad_cool_cur, AGX_NUM_REGS);
+   BITSET_DECLARE(matmad_cool_prev, AGX_NUM_REGS);
+
+   /* GPR slots reserved for unallocated sibling webs of an active
+    * matrix_group so unrelated intervening instructions do not steal them
+    * before the sibling is defined. */
+   BITSET_DECLARE(matrix_reserved, AGX_NUM_REGS);
 };
 
 #define AGX3C_LATE_READ_MAX_ENTRIES  16u
@@ -2470,6 +2481,23 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
       }
 
       if (cls == RA_GPR &&
+          BITSET_TEST_COUNT(rctx->matrix_reserved, reg, count)) {
+         BITSET_DECLARE(avoid, AGX_NUM_REGS);
+         for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
+            avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
+         unsigned used = MAX2(*rctx->count[RA_GPR], reg + count);
+         unsigned cap = MIN2(
+            limit, agx_isa_is_agx3(rctx->shader->key->dev.encoding)
+                      ? agx3_occupancy_tier_cap(
+                           rctx->shader->key->dev.encoding, used,
+                           rctx->g17p_tier_cap)
+                      : agx_round_registers(used));
+         unsigned other;
+         if (agx_ra_find_regs_simple(avoid, count, align, minimum, cap, &other))
+            reg = other;
+      }
+
+      if (cls == RA_GPR &&
           (rctx->g17p_coread || rctx->loop_phi_targets ||
            rctx->has_late_read_cool ||
            (rctx->has_vec8 && count <= 4 &&
@@ -2478,7 +2506,8 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
          const unsigned hi =
             high_bank ? MIN2(*rctx->count[cls], limit) : limit;
          reg = g17p_pick_bank_free_reg(rctx, I->dest[dest_idx].value, count,
-                                       align, lo, hi, reg, NULL,
+                                       align, lo, hi, reg,
+                                       rctx->matrix_reserved,
                                        I->op != AGX_OPCODE_PHI);
       }
       return reg;
@@ -2671,12 +2700,27 @@ reserve_live_in(struct ra_ctx *rctx)
    }
 }
 
+static void
+record_matmad_cool(struct ra_ctx *rctx, const agx_instr *I)
+{
+   BITSET_COPY(rctx->matmad_cool_prev, rctx->matmad_cool_cur);
+   BITSET_ZERO(rctx->matmad_cool_cur);
+   for (unsigned s = 0; s < 2 && s < I->nr_srcs; ++s) {
+      if (I->src[s].type == AGX_INDEX_NORMAL && !I->src[s].memory) {
+         unsigned reg = rctx->ssa_to_reg[I->src[s].value];
+         unsigned nr = rctx->ncomps[I->src[s].value];
+         if (reg + nr <= AGX_NUM_REGS)
+            BITSET_SET_COUNT(rctx->matmad_cool_cur, reg, nr);
+      }
+   }
+}
+
 /* The first web of a matrix operand to get a register picks the run of
  * registers for all members (see struct matrix_group).
  */
 static void
 place_matrix_group(struct ra_ctx *rctx, unsigned root, unsigned minimum,
-                   unsigned limit)
+                   unsigned limit, bool reserve_siblings)
 {
    if (!rctx->web_matrix_group || !rctx->web_matrix_group[root] ||
        rctx->phi_web[root].assigned)
@@ -2687,14 +2731,27 @@ place_matrix_group(struct ra_ctx *rctx, unsigned root, unsigned minimum,
    const unsigned run = group->count * group->size;
    unsigned base;
 
-   if (!find_regs_simple(rctx, RA_GPR, run, run, minimum, limit, &base))
-      return;
+   BITSET_DECLARE(avoid, AGX_NUM_REGS);
+   for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
+      avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w] |
+                 rctx->matmad_cool_cur[w] | rctx->matmad_cool_prev[w];
+
+   if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base)) {
+      for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
+         avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
+      if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base) &&
+          !find_regs_simple(rctx, RA_GPR, run, run, minimum, limit, &base))
+         return;
+   }
 
    for (unsigned k = 0; k < group->count; ++k) {
       struct phi_web_node *node = &rctx->phi_web[group->root[k]];
       if (!node->assigned) {
          node->reg = base + k * group->size;
          node->assigned = true;
+         if (reserve_siblings && group->root[k] != root &&
+             node->reg + group->size <= AGX_NUM_REGS)
+            BITSET_SET_COUNT(rctx->matrix_reserved, node->reg, group->size);
       }
    }
 }
@@ -2726,8 +2783,10 @@ assign_regs(struct ra_ctx *rctx, agx_index v, unsigned reg)
    const unsigned root = phi_web_find(rctx->phi_web, v.value);
    struct phi_web_node *node = &rctx->phi_web[root];
 
-   if (cls == RA_GPR)
-      place_matrix_group(rctx, root, 0, rctx->bound[cls]);
+   if (cls == RA_GPR) {
+      BITSET_CLEAR_COUNT(rctx->matrix_reserved, reg, nr);
+      place_matrix_group(rctx, root, 0, rctx->bound[cls], false);
+   }
 
    if (!node->assigned) {
       node->reg = reg;
@@ -3394,7 +3453,7 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
 
    if (cls == RA_GPR) {
       place_matrix_group(rctx, phi_idx, dest_minimum(rctx, I, d),
-                         dest_limit(rctx, I, d));
+                         dest_limit(rctx, I, d), true);
    }
 
    /* For a loop-header phi back-edge source or intermediate RMW chain node,
@@ -4116,6 +4175,9 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       rctx->has_late_read_cool = false;
    }
    rctx->block_seq = 0;
+   BITSET_ZERO(rctx->matmad_cool_cur);
+   BITSET_ZERO(rctx->matmad_cool_prev);
+   BITSET_ZERO(rctx->matrix_reserved);
    bool recorded_header_phis = false;
    if (rctx->loop_phi_targets) {
       memcpy(loop_phi_targets, rctx->loop_phi_targets, sizeof(loop_phi_targets));
@@ -4364,6 +4426,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
             if (I->src[s].type == AGX_INDEX_NORMAL && I->src[s].kill)
                kill_source(rctx, I, s);
          }
+         record_matmad_cool(rctx, I);
          if (rctx->agx3c_late_read)
             agx3c_late_read_after_instr(rctx, I);
          agx_set_sources(rctx, I);
@@ -4391,6 +4454,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                if (I->src[s].type == AGX_INDEX_NORMAL && I->src[s].kill)
                   kill_source(rctx, I, s);
             }
+            record_matmad_cool(rctx, I);
             if (rctx->agx3c_late_read)
                agx3c_late_read_after_instr(rctx, I);
             agx_set_sources(rctx, I);
@@ -4545,6 +4609,16 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          if (I->src[s].kill) {
             kill_source(rctx, I, s);
          }
+      }
+
+      if (I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3 ||
+          I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
+         BITSET_ZERO(rctx->matmad_cool_cur);
+         BITSET_ZERO(rctx->matmad_cool_prev);
+         BITSET_ZERO(rctx->matrix_reserved);
+      } else if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+                 I->op == AGX_OPCODE_MATMAD8_AGX3) {
+         record_matmad_cool(rctx, I);
       }
 
       if (rctx->agx3c_late_read) {
@@ -6484,27 +6558,89 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                 def->nr_srcs != src_comps)
                continue;
 
-            struct matrix_group group = {0};
-            bool valid = true;
-            for (unsigned k = 0; k < src_comps && valid; ++k) {
+            bool all_scalar = true;
+            for (unsigned k = 0; k < src_comps && all_scalar; ++k) {
                const agx_index src = def->src[k];
-               valid = src.type == AGX_INDEX_NORMAL && !src.memory &&
-                       agx_channels(src) == 1 &&
-                       src.size == def->src[0].size &&
-                       (src.size == AGX_SIZE_16 || src.size == AGX_SIZE_32);
-               if (!valid)
-                  break;
-
-               group.root[k] = phi_web_find(phi_web, src.value);
-               valid = !web_matrix_group[group.root[k]];
-               for (unsigned j = 0; j < k; ++j)
-                  valid &= group.root[j] != group.root[k];
+               all_scalar = src.type == AGX_INDEX_NORMAL && !src.memory &&
+                            agx_channels(src) == 1 &&
+                            src.size == def->src[0].size &&
+                            (src.size == AGX_SIZE_16 ||
+                             src.size == AGX_SIZE_32);
             }
-            if (!valid)
+            if (!all_scalar)
                continue;
 
-            group.size = agx_size_align_16(def->src[0].size);
-            group.count = src_comps;
+            /* Cooperative-matrix operands loaded from shared memory arrive as
+             * vector loads (e.g. two local_load xyzw) split into scalars and
+             * re-collected into an 8-component operand. Group the underlying
+             * vector phi webs so RA places them consecutively at an
+             * operand-aligned base, letting both splits and the collect
+             * coalesce in place without mov1 copies.
+             */
+            struct matrix_group group = {0};
+            bool valid = false;
+            bool vec_split_shape = false;
+            agx_instr *first_split = defs[def->src[0].value];
+            if (first_split && first_split->op == AGX_OPCODE_SPLIT &&
+                first_split->nr_dests >= 2 &&
+                first_split->nr_dests < src_comps &&
+                (src_comps % first_split->nr_dests) == 0 &&
+                util_is_power_of_two_nonzero(first_split->nr_dests)) {
+               const unsigned chunk = first_split->nr_dests;
+               const unsigned nr_vecs = src_comps / chunk;
+               vec_split_shape = true;
+               for (unsigned g = 0; g < nr_vecs && vec_split_shape; ++g) {
+                  agx_instr *sp = defs[def->src[g * chunk].value];
+                  vec_split_shape = sp && sp->op == AGX_OPCODE_SPLIT &&
+                                    sp->nr_dests == chunk &&
+                                    sp->src[0].type == AGX_INDEX_NORMAL &&
+                                    !sp->src[0].memory &&
+                                    sp->src[0].size == def->src[0].size &&
+                                    agx_channels(sp->src[0]) == chunk;
+                  for (unsigned c = 0; c < chunk && vec_split_shape; ++c)
+                     vec_split_shape =
+                        agx_is_equiv(def->src[g * chunk + c], sp->dest[c]);
+                  if (!vec_split_shape)
+                     break;
+
+                  group.root[g] = phi_web_find(phi_web, sp->src[0].value);
+               }
+               if (vec_split_shape) {
+                  valid = true;
+                  for (unsigned g = 0; g < nr_vecs && valid; ++g) {
+                     valid = !web_matrix_group[group.root[g]];
+                     for (unsigned j = 0; j < g; ++j)
+                        valid &= group.root[j] != group.root[g];
+                  }
+                  if (valid) {
+                     group.size = chunk * agx_size_align_16(def->src[0].size);
+                     group.count = nr_vecs;
+                  } else {
+                     /* Already grouped (e.g. operand shared by multiple
+                      * matmads) or duplicated vector; do not fall back to
+                      * creating a conflicting scalar group on the split
+                      * channels. */
+                     continue;
+                  }
+               }
+            }
+
+            if (!valid) {
+               group = (struct matrix_group){0};
+               valid = true;
+               for (unsigned k = 0; k < src_comps && valid; ++k) {
+                  group.root[k] = phi_web_find(phi_web, def->src[k].value);
+                  valid = !web_matrix_group[group.root[k]];
+                  for (unsigned j = 0; j < k; ++j)
+                     valid &= group.root[j] != group.root[k];
+               }
+               if (!valid)
+                  continue;
+
+               group.size = agx_size_align_16(def->src[0].size);
+               group.count = src_comps;
+            }
+
             util_dynarray_append(&matrix_groups, group);
             const unsigned id = util_dynarray_num_elements(
                &matrix_groups, struct matrix_group);
@@ -6512,7 +6648,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                (void)util_dynarray_pop(&matrix_groups, struct matrix_group);
                continue;
             }
-            for (unsigned k = 0; k < src_comps; ++k)
+            for (unsigned k = 0; k < group.count; ++k)
                web_matrix_group[group.root[k]] = id;
          }
       }
