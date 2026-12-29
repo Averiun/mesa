@@ -4305,6 +4305,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       vdm_cs->sync.att_bloom = color_att_bloom;
       open_cs->sync.reads_images = true;
       open_cs->sync.writes_images = true;
+      open_cs->sync.cdm_access_uab_poisoned = true;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
                                         read_bloom, cdm_ro_stages);
@@ -4321,6 +4322,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       if (cdm_cs) {
          cdm_cs->sync.reads_images = true;
          cdm_cs->sync.writes_images = true;
+         cdm_cs->sync.cdm_access_uab_poisoned = true;
       }
       bool dispatched = cdm_cs != NULL;
       uint32_t emitted = 0;

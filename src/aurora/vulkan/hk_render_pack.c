@@ -2223,9 +2223,11 @@ render_pack_fold_bridge_clear_state(struct hk_cmd_buffer *packet,
          packet->cclear.att_only_expose_all_gen++;
          break;
       }
-      packet->cclear
-         .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+      const uint8_t dst_idx = packet->cclear.att_only_expose_count++;
+      packet->cclear.att_only_expose_ranges[dst_idx] =
          sc->att_only_expose_ranges[r];
+      packet->cclear.att_only_expose_flags[dst_idx] =
+         sc->att_only_expose_flags[r];
    }
    for (uint8_t r = 0; r < sc->sync_event_count; ++r) {
       if (packet->cclear.sync_event_count == HK_CCLEAR_SYNC_EVENTS) {
@@ -2889,9 +2891,11 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             packet->cclear.att_only_expose_all_gen++;
             break;
          }
-         packet->cclear
-            .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+         const uint8_t dst_idx = packet->cclear.att_only_expose_count++;
+         packet->cclear.att_only_expose_ranges[dst_idx] =
             sc->att_only_expose_ranges[r];
+         packet->cclear.att_only_expose_flags[dst_idx] =
+            sc->att_only_expose_flags[r];
       }
       for (uint8_t r = 0; r < pre_sync_end; ++r) {
          if (packet->cclear.sync_event_count == HK_CCLEAR_SYNC_EVENTS) {
@@ -2919,9 +2923,11 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                packet->cclear.att_only_expose_all_gen++;
                break;
             }
-            packet->cclear
-               .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+            const uint8_t dst_idx = packet->cclear.att_only_expose_count++;
+            packet->cclear.att_only_expose_ranges[dst_idx] =
                sc->att_only_expose_ranges[r];
+            packet->cclear.att_only_expose_flags[dst_idx] =
+               sc->att_only_expose_flags[r];
          }
          for (uint8_t r = pre_sync_end; r < sc->sync_event_count; ++r) {
             if (packet->cclear.sync_event_count == HK_CCLEAR_SYNC_EVENTS) {
@@ -3459,6 +3465,9 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
          memcpy(slice->cclear.att_only_expose_ranges,
                 source->cclear.att_only_expose_ranges,
                 n_exp * sizeof(slice->cclear.att_only_expose_ranges[0]));
+         memcpy(slice->cclear.att_only_expose_flags,
+                source->cclear.att_only_expose_flags,
+                n_exp * sizeof(slice->cclear.att_only_expose_flags[0]));
       }
       const uint8_t n_sync =
          MIN2(next_cs->sync_event_mark, source->cclear.sync_event_count);
@@ -3478,6 +3487,9 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
          memcpy(slice->cclear.att_only_expose_ranges,
                 source->cclear.att_only_expose_ranges,
                 n_exp * sizeof(slice->cclear.att_only_expose_ranges[0]));
+         memcpy(slice->cclear.att_only_expose_flags,
+                source->cclear.att_only_expose_flags,
+                n_exp * sizeof(slice->cclear.att_only_expose_flags[0]));
       }
       const uint8_t n_sync = source->cclear.sync_event_count;
       slice->cclear.sync_event_count = n_sync;
@@ -4526,6 +4538,7 @@ hk_render_pack_pre_cs_coalesce(
             merged.sync.reads_images |= s->sync.reads_images;
             merged.sync.writes_images |= s->sync.writes_images;
             merged.sync.xfer_img_bloom |= s->sync.xfer_img_bloom;
+            merged.sync.cdm_access_uab_poisoned = true;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                hk_sync_dep_merge_prior(&merged.sync.dep[sq],
                                        s->sync.dep[sq].prior,
