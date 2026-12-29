@@ -1289,13 +1289,17 @@ canonical_format(VkFormat fmt)
 }
 
 static inline VkFormat hk_meta_bitwise_copy_format(VkFormat format);
+static VkFormat hk_meta_compressed_copy_format(VkFormat fmt);
 
 static VkFormat
-hk_meta_compute_copy_format(struct vk_device *device, VkFormat format)
+hk_meta_compute_copy_format(struct vk_device *device, VkFormat format,
+                            bool compressed)
 {
    const struct hk_device *dev = container_of(device, struct hk_device, vk);
-   return hk_agx2_packed_float_copy(dev->dev.chip, format)
-             ? VK_FORMAT_R32_UINT : canonical_format(format);
+   if (hk_agx2_packed_float_copy(dev->dev.chip, format))
+      return compressed ? hk_meta_compressed_copy_format(format)
+                        : VK_FORMAT_R32_UINT;
+   return canonical_format(format);
 }
 
 /*
@@ -1925,7 +1929,10 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
           * alias used for plain G17P copies is incompatible with, for example,
           * a compressed RGBA8 image. Preserve its compression class. */
          VkFormat canonical =
-            !g17p_color ? hk_meta_compute_copy_format(device, aspect_fmt)
+            !g17p_color
+               ? hk_meta_compute_copy_format(
+                    device, aspect_fmt,
+                    hk_image->planes[plane].layout.compressed)
             : hk_image->planes[plane].layout.compressed
                ? hk_meta_compressed_copy_format(aspect_fmt)
                : hk_meta_bitwise_copy_format(aspect_fmt);
@@ -2178,7 +2185,11 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
       for (unsigned layer_offs = 0; layer_offs < layer_iters; ++layer_offs) {
          VkImageAspectFlags aspect = region->imageSubresource.aspectMask;
          VkFormat aspect_fmt = aspect_format(image->format, aspect);
-         VkFormat canonical = hk_meta_compute_copy_format(device, aspect_fmt);
+         const struct hk_image *hk_image =
+            container_of(image, struct hk_image, vk);
+         const unsigned plane = hk_image_aspects_to_plane(hk_image, aspect);
+         VkFormat canonical = hk_meta_compute_copy_format(
+            device, aspect_fmt, hk_image->planes[plane].layout.compressed);
          enum pipe_format p_format = hk_format_to_pipe_format(aspect_fmt);
          uint32_t blocksize_B = util_format_get_blocksize(p_format);
          bool is_3d = region->imageExtent.depth > 1;
@@ -2362,10 +2373,10 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
              * to follow the source.
              */
             VkFormat aspect_fmt = aspect_format(src_image->format, 1 << aspect);
-            VkFormat canonical = hk_meta_compute_copy_format(device, aspect_fmt);
-            uint32_t blocksize_B =
-               util_format_get_blocksize(hk_format_to_pipe_format(canonical));
-
+            const struct hk_image *src_hk =
+               container_of(src_image, struct hk_image, vk);
+            const struct hk_image *dst_hk =
+               container_of(dst_image, struct hk_image, vk);
             bool use_dst_aspect_mask =
                vk_format_get_ycbcr_info(dst_image->format) ||
                vk_format_get_ycbcr_info(src_image->format) ||
@@ -2375,6 +2386,23 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
             VkImageAspectFlagBits dst_aspect_mask =
                use_dst_aspect_mask ? region->dstSubresource.aspectMask
                                    : (1 << aspect);
+            VkFormat dst_aspect_fmt =
+               aspect_format(dst_image->format, dst_aspect_mask);
+            const unsigned src_plane =
+               hk_image_aspects_to_plane(src_hk, 1 << aspect);
+            const unsigned dst_plane =
+               hk_image_aspects_to_plane(dst_hk, dst_aspect_mask);
+            const bool src_compressed =
+               src_hk->planes[src_plane].layout.compressed;
+            const bool dst_compressed =
+               dst_hk->planes[dst_plane].layout.compressed;
+            const bool same_r11_compressed =
+               aspect_fmt == dst_aspect_fmt &&
+               (src_compressed || dst_compressed);
+            VkFormat canonical = hk_meta_compute_copy_format(
+               device, aspect_fmt, src_compressed || same_r11_compressed);
+            uint32_t blocksize_B =
+               util_format_get_blocksize(hk_format_to_pipe_format(canonical));
 
             struct vk_meta_image_copy_key key = {
                .key_type = VK_META_OBJECT_KEY_COPY_IMAGE_TO_BUFFER,
@@ -2383,7 +2411,8 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
                .nr_samples = dst_image->samples,
                .src_format = hk_format_to_pipe_format(canonical),
                .dst_format = hk_format_to_pipe_format(hk_meta_compute_copy_format(
-                  device, aspect_format(dst_image->format, dst_aspect_mask))),
+                  device, dst_aspect_fmt,
+                  dst_compressed || same_r11_compressed)),
 
                /* TODO: MSAA path */
                .block_based = hk_meta_copy_block_based(cmd, dst_image),

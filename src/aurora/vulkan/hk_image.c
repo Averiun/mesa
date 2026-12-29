@@ -1790,7 +1790,8 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
       info->samples == VK_SAMPLE_COUNT_1_BIT &&
       info->tiling == VK_IMAGE_TILING_OPTIMAL &&
       !hk_image_chain_is_shared(info->pNext) &&
-      !vk_find_struct_const(info->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+      !vk_find_struct_const(info->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR) &&
+      !vk_find_struct_const(info->pNext, WSI_IMAGE_CREATE_INFO_MESA);
 
    return hk_can_compress(dev, info->format, plane, info->extent.width,
                           info->extent.height, info->samples, info->flags,

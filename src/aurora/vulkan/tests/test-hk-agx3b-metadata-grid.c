@@ -450,6 +450,38 @@ check_g18g_meta_copy_admission(void)
              slice.extent.depth == 1 && slice.srcOffset.z == 2 &&
              slice.dstOffset.z == 2,
           "AGX2 image copy slice helper refused");
+
+   const VkImageCopy2 array_1d_2d = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 4},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 4},
+      .extent = {16, 1, 1},
+   };
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_1D,
+                                   VK_IMAGE_TYPE_2D, 4, 4, &array_1d_2d, 3,
+                                   &slice) &&
+             slice.extent.depth == 1 &&
+             slice.srcSubresource.baseArrayLayer == 4 &&
+             slice.srcSubresource.layerCount == 1 &&
+             slice.dstSubresource.baseArrayLayer == 5 &&
+             slice.dstSubresource.layerCount == 1,
+          "AGX2 1D_ARRAY -> 2D_ARRAY image copy slice refused");
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_2D,
+                                   VK_IMAGE_TYPE_1D, 4, 4, &array_1d_2d, 2,
+                                   &slice) &&
+             slice.srcSubresource.baseArrayLayer == 3 &&
+             slice.dstSubresource.baseArrayLayer == 4,
+          "AGX2 2D_ARRAY -> 1D_ARRAY image copy slice refused");
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G18G, VK_IMAGE_TYPE_1D,
+                                   VK_IMAGE_TYPE_2D, 4, 4, &array_1d_2d, 1,
+                                   &slice) &&
+             slice.srcSubresource.baseArrayLayer == 2 &&
+             slice.dstSubresource.baseArrayLayer == 3,
+          "G18G 1D_ARRAY -> 2D_ARRAY image copy slice refused");
+   EXPECT(!hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_1D,
+                                    VK_IMAGE_TYPE_2D, 4, 2, &array_1d_2d, 0,
+                                    &slice),
+          "mismatched 1D_ARRAY -> 2D_ARRAY layer count accepted");
 }
 
 static void
