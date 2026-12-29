@@ -331,6 +331,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       return true;
    cs->sync.reads_images = true;
    cs->sync.writes_images = true;
+   hk_cs_note_bda_access(cmd, cs, true);
    hk_ensure_cs_has_space(cmd, cs, 0x40);
    if (m5)
       hk_cdm_visibility_flush(dev, cs, hk_cmd_alias_scope(cmd));
@@ -473,6 +474,8 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
                                   record_addr, record_dims_addr, groups_addr,
                                   dims_addr, handles_addr, count);
    cmd->state.xfer_global_store_recording = was_xfer;
+   if (cmd->current_cs.cs)
+      hk_cs_note_bda_access(cmd, cmd->current_cs.cs, false);
 
    /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
@@ -543,6 +546,8 @@ hk_trace_rays_dispatch_multi_global_stack(
                                      record_addr, record_dims_addr, groups_addr,
                                      dims_addr, handles_addr, tps_count);
       cmd->state.xfer_global_store_recording = was_xfer;
+      if (cmd->current_cs.cs)
+         hk_cs_note_bda_access(cmd, cmd->current_cs.cs, false);
 
       for (uint32_t j = 0; j < tps_count; ++j) {
          const uint64_t group_count_addr =
@@ -602,6 +607,25 @@ hk_trace_rays_dispatch_multi_global_stack(
    }
 }
 
+static void
+hk_trace_rays_note_sbt_qcopy(
+   struct hk_cmd_buffer *cmd,
+   const VkStridedDeviceAddressRegionKHR *raygen,
+   const VkStridedDeviceAddressRegionKHR *miss,
+   const VkStridedDeviceAddressRegionKHR *hit,
+   const VkStridedDeviceAddressRegionKHR *callable)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const VkStridedDeviceAddressRegionKHR *regions[] = {
+      raygen, miss, hit, callable,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(regions); ++i) {
+      if (regions[i] && regions[i]->size && regions[i]->deviceAddress)
+         hk_device_memory_note_qcopy_gpu_bound_addr(dev,
+                                                    regions[i]->deviceAddress);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                    const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
@@ -616,6 +640,11 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
       return;
+
+   hk_trace_rays_note_sbt_qcopy(cmd, pRaygenShaderBindingTable,
+                                pMissShaderBindingTable,
+                                pHitShaderBindingTable,
+                                pCallableShaderBindingTable);
 
    if (width == 0 || height == 0 || depth == 0)
       return;
@@ -816,6 +845,10 @@ hk_CmdTraceRaysIndirectKHR(
 
    hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
                                               indirectDeviceAddress);
+   hk_trace_rays_note_sbt_qcopy(cmd, pRaygenShaderBindingTable,
+                                pMissShaderBindingTable,
+                                pHitShaderBindingTable,
+                                pCallableShaderBindingTable);
 
    /* The application's buffer holds only a VkTraceRaysIndirectCommandKHR, so
     * the shader binding tables are assembled here and the three dimensions are
