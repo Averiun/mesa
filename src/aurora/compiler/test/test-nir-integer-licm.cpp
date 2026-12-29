@@ -3104,3 +3104,134 @@ TEST(NirIntegerLICM, Agx2OccMaxZeroSkipsReducedBudgetCutsets)
       EXPECT_EQ(run_with_budget(256u), 0u);
    }
 }
+
+TEST(NirIntegerLICM, SinkFanoutAcrossHighPressureLoopIf)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-fanout-high-loop-if");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *ptr =
+      nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x10000), .align_mul = 8);
+   nir_def *packed = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, gid)), .align_mul = 4);
+   nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, packed, 1), 0);
+
+   /* Pure-ALU fan-out from one 32-bit packed value (2 halves -> 16 halves)
+    * consumed in BOTH the if-tail after a high-pressure loop and the merge
+    * block after the if, so LCA sinking cannot move it. */
+   nir_def *f0 = nir_u2f32(&b, nir_iand_imm(&b, packed, 0xff));
+   nir_def *f1 = nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, packed, 8), 0xff));
+   nir_def *f2 = nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, packed, 16), 0xff));
+   nir_def *f3 = nir_u2f32(&b, nir_ushr_imm(&b, packed, 24));
+   nir_def *s0 = nir_fmul_imm(&b, f0, 1.0f / 255.0f);
+   nir_def *s1 = nir_fmul_imm(&b, f1, 1.0f / 255.0f);
+   nir_def *s2 = nir_fmul_imm(&b, f2, 1.0f / 255.0f);
+   nir_def *s3 = nir_fmul_imm(&b, f3, 1.0f / 255.0f);
+   nir_def *t0 = nir_fadd(&b, s0, s1);
+   nir_def *t1 = nir_fadd(&b, s2, s3);
+   nir_block *before_blk = nir_def_block(t1);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *hot = emit_high_vec4_pressure_chain(&b, ptr, gid, 18);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+   nir_def *tail_val = nir_fadd(&b, nir_fadd(&b, hot, s0), nir_fadd(&b, t0, t1));
+   nir_block *tail_blk = nir_def_block(tail_val);
+   nir_push_else(&b, nif);
+   nir_def *cold_val = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, nif);
+   nir_def *res = nir_if_phi(&b, tail_val, cold_val);
+
+   /* Merge also reads the unpacked fan-out. */
+   nir_def *final_v = nir_fadd(&b, nir_fadd(&b, res, s1), nir_fadd(&b, s2, s3));
+   nir_store_global(&b, final_v, ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "before");
+
+   EXPECT_TRUE(agx_nir_opt_sink_fanout_across_ifs(b.shader, AGX_ISA_ENCODING_AGX3B));
+   nir_validate_shader(b.shader, "after");
+
+   /* The unpacked fan-out ops must have been sunk out of `before_blk` into
+    * `tail_blk` (with cold clones + merge PHIs) rather than staying live
+    * across the high-pressure loop. */
+   EXPECT_EQ(nir_def_block(s0), tail_blk);
+   EXPECT_EQ(nir_def_block(s1), tail_blk);
+   EXPECT_EQ(nir_def_block(s2), tail_blk);
+   EXPECT_EQ(nir_def_block(s3), tail_blk);
+   EXPECT_NE(nir_def_block(s0), before_blk);
+
+   ralloc_free(b.shader);
+}
+
+TEST(NirIntegerLICM, ComplementaryFfmaReducesCrossBlockLiveRange)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "complementary-ffma-cross-block");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *ptr =
+      nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x10000), .align_mul = 8);
+   nir_def *a = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, gid)), .align_mul = 4);
+   nir_def *x = nir_load_global(
+      &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, ptr, nir_u2u64(&b, gid)), 4),
+      .align_mul = 4);
+   nir_def *neg_a = nir_fneg(&b, a);
+
+   /* Dominating Y = ffma(a, x, 0.04) used after the loop alongside:
+    * - Z_ok = ffma(-a, x, 0.96) -> rewritten to fadd(1.0, -Y)
+    * - Z_exact = exact ffma(-a, x, 0.96) -> kept untouched
+    * - Y_big = ffma(a, big_x, 1e7) + Z_lossy = ffma(-a, big_x, 0.25) where
+    *   (float)((1e7 + 0.25) - 1e7) != 0.25 -> kept untouched
+    * - Y_dead = ffma(a, dead_x, 0.04) only used before the loop -> Z_dead kept. */
+   nir_def *y_ok = nir_ffma(&b, a, x, nir_imm_float(&b, 0.04f));
+   nir_def *big_x = nir_fadd_imm(&b, x, 2.0f);
+   nir_def *y_big = nir_ffma(&b, a, big_x, nir_imm_float(&b, 1e7f));
+   nir_def *dead_x = nir_fadd_imm(&b, x, 3.0f);
+   nir_def *y_dead = nir_ffma(&b, a, dead_x, nir_imm_float(&b, 0.04f));
+   nir_store_global(&b, y_dead, nir_iadd_imm(&b, ptr, 64), .align_mul = 4);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *hot = nir_fadd(&b, y_ok, nir_imm_float(&b, 1.0f));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_def *z_ok = nir_ffma(&b, neg_a, x, nir_imm_float(&b, 0.96f));
+   nir_def *z_exact = nir_ffma(&b, neg_a, x, nir_imm_float(&b, 0.96f));
+   nir_def_as_alu(z_exact)->fp_math_ctrl |= nir_fp_exact;
+   nir_def *z_lossy = nir_ffma(&b, neg_a, big_x, nir_imm_float(&b, 0.25f));
+   nir_def *z_dead = nir_ffma(&b, neg_a, dead_x, nir_imm_float(&b, 0.96f));
+
+   nir_def *out0 = nir_fadd(&b, nir_fadd(&b, y_ok, z_ok), hot);
+   nir_def *out1 = nir_fadd(&b, nir_fadd(&b, y_big, z_lossy),
+                            nir_fadd(&b, z_exact, z_dead));
+   nir_store_global(&b, nir_fadd(&b, out0, out1), ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "before");
+
+   EXPECT_TRUE(agx_nir_opt_sink_fanout_across_ifs(b.shader, AGX_ISA_ENCODING_AGX3B));
+   nir_validate_shader(b.shader, "after");
+
+   /* Exactly one complementary ffma (z_ok) was rewritten to fadd(1.0, -y_ok),
+    * leaving z_exact, z_lossy, z_dead, and the three dominating ffmas intact. */
+   unsigned ffma_count = 0;
+   unsigned fadd_one_neg_y = 0;
+   nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ffma)
+            ffma_count++;
+         if (alu->op == nir_op_fadd &&
+             nir_src_is_const(alu->src[0].src) &&
+             nir_src_as_float(alu->src[0].src) == 1.0f &&
+             nir_def_is_alu(alu->src[1].src.ssa) &&
+             nir_def_as_alu(alu->src[1].src.ssa)->op == nir_op_fneg &&
+             nir_def_as_alu(alu->src[1].src.ssa)->src[0].src.ssa == y_ok)
+            fadd_one_neg_y++;
+      }
+   }
+   EXPECT_EQ(fadd_one_neg_y, 1u);
+   EXPECT_EQ(ffma_count, 6u);
+
+   ralloc_free(b.shader);
+}
