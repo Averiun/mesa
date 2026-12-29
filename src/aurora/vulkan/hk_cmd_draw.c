@@ -448,6 +448,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
          gfx->g17p_ioto[stage].inline_push_count = 0;
          gfx->g17p_ioto[stage].inline_has_draw_params = false;
          gfx->g17p_ioto[stage].history_count = 0;
+         gfx->g17p_ioto[stage].history_miss_streak = 0;
       }
       hk_gfx_invalidate_ioto_prog_cache(gfx);
       gfx->g17p_combined_sampler_valid_mask = 0;

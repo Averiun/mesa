@@ -2116,6 +2116,11 @@ hk_ioto_launch_slot_index(const struct hk_linked_shader *linked,
 #define HK_IOTO_PROG_CACHE_WAYS       4u
 #define HK_IOTO_PROG_CACHE_SLOTS      (HK_IOTO_PROG_CACHE_SETS * HK_IOTO_PROG_CACHE_WAYS)
 #define HK_IOTO_PROG_CACHE_MAX_RANGES 16u
+/* After HK_IOTO_CACHE_BACKOFF_THRESHOLD consecutive misses (>= prog_cache
+ * capacity so cyclic sets up to 32 pipelines always populate and hit), skip
+ * history/prog_cache lookup, demote, and insert on 15/16 draws and probe 1/16
+ * draws so streaming per-draw workloads avoid L2/SLC thrash. */
+#define HK_IOTO_CACHE_BACKOFF_THRESHOLD 32u
 
 static inline unsigned
 hk_ioto_prog_cache_set_index(const struct hk_linked_shader *linked)
@@ -2252,6 +2257,7 @@ struct hk_graphics_ioto_cache_entry {
    uint8_t inline_push_count;
    bool inline_has_draw_params;
    uint8_t history_count;
+   uint16_t history_miss_streak;
 
    /* If history_count is not 0, history_order[] has all slots of history[]:
     * first those in use, from the most to the least recently used one, then
@@ -2795,6 +2801,7 @@ struct hk_graphics_state {
     * cache. */
    struct hk_graphics_ioto_cache_entry g17p_ioto[3];
    uint32_t g17p_ioto_prog_cache_gen[2];
+   uint8_t g17p_ioto_prog_cache_next[2][HK_IOTO_PROG_CACHE_SETS];
    struct hk_ioto_prog_cache_entry
       g17p_ioto_prog_cache[2][HK_IOTO_PROG_CACHE_SLOTS];
    uint64_t g17p_launch_valid_mask[2];
@@ -3097,6 +3104,9 @@ hk_gfx_invalidate_ioto_prog_cache_stage(struct hk_graphics_state *gfx,
          gfx->g17p_ioto_prog_cache[stage][i].gen = 0;
       gfx->g17p_ioto_prog_cache_gen[stage] = 1;
    }
+   memset(gfx->g17p_ioto_prog_cache_next[stage], 0,
+          sizeof(gfx->g17p_ioto_prog_cache_next[stage]));
+   gfx->g17p_ioto[stage].history_miss_streak = 0;
 }
 
 static inline void
