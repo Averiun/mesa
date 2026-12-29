@@ -1114,4 +1114,165 @@ TEST(M5ByteToFloat, AGX3BUnpack8HighBytesMatchAGX3C)
    EXPECT_LE(g17p, g17c + 2u);
 }
 
+/* On G18G (AGX3D), 16-bit constant nir_op_ushr lowers directly to an immediate
+ * right shift (agx3_alu_srl_imm16) instead of materializing the shift count
+ * into a 32-bit mov_imm and subdividing it to a half register. */
+TEST(M5ByteToFloat, G18GConstUshr16UsesImmediateShift)
+{
+   auto compile_q8_unpack = [](agx_chip chip) -> unsigned {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "q8-ushr16-imm");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *d = nir_load_global(&b, 1, 16, addr);
+      nir_def *d32 = nir_f2f32(&b, d);
+      nir_def *out[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *h =
+            nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 2 + i * 2));
+         nir_def *hi = nir_ushr_imm(&b, h, 8);
+         nir_def *lo_f = nir_i2f32(&b, nir_i2i32(&b, nir_i2i8(&b, h)));
+         nir_def *hi_f = nir_i2f32(&b, nir_i2i32(&b, nir_i2i8(&b, hi)));
+         nir_def *sum = nir_fadd(&b, nir_fmul(&b, lo_f, d32),
+                                 nir_fmul(&b, hi_f, d32));
+         out[i] = nir_f2f16(&b, sum);
+      }
+      nir_store_global(&b, nir_vec4(&b, out[0], out[1], out[2], out[3]),
+                       nir_iadd_imm(&b, addr, 16), .align_mul = 8);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part)) << chip;
+      unsigned instrs = part.info.stats.instrs;
+      free(part.binary);
+      ralloc_free(b.shader);
+      return instrs;
+   };
+
+   const unsigned g17c = compile_q8_unpack(AGX_CHIP_G17C);
+   const unsigned g18g = compile_q8_unpack(AGX_CHIP_G18G);
+   EXPECT_GT(g18g, 0u);
+   /* Without immediate srl_imm16, G18G materializes mov_imm #8 + mov1 copy. */
+   EXPECT_LE(g18g, g17c);
+}
+
+/* On G18G (AGX3D), normflt_agx3 only encodes 32-bit destinations, so
+ * agx_opt_agx3_normflt_byte_pairs() keeps the 32-bit normflt and narrows each
+ * lane via mixed-half fmul.16(lane_f32, 255.0h) when both lanes feed an F16
+ * dequant chain (hadd bias and/or hmul narrow scale, as in Q4_0 and Q6_K),
+ * while leaving plain F32 FFMA consumers (Q4_K / Q5_K) at 32-bit fmul. */
+TEST(M5ByteToFloat, G18GNormfltNarrowsF16ChainedDequantOnly)
+{
+   const struct {
+      const char *label;
+      float bias;
+      bool narrow_mul_to_f16;
+      bool expect_f16_chain;
+   } cases[] = {
+      {"q4_0_bias_and_hmul", -8.0f, true, true},
+      {"q6_k_bias_and_ffma", -32.0f, false, true},
+      {"q4_k_ffma_only", 0.0f, false, false},
+   };
+
+   for (auto c : cases) {
+      SCOPED_TRACE(c.label);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index d16 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index w32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+      agx_index mask = agx_mov_imm(b, 16, 0xff);
+      agx_index zero = agx_mov_imm(b, 16, 0);
+      agx_index sh8 = agx_mov_imm(b, 16, 8);
+      agx_index b0 = agx_and(b, h0, mask);
+      agx_index b1 = agx_bfeil(b, zero, h0, sh8, 0);
+      agx_index f0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index f1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, f0, agx_immediate(AGX_CONVERT_U16_TO_F), b0,
+                     AGX_ROUND_RTE);
+      agx_convert_to(b, f1, agx_immediate(AGX_CONVERT_U16_TO_F), b1,
+                     AGX_ROUND_RTE);
+
+      agx_index v0 = f0, v1 = f1;
+      if (c.bias != 0.0f) {
+         agx_index bias_imm = agx_mov_imm(b, 32, fui(c.bias));
+         v0 = agx_fadd(b, f0, bias_imm);
+         v1 = agx_fadd(b, f1, bias_imm);
+      }
+
+      if (c.narrow_mul_to_f16) {
+         agx_index d32 = agx_fadd(b, d16, agx_negzero());
+         agx_index m0 = agx_fmul(b, v0, d32);
+         agx_index m1 = agx_fmul(b, v1, d32);
+         agx_index o0 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_index o1 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fadd_to(b, o0, m0, agx_negzero());
+         agx_fadd_to(b, o1, m1, agx_negzero());
+         agx_unit_test(b, o0);
+         agx_unit_test(b, o1);
+      } else {
+         acc = agx_ffma(b, v0, w32, acc);
+         acc = agx_ffma(b, v1, w32, acc);
+         agx_unit_test(b, acc);
+      }
+
+      agx_validate(b->shader, "before g18g normflt f16 chain");
+      agx_opt_agx3_normflt_byte_pairs(b->shader);
+      agx_validate(b->shader, "after g18g normflt f16 chain");
+
+      unsigned normflt32 = 0, normflt16 = 0;
+      unsigned fmul16 = 0, fmul32 = 0, hadd = 0, hmul = 0, fadd = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+            if (I->dest[0].size == AGX_SIZE_32)
+               normflt32++;
+            else
+               normflt16++;
+         } else if (I->op == AGX_OPCODE_FMUL) {
+            if (I->dest[0].size == AGX_SIZE_16)
+               fmul16++;
+            else
+               fmul32++;
+         } else if (I->op == AGX_OPCODE_HADD) {
+            hadd++;
+         } else if (I->op == AGX_OPCODE_HMUL) {
+            hmul++;
+         } else if (I->op == AGX_OPCODE_FADD &&
+                    !agx_is_equiv(I->src[1], agx_negzero())) {
+            fadd++;
+         }
+      }
+
+      EXPECT_EQ(normflt32, 1u);
+      EXPECT_EQ(normflt16, 0u);
+      if (c.expect_f16_chain) {
+         EXPECT_EQ(fmul16, 2u);
+         EXPECT_EQ(fmul32, 0u);
+         EXPECT_EQ(hadd, 2u);
+         EXPECT_EQ(fadd, 0u);
+         EXPECT_EQ(hmul, c.narrow_mul_to_f16 ? 2u : 0u);
+      } else {
+         EXPECT_EQ(fmul16, 0u);
+         EXPECT_EQ(fmul32, 2u);
+         EXPECT_EQ(hadd, 0u);
+         EXPECT_EQ(hmul, 0u);
+      }
+      ralloc_free(mem);
+   }
+}
+
 } // namespace

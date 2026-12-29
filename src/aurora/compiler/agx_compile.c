@@ -11648,6 +11648,17 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       }
       return agx_bfi_to(b, dst, i0, s0, s1, 0);
    case nir_op_ushr: {
+      /* On G18G (AGX3D), constant 16-bit logical right shifts encode natively
+       * via agx3_alu_srl_imm16() (witnessed by m6-sample-mask-in, srl #8).
+       * Emit the immediate directly before the dynamic half-count subdivision
+       * below so the constant is not materialized into a loop-live register. */
+      if (agx_is_agx3d(&b->shader->key->dev) &&
+          sz == 16 && nir_src_is_const(instr->src[1].src)) {
+         const unsigned shift = nir_alu_src_as_uint(instr->src[1]) & 15;
+         if (shift == 0)
+            return agx_mov_to(b, dst, s0);
+         return agx_ushr_to(b, dst, s0, agx_immediate(shift));
+      }
       /* NIR masks a half-value shift count to its low four bits. An
        * explicit low-half SSA value therefore preserves every defined count,
        * and selects native905's witnessed half-count G18G encoding.
@@ -26915,16 +26926,22 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 static bool
 agx_normflt_pair_use_f16(const agx_context *ctx, const agx_instr *lo,
                          const agx_instr *hi, const uint32_t *uses,
-                         const bool *narrow_bad, unsigned nalloc)
+                         const bool *narrow_bad,
+                         const bool *has_f16_chain_use, unsigned nalloc)
 {
-   /* G18G (AGX3D) only encodes 32-bit normflt destinations. */
-   if (ctx->key->dev.emit_agx3d)
-      return false;
    const unsigned lo_v = lo->dest[0].value;
    const unsigned hi_v = hi->dest[0].value;
-   return lo_v < nalloc && hi_v < nalloc &&
-          uses[lo_v] > 0 && uses[hi_v] > 0 &&
-          !narrow_bad[lo_v] && !narrow_bad[hi_v];
+   if (lo_v >= nalloc || hi_v >= nalloc ||
+       uses[lo_v] == 0 || uses[hi_v] == 0 ||
+       narrow_bad[lo_v] || narrow_bad[hi_v])
+      return false;
+   /* G18G (AGX3D) only encodes 32-bit normflt destinations and narrows each
+    * lane with mixed-half fmul(*, 255.0h). Only take the f16 path on G18G when
+    * both lanes actually chain into F16-pipe hadd/hmul consumers; feeding an
+    * already-F32 ffma gives no F16 pipe offload. */
+   if (ctx->key->dev.emit_agx3d)
+      return has_f16_chain_use[lo_v] && has_f16_chain_use[hi_v];
+   return true;
 }
 
 static void
@@ -26932,6 +26949,7 @@ agx_emit_normflt_u8_pair(agx_context *ctx, agx_index half_src,
                          agx_instr *lo, agx_instr *hi, agx_instr *anchor,
                          agx_index scale_f16, agx_index scale_f32,
                          const uint32_t *uses, const bool *narrow_bad,
+                         const bool *has_f16_chain_use,
                          agx_index *narrow_remap, unsigned nalloc,
                          bool *any_narrow)
 {
@@ -26939,10 +26957,12 @@ agx_emit_normflt_u8_pair(agx_context *ctx, agx_index half_src,
    const unsigned lo_v = lo->dest[0].value;
    const unsigned hi_v = hi->dest[0].value;
    const bool use_f16 =
-      agx_normflt_pair_use_f16(ctx, lo, hi, uses, narrow_bad, nalloc);
+      agx_normflt_pair_use_f16(ctx, lo, hi, uses, narrow_bad,
+                               has_f16_chain_use, nalloc);
 
    if (use_f16) {
-      agx_index pair = agx_temp(ctx, AGX_SIZE_16);
+      const bool agx3d = ctx->key->dev.emit_agx3d;
+      agx_index pair = agx_temp(ctx, agx3d ? AGX_SIZE_32 : AGX_SIZE_16);
       pair.channels_m1 = 1;
       agx_instr *nf =
          agx_normflt_agx3_to(&b, pair, half_src, AGX_FORMAT_U8NORM);
@@ -26955,11 +26975,23 @@ agx_emit_normflt_u8_pair(agx_context *ctx, agx_index half_src,
                            : agx_mov_imm(&b, 16, 0x5bf8); /* 255.0h */
 
       agx_builder blo = agx_init_builder(ctx, agx_before_instr(lo));
-      narrow_remap[lo_v] = agx_hmul(&blo, lanes[0], scale);
+      if (agx3d) {
+         agx_index lo_h = agx_temp(ctx, AGX_SIZE_16);
+         agx_fmul_to(&blo, lo_h, lanes[0], scale);
+         narrow_remap[lo_v] = lo_h;
+      } else {
+         narrow_remap[lo_v] = agx_hmul(&blo, lanes[0], scale);
+      }
       agx_remove_instruction(lo);
 
       agx_builder bhi = agx_init_builder(ctx, agx_before_instr(hi));
-      narrow_remap[hi_v] = agx_hmul(&bhi, lanes[1], scale);
+      if (agx3d) {
+         agx_index hi_h = agx_temp(ctx, AGX_SIZE_16);
+         agx_fmul_to(&bhi, hi_h, lanes[1], scale);
+         narrow_remap[hi_v] = hi_h;
+      } else {
+         narrow_remap[hi_v] = agx_hmul(&bhi, lanes[1], scale);
+      }
       agx_remove_instruction(hi);
 
       *any_narrow = true;
@@ -27405,6 +27437,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          }
       }
    }
+   bool *has_f16_chain_use = rzalloc_array(memctx, bool, nalloc);
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          const bool f32_ok =
@@ -27417,13 +27450,17 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                continue;
             if (allow_f16_chain) {
                if (agx_normflt_match_narrow_f16_mul(I, v, def_instr, sole_use,
-                                                    uses, nalloc, NULL, NULL))
+                                                    uses, nalloc, NULL, NULL)) {
+                  has_f16_chain_use[v] = true;
                   continue;
+               }
                if (I->dest[0].value < nalloc &&
                    !narrow_bad_post_bias[I->dest[0].value] &&
                    agx_normflt_match_fadd_bias(I, v, is_mov_imm, mov_imm_val,
-                                               nalloc, NULL, NULL))
+                                               nalloc, NULL, NULL)) {
+                  has_f16_chain_use[v] = true;
                   continue;
+               }
             }
             narrow_bad[v] = true;
          }
@@ -27541,7 +27578,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
             scale_anchor_pos = apos;
             scale_anchor = anchor;
          }
-         if (agx_normflt_pair_use_f16(ctx, lo, hi, uses, narrow_bad, nalloc))
+         if (agx_normflt_pair_use_f16(ctx, lo, hi, uses, narrow_bad,
+                                      has_f16_chain_use, nalloc))
             need_f16_scale = true;
          else
             need_f32_scale = true;
@@ -27569,7 +27607,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                scale_anchor_pos = apos;
                scale_anchor = anchor;
             }
-            if (agx_normflt_pair_use_f16(ctx, c[0], c[1], uses, narrow_bad, nalloc))
+            if (agx_normflt_pair_use_f16(ctx, c[0], c[1], uses, narrow_bad,
+                                         has_f16_chain_use, nalloc))
                need_f16_scale = true;
             else
                need_f32_scale = true;
@@ -27581,7 +27620,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                scale_anchor_pos = apos;
                scale_anchor = anchor;
             }
-            if (agx_normflt_pair_use_f16(ctx, c[2], c[3], uses, narrow_bad, nalloc))
+            if (agx_normflt_pair_use_f16(ctx, c[2], c[3], uses, narrow_bad,
+                                         has_f16_chain_use, nalloc))
                need_f16_scale = true;
             else
                need_f32_scale = true;
@@ -27630,8 +27670,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          agx_instr *anchor = lo_pos[h] < hi_pos[h] ? lo : hi;
          agx_emit_normflt_u8_pair(ctx, half_src, lo, hi, anchor,
                                   scale_f16, scale_f32,
-                                  uses, narrow_bad, narrow_remap, nalloc,
-                                  &any_narrow);
+                                  uses, narrow_bad, has_f16_chain_use,
+                                  narrow_remap, nalloc, &any_narrow);
          if (lo_and)
             agx_remove_instruction(lo_and);
          agx_remove_instruction(sh);
@@ -27683,8 +27723,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
             agx_instr *anchor = p[0] < p[1] ? c[0] : c[1];
             agx_emit_normflt_u8_pair(ctx, h0, c[0], c[1], anchor,
                                      scale_f16, scale_f32,
-                                     uses, narrow_bad, narrow_remap, nalloc,
-                                     &any_narrow);
+                                     uses, narrow_bad, has_f16_chain_use,
+                                     narrow_remap, nalloc, &any_narrow);
             agx_remove_instruction(ext[0]);
             agx_remove_instruction(ext[1]);
          }
@@ -27692,8 +27732,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
             agx_instr *anchor = p[2] < p[3] ? c[2] : c[3];
             agx_emit_normflt_u8_pair(ctx, h1, c[2], c[3], anchor,
                                      scale_f16, scale_f32,
-                                     uses, narrow_bad, narrow_remap, nalloc,
-                                     &any_narrow);
+                                     uses, narrow_bad, has_f16_chain_use,
+                                     narrow_remap, nalloc, &any_narrow);
             agx_remove_instruction(ext[2]);
             agx_remove_instruction(ext[3]);
          }
