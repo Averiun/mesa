@@ -4313,6 +4313,7 @@ struct sink_remat_ctx {
    unsigned pre_limit_block_idx;
    nir_block *before_end;
    nir_block *after;
+   const nir_loop *after_loop;
 };
 
 static bool check_sink_remat_def(nir_def *def, struct sink_remat_ctx *ctx);
@@ -4340,6 +4341,14 @@ check_sink_remat_def(nir_def *def, struct sink_remat_ctx *ctx)
                           ? nir_block_dominates(instr->block, ctx->before_end)
                           : (instr->block->index <= ctx->pre_limit_block_idx);
    if (!pre_ok || nir_block_is_unreachable(instr->block)) {
+      ctx->ok = false;
+      return false;
+   }
+   /* Never rematerialize outer-loop-invariant work into an enclosing loop. */
+   if (ctx->after_loop &&
+       instr->type != nir_instr_type_load_const &&
+       instr->type != nir_instr_type_undef &&
+       block_nearest_enclosing_loop(instr->block) != ctx->after_loop) {
       ctx->ok = false;
       return false;
    }
@@ -4779,10 +4788,13 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
    struct hash_table *clone_map = _mesa_pointer_hash_table_create(mem_ctx);
    nir_cursor cur = nir_after_phis(after);
    _mesa_hash_table_insert(clone_map, NULL, &cur);
+   const nir_loop *after_loop = block_nearest_enclosing_loop(after);
 
    if (aggressive) {
       for (nir_block *blk = before_end; blk; blk = blk->imm_dom) {
          if (nir_block_is_unreachable(blk))
+            break;
+         if (after_loop && block_nearest_enclosing_loop(blk) != after_loop)
             break;
          nir_foreach_instr_safe(instr, blk) {
             nir_def *def = nir_instr_def(instr);
@@ -4811,6 +4823,7 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
                .pre_limit_block_idx = pre_limit,
                .before_end = before_end,
                .after = after,
+               .after_loop = after_loop,
             };
             bool ok = check_sink_remat_def(def, &rctx);
             _mesa_hash_table_destroy(vis, NULL);
@@ -4879,7 +4892,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
          if (blk->index > pre_limit)
             break;
          if (nir_block_is_unreachable(blk) ||
-             !nir_block_dominates(blk, before_end))
+             !nir_block_dominates(blk, before_end) ||
+             (after_loop && block_nearest_enclosing_loop(blk) != after_loop))
             continue;
          nir_foreach_instr(instr, blk) {
             nir_def *def = nir_instr_def(instr);
@@ -4908,6 +4922,7 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
                .pre_limit_block_idx = pre_limit,
                .before_end = before_end,
                .after = after,
+               .after_loop = after_loop,
             };
             bool ok = check_sink_remat_def(def, &rctx);
             _mesa_hash_table_destroy(vis, NULL);
@@ -5071,6 +5086,16 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
             shader->info.stage == MESA_SHADER_VERTEX ? 104u
             : (shader->info.stage == MESA_SHADER_FRAGMENT ? 144u : 192u);
          high_node = has_high_loop || (aggressive && node_peak >= high_if_min);
+      }
+
+      if (high_node && !aggressive &&
+          est->encoding == AGX_ISA_ENCODING_AGX3C &&
+          mesa_shader_stage_is_compute(shader->info.stage) &&
+          node_peak > AGX3D_NUM_REGS) {
+         /* Leave already-spilling AGX3C/G18G compute loops to the
+          * trial-gated NIR_PRESSURE_SINK_LOOPS retry rather than disturbing
+          * spill placement upfront. */
+         high_node = false;
       }
 
       if (high_node) {
