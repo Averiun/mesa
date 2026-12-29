@@ -10799,6 +10799,56 @@ retry_eval:
       }
    }
 
+   if (color_added || superset_upgrade || depth_added || stencil_added ||
+       any_resolve) {
+      if (render->cr.whole_attachments) {
+         for (uint32_t i = 0; i < render->color_att_count; ++i) {
+            const struct hk_image_view *views[2] = {
+               render->color_att[i].iview,
+               render->color_att[i].resolve_iview,
+            };
+            for (unsigned v = 0; v < ARRAY_SIZE(views); ++v) {
+               if (!views[v])
+                  continue;
+               const unsigned level = views[v]->vk.base_mip_level;
+               if (u_minify(views[v]->vk.image->extent.width, level) !=
+                      render->cr.width ||
+                   u_minify(views[v]->vk.image->extent.height, level) !=
+                      render->cr.height) {
+                  render->cr.whole_attachments = false;
+                  break;
+               }
+            }
+            if (!render->cr.whole_attachments)
+               break;
+         }
+      }
+      if (render->cr.whole_attachments) {
+         const struct hk_image_view *zs_views[2] = {
+            render->depth_att.iview,
+            render->stencil_att.iview,
+         };
+         for (unsigned v = 0; v < ARRAY_SIZE(zs_views); ++v) {
+            if (!zs_views[v])
+               continue;
+            const unsigned level = zs_views[v]->vk.base_mip_level;
+            if (u_minify(zs_views[v]->vk.image->extent.width, level) !=
+                   render->cr.width ||
+                u_minify(zs_views[v]->vk.image->extent.height, level) !=
+                   render->cr.height) {
+               render->cr.whole_attachments = false;
+               break;
+            }
+         }
+      }
+      cs->cr.whole_attachments = render->cr.whole_attachments;
+      if (agx_uses_fragment_attachments(&dev->dev) &&
+          (depth_added || stencil_added || any_resolve)) {
+         hk_drm_attachment_set_init(&cs->fragment_attachments);
+         hk_cs_capture_fragment_attachments(dev, render, cs);
+      }
+   }
+
    hk_sync_merge_rendering(cmd, cs);
    if (superset_waited_prior_rec)
       hk_sync_restore_usc_inval(cmd, cs);

@@ -1857,14 +1857,16 @@ asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
        (split_empty_tiles && cs->cr.layers > 1))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
-   /* Only a render that is its whole API pass with a complete, untruncated
-    * fragment attachment list: the streams hk splits one pass into carry no
-    * barrier between them, and prefix narrowing relies on the attachment list
-    * covering every written attachment. */
+   /* Only a render that is its whole hardware pass with whole-attachment
+    * coverage and a complete, untruncated fragment attachment list: the
+    * streams hk splits one pass into carry no barrier between them, and
+    * prefix narrowing relies on the attachment list covering every written
+    * attachment. Merged and cross-CB-packed unsplit passes preserve
+    * cr.whole_attachments and union every member's fragment_attachments. */
    const uint32_t att_count =
       cs->fragment_attachments.count + (has_extra_att ? 1u : 0u);
    if (cs->cr.whole_attachments && cs->g17p_pass_begins &&
-       cs->g17p_pass_ends && !cs->m5_continued_pass &&
+       cs->g17p_pass_ends &&
        cs->fragment_attachments.complete &&
        att_count <= dev->dev.params.max_attachments &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS))

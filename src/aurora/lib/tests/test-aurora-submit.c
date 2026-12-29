@@ -3438,7 +3438,7 @@ test_split_ta_render_prior(void)
          memcpy(cs.buf + off4, &hdr, sizeof(hdr));
 
          /* Render 5: no flags, vdm_barrier=1 -> ta_render_exact == frag_render_exact == 5;
-          * stays boolean 1 (only strictly narrower TA > FRAG emits > 1). */
+          * stays boolean 1 (without STAGE_PREFIXES, matching TA/FRAG clamps with FRAG). */
          struct drm_asahi_cmd_render r5 = {
             .vdm_ctrl_stream_base = 0x20500,
             .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
@@ -3449,14 +3449,76 @@ test_split_ta_render_prior(void)
          hdr.vdm_barrier = 1;
          memcpy(cs.buf + off5, &hdr, sizeof(hdr));
 
-         assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 6);
-         uint32_t off = 0;
-         const uint64_t want_ta[2][6] = {
-            { 0, 0, 1, 1, 1, 1 },
-            { 0, 0, 3, 3, 3, 1 },
+         /* Render 6: STAGE_PREFIXES (staged) with ta_vdm_barrier == vdm_barrier == 1
+          * (ta_render_exact == frag_render_exact == 6) behind non-WHOLE
+          * renders -> FRAG fails closed to 1 while explicit STAGE_PREFIXES
+          * keeps exact ta_prior_render == 6 when EXACT_RENDER_PRIOR is present. */
+         struct drm_asahi_cmd_render_staged r6 = {
+            .render.legacy.legacy = {
+               .vdm_ctrl_stream_base = 0x20600,
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+            },
+            .stage_prefixes = {
+               .ta_vdm_barrier = 1,
+               .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            },
          };
-         const uint64_t want_frag[6] = { 0, 1, 1, 1, 1, 1 };
-         for (unsigned n = 0; n < 6; ++n) {
+         size_t off6 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r6, sizeof(r6));
+         memcpy(&hdr, cs.buf + off6, sizeof(hdr));
+         hdr.vdm_barrier = 1;
+         memcpy(cs.buf + off6, &hdr, sizeof(hdr));
+
+         /* Render 7: STAGE_PREFIXES (non-staged layout) with
+          * ta_vdm_barrier == vdm_barrier == 2 (ta_render_exact == frag_render_exact == 6)
+          * behind non-WHOLE renders -> FRAG fails closed to 1 while explicit
+          * STAGE_PREFIXES keeps exact ta_prior_render == 6 when EXACT_RENDER_PRIOR
+          * is present, and fails closed to 1 when the feature bit is absent. */
+         struct drm_asahi_cmd_render_with_stage_prefixes r7 = {
+            .legacy.legacy = {
+               .vdm_ctrl_stream_base = 0x20700,
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+            },
+            .ta_vdm_barrier = 2,
+            .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         };
+         size_t off7 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r7, sizeof(r7));
+         memcpy(&hdr, cs.buf + off7, sizeof(hdr));
+         hdr.vdm_barrier = 2;
+         memcpy(cs.buf + off7, &hdr, sizeof(hdr));
+
+         /* Render 8: STAGE_PREFIXES with ta_vdm_barrier == 7 (distance 2) >
+          * vdm_barrier == 8 (distance 1) -> ta_render_exact (2) > frag_render_exact (1);
+          * keeps exact ta_prior_render == 2 when EXACT_RENDER_PRIOR is present
+          * and fails closed to 1 without it. */
+         struct drm_asahi_cmd_render_staged r8 = {
+            .render.legacy.legacy = {
+               .vdm_ctrl_stream_base = 0x20800,
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+            },
+            .stage_prefixes = {
+               .ta_vdm_barrier = 7,
+               .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            },
+         };
+         size_t off8 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r8, sizeof(r8));
+         memcpy(&hdr, cs.buf + off8, sizeof(hdr));
+         hdr.vdm_barrier = 8;
+         memcpy(cs.buf + off8, &hdr, sizeof(hdr));
+
+         assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 9);
+         uint32_t off = 0;
+         const uint64_t want_ta[2][9] = {
+            { 0, 0, 1, 1, 1, 1, 1, 1, 1 },
+            { 0, 0, 3, 3, 3, 1, 6, 6, 2 },
+         };
+         const uint64_t want_frag[9] = { 0, 1, 1, 1, 1, 1, 1, 1, 1 };
+         for (unsigned n = 0; n < 9; ++n) {
             struct drm_aurora_pkt_hdr phdr;
             struct drm_aurora_pkt_render pr;
             memcpy(&phdr, ring_buf + off, sizeof(phdr));
