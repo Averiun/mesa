@@ -7277,9 +7277,11 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                }
                /* On M5 cooperative-matrix compute loops, cap ILP growth to one
                 * matmad16 alignment group (16 halves) below the next occupancy
-                * tier ceiling when enough headroom exists (>= 12 halves) so
-                * loads stagger into waves and independent matmad pairs
-                * interleave without overflowing RA into a lower occupancy tier.
+                * tier ceiling when enough headroom exists (>= 12 halves) and
+                * bound the in-flight load window to 2 (one A/B operand pair)
+                * so loads stagger in waves and independent matmad pairs keep
+                * enough register headroom to interleave without overflowing RA
+                * into a lower occupancy tier.
                 */
                signed m5_matmad_ra_cap = 0;
                if (m5_compute && !ctx->key->dev.emit_agx3d &&
@@ -7509,6 +7511,8 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                   if (windows[w] <= 1)
                      continue;
                   if (agx3_subpeak_load_mode && windows[w] > 4)
+                     continue;
+                  if (m5_matmad_ra_cap > 0 && windows[w] > 2)
                      continue;
                   if (!chained &&
                       ((windows[w] > 8 && !agx3b_coop_load_loop) ||
