@@ -847,6 +847,11 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first, int32_t vertex_offset,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+
+/* A draw that FS2CS refused follows a deferred clear: clear in the background
+ * program of the pass if that can be done (hk_try_fold_clear_rect()).
+ * Otherwise the clear stays deferred, for hk_fs2cs_flush_pending_slow(). */
+void hk_fs2cs_fold_pending_clear(struct hk_cmd_buffer *cmd);
 void hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
 void hk_cmd_clear_attachments_emit(struct hk_cmd_buffer *cmd,
