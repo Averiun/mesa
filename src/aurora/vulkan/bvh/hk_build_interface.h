@@ -816,6 +816,16 @@ struct hk_agx3_leaf_args {
 #define HK_AGX3_NODE_INSTANCES 2
 /* Procedural (AABB) leaf cluster: 48-byte native bounding-box records. */
 #define HK_AGX3_NODE_AABBS 3
+/* GEN1 G15 (records-first) mixed inner+leaf triangle node: child_count packs
+ * inner_count (bits 0..2, 1..7) and leaf_count (bits 3..5, 1..7, sum <= 8),
+ * matching the hardware control byte. triangle_offsets[0..inner_count-1] hold
+ * inner children (slots child_slot + 0..inner_count-1) and
+ * triangle_offsets[inner_count..inner_count+leaf_count-1] hold inline leaf
+ * triangles or pairs (slots child_slot + inner_count..inner_count+leaf_count-1). */
+#define HK_AGX3_NODE_MIXED 4
+#define HK_AGX3_MIXED_COUNTS(inner, leaf) (((inner) & 7u) | (((leaf) & 7u) << 3))
+#define HK_AGX3_MIXED_INNER_COUNT(packed) ((packed) & 7u)
+#define HK_AGX3_MIXED_LEAF_COUNT(packed) (((packed) >> 3) & 7u)
 
 /* Finish a single opaque triangle geometry after the node jobs. Bounds name
  * a vk_ir_node from the common builder; metadata offsets remain AS-relative. */
