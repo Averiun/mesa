@@ -3359,12 +3359,17 @@ test_split_ta_render_prior(void)
    uint8_t ring_buf[TEST_RING_BYTES];
    struct mock_kick_ctx m;
    static struct cmd_stream cs;
-   const uint32_t hals[2] = { 200, 300 };
+   const uint32_t hals[3] = { 100, 200, 300 };
 
-   for (unsigned hi = 0; hi < 2; ++hi) {
+   for (unsigned hi = 0; hi < 3; ++hi) {
       for (unsigned with_exact = 0; with_exact < 2; ++with_exact) {
          setup_device_and_queue(&dev, &progress, ring_buf, &m);
          dev.aurora_v2->info.hal_generation = hals[hi];
+         if (hals[hi] < 200) {
+            dev.aurora_v2->info.sched_tier = DRM_AURORA_TIER_CLASSIC;
+            dev.aurora_v2->info.feat_compat |=
+               DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS;
+         }
          if (with_exact)
             dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
 
