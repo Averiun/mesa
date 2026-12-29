@@ -1943,10 +1943,14 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
                     (strictly_ro || lazy_storage_ro) ? 1u : 0u,
                     __ATOMIC_RELAXED);
 
-   image->swapchain_memory =
-      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
+   const VkImageSwapchainCreateInfoKHR *swapchain_create =
       vk_find_struct_const(pCreateInfo->pNext,
                            IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   image->swapchain_memory =
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) !=
+         NULL ||
+      (swapchain_create != NULL &&
+       swapchain_create->swapchain != VK_NULL_HANDLE);
    image->zero_vram = hk_physical_device_instance(hk_device_physical(dev))
                          ->drirc.debug.zero_vram;
 
@@ -2424,6 +2428,36 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    vk_image_finish(&image->vk);
 }
 
+/* WSI-private swapchain images are backed exclusively by WSI-owned
+ * VkDeviceMemory that is never exposed to the application and cannot have a
+ * VkBuffer bound to it. Excluding them from linear-image/buffer alias tracking
+ * prevents linear direct-scanout swapchains requesting STORAGE_BIT,
+ * SAMPLED_BIT, or TRANSFER_SRC_BIT from permanently poisoning device-wide
+ * linear alias counters. */
+bool
+hk_image_is_wsi_private_swapchain(const struct hk_image *image,
+                                  const VkImageCreateInfo *pCreateInfo)
+{
+   if (!image || !pCreateInfo)
+      return false;
+
+   if (image->vk.create_flags &
+       (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+        VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+        VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
+      return false;
+
+   if (vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) !=
+       NULL)
+      return true;
+
+   const VkImageSwapchainCreateInfoKHR *swapchain_create =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   return swapchain_create != NULL &&
+          swapchain_create->swapchain != VK_NULL_HANDLE &&
+          image->vk.external_handle_types == 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                const VkAllocationCallbacks *pAllocator, VkImage *pImage)
@@ -2506,7 +2540,8 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    if (((image->vk.usage | image->vk.stencil_usage) &
         (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
        (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
-        image->planes[0].layout.tiling == AIL_TILING_LINEAR)) {
+        image->planes[0].layout.tiling == AIL_TILING_LINEAR) &&
+       !hk_image_is_wsi_private_swapchain(image, pCreateInfo)) {
       const bool conservative_untracked =
          (image->vk.create_flags &
           (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
