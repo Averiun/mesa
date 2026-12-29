@@ -1641,6 +1641,85 @@ test_depth_stencil_clear_bgobj_sanitized(void)
    return 0;
 }
 
+/* hk_begin_rendering() sets render->tilebuffer.layered = true on AGX2 even for
+ * single-layer passes. Verify hk_end_rendering() still arms pending_dual_store
+ * on AGX2 with a non-layered compact tilebuffer. */
+static int
+test_agx2_end_rendering_arms_pending_dual_store(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = chips[ci];
+      list_inithead(&f.pool.free_cs);
+
+      _Alignas(1024) uint8_t main_buf[0x1000], usc_buf[0x1000];
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.base = UINT64_C(0x100000);
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.usc.map = usc_buf;
+      f.cmd.uploader.usc.base = f.dev.dev.shader_base + 0x1000;
+      f.cmd.uploader.usc.capacity = sizeof(usc_buf);
+
+      struct hk_image img;
+      init_2d_image(&img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                    128, 128, 0x200000);
+      struct hk_image_view view = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &img.vk,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+         },
+         .planes = {
+            [0] = {.eot_pbe_valid = true},
+         },
+      };
+
+      const enum pipe_format pfmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      render->color_att_count = 1;
+      render->active_color_mask = BITFIELD_BIT(0);
+      render->layer_count = 1;
+      render->cr.width = 128;
+      render->cr.height = 128;
+      render->cr.layers = 1;
+      render->cr.whole_attachments = true;
+      /* Match hk_begin_rendering(): non-AGX3 chips build tilebuffer.layered=true. */
+      render->tilebuffer = agx_build_tilebuffer_layout(&pfmt, 1, 1, true);
+      CHECK(render->tilebuffer.layered);
+      render->color_att[0] = (struct hk_attachment){
+         .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+         .iview = &view,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .resolve_mode = VK_RESOLVE_MODE_NONE,
+      };
+      render->zls_first_cs = &f.cs;
+      f.cmd.current_cs.gfx = &f.cs;
+      f.cmd.used_gfx = true;
+      hk_sync_begin_rendering(&f.cmd, false);
+
+      const VkRenderingEndInfoEXT end = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_EXT,
+      };
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f.cmd.state.pending_dual_store.cs == &f.cs);
+      CHECK(f.cmd.state.pending_dual_store.src_image == &img);
+      CHECK(!f.cmd.state.pending_dual_store.tib.layered);
+      CHECK(f.cmd.state.pending_dual_store.tib.nr_samples == 1);
+      fixture_fini(&f);
+   }
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1653,7 +1732,8 @@ main(void)
        test_stencil_only_zls_precise() ||
        test_split_continuation_direct_resolve_empty_tiles() ||
        test_barrier_last_opens_stream_to_resolve() ||
-       test_depth_stencil_clear_bgobj_sanitized())
+       test_depth_stencil_clear_bgobj_sanitized() ||
+       test_agx2_end_rendering_arms_pending_dual_store())
       return 1;
 
    printf("hk_resolve_fold_resume: %u checks passed\n", checks);

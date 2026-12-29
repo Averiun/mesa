@@ -15268,8 +15268,10 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                 vk_format_is_color(iview->vk.format) &&
                 hk_dual_store_image_eligible(src_image)) {
                struct agx_tilebuffer_layout compact_tib = render->tilebuffer;
+               if (agx_chip_is_agx2(dev->dev.chip))
+                  compact_tib.layered = false;
                bool tib_matches =
-                  !render->tilebuffer.layered &&
+                  !compact_tib.layered &&
                   agx_tilebuffer_offset_B(&render->tilebuffer, active_rt) == 0;
                if (tib_matches && active_rt != 0) {
                   compact_tib = hk_tilebuffer_layout(
