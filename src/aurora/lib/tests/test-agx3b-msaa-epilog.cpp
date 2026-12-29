@@ -935,6 +935,170 @@ TEST_F(G17PMSAAEpilog, SingleSampleCollapsePreservesHelperCoverage)
    ralloc_free(b.shader);
 }
 
+TEST_F(G17PMSAAEpilog, DeferredApiMaskGuardsLateHelperWrites)
+{
+   /* 1. Per-pixel late-test fragment with load_helper_invocation (as emitted
+    * by agx_nir_lower_frag_sidefx + nir_lower_is_helper_invocation):
+    * load_helper_invocation must become (load_sample_mask & api_mask) == 0 so
+    * edge pixels whose covered samples are all masked out by a deferred
+    * partial pSampleMask suppress memory writes. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "deferred-api-mask per-pixel");
+      nir_def *helper = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, helper));
+      nir_store_global(&b, nir_imm_int(&b, 1),
+                       nir_imm_int64(&b, 0x100000000ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      ASSERT_TRUE(agx_nir_apply_api_mask_to_deferred_helper(b.shader));
+      nir_validate_shader(b.shader, "after deferred helper mask (per-pixel)");
+
+      unsigned helpers = 0, cov = 0, api = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_load_helper_invocation:
+                  helpers++;
+                  break;
+               case nir_intrinsic_load_sample_mask:
+                  cov++;
+                  break;
+               case nir_intrinsic_load_api_sample_mask_agx:
+                  api++;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(helpers, 0u);
+      EXPECT_EQ(cov, 1u);
+      EXPECT_EQ(api, 1u);
+
+      /* Replace load_api_sample_mask_agx with a uniform preamble load (as
+       * hk_lower_uvs_index() does) and verify clean AGX3B compilation across
+       * M3, M4 and A18 Pro with zero spills. */
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_builder lb = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_api_sample_mask_agx)
+                  continue;
+               lb.cursor = nir_before_instr(instr);
+               nir_def_replace(&intr->def,
+                               nir_load_preamble(&lb, 1, 16, .base = 0));
+            }
+         }
+      }
+      for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+         for (unsigned samples : {2u, 4u}) {
+            nir_shader *clone = nir_shader_clone(NULL, b.shader);
+            clone->info.io_lowered = true;
+            struct agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+            key.dev.chip = chip;
+            key.fs.nr_samples = samples;
+            struct agx_shader_part part = {};
+            EXPECT_TRUE(agx_compile_shader_nir(clone, &key, &part))
+               << agx_last_compile_refusal();
+            EXPECT_EQ(part.info.scratch_size, 0u);
+            free(part.binary);
+            ralloc_free(clone);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Sample-shaded late-test fragment: both pre-lowered
+    * agx_nir_lower_sample_intrinsics() coverage reads and any remaining
+    * load_helper_invocation must intersect load_api_sample_mask_agx. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "deferred-api-mask sample-shaded");
+      b.shader->info.fs.uses_sample_shading = true;
+      nir_def *h1 = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, h1));
+      nir_store_global(&b, nir_imm_int(&b, 1),
+                       nir_imm_int64(&b, 0x100000000ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      ASSERT_TRUE(agx_nir_lower_sample_intrinsics(b.shader, false));
+      /* Simulate a late-synthesized helper check (e.g. 64-bit atomic lowering
+       * running after agx_nir_lower_sample_intrinsics). */
+      b.cursor = nir_after_impl(b.impl);
+      nir_def *h2 = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, h2));
+      nir_store_global(&b, nir_imm_int(&b, 2),
+                       nir_imm_int64(&b, 0x100000004ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      ASSERT_TRUE(agx_nir_apply_api_mask_to_deferred_helper(b.shader));
+      nir_validate_shader(b.shader,
+                          "after deferred helper mask (sample-shaded)");
+
+      unsigned helpers = 0, cov = 0, api = 0, active = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_load_helper_invocation:
+                  helpers++;
+                  break;
+               case nir_intrinsic_load_sample_mask:
+                  cov++;
+                  break;
+               case nir_intrinsic_load_api_sample_mask_agx:
+                  api++;
+                  break;
+               case nir_intrinsic_load_active_samples_agx:
+                  active++;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(helpers, 0u);
+      EXPECT_EQ(cov, 2u);
+      EXPECT_EQ(api, 2u);
+      EXPECT_EQ(active, 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Early fragment tests already apply pSampleMask ahead of main
+    * (agx_nir_apply_api_mask_to_force_early): must remain untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "deferred-api-mask early-tests");
+      b.shader->info.fs.early_fragment_tests = true;
+      nir_def *helper = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, helper));
+      nir_store_global(&b, nir_imm_int(&b, 1),
+                       nir_imm_int64(&b, 0x100000000ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_apply_api_mask_to_deferred_helper(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
 {
    for (unsigned samples : {1u, 2u, 4u}) {

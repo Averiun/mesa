@@ -98,6 +98,56 @@ agx_nir_apply_api_mask_to_force_early(nir_shader *shader, enum agx_chip chip)
 }
 
 static bool
+apply_api_mask_to_deferred_helper(nir_builder *b, nir_intrinsic_instr *intr,
+                                  void *data)
+{
+   /* When native AGX3 defers a partial API sample mask from the prolog to the
+    * epilog (to avoid running depth/stencil tests twice on surviving samples),
+    * live hardware coverage in the main shader still includes samples masked
+    * out by pSampleMask. Intersect it with the API mask so helper checks (and
+    * helper-write guards) treat pixels whose covered samples are all masked
+    * out as helpers before any memory writes execute. */
+   if (intr->intrinsic == nir_intrinsic_load_helper_invocation) {
+      b->cursor = nir_instr_remove(&intr->instr);
+      nir_def *mask = nir_u2u16(b, nir_load_sample_mask(b));
+      nir_def *api = nir_u2u16(b, nir_load_api_sample_mask_agx(b));
+      nir_def *live = nir_iand(b, mask, api);
+      if (b->shader->info.fs.uses_sample_shading)
+         live = nir_iand(b, live, nir_load_active_samples_agx(b));
+      nir_def_rewrite_uses(&intr->def, nir_ieq_imm(b, live, 0));
+      return true;
+   }
+
+   /* agx_nir_lower_sample_intrinsics() lowers sample-shaded
+    * load_helper_invocation into (load_sample_mask & active) == 0 before
+    * sample-mask lowering runs; intersect the API mask into that coverage read
+    * as well. */
+   if (b->shader->info.fs.uses_sample_shading &&
+       intr->intrinsic == nir_intrinsic_load_sample_mask) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *old = &intr->def;
+      nir_def *api =
+         nir_u2uN(b, nir_load_api_sample_mask_agx(b), old->bit_size);
+      nir_def *masked = nir_iand(b, old, api);
+      nir_def_rewrite_uses_after(old, masked);
+      return true;
+   }
+
+   return false;
+}
+
+bool
+agx_nir_apply_api_mask_to_deferred_helper(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+   if (shader->info.fs.early_fragment_tests)
+      return false;
+
+   return nir_shader_intrinsics_pass(shader, apply_api_mask_to_deferred_helper,
+                                     nir_metadata_control_flow, NULL);
+}
+
+static bool
 lower_to_per_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct lower_per_sample_ctx *ctx = data;
