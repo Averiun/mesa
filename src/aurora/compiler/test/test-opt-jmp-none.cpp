@@ -1284,12 +1284,102 @@ TEST(OptJmpNone, Agx3PendingAsyncHazardEmitsElseSkipJump)
 }
 
 /* End-to-end AGX3B fragment compile: consecutive guarded 2D textures with
- * short fallback `else` assignments must emit `cndef` + `bn -> cndend` on
- * every guarded texture without introducing any control-flow drains. */
+ * non-trivial fallback `else` assignments (not hoistable by
+ * agx_opt_preinit_else) must emit `cndef` + `bn -> cndend` on every guarded
+ * texture without introducing any control-flow drains. */
 TEST(OptJmpNone, Agx3ConsecutiveGuardedTexturesSkipElseWaitsZeroDrain)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "guarded_tex_chain");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+
+   nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *tex_h = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *smp_h = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *pos = nir_load_frag_coord(&b);
+   nir_def *uv = nir_channels(&b, pos, 0x3);
+   nir_def *u = nir_f2f16(&b, nir_channel(&b, uv, 0));
+   nir_def *v = nir_f2f16(&b, nir_channel(&b, uv, 1));
+   nir_def *lod = nir_imm_float16(&b, 0.0);
+   nir_def *one = nir_imm_float16(&b, 1.0);
+
+   nir_def *acc = nir_imm_float16(&b, 0.0);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << i), 0);
+      nir_push_if(&b, cond);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float16;
+      tex->coord_components = 2;
+      tex->texture_index = i;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, uv);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset,
+                                        nir_iadd_imm(&b, tex_h, i * 64));
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+      nir_def_init(&tex->instr, &tex->def, 4, 16);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *val = nir_channel(&b, &tex->def, 0);
+      nir_push_else(&b, NULL);
+      nir_def *fb =
+         nir_fadd(&b, nir_fmul(&b, u, nir_imm_float16(&b, 0.25 * (i + 1))), v);
+      nir_pop_if(&b, NULL);
+      nir_def *res = nir_if_phi(&b, val, fb);
+      acc = nir_fadd(&b, acc, res);
+   }
+
+   nir_def *out = nir_vec4(&b, acc, acc, acc, one);
+   nir_store_local_pixel_agx(&b, out, nir_imm_intN_t(&b, 0xff, 16),
+                             nir_undef(&b, 2, 16), .base = 0, .write_mask = 0xf,
+                             .format = PIPE_FORMAT_R16_FLOAT);
+
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+
+   agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G16G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 12;
+   key.no_preamble = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+
+   const auto insns = decode_agx3b_main(part);
+   unsigned cndef_count = 0;
+   unsigned cndef_with_bn = 0;
+   for (size_t i = 0; i < insns.size(); ++i) {
+      if (!insns[i].is_cndef)
+         continue;
+      cndef_count++;
+      if (i + 1 < insns.size() && insns[i + 1].is_bn) {
+         const decoded_insn *tgt =
+            find_at_offset(insns, insns[i + 1].branch_target);
+         ASSERT_NE(tgt, nullptr);
+         EXPECT_TRUE(tgt->is_cndend);
+         cndef_with_bn++;
+      }
+   }
+
+   EXPECT_EQ(cndef_count, 4u);
+   EXPECT_EQ(cndef_with_bn, 4u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+/* End-to-end AGX3B fragment compile: consecutive guarded 2D textures with
+ * trivial constant `else` fallback are pre-initialized before `if_*` by
+ * agx_opt_preinit_else(), eliminating all `cndef` else blocks and WAW stalls
+ * for both uniform and divergent warps with zero control-flow drains. */
+TEST(OptJmpNone, Agx3ConsecutiveGuardedTexturesPreinitTrivialElseEliminatesCndef)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "guarded_tex_chain_preinit");
    b.shader->info.internal = false;
    b.shader->info.io_lowered = true;
 
@@ -1346,22 +1436,12 @@ TEST(OptJmpNone, Agx3ConsecutiveGuardedTexturesSkipElseWaitsZeroDrain)
 
    const auto insns = decode_agx3b_main(part);
    unsigned cndef_count = 0;
-   unsigned cndef_with_bn = 0;
    for (size_t i = 0; i < insns.size(); ++i) {
-      if (!insns[i].is_cndef)
-         continue;
-      cndef_count++;
-      if (i + 1 < insns.size() && insns[i + 1].is_bn) {
-         const decoded_insn *tgt =
-            find_at_offset(insns, insns[i + 1].branch_target);
-         ASSERT_NE(tgt, nullptr);
-         EXPECT_TRUE(tgt->is_cndend);
-         cndef_with_bn++;
-      }
+      if (insns[i].is_cndef)
+         cndef_count++;
    }
 
-   EXPECT_EQ(cndef_count, 4u);
-   EXPECT_EQ(cndef_with_bn, 4u);
+   EXPECT_EQ(cndef_count, 0u);
 
    free(part.binary);
    ralloc_free(b.shader);
