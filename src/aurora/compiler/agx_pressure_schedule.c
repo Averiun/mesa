@@ -324,6 +324,12 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    /* Last discard or depth/stencil emit */
    struct sched_node *test = NULL;
 
+   /* Texture reads since then, if the emit must not pass them */
+   const bool reads_own_zs = ctx->stage == MESA_SHADER_FRAGMENT &&
+                             ctx->key->fs.reads_own_zs;
+   struct util_dynarray reads_before_test;
+   util_dynarray_init(&reads_before_test, memctx);
+
    /* Last memory load/store per disjoint address space (device, threadgroup
     * local, private stack).  Global device memory, on-chip local memory, and
     * per-thread stack cannot alias each other, so a local_store must not
@@ -483,10 +489,16 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
        * fragments that end there must not pay for them. choose_instr() hoists
        * these above the reads, but the ILP schedule would then issue the reads
        * early and undo that. */
-      if (discards)
+      if (discards) {
+         util_dynarray_foreach(&reads_before_test, struct sched_node *, read)
+            add_dep(node, *read);
+         util_dynarray_clear(&reads_before_test);
          test = node;
-      else if (is_pressure_tex_read(I))
+      } else if (is_pressure_tex_read(I)) {
          add_dep(node, test);
+         if (reads_own_zs)
+            util_dynarray_append(&reads_before_test, node);
+      }
 
       if (order_vary_stores && I->op == AGX_OPCODE_ST_VARY)
          serialize(node, &vary_store);
