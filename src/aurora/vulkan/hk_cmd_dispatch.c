@@ -551,14 +551,21 @@ hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
     * base per range if intra-group offsets ever fail to fit. */
    bool create_ind = force_independent;
    bool create_long_ldimm = false;
-   if (!create_ind) {
+   if (create_ind) {
+      /* First independent loader uses compact short_hi (< 2^39); widen to
+       * 8-byte long_ldimm only if a prior independent shape failed fits(). */
+      create_long_ldimm = shapes > 0;
+   } else {
       if (desc->base_groups) {
-         if (shapes > HK_G17P_LOADER_MAX_SHAPES)
+         if (shapes > HK_G17P_LOADER_MAX_SHAPES) {
             create_ind = true;
-         else if (shapes == HK_G17P_LOADER_MAX_SHAPES)
+            create_long_ldimm = shapes > HK_G17P_LOADER_MAX_SHAPES + 1;
+         } else if (shapes == HK_G17P_LOADER_MAX_SHAPES) {
             create_long_ldimm = true;
+         }
       } else if (shapes >= HK_G17P_LOADER_MAX_SHAPES) {
          create_ind = true;
+         create_long_ldimm = shapes > HK_G17P_LOADER_MAX_SHAPES;
       }
    }
    struct hk_g17p_loader *created =

@@ -11763,11 +11763,13 @@ hk_ioto_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
             independent_mask = ~UINT64_C(0);
             groups = NULL;
+            force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES + 1;
          } else {
             force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
          }
       } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
          independent_mask = ~UINT64_C(0);
+         force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES;
       }
       if (independent_mask != ~UINT64_C(0) && sources &&
           range_count <= HK_IOTO_PATCH_MAX_RANGES) {
@@ -11990,11 +11992,13 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
             ind_mask = ~UINT64_C(0);
             groups = NULL;
+            force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES + 1;
          } else {
             force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
          }
       } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
          ind_mask = ~UINT64_C(0);
+         force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES;
       }
       if (ind_mask != ~UINT64_C(0) && sources &&
           range_count <= HK_IOTO_PATCH_MAX_RANGES) {
@@ -12457,11 +12461,16 @@ hk_ioto_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
       if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
          create_mask = ~UINT64_C(0);
          groups = NULL;
+         force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES + 1;
       } else {
          force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
       }
    } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
       create_mask = ~UINT64_C(0);
+      force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES;
+   } else if (!is_agx3d && create_mask == BITFIELD64_MASK(count) &&
+              shapes > 0) {
+      force_long_ldimm = true;
    }
    struct hk_ioto_gfx_loader *created = hk_ioto_gfx_loader_create(
       dev, s, &desc, create_mask, groups, force_long_ldimm);
@@ -13263,11 +13272,17 @@ hk_agx3_indirect_ioto_prepare(
             if (shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES) {
                ind_mask = ~UINT64_C(0);
                groups = NULL;
+               force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES + 1;
             } else {
                force_long_ldimm = shapes == HK_IOTO_GFX_LOADER_MAX_SHAPES;
             }
          } else if (shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES) {
             ind_mask = ~UINT64_C(0);
+            force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES;
+         }
+         for (unsigned i = 0; i < count && !force_long_ldimm; ++i) {
+            if ((last[i].address >> 39) != 0)
+               force_long_ldimm = true;
          }
          if (ind_mask != ~UINT64_C(0)) {
             for (unsigned i = 0; i < count; ++i) {
@@ -14142,8 +14157,13 @@ hk_agx3_dgc_build_ioto_template(
          shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : plan->dyn_mask;
       if (!ind_mask)
          ind_mask = ~UINT64_C(0);
-      struct hk_ioto_gfx_loader *created =
-         hk_ioto_gfx_loader_create(dev, s, &desc, ind_mask, NULL, false);
+      bool force_long_ldimm = shapes > HK_IOTO_GFX_LOADER_MAX_SHAPES;
+      for (size_t i = 0; i < plan->count && !force_long_ldimm; ++i) {
+         if ((plan->last[i].address >> 39) != 0)
+            force_long_ldimm = true;
+      }
+      struct hk_ioto_gfx_loader *created = hk_ioto_gfx_loader_create(
+         dev, s, &desc, ind_mask, NULL, force_long_ldimm);
       if (!created)
          return false;
 
