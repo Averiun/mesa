@@ -385,6 +385,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'HK_FS2CS_STATS=true',
+        # M5 renders blended quads this small unless told not to.
+        'HK_FS2CS_TINY_QUADS=true',
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
       suite : ['asahi'],

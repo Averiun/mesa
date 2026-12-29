@@ -110,6 +110,20 @@ hk_fs2cs_stats_enabled(void)
    return v != 0;
 }
 
+/* HK_FS2CS_TINY_QUADS=1 dispatches the draws that
+ * hk_fs2cs_tiny_blend_quad_prefers_render() keeps in renders, to compare both
+ * with one build and to test the dispatches on small targets. */
+static bool
+fs2cs_dispatches_tiny_quads(void)
+{
+   static int cache = -1;
+   int v = p_atomic_read_relaxed(&cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_FS2CS_TINY_QUADS", false) ? 1 : 0;
+      p_atomic_set(&cache, v);
+   }
+   return v != 0;
+}
 static inline void
 fs2cs_stat_refuse(struct hk_device *dev, enum hk_fs2cs_refusal r)
 {
@@ -1442,6 +1456,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !vdm_cs ||
        vdm_cs != cmd->sync.pass_vdm || vdm_cs->stats.cmds != 0 ||
        !vdm_cs->g17p_pass_begins || vdm_cs->m5_continued_pass ||
+       vdm_cs->bg_clear_rect ||
        cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_NOT_FIRST_DRAW);
       return false;
@@ -1871,6 +1886,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
+   if (hk_fs2cs_tiny_blend_quad_prefers_render(dev->dev.chip, num_tris,
+                                               any_blend_or_mask, pixels) &&
+       !fs2cs_dispatches_tiny_quads()) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
+      return false;
+   }
    /* With one triangle, the loop has nothing to repeat. */
    if (multi_tri && num_tris > 1 &&
        pixels * num_tris > HK_FS2CS_MULTI_TRI_MAX_PIXEL_TRIS) {
@@ -1955,6 +1976,19 @@ fs2cs_emit_deferred_clear(struct hk_cmd_buffer *cmd,
    } else {
       hk_cmd_clear_attachments_emit(cmd, 1, att, 1, rect);
    }
+}
+
+void
+hk_fs2cs_fold_pending_clear(struct hk_cmd_buffer *cmd)
+{
+   struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
+   if (p->pending || !p->pending_clear ||
+       p->pending_clear_from_begin_rendering)
+      return;
+
+   if (hk_try_fold_clear_rect(cmd, &p->pending_clear_att,
+                              &p->pending_clear_rect))
+      p->pending_clear = false;
 }
 
 void

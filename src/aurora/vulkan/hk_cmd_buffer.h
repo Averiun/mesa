@@ -4284,6 +4284,10 @@ struct hk_cs {
    /* Guards hk_cs::intra_pack in Section 3 below. */
    bool intra_pack_has_first;
    bool intra_pack_valid;
+   /* cr.bg.main clears a rectangle of the colour attachment that the pass
+    * otherwise loads (hk_try_fold_clear_rect()). The stream has output even
+    * without a draw, and a draw cannot replace it. */
+   bool bg_clear_rect;
    /* Whether any graphics shader recorded into this depth-only / lazy-clear
     * render pass may read external memory (buffers or images). Used when a
     * later pass adds an untracked non-swapchain image (linear/external) whose
@@ -10959,7 +10963,8 @@ static inline bool
 hk_dead_clear_cs_eligible(const struct hk_cs *cs)
 {
    if (!cs || cs->type != HK_CS_VDM || cs->stats.cmds != 0 ||
-       cs->stats.calls || cs->query_access || cs->query_reset_pending ||
+       cs->bg_clear_rect || cs->stats.calls || cs->query_access ||
+       cs->query_reset_pending ||
        cs->timestamp.end.event ||
        !cs->g17p_pass_begins || !cs->g17p_pass_ends ||
        cs->m5_continued_pass || cs->has_conditional_render ||
@@ -11696,6 +11701,9 @@ bool hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
                               const VkResolveImageInfo2 *info);
 bool hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
                             const VkCopyImageInfo2 *info);
+bool hk_try_fold_clear_rect(struct hk_cmd_buffer *cmd,
+                            const VkClearAttachment *clear,
+                            const VkClearRect *clear_rect);
 bool hk_try_fold_clear_attachments(struct hk_cmd_buffer *cmd,
                                    uint32_t filtered_count,
                                    const VkClearAttachment *filtered,

@@ -18293,6 +18293,13 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    if (continuation && !agx_chip_agx3_path(dev->dev.chip))
       return false;
 
+   /* The background clears a part of the target, and neither an image clear nor
+    * a load op of a later pass can stand in for that. */
+   if (unlikely(cs->bg_clear_rect)) {
+      hk_init_empty_vdm_render_state(cs);
+      return false;
+   }
+
    /* A load followed by an unchanged store (or discard) needs neither a
     * render nor a replacement fill. In particular, don't end an independent
     * open compute stream to start a batch of zero fills. */
