@@ -24723,52 +24723,46 @@ static bool
 agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binary,
                     unsigned offset);
 
-/* Every trial parameter agx_schedule_before_hoist() reads. Trials that agree on
- * these reach agx_hoist_loads() with the same program. All members are
- * unsigned so that the struct has no padding and compares with memcmp().
- */
-struct agx_sched_params {
-   unsigned ra_budget_cut;
-   unsigned sampled_cap_level;
-   unsigned rt_register_budget;
-   unsigned occupancy_remat_cap;
-   unsigned split_remat;
-   unsigned sample_sched_mode;
-   unsigned load_width_budget;
-   unsigned load_width_target;
-   unsigned dense_sample_cap;
-   unsigned early_vertex_outputs;
-};
+struct agx_sched_params
+agx_make_sched_params(mesa_shader_stage stage, unsigned ra_budget_cut,
+                      unsigned sampled_cap_level, unsigned rt_register_budget,
+                      unsigned frag_register_budget,
+                      unsigned occupancy_remat_cap, bool split_remat,
+                      unsigned sample_sched_mode, unsigned load_width_budget,
+                      unsigned load_width_target, unsigned dense_sample_cap,
+                      unsigned hoist_window, bool early_vertex_outputs)
+{
+   const bool is_compute = stage == MESA_SHADER_COMPUTE;
+   const bool is_gfx_dense_stage =
+      stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX;
 
-struct agx_sched_snapshot {
-   struct agx_sched_params params;
-   agx_context *ctx;
-   struct agx_shader_info out;
-   struct agx_shader_key key;
-};
+   return (struct agx_sched_params){
+      .ra_budget_cut = ra_budget_cut != 0,
+      .sampled_cap_level = is_compute ? sampled_cap_level : 0,
+      .rt_register_budget = is_compute ? rt_register_budget : 0,
+      .frag_register_budget = frag_register_budget,
+      .occupancy_remat_cap = occupancy_remat_cap,
+      .split_remat = split_remat,
+      .sample_sched_mode = sample_sched_mode,
+      .load_width_budget = is_compute ? load_width_budget : 0,
+      .load_width_target =
+         (is_compute && load_width_budget) ? load_width_target : 0,
+      .dense_sample_cap =
+         (is_compute || is_gfx_dense_stage) ? dense_sample_cap : 0,
+      .dense_devload_no_hoist =
+         is_gfx_dense_stage && dense_sample_cap != 0 && !ra_budget_cut &&
+         sample_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT &&
+         hoist_window == 0,
+      .early_vertex_outputs = early_vertex_outputs,
+   };
+}
 
-/* Keep slot 0 for the baseline schedule and rotate slots 1..N-1 so multi-trial
- * ladders (remat, unhoist, fs_occ, frag recovery, image_write_split) reuse
- * cached pre-hoist schedules instead of evicting each other. */
-#define AGX_SCHED_SNAPSHOTS 8
-
-struct agx_pre_ilp_snapshot {
-   agx_context *ctx;
-   struct agx_shader_info out;
-   struct agx_shader_key key;
-
-   /* Set by callers whose trials share schedules. A caller with a single retry
-    * that schedules differently has nothing to reuse, so it does not pay for
-    * the copies. */
-   bool keep_schedules;
-   unsigned sched_next_evict;
-
-   /* AGX_SCHED_SNAPSHOTS scheduled programs derived from ctx, which owns them
-    * and this array. Kept off the stack: several snapshots are live at once
-    * in agx_compile_function_core, and each slot copies the shader info and
-    * key, too much for the small stacks of some GL client threads. */
-   struct agx_sched_snapshot *sched;
-};
+bool
+agx_sched_params_equal(const struct agx_sched_params *a,
+                       const struct agx_sched_params *b)
+{
+   return memcmp(a, b, sizeof(*a)) == 0;
+}
 
 struct agx_pack_gate {
    bool ray_trial;
@@ -25221,7 +25215,7 @@ agx_schedule_before_hoist(agx_context *ctx)
    }
 }
 
-static const struct agx_sched_snapshot *
+const struct agx_sched_snapshot *
 agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params)
 {
@@ -25230,14 +25224,14 @@ agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
 
    for (unsigned i = 0; i < AGX_SCHED_SNAPSHOTS; ++i) {
       if (snap->sched[i].ctx &&
-          !memcmp(&snap->sched[i].params, params, sizeof(*params)))
+          agx_sched_params_equal(&snap->sched[i].params, params))
          return &snap->sched[i];
    }
 
    return NULL;
 }
 
-static void
+void
 agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params,
                         const agx_context *ctx, nir_shader *nir)
@@ -25446,23 +25440,12 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       snap && !impl->function->is_preamble && !key->is_helper &&
       !(agx_compiler_debug & AGX_DBG_SHADERS);
 
-   const bool is_compute = nir->info.stage == MESA_SHADER_COMPUTE;
-   const struct agx_sched_params sched_params = {
-      .ra_budget_cut = ra_budget_cut != 0,
-      .sampled_cap_level = is_compute ? sampled_cap_level : 0,
-      .rt_register_budget = is_compute ? m5_rt_budget : 0,
-      .occupancy_remat_cap = vs_split ? 0 : occupancy_remat_cap,
-      .split_remat = !vs_split && compute_split_remat,
-      .sample_sched_mode = sample_sched_mode,
-      .load_width_budget = is_compute ? m5_load_width_budget : 0,
-      .load_width_target =
-         (is_compute && m5_load_width_budget) ? m5_load_width_target : 0,
-      .dense_sample_cap =
-         (is_compute || nir->info.stage == MESA_SHADER_FRAGMENT)
-            ? m5_dense_sample_cap
-            : 0,
-      .early_vertex_outputs = early_vertex_outputs,
-   };
+   const struct agx_sched_params sched_params = agx_make_sched_params(
+      nir->info.stage, ra_budget_cut, sampled_cap_level, m5_rt_budget,
+      frag_register_budget, vs_split ? 0 : occupancy_remat_cap,
+      !vs_split && compute_split_remat, sample_sched_mode,
+      m5_load_width_budget, m5_load_width_target, m5_dense_sample_cap,
+      m5_hoist_window, early_vertex_outputs);
 
 
    agx_context *ctx = NULL;

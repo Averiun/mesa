@@ -2569,6 +2569,71 @@ agx_context *agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
 /* The part of a compile trial that ignores its load hoisting parameters, so
  * trials can share the result (agx_compile.c). Exposed for tests. */
 void agx_schedule_before_hoist(agx_context *ctx);
+
+/* Every trial parameter agx_schedule_before_hoist() reads. Trials that agree on
+ * these reach agx_hoist_loads() with the same program. All members are
+ * unsigned so that the struct has no padding and compares with memcmp().
+ */
+struct agx_sched_params {
+   unsigned ra_budget_cut;
+   unsigned sampled_cap_level;
+   unsigned rt_register_budget;
+   unsigned frag_register_budget;
+   unsigned occupancy_remat_cap;
+   unsigned split_remat;
+   unsigned sample_sched_mode;
+   unsigned load_width_budget;
+   unsigned load_width_target;
+   unsigned dense_sample_cap;
+   unsigned dense_devload_no_hoist;
+   unsigned early_vertex_outputs;
+};
+
+struct agx_sched_snapshot {
+   struct agx_sched_params params;
+   agx_context *ctx;
+   struct agx_shader_info out;
+   struct agx_shader_key key;
+};
+
+/* Keep slot 0 for the baseline schedule and rotate slots 1..N-1 so multi-trial
+ * ladders (remat, unhoist, fs_occ, frag recovery, image_write_split) reuse
+ * cached pre-hoist schedules instead of evicting each other. */
+#define AGX_SCHED_SNAPSHOTS 8
+
+struct agx_pre_ilp_snapshot {
+   agx_context *ctx;
+   struct agx_shader_info out;
+   struct agx_shader_key key;
+
+   /* Set by callers whose trials share schedules. A caller with a single retry
+    * that schedules differently has nothing to reuse, so it does not pay for
+    * the copies. */
+   bool keep_schedules;
+   unsigned sched_next_evict;
+
+   /* AGX_SCHED_SNAPSHOTS scheduled programs derived from ctx, which owns them
+    * and this array. Kept off the stack: several snapshots are live at once
+    * in agx_compile_function_core, and each slot copies the shader info and
+    * key, too much for the small stacks of some GL client threads. */
+   struct agx_sched_snapshot *sched;
+};
+
+struct agx_sched_params agx_make_sched_params(
+   mesa_shader_stage stage, unsigned ra_budget_cut, unsigned sampled_cap_level,
+   unsigned rt_register_budget, unsigned frag_register_budget,
+   unsigned occupancy_remat_cap, bool split_remat, unsigned sample_sched_mode,
+   unsigned load_width_budget, unsigned load_width_target,
+   unsigned dense_sample_cap, unsigned hoist_window,
+   bool early_vertex_outputs);
+bool agx_sched_params_equal(const struct agx_sched_params *a,
+                            const struct agx_sched_params *b);
+const struct agx_sched_snapshot *
+agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
+                        const struct agx_sched_params *params);
+void agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
+                             const struct agx_sched_params *params,
+                             const agx_context *ctx, nir_shader *nir);
 bool agx_nir_opt_bitmask_to_ubfe(nir_shader *shader);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);
