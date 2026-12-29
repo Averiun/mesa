@@ -30779,15 +30779,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * applegpu_g18g/g17g fma(-a, 0.03125f, 1.0f) is this form with
              * f34 = 0x82 (-0.03125), f51 = 48 (1.0) and no negate bit
              * (g18ref-out/probe/m6-alu-misc ffma_neg_kk). */
-            const bool m5_two_imm = enc == AGX_ISA_ENCODING_AGX3C &&
-                                    !ctx->key->dev.emit_agx3d;
+            const bool m5_two_imm = enc == AGX_ISA_ENCODING_AGX3C;
             const bool fold_neg = (enc == AGX_ISA_ENCODING_AGX3B ||
                                    enc == AGX_ISA_ENCODING_AGX3C) &&
                                   reg.neg;
             agx_index reg_plain = reg;
             reg_plain.neg = false;
-            if (m5_two_imm || enc == AGX_ISA_ENCODING_AGX3B)
-               reg_plain.abs = false;
+            reg_plain.abs = false;
             const bool agx3b_half_reg =
                enc == AGX_ISA_ENCODING_AGX3B && !I->saturate && !reg.neg &&
                !reg.abs && agx3_src_is_register(reg_plain) &&
