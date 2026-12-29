@@ -3404,3 +3404,158 @@ TEST_F(Agx3bComputeOccupancySchedule, G18GSubpeakLoadModeAndZeroGrowthRespectSta
                 agx_occupancy_for_register_count(before).max_threads);
    }
 }
+
+TEST_F(Agx3bComputeOccupancySchedule, G18GMatmadLoopSchedulesUnderRaCap)
+{
+   auto loads_before_fadd = [](agx_block *blk) {
+      unsigned count = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            count++;
+      }
+      return count;
+   };
+
+   auto build_case = [&](struct agx_shader_key *key,
+                         struct agx_shader_info *out, unsigned live_32_count,
+                         bool with_matmad, bool emit_g18g) {
+      memset(out, 0, sizeof(*out));
+      const enum agx_chip chip = emit_g18g ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+      agx_builder *b =
+         make_compute_shader(key, AGX_ISA_ENCODING_AGX3C, chip, 128);
+      if (emit_g18g)
+         agx_device_key_set_target(&key->dev, AGX_CHIP_G18G);
+      key->has_scratch = true;
+      agx_context *ctx = b->shader;
+      ctx->out = out;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < live_32_count; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      b->cursor = agx_after_block(loop);
+      agx_index idx = agx_mov_imm(b, 32, 0);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(i * 16), 0);
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned c = 0; c < 4; ++c)
+            acc = agx_fadd(b, acc, sp->dest[c]);
+      }
+
+      if (with_matmad) {
+         const unsigned bf16_type =
+            AGX3_MATRIX_INPUT_BF16 | (AGX3_MATRIX_INPUT_BF16 << 4) |
+            AGX3_MATRIX_ZERO_ACCUM;
+         std::vector<agx_index> a_elems, b_elems;
+         for (unsigned c = 0; c < 8; ++c)
+            a_elems.push_back(agx_mov_imm(b, 16, 0x3f80u + c));
+         agx_index mat_a = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+         agx_instr *col_a = agx_collect_to(b, mat_a, 8);
+         for (unsigned c = 0; c < 8; ++c)
+            col_a->src[c] = a_elems[c];
+         for (unsigned c = 0; c < 8; ++c)
+            b_elems.push_back(agx_mov_imm(b, 16, 0x3f80u + c));
+         agx_index mat_b = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+         agx_instr *col_b = agx_collect_to(b, mat_b, 8);
+         for (unsigned c = 0; c < 8; ++c)
+            col_b->src[c] = b_elems[c];
+         agx_index mm_dst = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+         agx_matmad16_agx3_to(b, mm_dst, mat_a, mat_b, agx_null(), bf16_type);
+         agx_instr *mm_sp = agx_split(b, 8, mm_dst);
+         for (unsigned c = 0; c < 8; ++c)
+            mm_sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, mm_sp->dest[0]);
+      }
+
+      for (agx_index h : held)
+         acc = agx_fadd(b, acc, h);
+      agx_unit_test(b, acc);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, held.front());
+
+      return std::make_pair(ctx, loop);
+   };
+
+   /* Case 1: G18G cooperative-matrix loop with load_cap == 0 (peak ~138h,
+    * cs_ra_peak ~150h) schedules under the occupancy-tier RA cap, hoists
+    * independent loads ahead of the first consumer, and sets
+    * m5_matmad_ilp_capped without spilling. */
+   {
+      struct agx_shader_key key;
+      struct agx_shader_info out;
+      auto [ctx, loop] = build_case(&key, &out, 56, true, true);
+      agx_validate(ctx, "before g18g matmad ra cap");
+      const int peak = block_peak_halves(ctx, loop);
+      ASSERT_GT(peak, 128);
+      ASSERT_EQ(agx_ilp_m5_device_load_cap(peak), 0);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g matmad ra cap");
+
+      EXPECT_TRUE(ctx->out->m5_matmad_ilp_capped);
+      EXPECT_GT(ctx->m5_hoist_ra_cap, 0u);
+      EXPECT_GE(loads_before_fadd(loop), 2u);
+
+      agx_ra(ctx);
+      ASSERT_FALSE(ctx->ra_failed);
+      EXPECT_EQ(ctx->out->stats.spills, 0u);
+      EXPECT_LE(ctx->max_reg + 1u, 184u);
+   }
+
+   /* Case 2: Non-matmad G18G loop at the same pressure stays untouched. */
+   {
+      struct agx_shader_key key;
+      struct agx_shader_info out;
+      auto [ctx, loop] = build_case(&key, &out, 64, false, true);
+      agx_validate(ctx, "before g18g non-matmad control");
+      const int peak = block_peak_halves(ctx, loop);
+      ASSERT_GT(peak, 128);
+      ASSERT_EQ(agx_ilp_m5_device_load_cap(peak), 0);
+
+      std::vector<agx_instr *> before_order;
+      agx_foreach_instr_in_block(loop, I)
+         before_order.push_back(I);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g non-matmad control");
+
+      EXPECT_FALSE(ctx->out->m5_matmad_ilp_capped);
+      std::vector<agx_instr *> after_order;
+      agx_foreach_instr_in_block(loop, I)
+         after_order.push_back(I);
+      EXPECT_EQ(after_order, before_order);
+   }
+
+   /* Case 3: G18G matmad loop near the 256-half spill ceiling skips the
+    * occupancy-tier cap so scheduling never pushes it into spilling. */
+   {
+      struct agx_shader_key key;
+      struct agx_shader_info out;
+      auto [ctx, loop] = build_case(&key, &out, 112, true, true);
+      agx_validate(ctx, "before g18g matmad near spill");
+      ASSERT_GE(block_peak_halves(ctx, loop), 240);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g matmad near spill");
+
+      EXPECT_FALSE(ctx->out->m5_matmad_ilp_capped);
+   }
+}
