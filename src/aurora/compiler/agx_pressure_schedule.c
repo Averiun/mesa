@@ -7119,7 +7119,51 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                device_loads >= 2 && ra_size16 && agx3_cs_step_ra_cap > 0 &&
                (agx3_subpeak_nonloop_loads ||
                 samples < AGX_ILP_FS_MIN_SAMPLES);
-            if (loads && (dynamic || load_cap > 0 || g18_subpeak_load_enter)) {
+            /* G18G compute skips dynamic caching, so cooperative-matrix loops
+             * sitting within AGX_ILP_M5_LOAD_HEADROOM of an occupancy step get
+             * load_cap == 0 and would bypass load/matmad scheduling. When
+             * enough headroom exists in the current step (or one matmad16
+             * alignment group below the next step, strictly below the 256-half
+             * spill ceiling), schedule the loop under that RA cap; loops
+             * without headroom stay on the fallback path untouched. */
+            signed g18_matmad_ra_cap = 0;
+            signed g18_matmad_ra_peak = 0;
+            if (g18_compute && in_loop[block->index] && loads &&
+                load_cap == 0 && !ctx->ra_budget_cut && ra_size16 &&
+                device_loads >= 2) {
+               bool has_matmad = false;
+               agx_foreach_instr_in_block(block, I) {
+                  if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+                      I->op == AGX_OPCODE_MATMAD8_AGX3) {
+                     has_matmad = true;
+                     break;
+                  }
+               }
+               if (has_matmad) {
+                  g18_matmad_ra_peak =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  if (g18_matmad_ra_peak > 128 &&
+                      g18_matmad_ra_peak < AGX_ILP_M5_MAX_HALVES - 16) {
+                     const signed cur_top =
+                        (signed)agx_occupancy_for_register_count(
+                           MIN2(g18_matmad_ra_peak, 256)).max_registers;
+                     const signed next_top =
+                        (signed)agx_occupancy_for_register_count(
+                           MIN2(g18_matmad_ra_peak + 16, 256)).max_registers;
+                     signed cap = cur_top < AGX_ILP_M5_MAX_HALVES
+                        ? MIN2(cur_top - 4, g18_static_compute_cap)
+                        : 0;
+                     if (cap < g18_matmad_ra_peak + 8 &&
+                         next_top < AGX_ILP_M5_MAX_HALVES)
+                        cap = MIN2(next_top - 16, g18_static_compute_cap);
+                     if (cap >= g18_matmad_ra_peak + 8)
+                        g18_matmad_ra_cap = cap;
+                  }
+               }
+            }
+            const bool g18_matmad_loop = g18_matmad_ra_cap > 0;
+            if (loads && (dynamic || load_cap > 0 || g18_subpeak_load_enter ||
+                          g18_matmad_loop)) {
                /* Prefer to hoist a bounded window of loads ahead of the oldest
                 * one no instruction has read yet, whichever first fits the
                 * register budget. This ranks candidates; register
@@ -7194,12 +7238,14 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                const uint8_t *cs_cap_sizes = NULL;
                bool cs_strict_ra = false;
                const signed cs_ra_peak =
-                  ((((m5_compute || agx3b_compute) &&
-                     !ctx->key->dev.emit_agx3d && dynamic) ||
-                    g18_subpeak_load_enter) &&
-                   ra_size16)
-                     ? ilp_block_ra_demand(ctx, block, ra_size16, memctx)
-                     : 0;
+                  g18_matmad_loop
+                     ? g18_matmad_ra_peak
+                     : (((((m5_compute || agx3b_compute) &&
+                          !ctx->key->dev.emit_agx3d && dynamic) ||
+                         g18_subpeak_load_enter) &&
+                        ra_size16)
+                           ? ilp_block_ra_demand(ctx, block, ra_size16, memctx)
+                           : 0);
                bool block_has_matmad = false;
                if ((m5_compute || agx3b_compute) && in_loop[block->index]) {
                   agx_foreach_instr_in_block(block, I) {
@@ -7298,6 +7344,11 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      cs_cap_sizes = ra_size16;
                      cs_strict_ra = true;
                   }
+               } else if (g18_matmad_loop) {
+                  m5_matmad_ra_cap = g18_matmad_ra_cap;
+                  cs_hard_cap = g18_matmad_ra_cap;
+                  cs_cap_sizes = ra_size16;
+                  cs_strict_ra = true;
                }
                const bool wide_flat =
                   !agx3_subpeak_load_mode &&
@@ -7533,7 +7584,9 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                         w_growth, MAX2(g18_wide_ra_cap - g18_block_ra_peak, 0));
                   }
                   if (m5_matmad_ra_cap > 0) {
-                     w_growth = MIN2(w_growth, MAX2(m5_matmad_ra_cap - peak, 0));
+                     w_growth = g18_matmad_loop
+                        ? MAX2(m5_matmad_ra_cap - peak, 0)
+                        : MIN2(w_growth, MAX2(m5_matmad_ra_cap - peak, 0));
                   }
                   if (occ_cap && w_growth <= 0)
                      continue;
