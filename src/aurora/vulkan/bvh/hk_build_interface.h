@@ -791,7 +791,10 @@ struct hk_agx3_leaf_args {
 
 /* AGX3D (G18G / M6) procedural AABB leaf clusters use word0 kind 0x80
  * (count mode) rather than M5's 0x81 (indexed lane mode). */
-#define HK_M5_LEAF_FLAG_G18_AABB (1u << 0)
+#define HK_M5_LEAF_FLAG_G18_AABB              (1u << 0)
+/* M6 (AGX3D) hardware traversal accepts full float32 BLAS bounds in instance
+ * records up to FLT_MAX without overflowing its ray error margin. */
+#define HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS  (1u << 1)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
