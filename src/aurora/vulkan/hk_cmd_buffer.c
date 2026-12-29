@@ -2101,6 +2101,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    free(cmd->retained_set);
    free(cmd->copy_regions);
    free(cmd->state.fs2cs.multidraw);
+   hk_gfx_free_caches(&cmd->state.gfx);
    free(cmd->tiled_upload_regions);
    free(cmd->tiled_upload_attach);
    hk_as_build_pending_fini(&cmd->as_build_pending);
@@ -2418,11 +2419,13 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          hk_gfx_invalidate_ioto_prog_cache(&cmd->state.gfx);
          cmd->state.gfx.g17p_launch_valid_mask[0] = 0;
          cmd->state.gfx.g17p_launch_valid_mask[1] = 0;
+         cmd->state.gfx.g17p_launch_victim_mask[0] = 0;
+         cmd->state.gfx.g17p_launch_victim_mask[1] = 0;
          cmd->state.gfx.g17p_combined_sampler_valid_mask = 0;
          cmd->state.gfx.g17p_smooth_memo_valid_mask = 0;
          cmd->state.gfx.g17p_vdm_update_cache_valid_mask = 0;
-         cmd->state.gfx.agx3_sets_slice_count = 0;
-         cmd->state.gfx.agx3_sets_slice_next = 0;
+         hk_gfx_invalidate_bind_tail_cache(&cmd->state.gfx);
+         hk_gfx_invalidate_sets_slice_cache(&cmd->state.gfx);
          cmd->state.gfx.g17p_spilled_rt_descs.valid = false;
          cmd->g17p_gfx_caches_used = false;
       }
@@ -2487,6 +2490,8 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    hk_cclear_reset(cmd);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+      hk_gfx_free_caches(&cmd->state.gfx);
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -10655,99 +10660,178 @@ hk_ioto_prog_cache_stage(const struct hk_graphics_state *gfx,
    return -1;
 }
 
-static uint64_t
+static inline uint64_t
+hk_ioto_prog_cache_ranges_hash(const struct agx3_ioto_uniform_range *ranges,
+                               size_t count)
+{
+   uint64_t h = (uint64_t)count * UINT64_C(0x9e3779b97f4a7c15);
+   for (unsigned i = 0; i < count; ++i)
+      h = (h ^ ranges[i].address) * UINT64_C(0x9e3779b97f4a7c15);
+   h ^= h >> 30;
+   h *= UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 27;
+   return h;
+}
+
+static inline unsigned
+hk_ioto_prog_cache_set_for_hash(const struct hk_linked_shader *linked,
+                                uint64_t addrs_h)
+{
+   return (hk_ioto_prog_cache_set_index(linked) ^
+           (unsigned)(addrs_h >> 28)) &
+          (HK_IOTO_PROG_CACHE_SETS - 1u);
+}
+
+static inline uint32_t
+hk_ioto_prog_cache_tag(const struct hk_linked_shader *linked,
+                       const struct hk_ioto_gfx_loader *l, uint64_t addrs_h)
+{
+   const uint64_t ptr_mix =
+      (((uint64_t)(uintptr_t)linked * UINT64_C(0x9e3779b97f4a7c15)) >> 32) ^
+      (((uint64_t)(uintptr_t)l * UINT64_C(0xbf58476d1ce4e5b9)) >> 32);
+   return (uint32_t)(addrs_h ^ ptr_mix);
+}
+
+static inline void
+hk_ioto_prog_cache_promote_way(struct hk_ioto_prog_cache_set *set, unsigned w)
+{
+   if (set->order[0] == w)
+      return;
+   uint8_t prev = set->order[0];
+   set->order[0] = (uint8_t)w;
+   for (unsigned k = 1; k < HK_IOTO_PROG_CACHE_WAYS; ++k) {
+      const uint8_t cur = set->order[k];
+      set->order[k] = prev;
+      if (cur == w)
+         break;
+      prev = cur;
+   }
+}
+
+uint64_t
 hk_ioto_prog_cache_lookup(struct hk_graphics_state *gfx, unsigned stage,
                           const struct hk_linked_shader *linked,
                           const struct hk_ioto_gfx_loader *l,
                           const struct agx3_ioto_uniform_range *ranges,
-                          size_t count)
+                          size_t count, uint64_t *addrs_hash_out)
 {
-   const uint32_t cur_gen = gfx->g17p_ioto_prog_cache_gen[stage];
-   if (unlikely(!cur_gen || count > HK_IOTO_PROG_CACHE_MAX_RANGES))
+   if (unlikely(count > HK_IOTO_PROG_CACHE_MAX_RANGES))
       return 0;
 
-   const unsigned set_idx = hk_ioto_prog_cache_set_index(linked);
-   struct hk_ioto_prog_cache_entry *set =
-      &gfx->g17p_ioto_prog_cache[stage][set_idx * HK_IOTO_PROG_CACHE_WAYS];
+   const uint64_t addrs_h = hk_ioto_prog_cache_ranges_hash(ranges, count);
+   if (addrs_hash_out)
+      *addrs_hash_out = addrs_h;
+
+   const uint32_t cur_gen = gfx->g17p_ioto_prog_cache_gen[stage];
+   if (unlikely(!cur_gen || !gfx->g17p_ioto_prog_cache))
+      return 0;
+
+   const unsigned set_idx = hk_ioto_prog_cache_set_for_hash(linked, addrs_h);
+   const uint32_t tag = hk_ioto_prog_cache_tag(linked, l, addrs_h);
+   struct hk_ioto_prog_cache_set *set =
+      &gfx->g17p_ioto_prog_cache[stage][set_idx];
 
    for (unsigned w = 0; w < HK_IOTO_PROG_CACHE_WAYS; ++w) {
-      struct hk_ioto_prog_cache_entry *e = &set[w];
-      if (e->gen != cur_gen || e->linked != linked || e->loader != l)
+      if (set->gen[w] != cur_gen || set->tag[w] != tag ||
+          set->count[w] != count)
          continue;
-      if (e->count != count)
-         return 0;
+      const struct hk_ioto_prog_cache_way *way = &set->ways[w];
+      if (way->linked != linked || way->loader != l)
+         continue;
       uint64_t diff = 0;
       for (unsigned i = 0; i < count; ++i)
-         diff |= e->addrs[i] ^ ranges[i].address;
+         diff |= way->addrs[i] ^ ranges[i].address;
       if (diff != 0)
-         return 0;
-      /* Keep the hit way out of the immediate ring-victim slot without
-       * moving 160-byte entries. */
-      if (gfx->g17p_ioto_prog_cache_next[stage][set_idx] == w) {
-         gfx->g17p_ioto_prog_cache_next[stage][set_idx] =
-            (uint8_t)((w + 1u) & (HK_IOTO_PROG_CACHE_WAYS - 1u));
-      }
-      return e->program;
+         continue;
+      if (likely(set->order_gen == cur_gen))
+         hk_ioto_prog_cache_promote_way(set, w);
+      return way->program;
    }
    return 0;
 }
 
-static void
+void
 hk_ioto_prog_cache_insert(struct hk_cmd_buffer *cmd, unsigned stage,
                           const struct hk_linked_shader *linked,
                           const struct hk_ioto_gfx_loader *l, uint64_t program,
                           const struct agx3_ioto_uniform_range *ranges,
-                          size_t count)
+                          size_t count, bool have_hash, uint64_t addrs_h)
 {
    if (unlikely(!program || count > HK_IOTO_PROG_CACHE_MAX_RANGES))
       return;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (unlikely(!gfx->g17p_ioto_prog_cache)) {
+      gfx->g17p_ioto_prog_cache =
+         calloc(2, sizeof(*gfx->g17p_ioto_prog_cache));
+      if (unlikely(!gfx->g17p_ioto_prog_cache))
+         return;
+      gfx->g17p_ioto_prog_cache_gen[0] = 1;
+      gfx->g17p_ioto_prog_cache_gen[1] = 1;
+   }
    uint32_t cur_gen = gfx->g17p_ioto_prog_cache_gen[stage];
    if (unlikely(!cur_gen)) {
       cur_gen = 1;
       gfx->g17p_ioto_prog_cache_gen[stage] = cur_gen;
-      memset(gfx->g17p_ioto_prog_cache_next[stage], 0,
-             sizeof(gfx->g17p_ioto_prog_cache_next[stage]));
-      for (unsigned i = 0; i < HK_IOTO_PROG_CACHE_SLOTS; ++i)
-         gfx->g17p_ioto_prog_cache[stage][i].gen = 0;
+      for (unsigned s = 0; s < HK_IOTO_PROG_CACHE_SETS; ++s) {
+         struct hk_ioto_prog_cache_set *zset =
+            &gfx->g17p_ioto_prog_cache[stage][s];
+         for (unsigned w = 0; w < HK_IOTO_PROG_CACHE_WAYS; ++w)
+            zset->gen[w] = 0;
+         zset->order_gen = 0;
+      }
    }
 
-   const unsigned set_idx = hk_ioto_prog_cache_set_index(linked);
-   struct hk_ioto_prog_cache_entry *set =
-      &gfx->g17p_ioto_prog_cache[stage][set_idx * HK_IOTO_PROG_CACHE_WAYS];
+   if (!have_hash)
+      addrs_h = hk_ioto_prog_cache_ranges_hash(ranges, count);
+
+   const unsigned set_idx = hk_ioto_prog_cache_set_for_hash(linked, addrs_h);
+   const uint32_t tag = hk_ioto_prog_cache_tag(linked, l, addrs_h);
+   struct hk_ioto_prog_cache_set *set =
+      &gfx->g17p_ioto_prog_cache[stage][set_idx];
+
+   if (unlikely(set->order_gen != cur_gen)) {
+      set->order_gen = cur_gen;
+      for (unsigned w = 0; w < HK_IOTO_PROG_CACHE_WAYS; ++w)
+         set->order[w] = (uint8_t)w;
+   }
 
    unsigned victim = HK_IOTO_PROG_CACHE_WAYS;
-   unsigned empty = HK_IOTO_PROG_CACHE_WAYS;
+   unsigned free_way = HK_IOTO_PROG_CACHE_WAYS;
    for (unsigned w = 0; w < HK_IOTO_PROG_CACHE_WAYS; ++w) {
-      if (set[w].gen == cur_gen && set[w].linked == linked &&
-          set[w].loader == l) {
-         victim = w;
-         break;
+      if (set->gen[w] != cur_gen) {
+         if (free_way == HK_IOTO_PROG_CACHE_WAYS)
+            free_way = w;
+         continue;
       }
-      if (set[w].gen != cur_gen && empty == HK_IOTO_PROG_CACHE_WAYS)
-         empty = w;
+      if (set->tag[w] == tag && set->count[w] == count &&
+          set->ways[w].linked == linked && set->ways[w].loader == l) {
+         uint64_t diff = 0;
+         for (unsigned i = 0; i < count; ++i)
+            diff |= set->ways[w].addrs[i] ^ ranges[i].address;
+         if (diff == 0) {
+            victim = w;
+            break;
+         }
+      }
    }
 
    if (victim == HK_IOTO_PROG_CACHE_WAYS) {
-      if (empty < HK_IOTO_PROG_CACHE_WAYS) {
-         victim = empty;
-      } else {
-         victim = gfx->g17p_ioto_prog_cache_next[stage][set_idx] &
-                  (HK_IOTO_PROG_CACHE_WAYS - 1u);
-      }
-      gfx->g17p_ioto_prog_cache_next[stage][set_idx] =
-         (uint8_t)((victim + 1u) & (HK_IOTO_PROG_CACHE_WAYS - 1u));
+      victim = free_way < HK_IOTO_PROG_CACHE_WAYS
+                  ? free_way
+                  : set->order[HK_IOTO_PROG_CACHE_WAYS - 1u];
    }
 
-   struct hk_ioto_prog_cache_entry *dst = &set[victim];
-   dst->linked = linked;
-   dst->loader = l;
-   dst->program = program;
-   dst->gen = cur_gen;
-   dst->count = (uint8_t)count;
+   set->gen[victim] = cur_gen;
+   set->tag[victim] = tag;
+   set->count[victim] = (uint8_t)count;
+   struct hk_ioto_prog_cache_way *way = &set->ways[victim];
+   way->linked = linked;
+   way->loader = l;
+   way->program = program;
    for (unsigned i = 0; i < count; ++i)
-      dst->addrs[i] = ranges[i].address;
+      way->addrs[i] = ranges[i].address;
+   hk_ioto_prog_cache_promote_way(set, victim);
 
    cmd->used_gfx = true;
    cmd->g17p_gfx_caches_used = true;
@@ -10812,7 +10896,8 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
          cached->history_miss_streak = 0;
          if (prog_stage >= 0) {
             hk_ioto_prog_cache_insert(cmd, (unsigned)prog_stage, linked, l,
-                                      history_hit, ranges, range_count);
+                                      history_hit, ranges, range_count, false,
+                                      0);
          }
          if (unlikely(capture_fs))
             hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
@@ -10821,11 +10906,11 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (prog_stage >= 0 && !skip_cache &&
-       (!same_primary ||
-        cached->history_miss_streak >= HK_IOTO_CACHE_BACKOFF_THRESHOLD)) {
+   uint64_t prog_addrs_h = 0;
+   if (prog_stage >= 0 && !skip_cache) {
       const uint64_t prog_hit = hk_ioto_prog_cache_lookup(
-         gfx, (unsigned)prog_stage, linked, l, ranges, range_count);
+         gfx, (unsigned)prog_stage, linked, l, ranges, range_count,
+         &prog_addrs_h);
       if (prog_hit) {
          cached->history_miss_streak = 0;
          if (cached->loader_program &&
@@ -10875,7 +10960,7 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
    memcpy(cached->loader_ranges, ranges, range_count * sizeof(ranges[0]));
    if (prog_stage >= 0 && !skip_cache) {
       hk_ioto_prog_cache_insert(cmd, (unsigned)prog_stage, linked, l, published,
-                                ranges, range_count);
+                                ranges, range_count, true, prog_addrs_h);
    }
    hk_ioto_cache_note_miss(cached);
    if (unlikely(capture_fs))
@@ -11802,12 +11887,10 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
     * program without re-emitting or thrashing the 7-slot shared history ring. */
    const int prog_stage = hk_ioto_prog_cache_stage(gfx, cached);
    const bool skip_cache = hk_ioto_cache_should_skip_backoff(cached);
-   if (likely(prog_stage >= 0 && !skip_cache &&
-              (!same_primary ||
-               cached->history_miss_streak >=
-                  HK_IOTO_CACHE_BACKOFF_THRESHOLD))) {
+   uint64_t prog_addrs_h = 0;
+   if (likely(prog_stage >= 0 && !skip_cache)) {
       const uint64_t prog_hit = hk_ioto_prog_cache_lookup(
-         gfx, (unsigned)prog_stage, linked, l, ranges, count);
+         gfx, (unsigned)prog_stage, linked, l, ranges, count, &prog_addrs_h);
       if (likely(prog_hit)) {
          cached->history_miss_streak = 0;
          if (cached->loader_program &&
@@ -11883,7 +11966,8 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
          cached->history_miss_streak = 0;
          if (prog_stage >= 0) {
             hk_ioto_prog_cache_insert(cmd, (unsigned)prog_stage, linked, l,
-                                      history_hit, ranges, count);
+                                      history_hit, ranges, count, true,
+                                      prog_addrs_h);
          }
          if (unlikely(capture_fs)) {
             hk_superset_capture_agx3_fs_launch_ranges(cmd, launch, ranges, count,
@@ -11925,7 +12009,7 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
    }
    if (prog_stage >= 0 && !skip_cache) {
       hk_ioto_prog_cache_insert(cmd, (unsigned)prog_stage, linked, l, published,
-                                ranges, count);
+                                ranges, count, true, prog_addrs_h);
    }
    hk_ioto_cache_note_miss(cached);
    if (unlikely(capture_fs)) {
@@ -12505,7 +12589,7 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    const struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
 
    /* No command was recorded between the records of one multi-draw, so
@@ -12551,7 +12635,7 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    const struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
 
    const uint8_t expected_flags =
@@ -12798,7 +12882,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !gfx->root || gfx->g17p_hoisted_preamble_va)
       return false;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
    /* A baked vertex template cannot recheck partial DMA bounds. */
@@ -13390,7 +13474,7 @@ hk_agx3_indirect_ioto_prepare(
    }
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    const struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
 
    if (!max_draw_count || s->info.stage != MESA_SHADER_VERTEX ||
@@ -15309,7 +15393,8 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    const struct hk_shader *hw_vs =
       stage ? hk_bound_hw_vs_or_null(agfx) : NULL;
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
-   const unsigned slot = hk_ioto_launch_slot_index(linked, stage ? hw_vs : NULL);
+   const unsigned slot =
+      hk_ioto_launch_find_slot(agfx, stage, linked, stage ? hw_vs : NULL);
    struct hk_ioto_launch *launch = &agfx->g17p_launch[stage][slot];
    if (likely(!s->info.agx3_gen1_fragment_rq &&
               hk_ioto_launch_matches(dev, cmd, stage, slot, s, linked, flags,
@@ -15344,8 +15429,12 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
          hk_gfx_invalidate_fs_root(agfx);
       hk_gfx_note_lazy_fs_root(agfx, use_fs_root);
    }
+   const unsigned record_slot =
+      hk_ioto_launch_select_record_slot(agfx, stage, linked,
+                                        stage ? hw_vs : NULL);
    return hk_agx3_upload_graphics_program_slow(cmd, dev, s, linked, cached,
-                                               stage, slot, root, hw_vs, flags);
+                                               stage, record_slot, root, hw_vs,
+                                               flags);
 }
 
 /* Whether a lazy twin of the bound fragment shader may replace it at submit
@@ -15382,9 +15471,10 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
    struct hk_shader *fs = hk_linked_shader_source(fast->fs, fast->linked_fs);
    const uint8_t vs_flags = hk_ioto_launch_flags(cmd, vs);
    const uint8_t fs_flags = hk_ioto_launch_flags(cmd, fs);
-   const unsigned vs_slot = hk_ioto_launch_slot_index(fast->linked_vs, NULL);
+   const unsigned vs_slot =
+      hk_ioto_launch_find_slot(gfx, 0, fast->linked_vs, NULL);
    const unsigned fs_slot =
-      hk_ioto_launch_slot_index(fast->linked_fs, fast->hw_vs);
+      hk_ioto_launch_find_slot(gfx, 1, fast->linked_fs, fast->hw_vs);
    struct hk_ioto_launch *vs_launch = &gfx->g17p_launch[0][vs_slot];
    struct hk_ioto_launch *fs_launch = &gfx->g17p_launch[1][fs_slot];
    const bool launches_match =
@@ -15474,14 +15564,38 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       if (sets_bytes) {
          const unsigned set_payload =
             sets_bytes > sizeof(uint64_t) ? sets_bytes - sizeof(uint64_t) : 0;
-         for (unsigned i = 0; i < gfx->agx3_sets_slice_count; ++i) {
-            if (gfx->agx3_sets_slice[i].root == gfx->root &&
-                gfx->agx3_sets_slice[i].bytes >= sets_bytes &&
-                (set_payload == 0 ||
-                 memcmp(gfx->agx3_sets_slice[i].sets, desc->root.sets,
-                        set_payload) == 0)) {
-               sets_slice_va = gfx->agx3_sets_slice[i].va;
-               break;
+         const unsigned set_words = set_payload / sizeof(uint64_t);
+         uint64_t slice_h =
+            (gfx->root * UINT64_C(0x9e3779b97f4a7c15)) ^
+            ((uint64_t)sets_bytes * UINT64_C(0xbf58476d1ce4e5b9));
+         for (unsigned s = 0; s < set_words; ++s) {
+            slice_h =
+               (slice_h ^ (desc->root.sets[s] * UINT64_C(0xbf58476d1ce4e5b9))) *
+               UINT64_C(0x94d049bb133111eb);
+         }
+         slice_h ^= slice_h >> 32;
+         const unsigned set_idx =
+            (unsigned)(slice_h >> 28) & (HK_AGX3_SETS_SLICE_CACHE_SETS - 1u);
+         const uint32_t slice_tag = (uint32_t)slice_h;
+         const unsigned base = set_idx * HK_AGX3_SETS_SLICE_CACHE_WAYS;
+         uint32_t cur_gen = gfx->agx3_sets_slice_gen;
+         if (likely(cur_gen != 0)) {
+            for (unsigned w = 0; w < HK_AGX3_SETS_SLICE_CACHE_WAYS; ++w) {
+               const unsigned slot = base + w;
+               if (gfx->agx3_sets_slice[slot].gen == cur_gen &&
+                   gfx->agx3_sets_slice[slot].tag == slice_tag &&
+                   gfx->agx3_sets_slice[slot].root == gfx->root &&
+                   gfx->agx3_sets_slice[slot].bytes == sets_bytes &&
+                   (set_payload == 0 ||
+                    memcmp(gfx->agx3_sets_slice[slot].sets, desc->root.sets,
+                           set_payload) == 0)) {
+                  sets_slice_va = gfx->agx3_sets_slice[slot].va;
+                  if (w == 0)
+                     gfx->agx3_sets_slice_lru |= (uint16_t)(1u << set_idx);
+                  else
+                     gfx->agx3_sets_slice_lru &= (uint16_t)~(1u << set_idx);
+                  break;
+               }
             }
          }
          if (!sets_slice_va) {
@@ -15493,11 +15607,31 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
                hk_copy_small_inline((uint8_t *)sptr.cpu + sizeof(uint64_t),
                                     desc->root.sets, set_payload);
             sets_slice_va = sptr.gpu;
-            const unsigned slot = gfx->agx3_sets_slice_next;
-            gfx->agx3_sets_slice_next =
-               (slot + 1u) & (HK_AGX3_SETS_SLICE_CACHE_SLOTS - 1u);
-            if (gfx->agx3_sets_slice_count < HK_AGX3_SETS_SLICE_CACHE_SLOTS)
+            if (unlikely(!cur_gen)) {
+               cur_gen = 1;
+               gfx->agx3_sets_slice_gen = cur_gen;
+               gfx->agx3_sets_slice_lru = 0;
+               for (unsigned i = 0; i < HK_AGX3_SETS_SLICE_CACHE_SLOTS; ++i)
+                  gfx->agx3_sets_slice[i].gen = 0;
+            }
+            unsigned way;
+            if (gfx->agx3_sets_slice[base].gen != cur_gen)
+               way = 0;
+            else if (gfx->agx3_sets_slice[base + 1u].gen != cur_gen)
+               way = 1;
+            else
+               way = (gfx->agx3_sets_slice_lru >> set_idx) & 1u;
+            const unsigned slot = base + way;
+            const bool was_empty = gfx->agx3_sets_slice[slot].gen != cur_gen;
+            if (way == 0)
+               gfx->agx3_sets_slice_lru |= (uint16_t)(1u << set_idx);
+            else
+               gfx->agx3_sets_slice_lru &= (uint16_t)~(1u << set_idx);
+            if (was_empty &&
+                gfx->agx3_sets_slice_count < HK_AGX3_SETS_SLICE_CACHE_SLOTS)
                gfx->agx3_sets_slice_count++;
+            gfx->agx3_sets_slice[slot].gen = cur_gen;
+            gfx->agx3_sets_slice[slot].tag = slice_tag;
             gfx->agx3_sets_slice[slot].va = sets_slice_va;
             gfx->agx3_sets_slice[slot].root = gfx->root;
             gfx->agx3_sets_slice[slot].bytes = (uint8_t)sets_bytes;
@@ -15618,7 +15752,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !hk_root_bypass_dirty(desc))
       return 0;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
    if (!hk_ioto_launch_matches(dev, cmd, 0, slot, s, linked, flags, NULL) ||
@@ -15886,7 +16020,7 @@ hk_agx3_try_root_bypass_fs_program(struct hk_cmd_buffer *cmd,
        !hk_root_bypass_dirty(desc))
       return 0;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, hw_vs);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 1, linked, hw_vs);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[1][slot];
    if (!hk_ioto_launch_matches(dev, cmd, 1, slot, s, linked,
                                hk_ioto_launch_flags(cmd, s), hw_vs) ||
@@ -15943,7 +16077,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
        !hk_root_blend_const_only_dirty(desc))
       return 0;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, hw_vs);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 1, linked, hw_vs);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[1][slot];
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
    if (!hk_ioto_launch_matches(dev, cmd, 1, slot, s, linked, flags, hw_vs) ||

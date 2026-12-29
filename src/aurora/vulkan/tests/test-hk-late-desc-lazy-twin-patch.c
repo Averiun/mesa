@@ -773,6 +773,7 @@ fixture_finish(struct patch_fixture *f)
    util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    util_dynarray_fini(&f->cs.compute_resources);
    util_dynarray_fini(&f->cs.pending_indirect);

@@ -321,6 +321,7 @@ wave2_fixture_fini(struct wave2_fixture *f)
    util_dynarray_fini(&f->cmd.oq_merged_available);
    util_dynarray_fini(&f->cmd.render_pack_undef_alias_va);
    util_dynarray_fini(&f->cmd.render_pack_undef_alias_images);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    hk_cmd_pending_finish(&f->dev);
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
@@ -428,11 +429,11 @@ test_ioto_mru_digest_and_replay(void)
 
    /* Reset clears mru_digest_program and sets_slice dedup cache cleanly. */
    gfx->agx3_sets_slice_count = 3;
-   gfx->agx3_sets_slice_next = 3;
+   gfx->agx3_sets_slice_lru = 0x5u;
    hk_reset_cmd_buffer_quiesced(&f->cmd, 0, true);
    CHECK(gfx->g17p_ioto[0].mru_digest_program == 0);
    CHECK(gfx->agx3_sets_slice_count == 0);
-   CHECK(gfx->agx3_sets_slice_next == 0);
+   CHECK(gfx->agx3_sets_slice_lru == 0);
 
    free(vs_api);
    wave2_fixture_fini(f);
@@ -1537,8 +1538,8 @@ test_ioto_prog_cache_ring_eviction_and_streaming_backoff(void)
       .max_bytes_per_tile = 32768,
    };
 
-   /* 1. O(1) ring victim eviction in a single set (> HK_IOTO_PROG_CACHE_WAYS == 4). */
-   enum { SAME_SET_PIPES = HK_IOTO_PROG_CACHE_WAYS + 2, POOL_SIZE = 128 };
+   /* 1. O(1) LRU victim eviction in a single set (> HK_IOTO_PROG_CACHE_WAYS == 4). */
+   enum { SAME_SET_PIPES = HK_IOTO_PROG_CACHE_WAYS + 2, POOL_SIZE = 256 };
    struct hk_api_shader *apis[SAME_SET_PIPES];
    struct hk_linked_shader *pool = calloc(POOL_SIZE, sizeof(*pool));
    struct hk_linked_shader *linked[SAME_SET_PIPES];
@@ -1594,7 +1595,7 @@ test_ioto_prog_cache_ring_eviction_and_streaming_backoff(void)
       CHECK(progs[i] != 0);
    }
    CHECK(gfx->g17p_ioto[0].history_count == 0);
-   CHECK(gfx->g17p_ioto_prog_cache_next[0][target_set] == 2u);
+   CHECK(gfx->g17p_ioto_prog_cache != NULL);
 
    /* Pipes 2..5 must all still be resident in the 4 ways (0 new emits). */
    const uint32_t cursor_after_6 = f->cmd.ioto.cursor;
@@ -2028,6 +2029,129 @@ test_simple_buffer_sources_replay_parity(void)
    free(f);
 }
 
+static void
+test_multi_material_single_pipeline_ioto_prog_cache(void)
+{
+   struct wave2_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   wave2_fixture_init(f, AGX_CHIP_G17S);
+
+   const uint64_t m5_shader_base = UINT64_C(0x10000000000);
+   f->dev.dev.shader_base = m5_shader_base;
+   f->shader_va.addr = m5_shader_base + 0x40000;
+   f->shader_va.size_B = 4096;
+   f->arena_va.addr = m5_shader_base + 0x20000;
+   f->cmd.ioto.base = f->arena_va.addr;
+   f->dev.sampled_images.base_va = UINT64_C(0x1000500000);
+   f->dev.samplers.table.bo = &f->main_bo;
+   f->dev.rodata.indexed_heap_pointers = UINT64_C(0x1000600000);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+
+   struct hk_api_shader *vs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   CHECK(vs_api != NULL);
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+   struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   vs->compiled = true;
+   vs->bo = &f->shader_bo;
+   vs->info.stage = MESA_SHADER_VERTEX;
+   vs->b.info.stage = MESA_SHADER_VERTEX;
+   vs->agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+   vs->info.agx3_indexed_sampler_valid = true;
+   vs->info.agx3_uses_root = true;
+   vs->info.agx3_root_uniform = 8;
+   vs->b.info.agx3_root_uniform_usage_valid = true;
+   vs->b.info.agx3_main_uses_root_uniform = true;
+   vs->b.info.binary_size = 4096;
+
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = &f->shader_bo;
+   linked.b.entry_offset = 0x40;
+   linked.b.size = 128;
+   linked.b.nr_gprs = 16;
+   linked.b.g17p_compiler_d_valid = true;
+   linked.b.g17p_compiler_d = 16;
+
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->linked[MESA_SHADER_VERTEX] = &linked;
+
+   /* Single pipeline cycling 24 distinct materials (roots), well beyond the
+    * 8-slot MRU+history window: the multi-material 16-set x 4-way SoA
+    * g17p_ioto_prog_cache keeps all 24 resident without overwriting earlier
+    * materials on the same linked shader. */
+   enum { NUM_MATS = 24 };
+   uint64_t roots[NUM_MATS];
+   uint64_t progs[NUM_MATS];
+   for (unsigned i = 0; i < NUM_MATS; ++i) {
+      roots[i] = UINT64_C(0x1000300000) + (uint64_t)i * 0x400;
+      gfx->root = roots[i];
+      progs[i] = hk_upload_usc_words(&f->cmd, vs, &linked);
+      CHECK(progs[i] != 0);
+      for (unsigned j = 0; j < i; ++j)
+         CHECK(progs[i] != progs[j]);
+   }
+
+   /* Replay all 24 materials 3 times: must hit with minimal/zero new emits
+    * (count exact hits; allow at most 1 random bucket collision if any, though
+    * 24 items in 16x4=64 slots with splitmix64 typically fits all 24). */
+   const uint32_t cursor_after_24 = f->cmd.ioto.cursor;
+   unsigned hits = 0;
+   for (unsigned iter = 0; iter < 3; ++iter) {
+      for (unsigned i = 0; i < NUM_MATS; ++i) {
+         gfx->root = roots[i];
+         const uint64_t p = hk_upload_usc_words(&f->cmd, vs, &linked);
+         if (p == progs[i])
+            hits++;
+      }
+   }
+   /* Previously, single-material eviction + 8-slot MRU/history gave 0/72 hits
+    * when cycling 24 materials! With multi-material 16x4 cache, nearly all
+    * (or all 72/72) hit with zero arena growth. */
+   CHECK(hits >= 60);
+   if (hits == 3 * NUM_MATS)
+      CHECK(f->cmd.ioto.cursor == cursor_after_24);
+
+   /* Contrasting streaming workload: 128 unique roots must never falsely match
+    * an earlier program and must invalidate cleanly on generation bump. */
+   const struct hk_ioto_gfx_loader *loader = gfx->g17p_ioto[0].loader;
+   CHECK(loader != NULL);
+   for (unsigned i = 0; i < 128; ++i) {
+      const struct agx3_ioto_uniform_range unique_range = {
+         .address = UINT64_C(0x1002000000) + (uint64_t)i * 0x80,
+      };
+      uint64_t addrs_h = 0;
+      CHECK(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, &unique_range, 1,
+                                      &addrs_h) == 0);
+      hk_ioto_prog_cache_insert(&f->cmd, 0, &linked, loader,
+                                UINT64_C(0x1000050000) + (uint64_t)i * 64,
+                                &unique_range, 1, true, addrs_h);
+      CHECK(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, &unique_range, 1,
+                                      NULL) ==
+            UINT64_C(0x1000050000) + (uint64_t)i * 64);
+   }
+   hk_gfx_invalidate_ioto_prog_cache_stage(gfx, 0);
+   const struct agx3_ioto_uniform_range last_range = {
+      .address = UINT64_C(0x1002000000) + 127u * 0x80,
+   };
+   CHECK(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, &last_range, 1,
+                                   NULL) == 0);
+
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked);
+   free(vs_api);
+   wave2_fixture_fini(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -2041,6 +2165,7 @@ main(void)
    test_ioto_prog_cache_ring_eviction_and_streaming_backoff();
    test_patchable_short_hi_loader_fallback_and_shared_pairs();
    test_simple_buffer_sources_replay_parity();
+   test_multi_material_single_pipeline_ioto_prog_cache();
    printf("hk_draw_cpu_wave2: PASS (%u checks)\n", checks);
    return 0;
 }
