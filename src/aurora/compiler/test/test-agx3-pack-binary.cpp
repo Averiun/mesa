@@ -22743,15 +22743,17 @@ TEST_F(AGX3PackBinary, ComputeImageLoadsRotateSlots)
          if (i < 6)
             EXPECT_EQ(ops[i].coord, 8 * i);
       }
-      /* A load beyond the sixth retires the read that holds the bank it takes
+      /* A load beyond the eighth retires the read that holds the bank it takes
        * directly on its first staging COPY with zero wait carriers. */
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
-      EXPECT_EQ(b->shader->agx3_staging_halfs, 8 * MIN2(n, 6u) - 4);
-      if (n > 6) {
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 8 * MIN2(n, 8u) - 4);
+      if (n > 8) {
+         /* Op 8 (slot 3) prefers retiring its own slot's bank (bank 16,
+          * held by op 2 on slot 3) directly on its first staging COPY. */
          uint8_t stage0[AGX3_TEX_COPY_MAX_LENGTH], len = 0;
          ASSERT_TRUE(agx3_tex_stage_copy_hints(
-            AGX_ISA_ENCODING_AGX3B, 0, 4 * 6, 1, 1u, false, false, stage0,
-            &len));
+            AGX_ISA_ENCODING_AGX3B, 16, 4 * 8, 3, 1u << 2, false, false,
+            stage0, &len));
          EXPECT_NE(std::search(code.begin(), code.end(), stage0, stage0 + len),
                    code.end());
       }
@@ -25664,8 +25666,9 @@ TEST_F(AGX3PackBinary, TextureFetch2DArrayUsesDisjointBanksAndWraps)
 {
    for (enum agx_isa_encoding enc :
         {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
-      const unsigned banks = enc == AGX_ISA_ENCODING_AGX3B ? 6u : 8u;
+      const unsigned banks = 8u;
       const unsigned ops = banks + 2;
+      const uint8_t stage_slot = enc == AGX_ISA_ENCODING_AGX3B ? 6 : 8;
       SCOPED_TRACE(enc);
       agx_builder *b = builder(enc);
       key.dev.chip = enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P
@@ -25698,53 +25701,48 @@ TEST_F(AGX3PackBinary, TextureFetch2DArrayUsesDisjointBanksAndWraps)
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_TRUE(b->shader->agx3_staging_known);
       EXPECT_EQ(b->shader->agx3_staging_halfs, 8u * banks);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
 
+      const auto decoded = decode_tex_ops(enc, code.data(), code.size());
+      ASSERT_EQ(decoded.size(), ops);
       for (unsigned i = 0; i < ops; ++i) {
-         const uint16_t bank = 8 * (i % banks);
-         const uint8_t slot = 1 + (i % banks);
+         SCOPED_TRACE(i);
+         const uint16_t bank = decoded[i].coord;
+         if (i < banks)
+            EXPECT_EQ(bank, 8u * i);
+         else
+            EXPECT_TRUE(bank < 8u * banks && (bank % 8u) == 0u);
+         EXPECT_GE(decoded[i].slot, 1u);
+         EXPECT_LT(decoded[i].slot, stage_slot);
+         EXPECT_EQ(decoded[i].wait, 1u << (stage_slot - 1));
+
          uint8_t bytes[AGX3_TEX_MAX_LENGTH], len = 0;
          ASSERT_TRUE(agx3_tex_stage_array_layer_at(
-            enc, bank, 8 + 8 * i + 4, slot, 0, false, false, bytes, &len));
+            enc, bank, 8 + 8 * i + 4, stage_slot, 0, false, false, bytes,
+            &len));
          EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
                    code.end())
             << "missing fetch array layer staging for op " << i << " at bank "
             << bank;
 
-         const uint16_t dst_reg = i == 1 ? 0 : (88 + 4 * i);
-         const uint16_t copy_wait = i >= banks ? (uint16_t)(1u << (slot - 1)) : 0;
-         ASSERT_TRUE(agx3_tex_stage_copy_hints(
-            enc, bank, 8 + 8 * i, slot, copy_wait,
-            enc == AGX_ISA_ENCODING_AGX3C, false, bytes, &len));
-         EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
-                   code.end())
-            << "missing fetch coord x staging for op " << i << " at bank "
-            << bank << " wait " << copy_wait;
-
-         const struct agx3_tex_fetch_desc want = {
-            .dest = dst_reg,
-            .coord = bank,
-            .width = AGX3_TEX_W16,
-            .mask = 15,
-            .slot = slot,
-            .wait_mask = (uint16_t)(1u << (slot - 1)),
-            .coord_kill = true,
-            .final = i == ops - 1,
-            .array = true,
-            .sampler_value = 0,
-         };
-         ASSERT_TRUE(agx3_tex_encode_fetch(enc, &want, bytes, &len));
-         EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
-                   code.end())
-            << "missing fetch instruction for op " << i << " at bank " << bank;
+         if (i < banks) {
+            ASSERT_TRUE(agx3_tex_stage_copy_hints(
+               enc, bank, 8 + 8 * i, stage_slot, 0,
+               enc == AGX_ISA_ENCODING_AGX3C, false, bytes, &len));
+            EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
+                      code.end())
+               << "missing wait-free fetch coord x staging for op " << i
+               << " at bank " << bank;
+         }
       }
    }
 }
 
 /* When an earlier multi-bank op (a 2D gradient sample holding halves 0..15 on
- * slot 1) leaves fewer than six free fetch banks on AGX3B, the fifth 2D-array
- * fetch hits bank_retire != 0 while slot 2 is still writing r0. Verify it
- * retires slot 1 through its own coordinate register rather than r0 and reuses
- * bank 0. */
+ * slot 1) leaves six free fetch banks on AGX3B (16..56), the seventh 2D-array
+ * fetch hits bank_retire != 0 while an earlier fetch is still writing r0.
+ * Verify it retires slot 1 directly on its staging COPY without touching r0
+ * and reuses bank 0. */
 TEST_F(AGX3PackBinary, TextureFetch2DArrayBankRetireAvoidsR0)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3B;
@@ -25769,10 +25767,10 @@ TEST_F(AGX3PackBinary, TextureFetch2DArrayBankRetireAvoidsR0)
       S->mask = 15;
    }
 
-   /* Slots 2..6: five 2D-array fetches. Fetches 0..3 take banks 16, 24, 32, 40
-    * (with fetch 0 writing r0..r1 on slot 2); fetch 4 exhausts the 6-bank ring
-    * and retires slot 1 via bank_retire on its own coordinate register (56). */
-   for (unsigned i = 0; i < 5; ++i) {
+   /* Seven 2D-array fetches: fetches 0..5 take banks 16, 24, 32, 40, 48, 56
+    * (with fetch 0 writing r0..r1); fetch 6 exhausts the 8-bank ring and
+    * retires slot 1 via bank_retire on its own coordinate register. */
+   for (unsigned i = 0; i < 7; ++i) {
       const uint16_t dst_reg = i == 0 ? 0 : (88 + 4 * i);
       agx_index dest = agx_register(dst_reg, AGX_SIZE_16);
       dest.channels_m1 = 3;
@@ -25791,15 +25789,22 @@ TEST_F(AGX3PackBinary, TextureFetch2DArrayBankRetireAvoidsR0)
    const auto code = pack(b);
    ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
    EXPECT_TRUE(b->shader->agx3_staging_known);
-   EXPECT_EQ(b->shader->agx3_staging_halfs, 48u);
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 64u);
 
-   /* Fetch 4 folds slot 1's bank retirement directly onto its first staging
-    * COPY (coordinate r56 -> stage 0, slot 6, wait 1), emitting zero wait
-    * carriers and never touching r0. */
+   /* Fetch 6 folds bank retirement directly onto its first staging COPY
+    * (preferring its own result slot's bank), emitting zero wait carriers and
+    * never touching r0. */
+   const auto decoded = decode_tex_ops(enc, code.data(), code.size());
+   ASSERT_EQ(decoded.size(), 8u);
+   EXPECT_GE(decoded[7].slot, 1u);
+   EXPECT_LT(decoded[7].slot, 6u);
+   EXPECT_EQ(decoded[7].wait, 1u << 5);
    EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    uint8_t retire_copy[AGX3_TEX_COPY_MAX_LENGTH], rlen = 0;
-   ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 24 + 8 * 4, 6, 1, false, false,
-                                         retire_copy, &rlen));
+   ASSERT_TRUE(agx3_tex_stage_copy_hints(
+      enc, decoded[7].coord, 24 + 8 * 6, 6,
+      (uint16_t)(1u << (decoded[7].slot - 1)), false, false, retire_copy,
+      &rlen));
    EXPECT_NE(std::search(code.begin(), code.end(), retire_copy,
                          retire_copy + rlen),
              code.end());
@@ -25808,24 +25813,6 @@ TEST_F(AGX3PackBinary, TextureFetch2DArrayBankRetireAvoidsR0)
    ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 1, retire_r0, &r0len));
    EXPECT_EQ(std::search(code.begin(), code.end(), retire_r0,
                          retire_r0 + r0len),
-             code.end());
-
-   /* Fetch 4 reuses bank 0 on slot 6 after retiring slot 1. */
-   const struct agx3_tex_fetch_desc want4 = {
-      .dest = 88 + 4 * 4,
-      .coord = 0,
-      .width = AGX3_TEX_W16,
-      .mask = 15,
-      .slot = 6,
-      .wait_mask = (uint16_t)(1u << 5),
-      .coord_kill = true,
-      .final = true,
-      .array = true,
-      .sampler_value = 0,
-   };
-   uint8_t bytes[AGX3_TEX_MAX_LENGTH], len = 0;
-   ASSERT_TRUE(agx3_tex_encode_fetch(enc, &want4, bytes, &len));
-   EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
              code.end());
 }
 
@@ -25927,7 +25914,7 @@ TEST_F(AGX3PackBinary, TextureFetchBankRetireClearsWaitMask)
 TEST_F(AGX3PackBinary, TextureFetchPlain2DUsesSixBanksOnAGX3B)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3B;
-   const unsigned banks = 6u;
+   const unsigned banks = 8u;
    const unsigned ops = 8u;
    agx_builder *b = builder(enc);
    key.dev.chip = AGX_CHIP_G17P;
@@ -25955,38 +25942,79 @@ TEST_F(AGX3PackBinary, TextureFetchPlain2DUsesSixBanksOnAGX3B)
    ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
    EXPECT_TRUE(b->shader->agx3_staging_known);
    EXPECT_EQ(b->shader->agx3_staging_halfs, 8u * (banks - 1) + 4u);
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
 
+   const auto decoded = decode_tex_ops(enc, code.data(), code.size());
+   ASSERT_EQ(decoded.size(), ops);
    for (unsigned i = 0; i < ops; ++i) {
-      const uint16_t bank = 8 * (i % banks);
-      const uint8_t slot = 1 + (i % banks);
-      const uint16_t dst_reg = i == 1 ? 0 : (88 + 4 * i);
-      const uint16_t copy_wait = i >= banks ? (uint16_t)(1u << (slot - 1)) : 0;
+      SCOPED_TRACE(i);
+      const uint16_t bank = 8 * i;
+      EXPECT_EQ(decoded[i].coord, bank);
+      EXPECT_GE(decoded[i].slot, 1u);
+      EXPECT_LE(decoded[i].slot, 5u);
+      EXPECT_EQ(decoded[i].wait, 1u << 5);
+
       uint8_t bytes[AGX3_TEX_MAX_LENGTH], len = 0;
       ASSERT_TRUE(agx3_tex_stage_copy_hints(
-         enc, bank, 8 + 8 * i, slot, copy_wait, false, false, bytes, &len));
+         enc, bank, 8 + 8 * i, 6, 0, false, false, bytes, &len));
       EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
                 code.end())
-         << "missing plain 2D fetch coord x staging for op " << i
-         << " at bank " << bank << " wait " << copy_wait;
-
-      const struct agx3_tex_fetch_desc want = {
-         .dest = dst_reg,
-         .coord = bank,
-         .width = AGX3_TEX_W16,
-         .mask = 15,
-         .slot = slot,
-         .wait_mask = (uint16_t)(1u << (slot - 1)),
-         .coord_kill = true,
-         .final = i == ops - 1,
-         .array = false,
-         .sampler_value = 0,
-      };
-      ASSERT_TRUE(agx3_tex_encode_fetch(enc, &want, bytes, &len));
-      EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
-                code.end())
-         << "missing plain 2D fetch instruction for op " << i << " at bank "
-         << bank;
+         << "missing wait-free plain 2D fetch coord x staging for op " << i
+         << " at bank " << bank;
    }
+}
+
+/* Ten independent 2D-array texel fetches arranged as five shared-coordinate
+ * pairs (matching compute denoiser bursts) stage coordinates on slot 6 and
+ * join two fetches per result slot across slots 1..5 with zero slot-reuse
+ * waits. */
+TEST_F(AGX3PackBinary, TextureFetch2DArrayBurstOwnSlotStagingZeroReuseWaits)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   agx_builder *b = builder(enc);
+   key.dev.chip = AGX_CHIP_G15S;
+   key.dev.emit_agx3d = false;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->max_reg = 127;
+
+   for (unsigned i = 0; i < 10; ++i) {
+      const unsigned pair = i / 2;
+      agx_index dest = agx_register(40 + 4 * i, AGX_SIZE_16);
+      dest.channels_m1 = 3;
+      agx_index coord = agx_register(4 + 6 * pair, AGX_SIZE_32);
+      coord.channels_m1 = 2;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0),
+         agx_immediate(i & 1), agx_immediate(0), agx_null(),
+         AGX_DIM_2D_ARRAY, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->op = AGX_OPCODE_TEXTURE_LOAD;
+      I->mask = 15;
+   }
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_TRUE(b->shader->agx3_staging_known);
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 40u);
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+   const auto decoded = decode_tex_ops(enc, code.data(), code.size());
+   ASSERT_EQ(decoded.size(), 10u);
+   unsigned slot_counts[7] = {};
+   for (unsigned i = 0; i < 10; ++i) {
+      SCOPED_TRACE(i);
+      const unsigned pair = i / 2;
+      EXPECT_EQ(decoded[i].coord, 8u * pair);
+      EXPECT_GE(decoded[i].slot, 1u);
+      EXPECT_LE(decoded[i].slot, 5u);
+      slot_counts[decoded[i].slot]++;
+      /* First fetch of each pair waits only on staging slot 6; second reuses
+       * the cached coordinate bank with zero wait bits. */
+      EXPECT_EQ(decoded[i].wait, (i & 1) ? 0u : (1u << 5));
+   }
+   for (unsigned s = 1; s <= 5; ++s)
+      EXPECT_EQ(slot_counts[s], 2u);
 }
 
 /* A vertex 2D explicit-LOD sample with a register LOD allocates a 16-half

@@ -5179,7 +5179,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
          live_past_end += size16[v];
    }
    if (strict_ra_cap) {
-      if (after > before + slack)
+      const bool allow_aligned_zero_slack =
+         size16 && slack == 0 &&
+         ctx->stage == MESA_SHADER_COMPUTE &&
+         (ctx->m5_dense_sample_cap & AGX_DENSE_CAP_DRAIN) != 0;
+      if (!allow_aligned_zero_slack && after > before + slack)
          return false;
       if (size16) {
          const signed ra_before = ilp_order_ra_demand(
@@ -5434,8 +5438,20 @@ ilp_block_sample_halves(const agx_context *ctx, const agx_block *block)
 static bool
 ilp_copy_block(const agx_context *ctx, const agx_block *block)
 {
-   return ilp_block_samples(ctx, block) >= AGX_ILP_FS_MIN_SAMPLES &&
-          ilp_block_writes_memory(block);
+   unsigned samples = 0;
+   bool seen_write = false;
+   bool sample_after_write = false;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_IMAGE_WRITE || I->op == AGX_OPCODE_DEVICE_STORE) {
+         seen_write = true;
+      } else if (ilp_is_sample(ctx, I)) {
+         samples++;
+         if (seen_write)
+            sample_after_write = true;
+      }
+   }
+   return samples >= AGX_ILP_FS_MIN_SAMPLES &&
+          (ctx->stage == MESA_SHADER_COMPUTE ? sample_after_write : seen_write);
 }
 
 /* A fully unrolled copy loop addresses each texel with its own constant
@@ -6050,7 +6066,7 @@ ilp_block_has_ray_traversal(const agx_block *block)
 static inline unsigned
 ilp_dense_sample_cap_val(const agx_context *ctx)
 {
-   return ctx->m5_dense_sample_cap & ~AGX_DENSE_CAP_SUBPEAK;
+   return ctx->m5_dense_sample_cap & ~AGX_DENSE_CAP_FLAGS;
 }
 
 static bool
@@ -6098,22 +6114,39 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
    /* Measure block live-in RA demand so high-live-in blocks back off fwd_cap
     * cleanly instead of blowing cap with in-block temporaries and rejecting
     * the entire block. */
+   const bool allow_drain =
+      (ctx->m5_dense_sample_cap & AGX_DENSE_CAP_DRAIN) != 0;
    signed live_in_ra = 0;
    U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
       if (v < ctx->alloc)
          live_in_ra += dense_ra_sizes[v];
    }
-   signed fwd_caps[3];
+   /* For trial-gated drain passes on high-live-in blocks where conservative
+    * alignment demand (ra_peak) slightly exceeds dense_cap (e.g. +4h), grant
+    * a bounded 4h alignment headroom; the caller's post-RA pack gate enforces
+    * the exact occupancy tier ceiling and zero spills. */
+   if (allow_drain && !skip_above_cap && sample_growth == 0 &&
+       cap == ra_peak && cap - live_in_ra < 24 &&
+       ra_peak <= dense_cap + 8) {
+      cap += 4;
+      sample_growth = 4;
+   }
+   signed fwd_caps[5];
    unsigned nr_fwds = 0;
    fwd_caps[nr_fwds++] = AGX_ILP_FS_SAMPLE_HALVES;
    const signed room = cap - live_in_ra;
    if (room < AGX_ILP_FS_SAMPLE_HALVES - 8) {
-      const signed tight = CLAMP(room, 24, AGX_ILP_FS_SAMPLE_HALVES - 16);
+      const signed tight =
+         CLAMP(room, allow_drain ? 12 : 24, AGX_ILP_FS_SAMPLE_HALVES - 16);
       if (tight < fwd_caps[nr_fwds - 1])
          fwd_caps[nr_fwds++] = tight;
    }
    if (fwd_caps[nr_fwds - 1] > 24)
       fwd_caps[nr_fwds++] = 24;
+   if (allow_drain && room < 24 && fwd_caps[nr_fwds - 1] > 16)
+      fwd_caps[nr_fwds++] = 16;
+   if (allow_drain && room < 24 && fwd_caps[nr_fwds - 1] > 12)
+      fwd_caps[nr_fwds++] = 12;
 
    static const unsigned sample_windows[] = {
       AGX_ILP_FS_HOIST_SAMPLES, 4, 3, 2,
@@ -6128,6 +6161,20 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
             sample_growth, cap, dense_ra_sizes, false, true, fwd_caps[fi],
             sample_windows[w], false, false, true, false, false, false, false,
             false, false, true, false, dag_state);
+         if (!scheduled && allow_drain) {
+            scheduled = ilp_schedule_block_drain(
+               ctx, block, memctx, native_uniforms, alu_latency,
+               16 * alu_latency, sample_growth, cap, dense_ra_sizes, false,
+               true, fwd_caps[fi], sample_windows[w], false, false, true, false,
+               false, true, false, false, false, true, false, dag_state);
+         }
+         if (!scheduled && allow_drain) {
+            scheduled = ilp_schedule_block_drain(
+               ctx, block, memctx, native_uniforms, alu_latency,
+               16 * alu_latency, sample_growth, cap, dense_ra_sizes, false,
+               true, fwd_caps[fi], sample_windows[w], false, false, true, false,
+               false, false, false, false, false, true, false, dag_state);
+         }
       }
    }
    if (!scheduled && loads > 0 &&
@@ -7687,6 +7734,12 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      }
                   }
                }
+               const bool sample_dominant_flat =
+                  dynamic && (m5_compute || agx3b_compute) &&
+                  !ctx->key->dev.emit_agx3d && !chained &&
+                  samples >= AGX_ILP_FS_MIN_SAMPLES &&
+                  samples >= loads * 4u && cs_strict_ra &&
+                  cs_hard_cap > peak;
                for (unsigned w = 0;
                     w < nwindows && !scheduled && !skip_load_windows; ++w) {
                   if (windows[w] <= 1)
@@ -7695,7 +7748,7 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      continue;
                   if (m5_matmad_ra_cap > 0 && windows[w] > 2)
                      continue;
-                  if (!chained &&
+                  if (!chained && !sample_dominant_flat &&
                       ((windows[w] > 8 && !agx3b_coop_load_loop) ||
                        (windows[w] > 4 && !wide_flat)))
                      continue;
