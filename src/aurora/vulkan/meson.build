@@ -1841,7 +1841,10 @@ if with_tests
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args,
+      '-Wl,-u,hk_CmdTraceRaysKHR',
+      '-Wl,-u,hk_CmdTraceRaysIndirectKHR',
+      '-Wl,-u,hk_CmdTraceRaysIndirect2KHR'])
   hk_tier1_recovery_test = executable('hk_tier1_recovery_test',
     files('tests/test-hk-tier1-recovery.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

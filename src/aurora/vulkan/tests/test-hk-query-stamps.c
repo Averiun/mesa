@@ -7111,9 +7111,24 @@ main(int argc, char **argv)
       assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
       buf.va_bind_tracked = true;
 
+      buf.vk.usage |=
+         VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+         VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
       buf.vk.usage |= VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
       assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
       buf.vk.usage &= ~VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      buf.vk.usage |= VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.usage &= ~VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      buf.vk.usage |= VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.usage &= ~VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT;
       assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
 
       mem.has_image_binding = true;
