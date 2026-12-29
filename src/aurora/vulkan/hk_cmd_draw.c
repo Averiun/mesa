@@ -5281,7 +5281,7 @@ hk_dual_store_war_safe(struct hk_cmd_buffer *cmd,
                                p->alias_gen, dst_image, false);
 }
 
-static struct hk_bg_eot hk_build_agx3_store_and_resolve_eot(
+static struct hk_bg_eot hk_build_store_and_resolve_eot(
    struct hk_cmd_buffer *cmd, const struct hk_pending_msaa_resolve *p,
    const struct hk_native_pbe_descriptor *dst_pbe_in, bool skip_srgb);
 
@@ -14836,12 +14836,14 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    if (cs && !cmd->in_meta && cs == render->zls_first_cs &&
        cs->stats.cmds > 0 && !render->view_mask && render->layer_count == 1 &&
        render->cr.whole_attachments &&
-       agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
+       (agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip) ||
+        agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip)) &&
        !(render->flags & (VK_RENDERING_SUSPENDING_BIT |
                           VK_RENDERING_RESUMING_BIT)) &&
        render->tilebuffer.nr_samples > 1 &&
        !agx_tilebuffer_spills(&render->tilebuffer) &&
-       !render->g17p_direct_color_resolve && !cs->render_pack_elided) {
+       !render->g17p_direct_color_resolve && !render->agx2_resolve_mask &&
+       !cs->render_pack_elided) {
       unsigned active_count = 0, active_rt = 0;
       for (uint32_t i = 0; i < render->color_att_count; ++i) {
          if (render->color_att[i].iview) {
@@ -14866,8 +14868,10 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
              iview->vk.format == src_image->vk.format &&
              !(src_image->vk.create_flags & unsafe_flags)) {
             struct agx_tilebuffer_layout compact_tib = render->tilebuffer;
+            if (agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip))
+               compact_tib.layered = false;
             bool tib_matches =
-               !render->tilebuffer.layered &&
+               !compact_tib.layered &&
                agx_tilebuffer_offset_B(&render->tilebuffer, active_rt) == 0;
             if (tib_matches && active_rt != 0) {
                compact_tib = hk_tilebuffer_layout(
@@ -14950,11 +14954,57 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       !render->m5_attachments_reach_memory &&
       !render->m5_attachments_alias_image;
 
+   /* On AGX2, hk_optimize_empty_vdm() inside hk_cmd_buffer_end_graphics_ex()
+    * drops a zero-draw resolve pass whose format is not in agx2_resolve_mask
+    * before hk_end_rendering() can fold it. Capture its stream eligibility and
+    * dependencies beforehand so it can still fold into prev_mr.cs, while
+    * leaving the stream cleanly dropped if folding is refused. */
+   bool agx2_empty_resolve_ok = false;
+   struct hk_sync_dep agx2_empty_resolve_dep[HK_SYNC_NUM_SQ] = {{0}, {0}};
+   struct hk_sync_dep agx2_empty_resolve_dep_ta[HK_SYNC_NUM_SQ] = {{0}, {0}};
+   if (unlikely(prev_mr.resolve_pass_active) && prev_mr.cs && cs &&
+       agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip) &&
+       cs == render->zls_first_cs && cs->stats.cmds == 0 &&
+       !cs->bg_clear_rect && !cs->m5_continued_pass &&
+       !list_is_empty(&cmd->control_streams) &&
+       list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs &&
+       cs->node.prev == &prev_mr.cs->node &&
+       cs->cr.width == prev_mr.cs->cr.width &&
+       cs->cr.height == prev_mr.cs->cr.height &&
+       !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
+       !cs->timestamp.vtx_end.handle && !cs->oq_stamp[0].handle &&
+       !cs->oq_stamp[1].handle && !cs->oq_stamp[2].handle &&
+       !cs->oq_stamp[3].handle && !cs->oq_pending_count &&
+       !cs->oq_stamps.size && !cs->oq_pending_extra.size &&
+       !hk_cs_has_query_access(cs) && !cs->g17p_timestamp_query &&
+       !cs->m5_shader_writes_memory && !(cs->sync.kind & HK_SYNC_GFX_MEM) &&
+       !cs->alias_sites && !cs->sparse_sites && !cs->stream_linked &&
+       !cs->link_weak_end && cs->end == end_before) {
+      agx2_empty_resolve_ok = true;
+      memcpy(agx2_empty_resolve_dep, cs->sync.dep,
+             sizeof(agx2_empty_resolve_dep));
+      memcpy(agx2_empty_resolve_dep_ta, cs->sync.dep_ta,
+             sizeof(agx2_empty_resolve_dep_ta));
+      if (cs->sync.att_barrier_fallback &&
+          (!agx2_empty_resolve_dep[HK_SYNC_VDM].cut ||
+           hk_sync_before(agx2_empty_resolve_dep[HK_SYNC_VDM].cut,
+                          cs->sync.att_barrier_fallback)))
+         agx2_empty_resolve_dep[HK_SYNC_VDM].cut =
+            cs->sync.att_barrier_fallback;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         if (cs->sync.skip_fallback[sq] &&
+             (!agx2_empty_resolve_dep[sq].cut ||
+              hk_sync_before(agx2_empty_resolve_dep[sq].cut,
+                             cs->sync.skip_fallback[sq])))
+            agx2_empty_resolve_dep[sq].cut = cs->sync.skip_fallback[sq];
+      }
+   }
+
    perf_debug(cmd, "End rendering");
    if (!hk_cmd_buffer_end_graphics_ex(cmd, true))
       cs = NULL;
 
-   const bool need_resolve = hk_render_needs_meta_resolve(render);
+   bool need_resolve = hk_render_needs_meta_resolve(render);
 
    bool folded_resolve_pass = false;
    struct hk_sync_dep saved_resolve_dep[HK_SYNC_NUM_SQ] = {{0}, {0}};
@@ -14963,39 +15013,46 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    uint32_t folded_resolve_level = 0, folded_resolve_layer = 0;
    uint32_t folded_resolve_w = 0, folded_resolve_h = 0;
 
-   if (unlikely(prev_mr.resolve_pass_active) && prev_mr.cs && cs &&
-       cs == render->zls_first_cs && cs->stats.cmds == 0 &&
-       !cs->bg_clear_rect &&
-       !cs->m5_continued_pass && !list_is_empty(&cmd->control_streams) &&
-       list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs &&
-       cs->node.prev == &prev_mr.cs->node && !need_resolve &&
+   const bool agx2_dropped_resolve_cs =
+      agx2_empty_resolve_ok && !cs && !list_is_empty(&cmd->control_streams) &&
+      list_last_entry(&cmd->control_streams, struct hk_cs, node) == prev_mr.cs;
+   const bool live_resolve_cs_ok =
+      cs && cs == render->zls_first_cs && cs->stats.cmds == 0 &&
+      !cs->bg_clear_rect && !cs->m5_continued_pass &&
+      !list_is_empty(&cmd->control_streams) &&
+      list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs &&
+      cs->node.prev == &prev_mr.cs->node &&
+      cs->cr.width == prev_mr.cs->cr.width &&
+      cs->cr.height == prev_mr.cs->cr.height &&
+      !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
+      !cs->timestamp.vtx_end.handle && !cs->oq_stamp[0].handle &&
+      !cs->oq_stamp[1].handle && !cs->oq_stamp[2].handle &&
+      !cs->oq_stamp[3].handle && !cs->oq_pending_count &&
+      !cs->oq_stamps.size && !cs->oq_pending_extra.size &&
+      !hk_cs_has_query_access(cs) && !cs->g17p_timestamp_query &&
+      !cs->m5_shader_writes_memory && !(cs->sync.kind & HK_SYNC_GFX_MEM) &&
+      !cs->alias_sites && !cs->sparse_sites && !cs->stream_linked &&
+      !cs->link_weak_end && cs->end == end_before;
+
+   if (unlikely(prev_mr.resolve_pass_active) && prev_mr.cs &&
+       (live_resolve_cs_ok || agx2_dropped_resolve_cs) &&
+       (!need_resolve || agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip)) &&
        !render->depth_att.iview && !render->stencil_att.iview &&
        !render->view_mask && render->layer_count == 1 &&
        render->cr.whole_attachments &&
        render->area.offset.x == 0 && render->area.offset.y == 0 &&
        render->area.extent.width == prev_mr.cs->cr.width &&
        render->area.extent.height == prev_mr.cs->cr.height &&
-       cs->cr.width == prev_mr.cs->cr.width &&
-       cs->cr.height == prev_mr.cs->cr.height &&
        !prev_mr.cs->timestamp.start.handle &&
        !prev_mr.cs->timestamp.end.handle &&
        !prev_mr.cs->timestamp.vtx_end.handle &&
        !prev_mr.cs->g17p_timestamp_query && !prev_mr.cs->fused_copy &&
-       !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
-       !cs->timestamp.vtx_end.handle && !cs->oq_stamp[0].handle &&
-       !cs->oq_stamp[1].handle && !cs->oq_stamp[2].handle &&
-       !cs->oq_stamp[3].handle && !cs->oq_pending_count &&
-       !cs->oq_stamps.size && !cs->oq_pending_extra.size &&
-       !hk_cs_has_query_access(cs) && !cs->g17p_timestamp_query &&
        !cmd->state.oq_pending_render && !had_aux_cs && !had_aux_cdm &&
        !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
        !cmd->state.uses_events && !cmd->sync.pending_start_ts.handle &&
        !cmd->sync.stamp_copy_count && !cmd->sync.in_pass_marker_cs &&
        !hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                         cmd->conditional_meta) &&
-       !cs->m5_shader_writes_memory && !(cs->sync.kind & HK_SYNC_GFX_MEM) &&
-       !cs->alias_sites && !cs->sparse_sites && !cs->stream_linked &&
-       !cs->link_weak_end && cs->end == end_before &&
        !vk_command_buffer_has_error(&cmd->vk)) {
       unsigned active_count = 0, active_rt = 0;
       for (uint32_t i = 0; i < render->color_att_count; ++i) {
@@ -15051,18 +15108,26 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                vk_image_mip_level_extent(&dst_image->vk, dst_level);
 
             struct hk_sync_dep resolve_dep[HK_SYNC_NUM_SQ];
-            memcpy(resolve_dep, cs->sync.dep, sizeof(resolve_dep));
-            if (cs->sync.att_barrier_fallback &&
-                (!resolve_dep[HK_SYNC_VDM].cut ||
-                 hk_sync_before(resolve_dep[HK_SYNC_VDM].cut,
-                                cs->sync.att_barrier_fallback)))
-               resolve_dep[HK_SYNC_VDM].cut = cs->sync.att_barrier_fallback;
-            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-               if (cs->sync.skip_fallback[sq] &&
-                   (!resolve_dep[sq].cut ||
-                    hk_sync_before(resolve_dep[sq].cut,
-                                   cs->sync.skip_fallback[sq])))
-                  resolve_dep[sq].cut = cs->sync.skip_fallback[sq];
+            struct hk_sync_dep resolve_dep_ta[HK_SYNC_NUM_SQ];
+            if (cs) {
+               memcpy(resolve_dep, cs->sync.dep, sizeof(resolve_dep));
+               memcpy(resolve_dep_ta, cs->sync.dep_ta, sizeof(resolve_dep_ta));
+               if (cs->sync.att_barrier_fallback &&
+                   (!resolve_dep[HK_SYNC_VDM].cut ||
+                    hk_sync_before(resolve_dep[HK_SYNC_VDM].cut,
+                                   cs->sync.att_barrier_fallback)))
+                  resolve_dep[HK_SYNC_VDM].cut = cs->sync.att_barrier_fallback;
+               for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+                  if (cs->sync.skip_fallback[sq] &&
+                      (!resolve_dep[sq].cut ||
+                       hk_sync_before(resolve_dep[sq].cut,
+                                      cs->sync.skip_fallback[sq])))
+                     resolve_dep[sq].cut = cs->sync.skip_fallback[sq];
+               }
+            } else {
+               memcpy(resolve_dep, agx2_empty_resolve_dep, sizeof(resolve_dep));
+               memcpy(resolve_dep_ta, agx2_empty_resolve_dep_ta,
+                      sizeof(resolve_dep_ta));
             }
 
             if (hk_msaa_resolve_fold_tile_traffic_ok(
@@ -15079,7 +15144,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                   dst_image->planes[0].layout.size_B)) &&
                 !hk_sync_fold_resolve_would_raise_wait(
                    cmd, prev_mr.cs, HK_SYNC_GFX | HK_SYNC_GFX_FRAG,
-                   resolve_dep, cs->sync.dep_ta, dst_image, dst_level,
+                   resolve_dep, resolve_dep_ta, dst_image, dst_level,
                    dst_layer, prev_mr.cs->cr.width, prev_mr.cs->cr.height)) {
                const struct hk_native_pbe_descriptor dst_pbe =
                   hk_render_view_eot_pbe(dev, dst_iview, false,
@@ -15088,12 +15153,12 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                   (att->flags &
                    VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR) !=
                   0;
-               struct hk_bg_eot eot = hk_build_agx3_store_and_resolve_eot(
+               struct hk_bg_eot eot = hk_build_store_and_resolve_eot(
                   cmd, &prev_mr, &dst_pbe, skip_srgb);
                if (eot.usc && !vk_command_buffer_has_error(&cmd->vk)) {
                   memcpy(saved_resolve_dep, resolve_dep,
                          sizeof(saved_resolve_dep));
-                  memcpy(saved_resolve_dep_ta, cs->sync.dep_ta,
+                  memcpy(saved_resolve_dep_ta, resolve_dep_ta,
                          sizeof(saved_resolve_dep_ta));
                   memcpy(eot.anatomy_ops, prev_mr.cs->cr.eot.main.anatomy_ops,
                          sizeof(eot.anatomy_ops));
@@ -15152,13 +15217,16 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                      }
                   }
 
-                  hk_sync_forget_stream(cmd, cs);
-                  list_del(&cs->node);
-                  hk_cs_recycle_for_cmd(cmd, cs);
-                  cs = NULL;
+                  if (cs) {
+                     hk_sync_forget_stream(cmd, cs);
+                     list_del(&cs->node);
+                     hk_cs_recycle_for_cmd(cmd, cs);
+                     cs = NULL;
+                  }
 
                   continuable = false;
                   rpack_refusal = "resolve";
+                  need_resolve = false;
                   folded_resolve_pass = true;
                   folded_resolve_dst = dst_image;
                   folded_resolve_level = dst_level;
@@ -15988,7 +16056,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
 }
 
 static struct hk_bg_eot
-hk_build_agx3_store_and_resolve_eot(
+hk_build_store_and_resolve_eot(
    struct hk_cmd_buffer *cmd, const struct hk_pending_msaa_resolve *p,
    const struct hk_native_pbe_descriptor *dst_pbe_in, bool skip_srgb)
 {
@@ -16162,6 +16230,76 @@ hk_build_agx3_store_and_resolve_eot(
       };
    }
 
+   if (agx_chip_is_agx2(dev->dev.chip)) {
+      if ((key.tib.nr_samples != 2 && key.tib.nr_samples != 4) ||
+          hk_agx3_format_needs_shader_resolve(logical))
+         return (struct hk_bg_eot){0};
+
+      const unsigned descriptor_generation =
+         agx_chip_descriptor_generation(dev->dev.chip);
+      if (!hk_native_pbe_hardware_supported(descriptor_generation))
+         return (struct hk_bg_eot){0};
+      const unsigned pbe_size = hk_pbe_descriptor_size(descriptor_generation);
+      if (!pbe_size)
+         return (struct hk_bg_eot){0};
+
+      key.store_and_resolve = true;
+      struct agx_bg_eot_shader *shader = hk_get_bg_eot_shader(cmd, &key);
+      if (!shader || !shader->bo)
+         return (struct hk_bg_eot){0};
+
+      const uint64_t src_va =
+         hk_pool_upload(cmd, &pbe_arguments[0], pbe_size, 8);
+      const uint64_t dst_va =
+         hk_pool_upload(cmd, &pbe_arguments[1], pbe_size, 8);
+      if (!src_va || !dst_va)
+         return (struct hk_bg_eot){0};
+
+      const size_t usc_size = agx_usc_size(5);
+      struct agx_ptr t = hk_pool_usc_alloc(cmd, usc_size, 64);
+      if (!t.cpu)
+         return (struct hk_bg_eot){0};
+
+      struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+      agx_usc_pack(&b, TEXTURE, cfg) {
+         cfg.start = 0;
+         cfg.count = 1;
+         cfg.buffer = src_va;
+      }
+      agx_usc_pack(&b, TEXTURE, cfg) {
+         cfg.start = 1;
+         cfg.count = 1;
+         cfg.buffer = dst_va;
+      }
+      agx_usc_push_packed(&b, SHARED, &key.tib.usc);
+      agx_usc_pack(&b, SHADER, cfg) {
+         cfg.code = agx_usc_addr(&dev->dev, shader->ptr);
+         cfg.unk_2 = 0;
+      }
+      agx_usc_pack(&b, REGISTERS, cfg)
+         cfg.register_count = shader->info.nr_gprs;
+      if (shader->info.has_preamble) {
+         agx_usc_pack(&b, PRESHADER, cfg) {
+            cfg.code = agx_usc_addr(
+               &dev->dev, shader->ptr + shader->info.preamble_offset);
+         }
+      } else {
+         agx_usc_pack(&b, NO_PRESHADER, cfg)
+            ;
+      }
+      hk_cmd_buffer_retain_bo(cmd, shader->bo);
+
+      struct hk_bg_eot ret = {.usc = t.gpu};
+      agx_pack(&ret.counts, COUNTS, cfg) {
+         cfg.uniform_register_count = shader->info.push_count;
+         cfg.preshader_register_count = shader->info.nr_preamble_gprs;
+         cfg.texture_state_register_count = 2;
+         cfg.sampler_state_register_count =
+            agx_translate_sampler_state_count(0, false);
+      }
+      return ret;
+   }
+
    return (struct hk_bg_eot){0};
 }
 
@@ -16279,7 +16417,7 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
       return false;
 
    struct hk_bg_eot eot =
-      hk_build_agx3_store_and_resolve_eot(cmd, &p, &dst_pbe, skip_srgb);
+      hk_build_store_and_resolve_eot(cmd, &p, &dst_pbe, skip_srgb);
    if (!eot.usc || vk_command_buffer_has_error(&cmd->vk))
       return false;
 
