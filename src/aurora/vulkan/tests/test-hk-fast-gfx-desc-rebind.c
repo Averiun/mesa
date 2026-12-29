@@ -2983,6 +2983,166 @@ test_ioto_base_groups_prevent_shape_blowout(void)
    printf("PASS test_ioto_base_groups_prevent_shape_blowout\n");
 }
 
+static void
+test_bypass_dynbuf_sync_and_2slot_fail_mask(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+   /* Configure a VS with 1 push DMA span + 1 dynamic_buffers[0] DMA span so
+    * pure-dynbuf updates followed by push draws run through
+    * hk_agx3_fast_direct_draw_bypass() and keep fast->ioto_bytes in sync. */
+   const unsigned root_u = vs->info.agx3_root_uniform;
+   vs->info.agx3_uses_root = false;
+   vs->info.set_count = 0;
+   vs->info.vs.attribs_read = 0;
+   BITSET_ZERO(vs->info.vs.attrib_components_read);
+   vs->b.info.agx3_root_uniform_usage_valid = true;
+   vs->b.info.agx3_main_uses_root_uniform = false;
+   vs->b.info.agx3_uniform_halfs_valid = false;
+   vs->b.info.agx3_uniform_dma_count = 2;
+   vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = root_u,
+      .dest = 16,
+      .halfs = 10, /* 20B push -> non-inline, uses main upload */
+      .offset_B = hk_root_descriptor_offset(push),
+   };
+   vs->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .dest = 32,
+      .halfs = 8,
+      .offset_B = 16,
+   };
+
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x40000000),
+      .size = 65536,
+   };
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   hk_root_mark_clean(desc);
+   CHECK(hk_upload_usc_words(cmd, vs, &f.linked_vs) != 0);
+
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, vs, &f.linked_vs, fast));
+   CHECK(fast->push_bypass_ready && fast->dynbuf_bypass_ready);
+   CHECK(!fast->push_inline_imm);
+
+   fast->cs = &f.cs;
+   fast->cs_chunk_gpu = f.cs.chunk.gpu;
+   fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+   fast->root = gfx->root;
+   fast->sync_epoch = cmd->sync.epoch;
+   fast->bind_tail_compact = f.cs.g17p_bind_tail.state_compact;
+   fast->is_native_agx3 = true;
+   fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+   fast->draw_header_word = ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+   fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+   fast->root_bypass_ok = true;
+   fast->valid = true;
+   f.cs.g17p_primitive_bound = 16;
+   f.cs.m5_ppp_emitted_valid = true;
+   cmd->current_cs.gfx = &f.cs;
+
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+
+   /* Pure dynamic-buffer updates patch fast->ioto_bytes inline with zero main
+    * upload and update cached->loader_ranges[].address. */
+   const uint32_t main_start = cmd->uploader.main.offset;
+   for (unsigned i = 0; i < 4; ++i) {
+      desc->root.dynamic_buffers[0].base_addr =
+         UINT64_C(0x40000000) + (uint64_t)(i + 1) * 256u;
+      hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+      const uint32_t calls_before = f.cs.stats.calls;
+      hk_CmdDraw(cb, 6, 1, 0, 0);
+      CHECK(f.cs.stats.calls == calls_before + 1);
+      CHECK(fast->valid && fast->last_vs_program != 0);
+      CHECK(gfx->g17p_ioto[0]
+               .loader_ranges[fast->dynbuf_ranges[0].range]
+               .address ==
+            UINT64_C(0x40000000) + (uint64_t)(i + 1) * 256u + 16u);
+   }
+   CHECK(cmd->uploader.main.offset == main_start);
+
+   /* Follow-up push-only draw must see the latest dynamic buffer address baked
+    * into fast->ioto_bytes and match hk_agx3_try_push_only_vs_program(). */
+   const uint32_t push_vals[5] = {1u, 2u, 3u, 4u, 5u};
+   memcpy(desc->root.push, push_vals, sizeof(push_vals));
+   hk_root_mark_push_dirty_range(desc, 0, sizeof(push_vals));
+   {
+      const uint32_t saved_main = cmd->uploader.main.offset;
+      const uint32_t saved_ioto = cmd->ioto.cursor;
+      struct hk_graphics_ioto_cache_entry saved_cached = gfx->g17p_ioto[0];
+      const uint64_t p_ref =
+         hk_agx3_try_push_only_vs_program(cmd, vs, &f.linked_vs);
+      CHECK(p_ref != 0);
+      uint8_t ref_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+      memcpy(ref_bytes, f.ioto_map + (p_ref - f.arena_va.addr),
+             fast->ioto_length);
+
+      cmd->uploader.main.offset = saved_main;
+      cmd->ioto.cursor = saved_ioto;
+      gfx->g17p_ioto[0] = saved_cached;
+      hk_gfx_invalidate_ioto_prog_cache_stage(gfx, 0);
+
+      hk_CmdDraw(cb, 6, 1, 0, 0);
+      CHECK(fast->valid && fast->last_vs_program == p_ref);
+      CHECK(memcmp(f.ioto_map + (p_ref - f.arena_va.addr), ref_bytes,
+                   fast->ioto_length) == 0);
+   }
+
+   /* Verify 2-slot fail-mask retention in hk_agx3_fast_direct_draw_begin():
+    * a succeeding draw with mask M1 (dynbuf) must NOT clear unrelated fail
+    * slots, and when M1 matches slot 2 it clears ONLY slot 2. */
+   fast->desc_rebind_ready = true;
+   fast->bypass_fail_mask = HK_ROOT_DIRTY_VB_BASE;
+   fast->bypass_fail_streak = 2;
+   fast->bypass_fail_mask2 = HK_ROOT_DIRTY_PUSH;
+   fast->bypass_fail_streak2 = 2;
+
+   desc->root_change.dirty_mask = 0;
+   desc->root_change.bypass_launched = false;
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000100);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid);
+   CHECK(fast->bypass_fail_streak == 2 &&
+         fast->bypass_fail_mask == HK_ROOT_DIRTY_VB_BASE);
+   CHECK(fast->bypass_fail_streak2 == 2 &&
+         fast->bypass_fail_mask2 == HK_ROOT_DIRTY_PUSH);
+
+   /* If slot 2's mask itself succeeds, ONLY slot 2 clears while slot 1 stays. */
+   fast->bypass_fail_mask2 = HK_ROOT_DIRTY_DYNBUF;
+   fast->bypass_fail_streak2 = 1;
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000200);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid);
+   CHECK(fast->bypass_fail_streak == 2 &&
+         fast->bypass_fail_mask == HK_ROOT_DIRTY_VB_BASE);
+   CHECK(fast->bypass_fail_streak2 == 0 && fast->bypass_fail_mask2 == 0);
+
+   /* Verify synthetic arena exhaustion declines cleanly without setting a
+    * command-buffer error when hk_ioto_arena_try_grow() cannot grow. */
+   cmd->ioto.cursor = cmd->ioto.capacity;
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000300);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   CHECK(!hk_ioto_arena_try_grow(cmd, fast->ioto_length));
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+
+   fixture_fini(&f);
+   printf("PASS test_bypass_dynbuf_sync_and_2slot_fail_mask\n");
+}
+
 int
 main(void)
 {
@@ -3004,5 +3164,6 @@ main(void)
    test_sets_slice_dedup_cache_and_header_bypass_loader();
    test_multi_material_sets_slice_and_fs_ioto_cache();
    test_ioto_base_groups_prevent_shape_blowout();
+   test_bypass_dynbuf_sync_and_2slot_fail_mask();
    return 0;
 }

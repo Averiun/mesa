@@ -138,6 +138,110 @@ struct hk_g17p_bind_tail_dyn_state {
    bool stencil_test_enable;
 };
 
+/* Compact single-viewport dynamic graphics snapshot stored per entry of
+ * g17p_bind_tail_cache[] so multi-pipeline cycling avoids re-packing the
+ * HAL200 bind tail without growing hk_graphics_state by ~50 KiB. */
+struct hk_g17p_bind_tail_dyn_1vp {
+   VkViewport viewport;
+   VkRect2D scissor;
+   struct vk_stencil_test_face_state stencil_front;
+   struct vk_stencil_test_face_state stencil_back;
+   uint32_t rasterization_stream;
+   uint32_t line_width_raw;
+   uint32_t depth_bias_constant_raw;
+   uint32_t depth_bias_clamp_raw;
+   uint32_t depth_bias_slope_raw;
+   VkDepthClampRangeEXT depth_clamp_range;
+   VkDepthClampModeEXT depth_clamp_mode;
+   uint8_t depth_bias_representation;
+   uint8_t viewport_count;
+   uint8_t scissor_count;
+   uint8_t depth_clip_enable;
+   uint8_t polygon_mode;
+   uint8_t cull_mode;
+   uint8_t front_face;
+   uint8_t line_mode;
+   uint8_t depth_compare_op;
+   uint8_t rasterization_samples;
+   bool line_stipple_enable;
+   bool depth_clip_negative_one_to_one;
+   bool rasterizer_discard_enable;
+   bool depth_clamp_enable;
+   bool depth_bias_enable;
+   bool depth_bias_exact;
+   bool depth_test_enable;
+   bool depth_write_enable;
+   bool depth_bounds_test_active;
+   bool stencil_test_enable;
+};
+
+#define HK_G17P_BIND_TAIL_CACHE_SETS 8u
+#define HK_G17P_BIND_TAIL_CACHE_WAYS 4u
+
+struct hk_g17p_bind_tail_cache_entry {
+   const struct hk_shader *fs;
+   const struct hk_shader *hw_vs;
+   struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
+   struct hk_linked_shader *linked_vs;
+   struct hk_linked_shader *linked_fs;
+   struct hk_image_view *render_color0;
+   struct hk_image_view *render_depth;
+   struct hk_image_view *render_stencil;
+   VkRect2D render_area;
+   VkFormat render_depth_format;
+   VkFormat render_raw_depth_format;
+   VkFormat render_stencil_format;
+   uint32_t render_width;
+   uint32_t render_height;
+   uint32_t render_layer_count;
+   uint32_t render_view_mask;
+   uint64_t varyings;
+   uint32_t varying_counts_32;
+   uint32_t varying_counts_16;
+   uint32_t occlusion_index;
+   struct agx_pixel_inset viewport_inset;
+   uint8_t render_color_count;
+   uint8_t render_active_color_mask;
+   uint8_t render_samples;
+   uint8_t topology;
+   uint8_t object_type;
+   uint8_t provoking;
+   uint8_t occlusion_mode;
+   uint8_t effective_fragment_pass_type;
+   bool render_has_depth_or_stencil_iview;
+   bool viewport_remap;
+   bool generate_primitive_id;
+   bool force_never_in_shader;
+   bool rasterizer_discard;
+   bool conservative_rast;
+   bool in_meta;
+   struct hk_g17p_bind_tail_dyn_1vp dyn;
+   struct agx_vdm_hal200_bind_tail tail;
+   uint8_t scissor[AGX_SCISSOR_LENGTH];
+   uint8_t depth_bias[AGX_DEPTH_BIAS_LENGTH];
+   struct agx_ppp_hal200_fragment_fields fs_fields;
+   uint32_t fs_record_words[7];
+   const uint8_t *state_cpu;
+   uint32_t state_compact;
+   uint32_t state_size;
+   uint32_t primary_face_words[6];
+   uint32_t cull_word;
+   uint32_t raster_fragment_control;
+   uint32_t stencil_masks;
+   uint16_t stencil_ref;
+   uint16_t viewport_length;
+   bool depth_bias_enable;
+};
+
+/* Compact SoA per-set header keeps 4-way (gen, tag) miss probes within a
+ * single cache line before touching any ~440 B payload entry. */
+struct hk_g17p_bind_tail_cache_set {
+   uint32_t gen[HK_G17P_BIND_TAIL_CACHE_WAYS];
+   uint32_t tag[HK_G17P_BIND_TAIL_CACHE_WAYS];
+   uint8_t next;
+   struct hk_g17p_bind_tail_cache_entry ways[HK_G17P_BIND_TAIL_CACHE_WAYS];
+};
+
 /* A complete but unpublished HAL200 state update.  The referenced VDM state
  * is command-buffer-owned.  The scissor/depth records stay inline until the
  * draw chooses its live stream, so preparation cannot perturb stream-local
@@ -187,6 +291,7 @@ struct hk_g17p_prepared_bind_tail {
    struct hk_image_view *render_stencil;
    VkRect2D render_area;
    VkFormat render_depth_format;
+   VkFormat render_raw_depth_format;
    VkFormat render_stencil_format;
    uint32_t render_width;
    uint32_t render_height;
@@ -2458,6 +2563,8 @@ struct hk_agx3_direct_draw_fast {
    uint8_t arm_backoff;
    uint8_t bypass_fail_streak;
    uint8_t bypass_fail_mask;
+   uint8_t bypass_fail_streak2;
+   uint8_t bypass_fail_mask2;
    bool valid;
    bool indexed;
    bool restart_enable;
@@ -2816,6 +2923,7 @@ struct hk_graphics_state {
    struct hk_ioto_prog_cache_set
       (*g17p_ioto_prog_cache)[HK_IOTO_PROG_CACHE_SETS];
    uint64_t g17p_launch_valid_mask[2];
+   uint32_t g17p_launch_victim_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
    uint64_t g17p_smooth_memo_valid_mask;
    struct hk_ioto_launch g17p_launch[2][HK_IOTO_LAUNCH_SLOTS];
@@ -2896,6 +3004,15 @@ struct hk_graphics_state {
        * state is unchanged. */
       bool viewport_valid;
    } g17p_bind_tail_memo;
+
+   /* 8-set x 4-way (32-entry) command-buffer-owned cache of single-viewport
+    * HAL200 bind tails, keyed by (fs, hw_vs, linked_fs) with full state
+    * validation so multi-pipeline cycling (PSO A -> B -> A) reuses already
+    * uploaded VDM state blocks without repacking or extra VDM allocation.
+    * Lazily heap-allocated on first insert, retained warm across normal
+    * resets, and guarded by g17p_bind_tail_cache_gen (O(1) invalidation). */
+   uint32_t g17p_bind_tail_cache_gen;
+   struct hk_g17p_bind_tail_cache_set *g17p_bind_tail_cache;
 
    /* Per vertex-attribute slot: the last API format seen and the pipe format
     * and interchange block size hk_flush_dynamic_state_slow() derives from
@@ -3156,12 +3273,32 @@ hk_gfx_invalidate_sets_slice_cache(struct hk_graphics_state *gfx)
 }
 
 static inline void
+hk_gfx_invalidate_bind_tail_cache(struct hk_graphics_state *gfx)
+{
+   if (++gfx->g17p_bind_tail_cache_gen == 0) {
+      if (gfx->g17p_bind_tail_cache) {
+         for (unsigned s = 0; s < HK_G17P_BIND_TAIL_CACHE_SETS; ++s) {
+            struct hk_g17p_bind_tail_cache_set *set =
+               &gfx->g17p_bind_tail_cache[s];
+            for (unsigned w = 0; w < HK_G17P_BIND_TAIL_CACHE_WAYS; ++w)
+               set->gen[w] = 0;
+            set->next = 0;
+         }
+      }
+      gfx->g17p_bind_tail_cache_gen = 1;
+   }
+}
+
+static inline void
 hk_gfx_free_caches(struct hk_graphics_state *gfx)
 {
    free(gfx->g17p_ioto_prog_cache);
    gfx->g17p_ioto_prog_cache = NULL;
    gfx->g17p_ioto_prog_cache_gen[0] = 0;
    gfx->g17p_ioto_prog_cache_gen[1] = 0;
+   free(gfx->g17p_bind_tail_cache);
+   gfx->g17p_bind_tail_cache = NULL;
+   gfx->g17p_bind_tail_cache_gen = 0;
 }
 
 uint64_t hk_ioto_prog_cache_lookup(struct hk_graphics_state *gfx,
@@ -3214,6 +3351,55 @@ hk_ioto_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
    return (gfx->g17p_launch_valid_mask[stage] & BITFIELD64_BIT(slot)) != 0;
 }
 
+static inline unsigned
+hk_ioto_launch_find_slot(const struct hk_graphics_state *gfx, unsigned stage,
+                         const struct hk_linked_shader *linked,
+                         const struct hk_shader *hw_vs)
+{
+   static_assert((HK_IOTO_LAUNCH_SLOTS & 1u) == 0,
+                 "2-way g17p_launch requires an even slot count");
+   const unsigned slot0 = hk_ioto_launch_slot_index(linked, hw_vs);
+   if (hk_ioto_launch_slot_valid(gfx, stage, slot0) &&
+       gfx->g17p_launch[stage][slot0].linked == linked &&
+       gfx->g17p_launch[stage][slot0].hw_vs == hw_vs)
+      return slot0;
+   const unsigned slot1 = slot0 ^ 1u;
+   if (hk_ioto_launch_slot_valid(gfx, stage, slot1) &&
+       gfx->g17p_launch[stage][slot1].linked == linked &&
+       gfx->g17p_launch[stage][slot1].hw_vs == hw_vs)
+      return slot1;
+   return slot0;
+}
+
+static inline unsigned
+hk_ioto_launch_select_record_slot(struct hk_graphics_state *gfx, unsigned stage,
+                                  const struct hk_linked_shader *linked,
+                                  const struct hk_shader *hw_vs)
+{
+   static_assert(HK_IOTO_LAUNCH_SLOTS <= 64 && (HK_IOTO_LAUNCH_SLOTS & 1u) == 0,
+                 "g17p_launch_victim_mask requires <= 64 even slots");
+   const unsigned slot0 = hk_ioto_launch_slot_index(linked, hw_vs);
+   const unsigned slot1 = slot0 ^ 1u;
+   const bool valid0 = hk_ioto_launch_slot_valid(gfx, stage, slot0);
+   const bool valid1 = hk_ioto_launch_slot_valid(gfx, stage, slot1);
+
+   if (valid0 && gfx->g17p_launch[stage][slot0].linked == linked &&
+       gfx->g17p_launch[stage][slot0].hw_vs == hw_vs)
+      return slot0;
+   if (valid1 && gfx->g17p_launch[stage][slot1].linked == linked &&
+       gfx->g17p_launch[stage][slot1].hw_vs == hw_vs)
+      return slot1;
+   if (!valid0)
+      return slot0;
+   if (!valid1)
+      return slot1;
+
+   const uint32_t pair_bit = BITFIELD_BIT(slot0 >> 1u);
+   const bool pick_slot1 = (gfx->g17p_launch_victim_mask[stage] & pair_bit) != 0;
+   gfx->g17p_launch_victim_mask[stage] ^= pair_bit;
+   return pick_slot1 ? slot1 : slot0;
+}
+
 /* Whether the recorded launch of the linked fragment program can take a draw
  * with bypassable root bytes dirty, if it still matches the draw
  * (hk_agx3_try_root_bypass_fs_program()). */
@@ -3222,9 +3408,10 @@ hk_agx3_fs_root_bypass_ok(const struct hk_graphics_state *gfx,
                           const struct hk_linked_shader *linked,
                           const struct hk_shader *hw_vs)
 {
-   const unsigned slot = hk_ioto_launch_slot_index(linked, hw_vs);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 1, linked, hw_vs);
    return hk_ioto_launch_slot_valid(gfx, 1, slot) &&
           gfx->g17p_launch[1][slot].linked == linked &&
+          gfx->g17p_launch[1][slot].hw_vs == hw_vs &&
           gfx->g17p_launch[1][slot].root_bypass_ok;
 }
 

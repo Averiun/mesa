@@ -2395,9 +2395,12 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          hk_gfx_invalidate_ioto_prog_cache(&cmd->state.gfx);
          cmd->state.gfx.g17p_launch_valid_mask[0] = 0;
          cmd->state.gfx.g17p_launch_valid_mask[1] = 0;
+         cmd->state.gfx.g17p_launch_victim_mask[0] = 0;
+         cmd->state.gfx.g17p_launch_victim_mask[1] = 0;
          cmd->state.gfx.g17p_combined_sampler_valid_mask = 0;
          cmd->state.gfx.g17p_smooth_memo_valid_mask = 0;
          cmd->state.gfx.g17p_vdm_update_cache_valid_mask = 0;
+         hk_gfx_invalidate_bind_tail_cache(&cmd->state.gfx);
          hk_gfx_invalidate_sets_slice_cache(&cmd->state.gfx);
          cmd->state.gfx.g17p_spilled_rt_descs.valid = false;
          cmd->g17p_gfx_caches_used = false;
@@ -12584,7 +12587,7 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    const struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
 
    /* No command was recorded between the records of one multi-draw, so
@@ -12630,7 +12633,7 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    const struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
 
    const uint8_t expected_flags =
@@ -12877,7 +12880,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !gfx->root || gfx->g17p_hoisted_preamble_va)
       return false;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
    /* A baked vertex template cannot recheck partial DMA bounds. */
@@ -13469,7 +13472,7 @@ hk_agx3_indirect_ioto_prepare(
    }
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    const struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
 
    if (!max_draw_count || s->info.stage != MESA_SHADER_VERTEX ||
@@ -15388,7 +15391,8 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    const struct hk_shader *hw_vs =
       stage ? hk_bound_hw_vs_or_null(agfx) : NULL;
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
-   const unsigned slot = hk_ioto_launch_slot_index(linked, stage ? hw_vs : NULL);
+   const unsigned slot =
+      hk_ioto_launch_find_slot(agfx, stage, linked, stage ? hw_vs : NULL);
    struct hk_ioto_launch *launch = &agfx->g17p_launch[stage][slot];
    if (likely(!s->info.agx3_gen1_fragment_rq &&
               hk_ioto_launch_matches(dev, cmd, stage, slot, s, linked, flags,
@@ -15423,8 +15427,12 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
          hk_gfx_invalidate_fs_root(agfx);
       hk_gfx_note_lazy_fs_root(agfx, use_fs_root);
    }
+   const unsigned record_slot =
+      hk_ioto_launch_select_record_slot(agfx, stage, linked,
+                                        stage ? hw_vs : NULL);
    return hk_agx3_upload_graphics_program_slow(cmd, dev, s, linked, cached,
-                                               stage, slot, root, hw_vs, flags);
+                                               stage, record_slot, root, hw_vs,
+                                               flags);
 }
 
 /* Whether a lazy twin of the bound fragment shader may replace it at submit
@@ -15461,9 +15469,10 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
    struct hk_shader *fs = hk_linked_shader_source(fast->fs, fast->linked_fs);
    const uint8_t vs_flags = hk_ioto_launch_flags(cmd, vs);
    const uint8_t fs_flags = hk_ioto_launch_flags(cmd, fs);
-   const unsigned vs_slot = hk_ioto_launch_slot_index(fast->linked_vs, NULL);
+   const unsigned vs_slot =
+      hk_ioto_launch_find_slot(gfx, 0, fast->linked_vs, NULL);
    const unsigned fs_slot =
-      hk_ioto_launch_slot_index(fast->linked_fs, fast->hw_vs);
+      hk_ioto_launch_find_slot(gfx, 1, fast->linked_fs, fast->hw_vs);
    struct hk_ioto_launch *vs_launch = &gfx->g17p_launch[0][vs_slot];
    struct hk_ioto_launch *fs_launch = &gfx->g17p_launch[1][fs_slot];
    const bool launches_match =
@@ -15741,7 +15750,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !hk_root_bypass_dirty(desc))
       return 0;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, NULL);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 0, linked, NULL);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[0][slot];
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
    if (!hk_ioto_launch_matches(dev, cmd, 0, slot, s, linked, flags, NULL) ||
@@ -16009,7 +16018,7 @@ hk_agx3_try_root_bypass_fs_program(struct hk_cmd_buffer *cmd,
        !hk_root_bypass_dirty(desc))
       return 0;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, hw_vs);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 1, linked, hw_vs);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[1][slot];
    if (!hk_ioto_launch_matches(dev, cmd, 1, slot, s, linked,
                                hk_ioto_launch_flags(cmd, s), hw_vs) ||
@@ -16066,7 +16075,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
        !hk_root_blend_const_only_dirty(desc))
       return 0;
 
-   const unsigned slot = hk_ioto_launch_slot_index(linked, hw_vs);
+   const unsigned slot = hk_ioto_launch_find_slot(gfx, 1, linked, hw_vs);
    struct hk_ioto_launch *launch = &gfx->g17p_launch[1][slot];
    const uint8_t flags = hk_ioto_launch_flags(cmd, s);
    if (!hk_ioto_launch_matches(dev, cmd, 1, slot, s, linked, flags, hw_vs) ||
