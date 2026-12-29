@@ -457,7 +457,8 @@ static bool
 hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
                 unsigned width, unsigned height, unsigned samples,
                 VkImageCreateFlagBits flags, VkImageUsageFlagBits usage,
-                const void *pNext, bool allow_agx3, bool srgb_pair_views)
+                const void *pNext, bool allow_agx3, bool allow_agx2_r11,
+                bool srgb_pair_views)
 {
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(format);
@@ -488,10 +489,11 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
 
    /* Copies must preserve the packed word, including non-canonical shared
     * exponents and NaN payloads. The R32_UINT copy view cannot decode these
-    * formats' compression classes. Apply this to modifier queries too, so
-    * imported images cannot reintroduce a compressed packed-float surface.
+    * formats' compression classes. Private single-sample 2D B10G11R11 images
+    * use the bit-exact compressed R11 transfer path (allow_agx2_r11); keep
+    * 3D, MSAA, RGB9E5, and modifier/shared queries uncompressed.
     */
-   if (hk_agx2_packed_float_copy(dev->chip, format))
+   if (hk_agx2_packed_float_copy(dev->chip, format) && !allow_agx2_r11)
       return false;
 
    /* AGX3 compresses only what its policies in hk_g17p_compression.h
@@ -1013,7 +1015,7 @@ hk_can_compress_format(const struct agx_device *dev, VkFormat format)
    const bool g17p_shared = hk_g17p_shared_compression_supported(
       dev, format, VK_IMAGE_TYPE_2D, 0, 0, NULL);
    return hk_can_compress(dev, format, 0, 64, 64, 1, 0, 0, NULL, g17p_shared,
-                          false);
+                          false, false);
 }
 
 bool
@@ -1781,12 +1783,22 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
        (g17p_shared &&
         hk_m5_shared_storage_compression_supported(dev->chip, info->format)));
 
+   const bool allow_agx2_r11 =
+      agx_chip_is_agx2(dev->chip) &&
+      plane == 0 && info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+      info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
+      info->samples == VK_SAMPLE_COUNT_1_BIT &&
+      info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+      !hk_image_chain_is_shared(info->pNext) &&
+      !vk_find_struct_const(info->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+
    return hk_can_compress(dev, info->format, plane, info->extent.width,
                           info->extent.height, info->samples, info->flags,
                           allow_storage_compress
                              ? info->usage & ~VK_IMAGE_USAGE_STORAGE_BIT
                              : info->usage,
-                          info->pNext, allow_agx3, srgb_pair_views);
+                          info->pNext, allow_agx3, allow_agx2_r11,
+                          srgb_pair_views);
 }
 
 static enum ail_tiling

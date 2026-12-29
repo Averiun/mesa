@@ -421,6 +421,35 @@ check_g18g_meta_copy_admission(void)
              slice.extent.depth == 1 && slice.srcOffset.z == 2 &&
              slice.dstOffset.z == 2,
           "G18G 3D image copy slice helper refused");
+
+   /* AGX2 admits B10G11R11_UFLOAT_PACK32 in the bit-exact compressed R11
+    * transfer path while continuing to refuse other AGX2 formats here. */
+   struct hk_g17p_buffer_to_image_copy agx2_r11 = color;
+   agx2_r11.chip = AGX_CHIP_G14G;
+   agx2_r11.image_type = VK_IMAGE_TYPE_2D;
+   agx2_r11.image_extent = (VkExtent3D){64, 64, 1};
+   agx2_r11.copy_extent = (VkExtent3D){64, 64, 1};
+   agx2_r11.array_layers = 2;
+   agx2_r11.layer_count = 2;
+   agx2_r11.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   EXPECT(hk_g17p_buffer_to_image_copy_supported(&agx2_r11),
+          "AGX2 B10G11R11 buffer-to-image copy refused");
+   agx2_r11.image_type = VK_IMAGE_TYPE_3D;
+   agx2_r11.array_layers = 1;
+   agx2_r11.layer_count = 1;
+   EXPECT(!hk_g17p_buffer_to_image_copy_supported(&agx2_r11),
+          "AGX2 3D B10G11R11 unexpectedly accepted");
+   agx2_r11.image_type = VK_IMAGE_TYPE_2D;
+   agx2_r11.array_layers = 2;
+   agx2_r11.layer_count = 2;
+   agx2_r11.format = VK_FORMAT_R8G8B8A8_UNORM;
+   EXPECT(!hk_g17p_buffer_to_image_copy_supported(&agx2_r11),
+          "AGX2 non-B10G11R11 unexpectedly accepted");
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_3D,
+                                   VK_IMAGE_TYPE_3D, 4, 4, &region, 2, &slice) &&
+             slice.extent.depth == 1 && slice.srcOffset.z == 2 &&
+             slice.dstOffset.z == 2,
+          "AGX2 image copy slice helper refused");
 }
 
 static void

@@ -13561,10 +13561,10 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Keep compressed Gen9/Gen10 (AGX3B/AGX3C) B10G11R11 uploads bit-exact (including non-canonical
+   /* Keep compressed B10G11R11 uploads bit-exact (including non-canonical
     * NaN payloads) by resetting/decompressing touched metadata tiles and
     * writing raw 32-bit words directly into the GPU-tiled body. */
-   if (agx_chip_agx3_path(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) {
       /* The bit-exact B10G11R11 path below records its own dispatches:
        * queued tiled uploads go first. */
       if (hk_m5_is_compressed_r11(dst_image))
@@ -13834,7 +13834,8 @@ hk_xfer_copyimagetobuffer2(VkCommandBuffer commandBuffer,
       if (!hk_g17p_copy_compressed_image_to_buffer(
              cmd, src_image, pCopyImageToBufferInfo))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-   } else if (agx_chip_agx3_path(dev->dev.chip) &&
+   } else if ((agx_chip_agx3_path(dev->dev.chip) ||
+               agx_chip_is_agx2(dev->dev.chip)) &&
               hk_m5_copy_compressed_r11_image_to_buffer(
                  cmd, src_image, pCopyImageToBufferInfo)) {
       /* Handled read-only and bit-exact via hybrid metadata/raw-body copy. */
@@ -14725,7 +14726,8 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
    if (hk_agx3_copy_identical_image(cmd, src_image, dst_image, pCopyImageInfo))
       return;
 
-   if (agx_chip_agx3_path(dev->dev.chip) &&
+   if ((agx_chip_agx3_path(dev->dev.chip) ||
+        agx_chip_is_agx2(dev->dev.chip)) &&
        (hk_m5_copy_compressed_r11_image(cmd, src_image, dst_image,
                                         pCopyImageInfo) ||
         hk_m5_copy_compressed_r11_image_staged(cmd, src_image, dst_image,
