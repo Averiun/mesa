@@ -40387,10 +40387,16 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         /* Enable loop sinking across all AGX3 graphics shaders and AGX3B
-          * compute: on AGX3C already-spilling compute matmul loops it can
-          * increase spill/fill traffic without improving occupancy. */
-         if ((is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) ||
+         /* Enable loop sinking across all AGX3 graphics shaders, AGX3B
+          * compute, and G18G (AGX3D) compute: on non-G18G AGX3C already-
+          * spilling compute matmul loops it can increase spill/fill traffic
+          * without improving occupancy. On G18G compute, the pass skips
+          * loops already above AGX3D_NUM_REGS (leaving spilling shaders to
+          * the trial-gated NIR_PRESSURE_SINK_LOOPS retry) while sinking
+          * epilogue-only defs past non-spilling loops before LICM and
+          * scheduling. */
+         if (((is_agx3b || key->dev.emit_agx3d) &&
+              mesa_shader_stage_is_compute(nir->info.stage)) ||
              (is_agx3 &&
               (nir->info.stage == MESA_SHADER_FRAGMENT ||
                nir->info.stage == MESA_SHADER_VERTEX))) {
