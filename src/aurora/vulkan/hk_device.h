@@ -1174,9 +1174,6 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
  * host when render and compute share a queue (measured on an A18 Pro,
  * mesa#98).
  *
- * On G18G only events ask for the flush: hk_CmdPipelineBarrier2() returns
- * before it would. Whether G18G needs it has not been measured (mesa#3860).
- *
  * Off on G16G: G16G command completion already publishes writes to host
  * memory (only intra-stream VA-aliased accesses need 0x600215fe via
  * hk_cdm_alias_scope()), and submitting a standalone shader-less flush

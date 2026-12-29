@@ -8306,7 +8306,8 @@ hk_sync_host_flush(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
       return NULL;
 
    struct hk_cs *cs = cmd->current_cs.cs;
-   if (cs && cs->stats.cmds && !cmd->sync.pin_cs &&
+   if (cs && cs->stats.cmds && !cs->g18_dispatch_sealed &&
+       !cmd->sync.pin_cs &&
        !cmd->sync.brl_transition_active &&
        cs->sync.kind != HK_SYNC_QRESET &&
        cs->ts_qresets.size == 0 &&

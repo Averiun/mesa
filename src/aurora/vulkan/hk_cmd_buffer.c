@@ -5614,11 +5614,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * fullcdmbarrier, host-access barriers, and open graphics batches still
        * end the compute stream.
        *
-       * On G18G a host-access barrier does no more than that. The flush of a
-       * dispatch or copy has no memory scope, unless hk_cmd_alias_scope() or,
-       * at the end of an unsealed stream, hk_cdm_visible_completion() asks for
-       * it. A render gets no flush for the host. Whether G18G needs more than
-       * this has not been measured (mesa#3860). */
+       * On chips that need a memory-scoped host flush (G18G), keep an open,
+       * clean unsealed compute stream alive until hk_sync_host_flush() can
+       * upgrade its trailing barrier in place before ending the stream,
+       * matching the M5/G17P path instead of forcing a standalone host-flush
+       * command at submission end. */
       uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
@@ -5627,7 +5627,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size &&
           (src_kinds & HK_SYNC_XFER))
          hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
-      if (hk_cdm_record_pipeline_barrier(cmd, pDependencyInfo))
+      const bool end_cs = hk_cdm_record_pipeline_barrier(cmd, pDependencyInfo);
+      const bool host_flush = hk_cdm_host_flush_needed(dev);
+      struct hk_cs *cs = cmd->current_cs.cs;
+      const bool defer_end_cs =
+         end_cs && host_flush && unlikely(cmd->state.host_dep) && cs &&
+         cs->stats.cmds > 0 && !cs->g18_dispatch_sealed &&
+         !cs->imm_writes.size && !cs->query_reset_pending &&
+         !cs->robust_index_pending.count &&
+         !cs->g17p_mesh_skip_pending.count &&
+         !hk_cs_has_dgc_pending(cs) &&
+         !cs->vdm_truncate_pending.count &&
+         hk_sync_dependency_has_host_access(pDependencyInfo);
+      if (end_cs && !defer_end_cs)
          hk_cmd_buffer_end_compute(cmd);
 
       hk_cmd_buffer_end_graphics(cmd);
@@ -5678,6 +5690,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             open_cs->pending_xfer_reaches = 0;
          }
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
+      }
+      if (unlikely(cmd->state.host_dep) && host_flush) {
+         struct hk_cs *flush = hk_sync_host_flush(cmd, pDependencyInfo);
+         if (flush) {
+            hk_cdm_ensure_flush_space(cmd, flush);
+            hk_cdm_visibility_flush(dev, flush, true);
+         }
+         if (defer_end_cs)
+            hk_cmd_buffer_end_compute(cmd);
       }
       if (unlikely(cmd->pass_merge.valid))
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
