@@ -19817,6 +19817,278 @@ test_wsi_linear_swapchain_alias_tracking(void)
    u_rwlock_destroy(&dev.descriptor_buffers.lock);
 }
 
+/* G18G vkCmdPipelineBarrier2() host-availability flush handling (mesa#3860):
+ * - Open unsealed compute stream + COMPUTE -> HOST_READ upgrades the stream's
+ *   trailing strong flush in place to memory scope (0x6000157c) and closes the
+ *   stream without scheduling an extra standalone host-flush command.
+ * - Sealed compute stream (e.g. indirect dispatch or batch limit) is never
+ *   modified past its stream terminator; the flush is deferred to
+ *   cmd->sync.host_flush_kinds.
+ * - Transfer -> HOST_READ (single-die overlap split) and render -> HOST_READ
+ *   defer the flush to cmd->sync.host_flush_kinds.
+ * - GPU-only compute barriers stay open with the plain strong flush untouched
+ *   and zero host-flush overhead.
+ * - AGX2 chips that do not need a separate host flush leave host_flush_kinds 0.
+ */
+static void
+test_g18g_pipeline_barrier_host_flush(void)
+{
+   const VkMemoryBarrier2 cs_to_host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo cs_to_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_to_host_mb,
+   };
+   const VkMemoryBarrier2 xfer_to_host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo xfer_to_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_to_host_mb,
+   };
+   const VkMemoryBarrier2 render_to_host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo render_to_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &render_to_host_mb,
+   };
+   VkMemoryBarrier2 cs_to_cs_mb;
+   const VkDependencyInfo cs_to_cs_dep = make_ssbo_dep(&cs_to_cs_mb);
+
+   uint8_t strong_dev[AGX3_CDM_BARRIER_SIZE];
+   uint8_t strong_mem[AGX3_CDM_BARRIER_SIZE];
+   uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+
+   /* 1. Unsealed open G18G compute stream + COMPUTE -> HOST_READ: upgrades
+    *    trailing barrier in place to memory scope, no deferred command. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      assert(hk_cdm_pack_visibility_flush(&f.dev, false, strong_dev));
+      assert(hk_cdm_pack_visibility_flush(&f.dev, true, strong_mem));
+      assert(memcmp(strong_dev, strong_mem, sizeof(strong_dev)) != 0);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      f.cs.current = f.stream + 64 + sizeof(strong_dev);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_host_dep);
+
+      assert(memcmp(f.stream + 64, strong_mem, sizeof(strong_mem)) == 0);
+      assert((uint8_t *)f.cs.current == f.stream + 64 + sizeof(strong_mem));
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(f.cs.has_host_flush);
+      assert(f.cs.cdm_barrier_split);
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cmd.sync.host_flush_kinds == 0);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 2. Sealed G18G compute stream + COMPUTE -> HOST_READ: stream bytes and
+    *    terminator remain untouched; flush is deferred to host_flush_kinds. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      assert(agx3_cdm_stream_terminate_pack(AGX_CHIP_G18G, terminate));
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      memcpy(f.stream + 64 + sizeof(strong_dev), terminate, sizeof(terminate));
+      f.cs.strong_flush_end = f.stream + 64 + sizeof(strong_dev);
+      f.cs.current = f.stream + 64 + sizeof(strong_dev) + sizeof(terminate);
+      f.cs.memory_flush_end = NULL;
+      f.cs.g18_dispatch_sealed = true;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_host_dep);
+
+      assert(memcmp(f.stream + 64, strong_dev, sizeof(strong_dev)) == 0);
+      assert(memcmp(f.stream + 64 + sizeof(strong_dev), terminate,
+                    sizeof(terminate)) == 0);
+      assert((uint8_t *)f.cs.current ==
+             f.stream + 64 + sizeof(strong_dev) + sizeof(terminate));
+      assert(!f.cs.has_host_flush);
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cmd.sync.host_flush_kinds == HK_SYNC_COMPUTE);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 3. Transfer (e.g. vkCmdFillBuffer) + ALL_TRANSFER -> HOST_READ on G18G:
+    *    defers to host_flush_kinds (matching single-die G17P / M5). */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      f.cs.current = f.stream + 64 + sizeof(strong_dev);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &xfer_to_host_dep);
+
+      assert(memcmp(f.stream + 64, strong_dev, sizeof(strong_dev)) == 0);
+      assert(!f.cs.has_host_flush);
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cs.cdm_barrier_split);
+      assert(f.cmd.sync.host_flush_kinds == HK_SYNC_XFER);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 4. Render + COLOR_ATTACHMENT_OUTPUT -> HOST_READ on G18G: defers
+    *    HK_SYNC_GFX without creating a compute stream in-band. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+      f.cmd.current_cs.cs = NULL;
+
+      struct hk_cs vdm = {
+         .cmd = &f.cmd,
+         .type = HK_CS_VDM,
+      };
+      struct hk_cs *vdm_slot = &vdm;
+      list_addtail(&vdm.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &vdm, &vdm_slot, false);
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &render_to_host_dep);
+
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(list_length(&f.cmd.control_streams) == 1);
+      assert(f.cmd.sync.host_flush_kinds == HK_SYNC_GFX);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 5. GPU-only barrier on G18G: stays open with plain strong flush untouched
+    *    and zero host-flush state set. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      f.cs.current = f.stream + 64 + sizeof(strong_dev);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_cs_dep);
+
+      assert(f.cmd.current_cs.cs == &f.cs);
+      assert(memcmp(f.stream + 64, strong_dev, sizeof(strong_dev)) == 0);
+      assert(f.cs.memory_flush_end == NULL);
+      assert(!f.cs.has_host_flush);
+      assert(!f.cmd.state.host_dep);
+      assert(f.cmd.sync.host_flush_kinds == 0);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 6. AGX2 control (G13G): COMPUTE -> HOST_READ does not request a separate
+    *    host flush. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G13G, 13, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      f.cs.current = f.stream + 64;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_host_dep);
+
+      assert(!hk_cdm_host_flush_needed(&f.dev));
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cmd.sync.host_flush_kinds == 0);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -19918,6 +20190,7 @@ main(void)
    test_pre_gfx_weak_end_flush_and_agx2_dgc();
    test_agx3_pure_buffer_xfer_bindless_indirect_and_clean_barriers();
    test_uab_set_isolation_and_coherent_xfer_barriers();
+   test_g18g_pipeline_barrier_host_flush();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
