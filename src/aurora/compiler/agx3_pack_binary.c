@@ -6044,7 +6044,9 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       !shadow && !offset && !query_lod && !min_lod &&
       (((vertex_stage || compute_stage) && (immediate_lod || gradient_lod)) ||
        m5_fragment_3d || m5_explicit_3d);
-   const bool m5_banked_2d_grad = enc == AGX_ISA_ENCODING_AGX3C && !g18g &&
+   const bool m5_banked_2d_grad =
+      (enc == AGX_ISA_ENCODING_AGX3B ||
+       (enc == AGX_ISA_ENCODING_AGX3C && !g18g)) &&
       !vertex_stage && agx3_m5_banked_2d_grad(I);
    const bool combined_array_lod = array && !cube && !staged_offset &&
       !published_level &&
@@ -20171,8 +20173,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          agx_foreach_instr_in_block(block, J) {
             if (J->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(J) &&
                 J->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
-                (enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d ||
-                 !agx3_m5_banked_2d_grad(J))) {
+                (ctx->key->dev.emit_agx3d || !agx3_m5_banked_2d_grad(J))) {
                const bool grad_3d =
                   J->dim == AGX_DIM_3D || J->dim == AGX_DIM_CUBE ||
                   J->dim == AGX_DIM_CUBE_ARRAY;
@@ -21302,8 +21303,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
                          C->lod_mode == AGX_LOD_MODE_LOD_MIN);
                      const bool c_m5_banked_2d_grad =
-                        m5_pub && !c_vertex_explicit_lod &&
-                        agx3_m5_banked_2d_grad(C);
+                        (enc == AGX_ISA_ENCODING_AGX3B || m5_pub) &&
+                        !c_vertex_explicit_lod && agx3_m5_banked_2d_grad(C);
                      const bool c_level_word = agx3_sample_has_level_word(
                         enc, ctx->key->dev.emit_agx3d, C);
                      const bool c_relocatable =
@@ -23013,7 +23014,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
                 I->lod_mode == AGX_LOD_MODE_LOD_MIN);
             const bool m5_banked_2d_grad =
-               enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+               (enc == AGX_ISA_ENCODING_AGX3B ||
+                (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
                !vertex_explicit_lod && agx3_m5_banked_2d_grad(I);
             const bool sample_level_word =
                agx3_sample_has_level_word(enc, ctx->key->dev.emit_agx3d, I);
