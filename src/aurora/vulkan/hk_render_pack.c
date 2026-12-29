@@ -2739,7 +2739,7 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * dynamic-array growth) before mutating cs, packet->sync, or
     * *preceding_kinds so failure leaves the packet untouched. */
    struct hk_drm_attachment_set merged_attachments;
-   if (last) {
+   if (!first) {
       merged_attachments = cs->fragment_attachments;
       if (!attachment_set_merge(&merged_attachments,
                                 &item->fragment_attachments, true))
@@ -3010,8 +3010,9 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          }
       }
       cs->g17p_pass_ends = item->g17p_pass_ends;
-      cs->fragment_attachments = merged_attachments;
    }
+   if (!first)
+      cs->fragment_attachments = merged_attachments;
 
    const bool strip_lead_ts = drop_lead_ts && item->sync.lead_ts_defer;
 
