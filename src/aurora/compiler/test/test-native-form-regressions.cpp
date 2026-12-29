@@ -10465,7 +10465,8 @@ TEST(NativeForms, M5FenceMemToTexUsesNonRendezvousFences)
       unsigned count = 0;
       const uint8_t *code = (const uint8_t *)part.binary;
       for (unsigned i = 0; i + pat.length <= part.info.binary_size; ++i)
-         count += !memcmp(code + i, pat.bytes, pat.length);
+         count += agx3_scoped_barrier_matches_any_wait(
+            AGX_ISA_ENCODING_AGX3C, &pat, code + i);
       return count;
    };
 
@@ -16436,5 +16437,186 @@ TEST(AGX3NativeFormRegressions, G18GSmallConstantLeftShiftsUseShiftedIadd)
 
       free(part.binary);
       ralloc_free(b.shader);
+   }
+}
+
+/* M5 (AGX3C, !emit_agx3d) shares the same native 8-slot wait encodings as
+ * G18G for scoped barriers, non-compare CF transitions (cndst/cndef/cndend/b/
+ * bn), PACK_SMPIR multi-wait sample staging, and source-free LDIMM WAW waits
+ * on implicit-coordinate INTERP_AGX3. Verify zero wait carriers and clean
+ * AGX3C decoding (plus AGX3D transcoding for INTERP_AGX3 LDIMM). */
+TEST(NativeForms, M5FoldsCfBarrierPackSmpirAndInterpWaits)
+{
+   /* 1. Scoped barriers fold all 8 wait slots directly on M5 (G17S). */
+   for (unsigned scope : {AGX3_BARRIER_SCOPE_EXECUTION,
+                          AGX3_BARRIER_SCOPE_THREADGROUP,
+                          AGX3_BARRIER_SCOPE_DEVICE,
+                          AGX3_BARRIER_SCOPE_DEVICE_FENCE,
+                          AGX3_BARRIER_SCOPE_THREADGROUP_FENCE,
+                          AGX3_BARRIER_SCOPE_SCS_PUBLISH}) {
+      SCOPED_TRACE(scope);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 32;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_device_load_to(b, agx_register(i * 2, AGX_SIZE_32), base,
+                            agx_immediate(i), AGX_FORMAT_I32, 0x1, 2, 0);
+      }
+      agx_scoped_barrier_agx3(b, scope);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      struct agx3_encoded_scoped_barrier want_bar = {};
+      ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+         AGX_ISA_ENCODING_AGX3C, (enum agx3_barrier_scope)scope, 0xff,
+         &want_bar));
+      bool found = false;
+      const uint8_t *bytes = static_cast<const uint8_t *>(bin.data);
+      for (unsigned off = 0; off + want_bar.length <= bin.size; ++off) {
+         if (memcmp(bytes + off, want_bar.bytes, want_bar.length) == 0) {
+            found = true;
+            break;
+         }
+      }
+      EXPECT_TRUE(found) << "missing waited barrier for scope " << scope;
+      ralloc_free(mem);
+   }
+
+   /* 2. Non-compare CF transitions (cndst / cndef / cndend) fold outstanding
+    *    drains directly on M5 (G17S) with zero wait carriers. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 16;
+      b->shader->agx3_arm_join_off = true;
+
+      agx_block *b_entry = b->cursor.block;
+      agx_block *b_then = agx_test_block(b->shader);
+      agx_block *b_else = agx_test_block(b->shader);
+      agx_block *b_join = agx_test_block(b->shader);
+
+      agx_block_add_successor(b_entry, b_then);
+      agx_block_add_successor(b_entry, b_else);
+      agx_block_add_successor(b_then, b_else);
+      agx_block_add_successor(b_else, b_join);
+
+      agx_if_icmp(b, agx_register(4, AGX_SIZE_32), agx_zero(), 1,
+                  AGX_ICOND_UEQ, true, b_else);
+
+      b->cursor = agx_after_block(b_then);
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                         AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_else_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, b_join);
+
+      b->cursor = agx_after_block(b_else);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                         AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_pop_exec(b, 1);
+
+      b->cursor = agx_after_block(b_join);
+      agx_iadd_to(b, agx_register(6, AGX_SIZE_32),
+                  agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32), 0);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_GE(b->shader->agx3_folded_cf_drains, 1u);
+      ralloc_free(mem);
+   }
+
+   /* 3. PACK_SMPIR multi-wait on M5 (G17S) explicit-LOD 2D and 2D_ARRAY
+    *    samples carries both producer slots directly with zero wait carriers. */
+   for (unsigned is_array = 0; is_array < 2; ++is_array) {
+      SCOPED_TRACE(is_array ? "m5_pack_smpir_array" : "m5_pack_smpir_2d");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 48;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = is_array ? 2 : 1;
+      agx_index lod = agx_register(8, AGX_SIZE_16);
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32), base, agx_zero(),
+                         AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_device_load_to(b, lod, base, agx_immediate(1), AGX_FORMAT_I16, 0x1, 2,
+                         0);
+      lod.discard = true;
+      agx_index dst = agx_register(16, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_texture_sample_to(b, dst, coord, lod, agx_zero(), agx_immediate(0),
+                            agx_immediate(0), agx_null(),
+                            is_array ? AGX_DIM_2D_ARRAY : AGX_DIM_2D,
+                            AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      ralloc_free(mem);
+   }
+
+   /* 4. Implicit-coordinate INTERP_AGX3 WAW wait uses source-free LDIMM on
+    *    both M5 (G17S) and G18G (AGX3D), with zero band wait carriers. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip == AGX_CHIP_G18G ? "interp_ldimm_g18g"
+                                         : "interp_ldimm_g17s");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 32;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index r0 = agx_register(0, AGX_SIZE_32);
+      agx_device_load_to(b, r0, base, agx_zero(), AGX_FORMAT_I32, 0x1, 2, 0);
+      agx_interp_agx3_to(b, r0, agx_immediate(0), agx_zero(),
+                         AGX_INTERPOLATION_CENTER, false);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      if (chip == AGX_CHIP_G18G) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "transcode failed") << " at " << fail_off;
+      }
+      ralloc_free(mem);
    }
 }

@@ -4457,14 +4457,17 @@ agx3_sample_first_stage_multi_wait(enum agx_isa_encoding enc, bool g18g,
       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
       (level_word || I->src[1].type != AGX_INDEX_IMMEDIATE);
    if ((explicit_lod && !immediate_lod) || register_bias) {
-      /* On G18G, both packed level words (COPY) and unpacked float/array
-       * LOD/bias (PACK_SMPIR, f58..f65) carry all 8 wait slots directly. */
-      if (enc == AGX_ISA_ENCODING_AGX3C && g18g)
+      /* On AGX3C (M5 and G18G), both packed level words (COPY) and unpacked
+       * float/array LOD/bias (PACK_SMPIR, f58..f65) carry all 8 wait slots
+       * directly. When an M5 rotated sample uses a register LOD relay, the
+       * first staging instruction is the X-coordinate COPY/direct-stage, which
+       * also carries all 8 wait slots directly. */
+      if (enc == AGX_ISA_ENCODING_AGX3C)
          return true;
       const bool array = I->dim == AGX_DIM_2D_ARRAY;
       if (array)
          return false;
-      /* On non-G18G, unpacked float LOD/bias stages via PACK_SMPIR. */
+      /* On AGX3B, unpacked float LOD/bias stages via PACK_SMPIR. */
       return false;
    }
    return true;
@@ -9473,18 +9476,14 @@ agx3_m5_texture_barrier(enum agx_isa_encoding enc, unsigned scope)
 
 /* Whether the packer folds scoreboard waits directly onto this scoped barrier
  * word via agx3_pack_scoped_barrier_wait(). All three AGX3 encodings carry
- * barrier waits in f16..f21 (AGX3B) / f16..f23 (AGX3C/AGX3D); AGX3B and G18G
- * (AGX3D) fold waits on every emitted barrier scope, while AGX3C (M5) keeps
- * folding restricted to the witnessed M5 texture barriers. */
+ * barrier waits in f16..f21 (AGX3B) / f16..f23 (AGX3C/AGX3D) on every emitted
+ * barrier scope. */
 static bool
-agx3_scoped_barrier_folds_wait(enum agx_isa_encoding enc, bool g18g,
-                               unsigned scope)
+agx3_scoped_barrier_folds_wait(enum agx_isa_encoding enc, unsigned scope)
 {
    if (scope == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED)
       return false;
-   return enc == AGX_ISA_ENCODING_AGX3B ||
-          (enc == AGX_ISA_ENCODING_AGX3C && g18g) ||
-          agx3_m5_texture_barrier(enc, scope);
+   return enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C;
 }
 
 /* Whether a barrier is a workgroup rendezvous at which every load still in
@@ -9509,7 +9508,7 @@ agx3_m5_rendezvous_barrier(const agx_context *ctx, enum agx_isa_encoding enc,
 
 static bool
 agx3_emit_scoped_barrier(struct util_dynarray *emission,
-                         enum agx_isa_encoding enc, bool g18g,
+                         enum agx_isa_encoding enc,
                          const agx_instr *I, uint16_t wait_mask)
 {
    if (I->op != AGX_OPCODE_SCOPED_BARRIER_AGX3 ||
@@ -9518,7 +9517,7 @@ agx3_emit_scoped_barrier(struct util_dynarray *emission,
       return false;
 
    struct agx3_encoded_scoped_barrier encoded;
-   if (agx3_scoped_barrier_folds_wait(enc, g18g, I->imm))
+   if (agx3_scoped_barrier_folds_wait(enc, I->imm))
       return agx3_pack_scoped_barrier_wait(enc, I->imm, wait_mask, &encoded) &&
              agx3_append(emission, encoded.bytes, encoded.length);
 
@@ -10924,21 +10923,15 @@ agx3_cf_non_compare_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
 
 static bool
 agx3_cf_op_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
-                    uint16_t wait_mask, bool after_loop_backedge, bool g18g,
-                    bool early_vertex_outputs)
+                    uint16_t wait_mask, bool after_loop_backedge, bool g18g)
 {
    if (agx3_cf_compare_can_wait(enc, I, wait_mask, g18g))
       return true;
-   /* AGX3B and G18G (AGX3D) carry scoreboard waits directly on cndst/cndef/
-    * cndend/b/bn via agx3_cf_compose_cnd_wait() / agx3_cf_branch_wait(),
-    * eliminating standalone 12-byte wait-carrier instructions. On AGX3C (M5),
-    * folding into cndef/cndend under early_vertex_outputs retires arm-end UVSW
-    * writes in a single 6B instruction instead of emitting a standalone band-r0
-    * wait carrier before the 4B CF op (8B total), while leaving non-early M5
-    * CF scheduling unchanged. */
-   return (enc == AGX_ISA_ENCODING_AGX3B ||
-           (enc == AGX_ISA_ENCODING_AGX3C && g18g) ||
-           early_vertex_outputs) &&
+   /* AGX3B and AGX3C (M5 and G18G/AGX3D) carry scoreboard waits directly on
+    * cndst/cndef/cndend/b/bn via agx3_cf_compose_cnd_wait() /
+    * agx3_cf_branch_wait(), eliminating standalone 12-byte wait-carrier
+    * instructions. */
+   return (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
           agx3_cf_non_compare_can_wait(enc, I, wait_mask, after_loop_backedge);
 }
 
@@ -19686,7 +19679,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             res[i].wait_mask &&
             !(early_vertex_outputs
                  ? agx3_cf_op_can_wait(enc, ordered[i], res[i].wait_mask,
-                                       after_loop, cf_g18g, true)
+                                       after_loop, cf_g18g)
                  : agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
                                             cf_g18g));
          if (wait_needs_drain ||
@@ -20606,8 +20599,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                } else if (!cf_has_pixel_prelude &&
                           agx3_cf_op_can_wait(enc, I, retire,
                                               after_loop_backedge,
-                                              agx_is_agx3d(&ctx->key->dev),
-                                              early_vertex_outputs)) {
+                                              agx_is_agx3d(&ctx->key->dev))) {
                   const bool folded_cf =
                      !agx3_cf_compare_can_wait(enc, I, retire,
                                                agx_is_agx3d(&ctx->key->dev));
@@ -22021,18 +22013,25 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * Join the required bits before writing either destination half.
              * No temporary register or additional dependency is needed. */
             if (interp_wait) {
-               /* Sample interpolation can read a token tied to its result. */
-               if (enc == AGX_ISA_ENCODING_AGX3B &&
-                   I->interpolation != AGX_INTERPOLATION_SAMPLE) {
+               /* Sample/centroid interpolation can read a token tied to its
+                * result; implicit-coordinate interpolation reads no register,
+                * so carry its WAW wait on a source-free LDIMM into dest. */
+               if ((enc == AGX_ISA_ENCODING_AGX3B &&
+                    I->interpolation != AGX_INTERPOLATION_SAMPLE) ||
+                   (enc == AGX_ISA_ENCODING_AGX3C &&
+                    !agx3_interp_uses_coords(enc, I))) {
                   if (I->nr_dests != 1 ||
                       !agx3_vary_reg32(I->dest[0]) ||
                       agx_channels(I->dest[0]) != 1)
                      AGX3_REFUSE(I);
                   uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
-                  if (!agx3_alu_compose(enc, AGX3_ALU_LDIMM,
-                                          I->dest[0].value, 0, 0, 0, 0,
-                                          interp_wait, bytes, &len) ||
-                      !agx3_append(emission, bytes, len))
+                  const bool ok = enc == AGX_ISA_ENCODING_AGX3B
+                     ? agx3_alu_compose(enc, AGX3_ALU_LDIMM,
+                                        I->dest[0].value, 0, 0, 0, 0,
+                                        interp_wait, bytes, &len)
+                     : agx3_alu_m5_ldimm(I->dest[0].value, false, false, 0,
+                                         interp_wait, bytes, &len);
+                  if (!ok || !agx3_append(emission, bytes, len))
                      AGX3_REFUSE(I);
                } else if (!agx3_retire_result_wait(emission, enc, I, interp_wait)) {
                   AGX3_REFUSE(I);
@@ -25486,8 +25485,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * k_fence_twice, k_tgbar_tex, k_atf_tg, k_atf_dev), and on no
              * unrelated producer (k_fence_ld). G18G keeps j873's texture
              * barrier, which retires everything outstanding. */
-            const bool direct_wait = agx3_scoped_barrier_folds_wait(
-               enc, ctx->key->dev.emit_agx3d, I->imm);
+            const bool direct_wait = agx3_scoped_barrier_folds_wait(enc, I->imm);
             const bool m5_texture = agx3_m5_texture_barrier(enc, I->imm);
             const uint16_t image_wait =
                ctx->key->dev.emit_agx3d ? 0 :
@@ -25498,8 +25496,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                wait | image_wait |
                ((device || fence || rendezvous || g18g_texture_barrier)
                    ? outstanding_here : 0);
-            if (!agx3_emit_scoped_barrier(emission, enc,
-                                          ctx->key->dev.emit_agx3d, I, retire))
+            if (!agx3_emit_scoped_barrier(emission, enc, I, retire))
                AGX3_REFUSE(I);
             const uint16_t completed =
                retire | (texture_wait && !m5_texture &&
