@@ -16698,7 +16698,11 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    const struct agx_cf_binding *color = NULL;
    bool cf_flat = false, cf_interp = false, cf_persp = false, cf_linear = false;
    unsigned point_coords = 0;
-   if (cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 16) {
+
+   /* Sixteen smooth vec4s use all the advertised varying vectors and
+    * need a seventeenth coefficient binding for position W. */
+   if (cf && cf->nr_bindings >= 1 &&
+       cf->nr_bindings <= AGX_PPP_HAL300_MAX_CF_BINDINGS) {
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          if (cf->bindings[i].slot == VARYING_SLOT_POS)
             continue;
@@ -16786,9 +16790,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * linker interpolates convergent inputs, a GS's uniform mat3, as
        * noperspective). */
       color_varying &= coefficient_count == cf->nr_cf &&
-         (color->perspective ? (cf->nr_bindings >= 2 &&
-                               cf->bindings[0].slot == VARYING_SLOT_POS)
-                             : cf->nr_bindings <= 16);
+         (!color->perspective || (cf->nr_bindings >= 2 &&
+                                  cf->bindings[0].slot == VARYING_SLOT_POS));
       /* Record 3's word total follows 4 + components past eight (Apple's
        * stream, ten components); alacritty's text shader has a position
        * binding and three smooth ones, 4 + 4 + 2 components. */
