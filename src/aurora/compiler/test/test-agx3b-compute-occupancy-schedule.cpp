@@ -3434,9 +3434,11 @@ TEST_F(Agx3bComputeOccupancySchedule, G18GMatmadLoopSchedulesUnderRaCap)
       agx_block *entry = agx_start_block(ctx);
       agx_block *loop = agx_test_block(ctx);
       loop->loop_header = true;
+      agx_block *latch = agx_test_block(ctx);
       agx_block *exit = agx_test_block(ctx);
       agx_block_add_successor(entry, loop);
-      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, latch);
+      agx_block_add_successor(latch, loop);
       agx_block_add_successor(loop, exit);
 
       b->cursor = agx_after_block(entry);
