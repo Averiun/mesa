@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_queue.h"
+#include "hk_sync_dag.h"
 #include "hk_native_write_class.h"
 #include "hk_acceleration_structure.h"
 #include "hk_buffer.h"
@@ -4247,6 +4248,7 @@ static void
 hk_queue_restart_sync(struct hk_queue *queue)
 {
    const bool exact_prior = queue->sync.exact_prior;
+   const bool compute_ta_barriers = queue->sync.compute_ta_barriers;
    const bool serialize = queue->sync.serialize;
    const bool stage_overlap = queue->sync.stage_overlap;
    const bool precise_tile_evictions = queue->sync.precise_tile_evictions;
@@ -4258,6 +4260,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    memset(&queue->sync, 0, sizeof(queue->sync));
    queue->gpu_wait_generation++;
    queue->sync.exact_prior = exact_prior;
+   queue->sync.compute_ta_barriers = compute_ta_barriers;
    queue->sync.serialize = serialize;
    queue->sync.stage_overlap = stage_overlap;
    queue->sync.precise_tile_evictions = precise_tile_evictions;
@@ -4576,7 +4579,7 @@ static_assert(HK_G17P_SIBLING_QUEUES <= HK_QUEUE_SIBLINGS_MAX,
 /* A submission a sibling kernel queue may run (hk_queue::sib): its streams
  * dispatch at least HK_G17P_SIBLING_MIN_THREADS threads each (or only
  * internal work), it depends on no earlier submission (every stream's prior
- * is zero or names a command of this submission, see resolve_one) and holds
+ * is zero or names a command of this submission, see hk_sync_dag_node) and holds
  * only plain compute streams, without query access, timestamps, scratch or
  * ray queries.
  * Anything that needs the primary kernel queue's own state stays there. */
@@ -11091,6 +11094,18 @@ check_ts_aliases:
             defer_order[defer_count++] = hs;
             continue;
          }
+         /* Only now are ordinals final: host copies, stamp carriers, dead
+          * clears and fused renders have been removed, and deferred heap
+          * resets have found their positions. Work on a per-occurrence copy.
+          * A sibling queue has its own physical prefixes. */
+         struct hk_sync_resolved reduced;
+         if (queue->sync.exact_prior && !queue->sync.serialize && !sib_rewrite) {
+            reduced = *sync;
+            const unsigned index = (cs->type == HK_CS_CDM ? nr_cdm : nr_vdm) + 1;
+            hk_sync_dag_reduce(&queue->sync, prior_base, cs, index, &reduced);
+            sync = &reduced;
+         }
+
          struct drm_asahi_cmd_header header =
             agx_cmd_header(cs->type == HK_CS_CDM, sync->barrier[HK_SYNC_VDM],
                            sync->barrier[HK_SYNC_CDM]);

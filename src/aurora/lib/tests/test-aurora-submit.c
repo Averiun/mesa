@@ -554,14 +554,14 @@ struct cmd_stream {
 };
 
 static void
-stream_push(struct cmd_stream *cs, uint16_t type, const void *payload,
-            uint16_t size)
+stream_push_barriers(struct cmd_stream *cs, uint16_t type, const void *payload,
+                     uint16_t size, uint16_t vdm, uint16_t cdm)
 {
    struct drm_asahi_cmd_header hdr = {
       .cmd_type = type,
       .size = size,
-      .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
-      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      .vdm_barrier = vdm,
+      .cdm_barrier = cdm,
    };
    assert(cs->size + sizeof(hdr) + size <= sizeof(cs->buf));
    memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
@@ -569,6 +569,14 @@ stream_push(struct cmd_stream *cs, uint16_t type, const void *payload,
    if (size)
       memcpy(cs->buf + cs->size, payload, size);
    cs->size += size;
+}
+
+static void
+stream_push(struct cmd_stream *cs, uint16_t type, const void *payload,
+            uint16_t size)
+{
+   stream_push_barriers(cs, type, payload, size, DRM_ASAHI_BARRIER_NONE,
+                        DRM_ASAHI_BARRIER_NONE);
 }
 
 static void
@@ -4781,6 +4789,105 @@ test_compute_ta_barriers(void)
    teardown_device_and_queue(&dev);
 }
 
+/* Classic has exact compute distances on renders, but a binary compute
+ * dependency on compute packets. Exercise both encodings with AS and SCS. */
+static void
+test_classic_as_priors(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   struct cmd_stream cs = {0};
+   const uint16_t none = DRM_ASAHI_BARRIER_NONE;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.compute_placement = false;
+   dev.aurora_v2->info.hal_generation = 100;
+   dev.aurora_v2->info.sched_tier = DRM_AURORA_TIER_CLASSIC;
+   dev.aurora_v2->info.feat_compat =
+      DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS | DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR |
+      DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR | DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+      DRM_AURORA_FEAT_COMPUTE_RAY_QUERY | DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS;
+
+   stream_render(&cs, 0);
+   stream_render(&cs, 1);
+   /* BLAS consumes R1.FRAG and R2.TA. TLAS consumes the BLAS. */
+   struct drm_asahi_cmd_compute_with_ta_prior blas = {
+      .base.legacy = {
+         .flags = DRM_ASAHI_COMPUTE_AS_BUILD,
+         .cdm_ctrl_stream_base = 0x10000,
+         .cdm_ctrl_stream_end = 0x10080,
+      },
+      .prior_vdm_ta = 2,
+   };
+   stream_push_barriers(&cs, DRM_ASAHI_CMD_COMPUTE, &blas, sizeof(blas), 1, none);
+   struct drm_asahi_cmd_compute tlas = {
+      .flags = DRM_ASAHI_COMPUTE_AS_BUILD,
+      .cdm_ctrl_stream_base = 0x10100,
+      .cdm_ctrl_stream_end = 0x10180,
+   };
+   stream_push_barriers(&cs, DRM_ASAHI_CMD_COMPUTE, &tlas, sizeof(tlas), none, 1);
+   assert(submit_stream(&dev, &cs) == 0);
+
+   /* The query consumes R1 and C2 across the ioctl boundary. Only the
+    * fragment half of R3 waits for R2 and the query. */
+   cs.size = 0;
+   struct drm_asahi_cmd_compute_with_prior query = {
+      .legacy = {
+         .cdm_ctrl_stream_base = 0x10200,
+         .cdm_ctrl_stream_end = 0x10280,
+      },
+      .prior_vdm = 1,
+      .prior_cdm = 2,
+      .scs_layout = 0x0130000060010070ull,
+      .intersection_pool = 0x100040000ull,
+      .intersection_pool_bytes = 0x4000,
+      .intersection_first = 1,
+      .intersection_count = 112,
+      .intersection_default_program = 0x10010020000ull,
+      .intersection_default_control = 0x16000000000ull,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &query, sizeof(query));
+   struct drm_asahi_cmd_render_staged r = {
+      .render.legacy.legacy = {
+         .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+         .vdm_ctrl_stream_base = 0x20200,
+         .width_px = 64,
+         .height_px = 64,
+         .layers = 1,
+         .samples = 1,
+      },
+      .render.legacy.prior_vdm = 2,
+      .stage_prefixes = {.ta_vdm_barrier = none, .ta_cdm_barrier = none},
+   };
+   stream_push_barriers(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r), none, 1);
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 6);
+
+   struct ring_render rr;
+   struct ring_compute rc;
+   uint32_t off = ring_read_render(ring_buf, 0, &rr);
+   off = ring_read_render(ring_buf, off, &rr);
+   for (unsigned i = 0; i < 3; ++i) {
+      struct drm_aurora_pkt_compute pc;
+      mock_ring_copy(&m, off + sizeof(struct drm_aurora_pkt_hdr), &pc, sizeof(pc));
+      off = ring_read_compute(ring_buf, off, &rc);
+      assert(pc.prior_render == (i == 1 ? 0 : 2));
+      assert(pc.prior_render_ta == (i == 0));
+      assert(pc.prior_compute == (i != 0));
+      assert(pc.compute_flags == (i == 2 ? 0 : DRM_AURORA_COMPUTE_AS_BUILD));
+      assert(rc.rq_count == (i == 2));
+   }
+   assert(rc.rq[0].scs_layout == query.scs_layout);
+   struct drm_aurora_pkt_render pr;
+   mock_ring_copy(&m, off + sizeof(struct drm_aurora_pkt_hdr), &pr, sizeof(pr));
+   off = ring_read_render(ring_buf, off, &rr);
+   assert(pr.frag_prior_render == 1 && pr.frag_prior_compute == 1);
+   assert(!pr.ta_prior_render && !pr.ta_prior_compute && !rr.rq_count);
+   assert(off == dev.aurora_v2->queues[0].prod_bytes);
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -4840,6 +4947,7 @@ main(void)
    test_unsupported_state_fastpath_gate();
    test_bo_bind_multichunk_partial_failure();
    test_compute_ta_barriers();
+   test_classic_as_priors();
    printf("ok\n");
    return 0;
 }

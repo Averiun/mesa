@@ -5243,6 +5243,16 @@ struct hk_g17p_pending_indirect {
    uint32_t lazy_twin_site;
 };
 
+/* The descriptor image summary does not describe AS storage, traversal
+ * tables or thread stacks. Keep their direct dependencies through submit. */
+static inline bool
+hk_cs_uses_rt(const struct hk_cs *cs)
+{
+   return cs->as_build || cs->gen1_native_rq || cs->m5_native_rq ||
+          cs->gen1_native_vertex_rq || cs->gen1_native_fragment_rq ||
+          cs->rt_stack_replay || cs->rt_global_stack_bo;
+}
+
 static inline unsigned
 hk_sync_sq(const struct hk_cs *cs)
 {
