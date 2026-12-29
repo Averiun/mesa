@@ -6304,6 +6304,10 @@ struct hk_ioto_arena {
 
    /* Recording statistics, reported when the arena cannot grow. */
    uint32_t programs;
+   /* True if a retired non-span BO chunk was cleaned during recording and
+    * still needs the publication completion fence even if the active chunk
+    * stays empty. */
+   bool cleaned_retired_bo;
    uint64_t program_bytes;
    uint64_t chunk_bytes;
 };
@@ -8974,8 +8978,14 @@ uint64_t hk_cmd_publish_ioto_program(struct hk_cmd_buffer *cmd,
                                         reservation,
                                      size_t length);
 
-/* Clean the current chunk's programs from the CPU cache (cached command
- * memory); hk_cmd_buffer_publish_cached_uploads() fences it. */
+/* Grow the Ioto arena to hold at least `size` bytes without setting a
+ * command-buffer error on failure; used by fast draw bypasses that can fall
+ * back to the general draw path. */
+bool ATTRIBUTE_COLD hk_ioto_arena_try_grow(struct hk_cmd_buffer *cmd,
+                                           size_t size);
+
+/* Clean the arena's retired and active chunks from the CPU cache (cached
+ * command memory); hk_cmd_buffer_publish_cached_uploads() fences it. */
 bool hk_ioto_arena_clean(struct hk_cmd_buffer *cmd);
 
 /* Release the arena's bookkeeping. The chunks themselves are in large_bos. */
