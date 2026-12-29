@@ -11895,13 +11895,16 @@ TEST_F(AGX3PackBinary, JoinedArmLoadsRetireTogether)
 }
 
 /* agx3_pack_program() keeps the join only where it is no worse than the
- * arms draining at their ends. */
+ * arms draining at their ends: on AGX3B it never grows the program, and on
+ * AGX3C (where folded cndef/cndend drains take 0 extra bytes) keeping the join
+ * eliminates both CF drains with zero wait carriers. */
 TEST_F(AGX3PackBinary, ArmJoinNeverGrowsTheProgram)
 {
    for (int e = 0; e < 2; ++e) {
       const enum agx_isa_encoding enc =
          e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
       size_t sizes[2];
+      unsigned carriers[2], drains[2];
       for (unsigned off = 0; off < 2; ++off) {
          agx_builder *b = builder(enc);
          build_if_else_loads(b);
@@ -11914,8 +11917,17 @@ TEST_F(AGX3PackBinary, ArmJoinNeverGrowsTheProgram)
             ASSERT_TRUE(agx3_pack_program(b->shader, &bin));
          }
          sizes[off] = bin.size;
+         carriers[off] = agx3_native_stats.wait_carriers;
+         drains[off] = agx3_native_stats.cf_drains;
       }
-      EXPECT_LE(sizes[0], sizes[1]) << enc;
+      EXPECT_LE(carriers[0], carriers[1]) << enc;
+      if (enc == AGX_ISA_ENCODING_AGX3C) {
+         EXPECT_EQ(carriers[0], 0u);
+         EXPECT_EQ(drains[0], 0u);
+         EXPECT_GT(drains[1], 0u);
+      } else {
+         EXPECT_LE(sizes[0], sizes[1]) << enc;
+      }
    }
 }
 
@@ -12142,10 +12154,10 @@ TEST_F(AGX3PackBinary, LoopEntryNeverAddsCarriersToTheBody)
             drains[drain_all] = agx3_native_stats.cf_drains;
          }
          EXPECT_LE(carriers[0], carriers[1]);
-         if (enc == AGX_ISA_ENCODING_AGX3B && alu) {
-            /* AGX3B cndst natively drains in 0 extra bytes, so agx3_pack_program
-             * keeps the pre-loop load in flight across cndst (drains == 0) with
-             * zero wait carriers added to the loop body. */
+         if (alu) {
+            /* AGX3B and AGX3C cndst natively drain in 0 extra bytes, so
+             * agx3_pack_program keeps the pre-loop load in flight across cndst
+             * (drains == 0) with zero wait carriers added to the loop body. */
             EXPECT_EQ(carriers[0], 0u);
             EXPECT_EQ(drains[0], 0u);
          } else {
@@ -24740,13 +24752,13 @@ TEST_F(AGX3PackBinary, M5WorkgroupBarriersRetirePendingLoads)
       const auto code = pack(b);
       ASSERT_FALSE(code.empty());
 
+      /* AGX3C workgroup barriers natively encode all eight pending wait slots
+       * directly in their first word (f16..f23), with zero wait carriers. */
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
       std::vector<uint8_t> tail;
-      uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 0xff, bytes, &len));
-      append(tail, bytes, len);
       struct agx3_encoded_scoped_barrier barrier;
-      ASSERT_TRUE(agx3_pack_scoped_barrier(
-         enc, (enum agx3_barrier_scope)scope, &barrier));
+      ASSERT_TRUE(agx3_pack_scoped_barrier_wait(
+         enc, (enum agx3_barrier_scope)scope, 0xff, &barrier));
       append(tail, barrier.bytes, barrier.length);
       for (unsigned n = 0; n < 9; ++n)
          m5_store_bytes(tail, n, 0);
