@@ -40333,6 +40333,17 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
       }
    }
+   const bool agx2_graphics_post =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+      !key->is_helper && !nir->info.internal &&
+      (nir->info.stage == MESA_SHADER_FRAGMENT ||
+       nir->info.stage == MESA_SHADER_VERTEX);
+   const bool agx2_graphics_loop_post =
+      agx2_graphics_post && !nir->info.ray_queries && post_has_loops;
+   const bool agx2_compute_post =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+      mesa_shader_stage_is_compute(nir->info.stage) && !nir->info.ray_queries;
+
    if (is_agx3 && post_has_loops) {
       /* Hoist only what the register file can hold through the loop, matching
        * agx_ra_impl's shader-specific limits. Only static-split targets
@@ -40491,37 +40502,73 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
           nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
           !key->is_helper)
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_sample_setup);
-   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-              nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
-              !key->is_helper) {
-      const unsigned threads = nir->info.workgroup_size_variable ? 1024 :
-         nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
-         nir->info.workgroup_size[2];
-      if (threads) {
-         bool licm_progress = false;
-         NIR_PASS(licm_progress, nir, agx_nir_opt_licm_agx2_integer,
-                  agx_max_registers_for_occupancy(threads));
-         if (licm_progress) {
-            post_opt_progress = true;
-            bool post_fma_reassoc = false;
-            NIR_PASS(post_fma_reassoc, nir,
-                     agx_nir_reassociate_loop_invariant_fma);
-            if (post_fma_reassoc) {
-               NIR_PASS(_, nir, nir_opt_constant_folding);
-               NIR_PASS(_, nir, nir_opt_cse);
-               NIR_PASS(_, nir, nir_opt_dce);
+   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 && post_has_loops &&
+              !nir->info.internal && !key->is_helper) {
+      if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.ray_queries) {
+         const unsigned threads = nir->info.workgroup_size_variable ? 1024 :
+            nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+            nir->info.workgroup_size[2];
+         if (threads) {
+            bool licm_progress = false;
+            NIR_PASS(licm_progress, nir, agx_nir_opt_licm_agx2_integer,
+                     agx_max_registers_for_occupancy(threads));
+            if (licm_progress) {
+               post_opt_progress = true;
+               bool post_fma_reassoc = false;
+               NIR_PASS(post_fma_reassoc, nir,
+                        agx_nir_reassociate_loop_invariant_fma);
+               if (post_fma_reassoc) {
+                  NIR_PASS(_, nir, nir_opt_constant_folding);
+                  NIR_PASS(_, nir, nir_opt_cse);
+                  NIR_PASS(_, nir, nir_opt_dce);
+               }
+            }
+         }
+      } else if (agx2_compute_post || agx2_graphics_loop_post) {
+         unsigned regs = 256u;
+         if (mesa_shader_stage_is_compute(nir->info.stage)) {
+            const unsigned threads = nir->info.workgroup_size_variable ? 1024 :
+               nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+               nir->info.workgroup_size[2];
+            if (!threads)
+               regs = 0u;
+            else
+               regs = MIN2(regs, agx_max_registers_for_occupancy(threads));
+         } else if (nir->info.stage == MESA_SHADER_VERTEX) {
+            regs = MIN2(regs, agx_max_registers_for_occupancy(1024));
+         }
+         if (regs > 16u) {
+            /* Reserve 16 halves of NIR-to-RA expansion headroom (matching AGX3B)
+             * because AGX2 has static register splits and helper-backed device
+             * spills without a fragment spill-sink retry. */
+            regs -= 16u;
+
+            NIR_PASS(post_opt_progress, nir,
+                     agx_nir_reassociate_loop_invariant_eq);
+
+            bool licm_progress = false;
+            NIR_PASS(licm_progress, nir, agx_nir_opt_licm_for_encoding,
+                     key->dev.encoding, regs, false);
+            if (licm_progress) {
+               post_opt_progress = true;
+               bool post_fma_reassoc = false;
+               NIR_PASS(post_fma_reassoc, nir,
+                        agx_nir_reassociate_loop_invariant_fma);
+               if (post_fma_reassoc) {
+                  NIR_PASS(_, nir, nir_opt_constant_folding);
+                  NIR_PASS(_, nir, nir_opt_cse);
+                  NIR_PASS(_, nir, nir_opt_dce);
+               }
             }
          }
       }
    }
 
-   const bool agx2_compute_post =
-      key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-      mesa_shader_stage_is_compute(nir->info.stage) && !nir->info.ray_queries;
-   if ((is_agx3 || agx2_compute_post) && post_has_loops)
+   if ((is_agx3 || agx2_compute_post || agx2_graphics_loop_post) &&
+       post_has_loops)
       NIR_PASS(post_opt_progress, nir, agx_nir_hoist_loop_invariant_guard_bits);
 
-   if (is_agx3 || agx2_compute_post) {
+   if (is_agx3 || agx2_compute_post || agx2_graphics_loop_post) {
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_bitfield_slices);
       if (is_agx3 && nir->info.shared_size > 0) {
          const unsigned max_shared_byte_offset =
@@ -40572,11 +40619,6 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   const bool agx2_graphics_post =
-      key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-      !key->is_helper && !nir->info.internal &&
-      (nir->info.stage == MESA_SHADER_FRAGMENT ||
-       nir->info.stage == MESA_SHADER_VERTEX);
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
        agx2_compute_post || agx2_graphics_post) {
