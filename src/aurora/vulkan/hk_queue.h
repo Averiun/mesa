@@ -419,8 +419,13 @@ struct hk_queue {
    bool force_full_agx2_barriers;
    /* Sparse bind inputs (and any pending earlier-batch sparse waits) were
     * already waited to completion before re-acquiring the backing queue lock
-    * in hk_queue_submit(). */
+    * in hk_queue_submit(). When sparse_bound_done is also true, the VM_BIND
+    * batch and sparse residency metadata updates already completed outside the
+    * shared backing-queue lock as well, and sparse_bound_sstt_updated carries
+    * whether an SSTT flush is required. */
    bool sparse_inputs_waited;
+   bool sparse_bound_done;
+   bool sparse_bound_sstt_updated;
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
    uint64_t waits_internal_mask;
@@ -978,6 +983,11 @@ VkResult hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 VkResult hk_queue_wait_sparse_bind_inputs_for_submit(
    struct hk_device *device, struct hk_queue *queue,
    struct vk_queue_submit *submission);
+
+VkResult hk_queue_bind_sparse_for_submit(
+   struct hk_device *device, struct hk_queue *queue,
+   struct vk_queue_submit *submission, bool *inputs_waited_out,
+   bool *bound_out, bool *sstt_updated_out);
 
 VkResult hk_queue_wait_sparse_bind_inputs(struct vk_queue *vk_queue,
                                           uint64_t abs_timeout_ns);

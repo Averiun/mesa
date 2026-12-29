@@ -3305,39 +3305,111 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
    return VK_SUCCESS;
 }
 
+struct hk_raw_bind_op {
+   struct hk_device_memory *mem;
+   uint64_t resource_offset;
+   uint64_t size;
+   uint64_t memory_offset;
+   uint32_t seq;
+};
+
+struct hk_sparse_batch_entry {
+   struct agx_va *va;
+   struct hk_buffer *buffer;
+   struct hk_image *image;
+   struct hk_sparse_va_table *alias_table;
+   const VkSparseBufferMemoryBindInfo *buffer_bind;
+   uint32_t rw_op_start;
+   uint32_t rw_op_count;
+   uint32_t ro_op_start;
+   uint32_t ro_op_count;
+   uint32_t alias_op_start;
+   uint32_t alias_op_count;
+   uint64_t va_min;
+   uint64_t va_end;
+   bool ordered_disjoint;
+   bool tracked;
+   bool deferred_alias_drop;
+};
+
+struct hk_sparse_entry_order {
+   uint64_t va_min;
+   uint32_t idx;
+};
+
+struct hk_sparse_batch {
+   struct hk_device *dev;
+   /* Per-entry RW VM_BIND ops in submission order (stride 1 for map commits) */
+   struct util_dynarray rw_binds;
+   /* Per-entry RO shadow VM_BIND ops in submission order (dual-VA entries) */
+   struct util_dynarray ro_binds;
+   /* Final VA-ordered VM_BIND ops submitted in one bo_bind() call */
+   struct util_dynarray binds;
+   /* Cross-resource array of hk_sparse_alias_bind_op's sliced per entry */
+   struct util_dynarray alias_ops;
+   /* Reusable per-resource scratch array of logical binds before coalescing */
+   struct util_dynarray raw_ops;
+   /* Per-resource / per-plane commit metadata */
+   struct util_dynarray entries;
+   /* Unique buffers whose ro_shadow_lock is held in ascending pointer order */
+   struct util_dynarray locked_buffers;
+   bool any_ro_shadow_began;
+};
+
 struct hk_bind_builder {
    /* Initialized */
    struct hk_device *dev;
-   struct vk_object_base *obj_base;
+   struct hk_sparse_batch *batch;
    struct agx_va *va;
    struct hk_buffer *buffer;
    struct hk_image *image;
    struct hk_sparse_va_table *alias_table;
    bool single_va;
 
-   /* State */
+   /* Pending run merged inline by hk_add_bind() */
    struct hk_device_memory *mem;
    VkDeviceSize resourceOffset;
    VkDeviceSize size;
    VkDeviceSize memoryOffset;
-   VkResult result;
-   bool sstt_updated;
-   bool kernel_bound;
-
-   /* Array of drm_asahi_gem_bind_op's */
-   struct util_dynarray binds;
-   /* Array of hk_sparse_alias_bind_op's (populated iff alias_table != NULL) */
-   struct util_dynarray alias_ops;
 };
 
-static inline struct hk_bind_builder
-hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
-                struct agx_va *va, struct hk_buffer *buffer,
-                struct hk_image *image, struct hk_sparse_va_table *alias_table)
+static inline void
+hk_sparse_batch_init(struct hk_sparse_batch *batch, struct hk_device *dev)
 {
-   struct hk_bind_builder b = {
+   *batch = (struct hk_sparse_batch){
       .dev = dev,
-      .obj_base = obj_base,
+      .rw_binds = UTIL_DYNARRAY_INIT,
+      .ro_binds = UTIL_DYNARRAY_INIT,
+      .binds = UTIL_DYNARRAY_INIT,
+      .alias_ops = UTIL_DYNARRAY_INIT,
+      .raw_ops = UTIL_DYNARRAY_INIT,
+      .entries = UTIL_DYNARRAY_INIT,
+      .locked_buffers = UTIL_DYNARRAY_INIT,
+   };
+}
+
+static inline void
+hk_sparse_batch_fini(struct hk_sparse_batch *batch)
+{
+   assert(batch->locked_buffers.size == 0);
+   util_dynarray_fini(&batch->locked_buffers);
+   util_dynarray_fini(&batch->entries);
+   util_dynarray_fini(&batch->raw_ops);
+   util_dynarray_fini(&batch->alias_ops);
+   util_dynarray_fini(&batch->binds);
+   util_dynarray_fini(&batch->ro_binds);
+   util_dynarray_fini(&batch->rw_binds);
+}
+
+static inline struct hk_bind_builder
+hk_bind_builder(struct hk_sparse_batch *batch, struct agx_va *va,
+                struct hk_buffer *buffer, struct hk_image *image,
+                struct hk_sparse_va_table *alias_table)
+{
+   struct hk_device *dev = batch->dev;
+   return (struct hk_bind_builder){
+      .dev = dev,
+      .batch = batch,
       .va = va,
       .buffer = buffer,
       .image = image,
@@ -3345,64 +3417,118 @@ hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
       .single_va = (buffer && hk_buffer_single_va_sparse(dev, buffer)) ||
                    (image && hk_image_single_va_sparse(dev, image)),
    };
-
-   b.binds = UTIL_DYNARRAY_INIT;
-   b.alias_ops = UTIL_DYNARRAY_INIT;
-   return b;
 }
 
-static VkResult
-hk_flush_bind(struct hk_bind_builder *b)
+static int
+hk_raw_bind_op_cmp_va(const void *pa, const void *pb)
 {
-   if (b->result != VK_SUCCESS || b->size == 0) {
-      return b->result;
-   }
+   const struct hk_raw_bind_op *a = pa;
+   const struct hk_raw_bind_op *b = pb;
+   if (a->resource_offset != b->resource_offset)
+      return a->resource_offset < b->resource_offset ? -1 : 1;
+   if (a->seq != b->seq)
+      return a->seq < b->seq ? -1 : 1;
+   return 0;
+}
 
+static int
+hk_raw_bind_op_cmp_seq(const void *pa, const void *pb)
+{
+   const struct hk_raw_bind_op *a = pa;
+   const struct hk_raw_bind_op *b = pb;
+   if (a->seq != b->seq)
+      return a->seq < b->seq ? -1 : 1;
+   return 0;
+}
+
+static int
+hk_buffer_ptr_cmp(const void *pa, const void *pb)
+{
+   const uintptr_t a = (uintptr_t)(*(struct hk_buffer *const *)pa);
+   const uintptr_t b = (uintptr_t)(*(struct hk_buffer *const *)pb);
+   if (a != b)
+      return a < b ? -1 : 1;
+   return 0;
+}
+
+static int
+hk_sparse_entry_order_cmp(const void *pa, const void *pb)
+{
+   const struct hk_sparse_entry_order *a = pa;
+   const struct hk_sparse_entry_order *b = pb;
+   if (a->va_min != b->va_min)
+      return a->va_min < b->va_min ? -1 : 1;
+   if (a->idx != b->idx)
+      return a->idx < b->idx ? -1 : 1;
+   return 0;
+}
+
+static inline void
+hk_flush_raw_bind(struct hk_bind_builder *b)
+{
+   if (b->size == 0)
+      return;
+
+   struct hk_raw_bind_op raw = {
+      .mem = b->mem,
+      .resource_offset = b->resourceOffset,
+      .size = b->size,
+      .memory_offset = b->memoryOffset,
+      .seq = util_dynarray_num_elements(&b->batch->raw_ops,
+                                        struct hk_raw_bind_op),
+   };
+   util_dynarray_append(&b->batch->raw_ops, raw);
+   b->size = 0;
+}
+
+static void
+hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
+{
    perf_debug(b->dev, "Sparse bind");
 
-   uint64_t va_addr = b->va->addr + b->resourceOffset;
+   uint64_t va_addr = b->va->addr + raw->resource_offset;
 
    /* When the app wants to unbind, replace the bound pages with scratch pages
     * so we don't leave a gap.
     */
    struct drm_asahi_gem_bind_op op;
-   if (!b->mem && b->buffer && hk_sparse_buffer_unmapped(&b->dev->dev)) {
+   if (!raw->mem && b->buffer && hk_sparse_buffer_unmapped(&b->dev->dev)) {
       op = (struct drm_asahi_gem_bind_op){
          .flags = DRM_ASAHI_BIND_UNBIND,
          .addr = va_addr,
-         .range = b->size,
+         .range = raw->size,
       };
-   } else if (!b->mem) {
+   } else if (!raw->mem) {
       op = (struct drm_asahi_gem_bind_op){
          .handle = b->dev->sparse_fill->uapi_handle,
          .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
                   agx_fill_bind_flags(&b->dev->dev),
-         .addr = b->va->addr + b->resourceOffset,
-         .range = b->size,
+         .addr = va_addr,
+         .range = raw->size,
       };
    } else {
       const uint32_t bind_flags =
          DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
-         agx_aurora_bind_cache_flags(&b->dev->dev, b->mem->bo);
+         agx_aurora_bind_cache_flags(&b->dev->dev, raw->mem->bo);
       op = (struct drm_asahi_gem_bind_op){
-         .handle = b->mem->bo->uapi_handle,
+         .handle = raw->mem->bo->uapi_handle,
          .flags = bind_flags,
          .addr = va_addr,
-         .offset = b->memoryOffset,
-         .range = b->size,
+         .offset = raw->memory_offset,
+         .range = raw->size,
       };
    }
 
-   util_dynarray_append(&b->binds, op);
+   util_dynarray_append(&b->batch->rw_binds, op);
 
    if (b->alias_table) {
       struct hk_sparse_alias_bind_op alias_op = {
-         .resource_offset = b->resourceOffset,
-         .size = b->size,
-         .mem = b->mem,
-         .memory_offset = b->memoryOffset,
+         .resource_offset = raw->resource_offset,
+         .size = raw->size,
+         .mem = raw->mem,
+         .memory_offset = raw->memory_offset,
       };
-      util_dynarray_append(&b->alias_ops, alias_op);
+      util_dynarray_append(&b->batch->alias_ops, alias_op);
    }
 
    /* Single-VA sparse buffers on soft-fault chips and single-VA sparse images
@@ -3411,58 +3537,186 @@ hk_flush_bind(struct hk_bind_builder *b)
     * +sparse_ro_offset). Skip it to avoid creating an internal VA alias and
     * halve the VM_BIND op count. */
    if (b->single_va)
-      return VK_SUCCESS;
+      return;
 
-   /* Shadow a read-only mapping to the upper half */
+   /* Shadow a read-only mapping to the upper half. Keep RO ops separate from
+    * RW ops so the final VM_BIND batch stays strictly monotone in VA (all RW
+    * ops followed by all RO shadow ops) instead of jumping +/-sparse_ro_offset
+    * on every op and hitting the kernel's DISJOINT_RUN_UNORDERED_CAP=64 split.
+    */
    op.flags &= ~DRM_ASAHI_BIND_WRITE;
    op.addr = agx_rw_addr_to_ro(&b->dev->dev, op.addr);
 
-   if (!b->mem) {
+   if (!raw->mem) {
       op.handle = b->dev->dev.zero_bo->uapi_handle;
       op.flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&b->dev->dev);
    }
 
-   util_dynarray_append(&b->binds, op);
+   util_dynarray_append(&b->batch->ro_binds, op);
+}
 
-   return VK_SUCCESS;
+/* Coalesce pairwise-disjoint logical binds in VA order before lowering to
+ * kernel VM_BIND ops. Tiled image binds emit 2x2 hardware tiles per 64 KiB
+ * standard tile, interleaving row 0 and row 1 across consecutive standard
+ * tiles; sorting disjoint runs merges adjacent unbinds (and contiguous binds)
+ * across standard-tile boundaries and feeds monotonically increasing VAs to
+ * kernel page-table preparation. If any VA ranges overlap within this
+ * resource, restore original submission order to preserve last-write-wins
+ * semantics verbatim.
+ */
+static void
+hk_bind_builder_commit_to_batch(struct hk_bind_builder *b,
+                                const VkSparseBufferMemoryBindInfo *buffer_bind,
+                                bool tracked)
+{
+   hk_flush_raw_bind(b);
+
+   struct hk_sparse_batch *batch = b->batch;
+   struct hk_raw_bind_op *raw = batch->raw_ops.data;
+   unsigned raw_count =
+      util_dynarray_num_elements(&batch->raw_ops, struct hk_raw_bind_op);
+   bool ordered_disjoint = true;
+
+   if (raw_count >= 2) {
+      bool strictly_ascending_disjoint = true;
+      for (unsigned i = 1; i < raw_count; ++i) {
+         if (raw[i].resource_offset < raw[i - 1].resource_offset ||
+             raw[i].resource_offset - raw[i - 1].resource_offset <
+                raw[i - 1].size) {
+            strictly_ascending_disjoint = false;
+            break;
+         }
+      }
+
+      if (!strictly_ascending_disjoint) {
+         qsort(raw, raw_count, sizeof(*raw), hk_raw_bind_op_cmp_va);
+
+         bool overlaps = false;
+         for (unsigned i = 1; i < raw_count; ++i) {
+            if (raw[i].resource_offset - raw[i - 1].resource_offset <
+                raw[i - 1].size) {
+               overlaps = true;
+               break;
+            }
+         }
+
+         if (overlaps) {
+            ordered_disjoint = false;
+            qsort(raw, raw_count, sizeof(*raw), hk_raw_bind_op_cmp_seq);
+         } else {
+            unsigned out = 0;
+            for (unsigned i = 1; i < raw_count; ++i) {
+               struct hk_raw_bind_op *prev = &raw[out];
+               const struct hk_raw_bind_op *cur = &raw[i];
+               if (prev->mem == cur->mem &&
+                   cur->resource_offset - prev->resource_offset == prev->size &&
+                   (!prev->mem ||
+                    (cur->memory_offset >= prev->memory_offset &&
+                     cur->memory_offset - prev->memory_offset == prev->size))) {
+                  prev->size += cur->size;
+               } else {
+                  raw[++out] = *cur;
+               }
+            }
+            raw_count = out + 1;
+         }
+      }
+   }
+
+   const uint32_t rw_op_start =
+      util_dynarray_num_elements(&batch->rw_binds, struct drm_asahi_gem_bind_op);
+   const uint32_t ro_op_start =
+      util_dynarray_num_elements(&batch->ro_binds, struct drm_asahi_gem_bind_op);
+   const uint32_t alias_op_start = util_dynarray_num_elements(
+      &batch->alias_ops, struct hk_sparse_alias_bind_op);
+
+   for (unsigned i = 0; i < raw_count; ++i)
+      hk_emit_bind_op(b, &raw[i]);
+
+   const uint32_t rw_op_count =
+      util_dynarray_num_elements(&batch->rw_binds,
+                                 struct drm_asahi_gem_bind_op) -
+      rw_op_start;
+   const uint32_t ro_op_count =
+      util_dynarray_num_elements(&batch->ro_binds,
+                                 struct drm_asahi_gem_bind_op) -
+      ro_op_start;
+   const uint32_t alias_op_count =
+      util_dynarray_num_elements(&batch->alias_ops,
+                                 struct hk_sparse_alias_bind_op) -
+      alias_op_start;
+
+   uint64_t va_min = 0;
+   uint64_t va_end = 0;
+   if (rw_op_count > 0 && ordered_disjoint) {
+      const struct drm_asahi_gem_bind_op *rw_ops = batch->rw_binds.data;
+      const struct drm_asahi_gem_bind_op *first = &rw_ops[rw_op_start];
+      const struct drm_asahi_gem_bind_op *last =
+         &rw_ops[rw_op_start + rw_op_count - 1];
+      va_min = first->addr;
+      va_end = last->addr + last->range;
+      if (va_end < last->addr)
+         ordered_disjoint = false;
+   }
+
+   util_dynarray_clear(&batch->raw_ops);
+
+   if (rw_op_count > 0 || tracked) {
+      struct hk_sparse_batch_entry entry = {
+         .va = b->va,
+         .buffer = b->buffer,
+         .image = b->image,
+         .alias_table = b->alias_table,
+         .buffer_bind = buffer_bind,
+         .rw_op_start = rw_op_start,
+         .rw_op_count = rw_op_count,
+         .ro_op_start = ro_op_start,
+         .ro_op_count = ro_op_count,
+         .alias_op_start = alias_op_start,
+         .alias_op_count = alias_op_count,
+         .va_min = va_min,
+         .va_end = va_end,
+         .ordered_disjoint = ordered_disjoint,
+         .tracked = tracked,
+      };
+      util_dynarray_append(&batch->entries, entry);
+   }
 }
 
 static VkResult
-hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
+hk_sparse_buffer_map_commit_ops(struct hk_device *dev, struct hk_buffer *buffer,
+                                struct agx_va *va,
+                                const struct drm_asahi_gem_bind_op *ops,
+                                unsigned count)
 {
-   if (!b->buffer || (!b->buffer->sparse_map &&
-                      !hk_buffer_in_physical_sparse_map(b->dev, b->buffer)))
+   if (!buffer || count == 0 ||
+       (!buffer->sparse_map && !hk_buffer_in_physical_sparse_map(dev, buffer)))
       return VK_SUCCESS;
 
    struct hk_sparse_buffer_map_header *header =
-      b->buffer->sparse_map ? agx_bo_map(b->buffer->sparse_map) : NULL;
+      buffer->sparse_map ? agx_bo_map(buffer->sparse_map) : NULL;
    uint32_t *map = header ? (uint32_t *)(header + 1) : NULL;
-   struct drm_asahi_gem_bind_op *ops = b->binds.data;
-   const unsigned count = util_dynarray_num_elements(
-      &b->binds, struct drm_asahi_gem_bind_op);
-   const unsigned stride = b->single_va ? 1u : 2u;
-   assert((count % stride) == 0);
 
    uint64_t dirty_first = UINT64_MAX;
    uint64_t dirty_end = 0;
 
-   for (unsigned i = 0; i < count; i += stride) {
+   for (unsigned i = 0; i < count; ++i) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
-      assert(op->addr >= b->va->addr);
-      const uint64_t first = (op->addr - b->va->addr) / AIL_PAGESIZE;
+      assert(op->addr >= va->addr);
+      const uint64_t first = (op->addr - va->addr) / AIL_PAGESIZE;
       const uint64_t pages = DIV_ROUND_UP(op->range, AIL_PAGESIZE);
       const bool resident =
-         op->handle != b->dev->sparse_fill->uapi_handle &&
+         op->handle != dev->sparse_fill->uapi_handle &&
          !(op->flags & DRM_ASAHI_BIND_UNBIND);
 
       VkResult result = hk_update_physical_sparse_map(
-         b->dev, op->addr, op->range, !resident);
+         dev, op->addr, op->range, !resident);
       if (result != VK_SUCCESS)
          return result;
 
-      if (map && first < b->buffer->sparse_map_entries && pages) {
+      if (map && first < buffer->sparse_map_entries && pages) {
          const uint64_t limit =
-            MIN2(pages, b->buffer->sparse_map_entries - first);
+            MIN2(pages, buffer->sparse_map_entries - first);
          const uint64_t last_target = first + limit - 1;
          dirty_first = MIN2(dirty_first, first >> 5);
          dirty_end = MAX2(dirty_end, (last_target >> 5) + 1);
@@ -3477,15 +3731,14 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
       }
    }
 
-   if (b->buffer->sparse_map) {
+   if (buffer->sparse_map) {
       if (dirty_first < dirty_end) {
          const size_t offset =
             sizeof(*header) + dirty_first * sizeof(uint32_t);
          const size_t size = (dirty_end - dirty_first) * sizeof(uint32_t);
-         agx_bo_sync_for_device(b->buffer->sparse_map, offset, size);
+         agx_bo_sync_for_device(buffer->sparse_map, offset, size);
       } else {
-         agx_bo_assert_range(b->buffer->sparse_map, 0,
-                             b->buffer->sparse_map->size);
+         agx_bo_assert_range(buffer->sparse_map, 0, buffer->sparse_map->size);
       }
    }
 
@@ -3493,33 +3746,29 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
 }
 
 static void
-hk_sparse_image_map_commit(struct hk_bind_builder *b)
+hk_sparse_image_map_commit_ops(struct hk_device *dev, struct hk_image *image,
+                               struct agx_va *va,
+                               const struct drm_asahi_gem_bind_op *ops,
+                               unsigned count, bool *sstt_updated)
 {
-   if (!b->image || !b->image->planes[0].sparse_map)
+   if (!image || count == 0 || !image->planes[0].sparse_map)
       return;
 
-   assert(b->image->plane_count == 1 && "multiplane sparse not supported");
+   assert(image->plane_count == 1 && "multiplane sparse not supported");
 
-   uint32_t *map = agx_bo_map(b->image->planes[0].sparse_map);
-   struct ail_layout *layout = &b->image->planes[0].layout;
+   uint32_t *map = agx_bo_map(image->planes[0].sparse_map);
+   struct ail_layout *layout = &image->planes[0].layout;
    const uint64_t layer_stride_page =
       ail_bytes_to_pages(layout->layer_stride_B);
-   struct drm_asahi_gem_bind_op *ops = b->binds.data;
-   const unsigned count = util_dynarray_num_elements(
-      &b->binds, struct drm_asahi_gem_bind_op);
-   const unsigned stride = b->single_va ? 1u : 2u;
-   assert((count % stride) == 0);
 
-   /* Dual-VA sparse binds follow each logical bind with its read-only shadow;
-    * single-VA sparse images emit one op per logical bind. Publish residency
-    * metadata only after the atomic kernel batch succeeded. */
-   for (unsigned i = 0; i < count; i += stride) {
+   /* Publish residency metadata from the entry's RW ops (stride 1) only after
+    * the atomic kernel batch succeeded. */
+   for (unsigned i = 0; i < count; ++i) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
-      assert(op->addr >= b->va->addr);
-      const uint64_t resource_offset = op->addr - b->va->addr;
+      assert(op->addr >= va->addr);
+      const uint64_t resource_offset = op->addr - va->addr;
       const uint64_t size_page = ail_bytes_to_pages(op->range);
-      const bool enabled =
-         op->handle != b->dev->sparse_fill->uapi_handle;
+      const bool enabled = op->handle != dev->sparse_fill->uapi_handle;
 
       for (uint64_t offs_page = 0; offs_page < size_page; ++offs_page) {
          const uint64_t target_page =
@@ -3546,71 +3795,313 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
           * (0 -> 0) can skip the flush. */
          if (enabled || map[idx] != packed) {
             map[idx] = packed;
-            b->sstt_updated = true;
+            if (sstt_updated)
+               *sstt_updated = true;
          }
       }
    }
 }
 
-static VkResult
-hk_bind_builder_finish(struct hk_bind_builder *b)
+static void
+hk_sparse_batch_unlock_buffers(struct hk_sparse_batch *batch)
 {
-   b->result = hk_flush_bind(b);
-   b->kernel_bound = (b->result == VK_SUCCESS && b->binds.size == 0);
+   struct hk_buffer **locked = batch->locked_buffers.data;
+   const unsigned count =
+      util_dynarray_num_elements(&batch->locked_buffers, struct hk_buffer *);
+   for (unsigned i = count; i > 0; --i)
+      simple_mtx_unlock(&locked[i - 1]->ro_shadow_lock);
+   util_dynarray_clear(&batch->locked_buffers);
+}
 
-   /* Publish residency only after all mappings have succeeded. */
-   if (b->result == VK_SUCCESS && b->binds.size > 0) {
-      const unsigned op_count =
-         util_dynarray_num_elements(&b->binds, struct drm_asahi_gem_bind_op);
-      bool deferred_alias_drop = false;
+static void
+hk_sparse_batch_lock_buffers(struct hk_sparse_batch *batch,
+                             const VkSparseBufferMemoryBindInfo *binds,
+                             uint32_t count)
+{
+   assert(batch->locked_buffers.size == 0);
+   for (uint32_t i = 0; i < count; ++i) {
+      VK_FROM_HANDLE(hk_buffer, buffer, binds[i].buffer);
+      if (buffer->ro_shadow_lock_init)
+         util_dynarray_append(&batch->locked_buffers, buffer);
+   }
 
-      if (b->alias_table) {
-         hk_sparse_alias_bind_ops(
-            b->dev, b->alias_table, b->va->size_B, b->alias_ops.data,
-            util_dynarray_num_elements(&b->alias_ops,
-                                       struct hk_sparse_alias_bind_op),
-            b->image,
-            &deferred_alias_drop);
+   struct hk_buffer **locked = batch->locked_buffers.data;
+   const unsigned num_locked =
+      util_dynarray_num_elements(&batch->locked_buffers, struct hk_buffer *);
+   if (num_locked > 1)
+      qsort(locked, num_locked, sizeof(*locked), hk_buffer_ptr_cmp);
+
+   for (unsigned i = 0; i < num_locked; ++i)
+      simple_mtx_lock(&locked[i]->ro_shadow_lock);
+}
+
+static void
+hk_sparse_batch_abort(struct hk_sparse_batch *batch)
+{
+   struct hk_sparse_batch_entry *entries = batch->entries.data;
+   const unsigned entry_count = util_dynarray_num_elements(
+      &batch->entries, struct hk_sparse_batch_entry);
+
+   for (unsigned i = 0; i < entry_count; ++i) {
+      if (entries[i].buffer && entries[i].tracked) {
+         hk_sparse_alias_abort_buffer(batch->dev, entries[i].buffer,
+                                      entries[i].buffer_bind);
       }
+   }
 
-      /* One op per hardware tile (plus its read-only shadow on dual-VA), so a
-       * large layered mip chain submits thousands. Log the total even if the
-       * backend splits the array across multiple VM_BIND ioctls. */
-      perf_debug_dev(&b->dev->dev, "Sparse bind batch: %u ops (%u bytes)",
-                     op_count, (unsigned)b->binds.size);
+   hk_sparse_batch_unlock_buffers(batch);
 
-      int ret = b->dev->dev.ops.bo_bind(&b->dev->dev, b->binds.data,
-                                        op_count);
-      if (ret == AGX_BO_BIND_PARTIAL) {
-         /* The kernel mappings no longer match the sparse maps. */
-         b->result = vk_device_set_lost(&b->dev->vk,
-                                        "Partial sparse VM_BIND: %m");
-      } else if (ret) {
-         const int error = errno ? errno : EIO;
-         b->result = vk_errorf(
-            b->dev,
-            error == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN,
-            "Sparse VM_BIND batch failed: %s", strerror(error));
+   const bool ro_shadow_began = batch->any_ro_shadow_began;
+   batch->any_ro_shadow_began = false;
+   util_dynarray_clear(&batch->entries);
+   util_dynarray_clear(&batch->raw_ops);
+   util_dynarray_clear(&batch->alias_ops);
+   util_dynarray_clear(&batch->binds);
+   util_dynarray_clear(&batch->ro_binds);
+   util_dynarray_clear(&batch->rw_binds);
+
+   if (ro_shadow_began)
+      hk_device_ro_shadow_began(batch->dev);
+}
+
+/* Assemble the final cross-resource VM_BIND array in strictly ascending VA
+ * order whenever every entry is internally disjoint and all entries cover
+ * pairwise-disjoint VA intervals. All RW ops are emitted before all RO shadow
+ * ops so dual-VA batches stay monotonically ascending across the whole 1024-op
+ * kernel chunk and hit next_disjoint_run()'s O(1) unlimited fast path instead
+ * of fragmenting at DISJOINT_RUN_UNORDERED_CAP=64 into multiple BBM TLBIs.
+ * Whenever any intra- or inter-resource VA ranges overlap, fall back to exact
+ * submission order (keeping disjoint RW and RO spaces separated).
+ */
+static struct drm_asahi_gem_bind_op *
+hk_sparse_batch_prepare_binds(struct hk_sparse_batch *batch,
+                              unsigned *op_count_out)
+{
+   const struct hk_sparse_batch_entry *entries = batch->entries.data;
+   const unsigned entry_count = util_dynarray_num_elements(
+      &batch->entries, struct hk_sparse_batch_entry);
+   const struct drm_asahi_gem_bind_op *rw_ops = batch->rw_binds.data;
+   const struct drm_asahi_gem_bind_op *ro_ops = batch->ro_binds.data;
+   const unsigned rw_count =
+      util_dynarray_num_elements(&batch->rw_binds, struct drm_asahi_gem_bind_op);
+   const unsigned ro_count =
+      util_dynarray_num_elements(&batch->ro_binds, struct drm_asahi_gem_bind_op);
+   const unsigned total = rw_count + ro_count;
+
+   *op_count_out = total;
+   if (total == 0)
+      return NULL;
+
+   bool can_sort = true;
+   bool already_ascending = true;
+   uint64_t prev_end = 0;
+   unsigned active_entries = 0;
+   for (unsigned i = 0; i < entry_count; ++i) {
+      const struct hk_sparse_batch_entry *e = &entries[i];
+      if (e->rw_op_count == 0)
+         continue;
+      if (!e->ordered_disjoint) {
+         can_sort = false;
+         break;
+      }
+      if (active_entries > 0 && e->va_min < prev_end)
+         already_ascending = false;
+      prev_end = e->va_end;
+      active_entries++;
+   }
+
+   /* Fast path: single-VA batch already strictly ascending -> zero copy. */
+   if (can_sort && already_ascending && ro_count == 0)
+      return batch->rw_binds.data;
+
+   struct hk_sparse_entry_order stack_order[128];
+   struct hk_sparse_entry_order *order = NULL;
+   bool use_sorted_order = false;
+
+   if (can_sort && !already_ascending && active_entries >= 2) {
+      order = active_entries <= ARRAY_SIZE(stack_order)
+                 ? stack_order
+                 : malloc(active_entries * sizeof(*order));
+      if (order) {
+         unsigned n = 0;
+         for (unsigned i = 0; i < entry_count; ++i) {
+            if (entries[i].rw_op_count > 0) {
+               order[n++] = (struct hk_sparse_entry_order){
+                  .va_min = entries[i].va_min,
+                  .idx = i,
+               };
+            }
+         }
+         qsort(order, n, sizeof(*order), hk_sparse_entry_order_cmp);
+
+         bool disjoint = true;
+         for (unsigned i = 1; i < n; ++i) {
+            if (entries[order[i].idx].va_min <
+                entries[order[i - 1].idx].va_end) {
+               disjoint = false;
+               break;
+            }
+         }
+         use_sorted_order = disjoint;
+      }
+   }
+
+   util_dynarray_clear(&batch->binds);
+   struct drm_asahi_gem_bind_op *dst =
+      util_dynarray_grow(&batch->binds, struct drm_asahi_gem_bind_op, total);
+   if (!dst) {
+      if (order && order != stack_order)
+         free(order);
+      *op_count_out = 0;
+      return NULL;
+   }
+
+   unsigned out = 0;
+   if (use_sorted_order) {
+      for (unsigned i = 0; i < active_entries; ++i) {
+         const struct hk_sparse_batch_entry *e = &entries[order[i].idx];
+         memcpy(dst + out, rw_ops + e->rw_op_start,
+                e->rw_op_count * sizeof(*dst));
+         out += e->rw_op_count;
+      }
+      if (ro_count > 0) {
+         for (unsigned i = 0; i < active_entries; ++i) {
+            const struct hk_sparse_batch_entry *e = &entries[order[i].idx];
+            if (e->ro_op_count > 0) {
+               memcpy(dst + out, ro_ops + e->ro_op_start,
+                      e->ro_op_count * sizeof(*dst));
+               out += e->ro_op_count;
+            }
+         }
+      }
+   } else {
+      if (rw_count > 0) {
+         memcpy(dst + out, rw_ops, rw_count * sizeof(*dst));
+         out += rw_count;
+      }
+      if (ro_count > 0) {
+         memcpy(dst + out, ro_ops, ro_count * sizeof(*dst));
+         out += ro_count;
+      }
+   }
+   assert(out == total);
+
+   if (order && order != stack_order)
+      free(order);
+   return dst;
+}
+
+static VkResult
+hk_sparse_batch_flush(struct hk_sparse_batch *batch, bool *sstt_updated)
+{
+   struct hk_device *dev = batch->dev;
+   struct hk_sparse_batch_entry *entries = batch->entries.data;
+   const unsigned entry_count = util_dynarray_num_elements(
+      &batch->entries, struct hk_sparse_batch_entry);
+   const unsigned raw_total =
+      util_dynarray_num_elements(&batch->rw_binds,
+                                 struct drm_asahi_gem_bind_op) +
+      util_dynarray_num_elements(&batch->ro_binds,
+                                 struct drm_asahi_gem_bind_op);
+
+   VkResult result = VK_SUCCESS;
+   bool kernel_bound = (raw_total == 0);
+   bool batch_sstt_updated = false;
+
+   if (raw_total > 0) {
+      unsigned op_count = 0;
+      struct drm_asahi_gem_bind_op *submit_ops =
+         hk_sparse_batch_prepare_binds(batch, &op_count);
+      if (!submit_ops) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       } else {
-         b->kernel_bound = true;
-         b->result = hk_sparse_buffer_map_commit(b);
-         if (b->result == VK_SUCCESS)
-            hk_sparse_image_map_commit(b);
-      }
+         const struct hk_sparse_alias_bind_op *alias_ops =
+            batch->alias_ops.data;
+         for (unsigned i = 0; i < entry_count; ++i) {
+            struct hk_sparse_batch_entry *e = &entries[i];
+            if (e->alias_table && e->alias_op_count > 0) {
+               hk_sparse_alias_bind_ops(dev, e->alias_table, e->va->size_B,
+                                        alias_ops + e->alias_op_start,
+                                        e->alias_op_count, e->image,
+                                        &e->deferred_alias_drop);
+            }
+         }
 
-      if (b->alias_table) {
-         if (b->result == VK_SUCCESS) {
-            if (deferred_alias_drop)
-               hk_sparse_alias_commit_drop(b->dev);
+         /* Submit all coalesced, VA-ordered VM_BIND ops across every resource
+          * in this sparse batch via one bo_bind() call so the kernel amortizes
+          * Vm::inner locking, page-table preparation, break-before-make TLBI,
+          * and post-batch TLBI across the whole vkQueueBindSparse() batch. */
+         perf_debug_dev(&dev->dev, "Sparse bind batch: %u ops (%u bytes)",
+                        op_count,
+                        (unsigned)(op_count * sizeof(*submit_ops)));
+
+         int ret = dev->dev.ops.bo_bind(&dev->dev, submit_ops, op_count);
+         if (ret == AGX_BO_BIND_PARTIAL) {
+            /* The kernel mappings no longer match the sparse maps. */
+            result =
+               vk_device_set_lost(&dev->vk, "Partial sparse VM_BIND: %m");
+         } else if (ret) {
+            const int error = errno ? errno : EIO;
+            result = vk_errorf(dev,
+                               error == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                               : VK_ERROR_UNKNOWN,
+                               "Sparse VM_BIND batch failed: %s",
+                               strerror(error));
          } else {
-            hk_sparse_alias_mark_overflow(b->dev, deferred_alias_drop);
+            kernel_bound = true;
+            const struct drm_asahi_gem_bind_op *rw_ops = batch->rw_binds.data;
+            for (unsigned i = 0; i < entry_count; ++i) {
+               const struct hk_sparse_batch_entry *e = &entries[i];
+               if (e->buffer) {
+                  VkResult map_res = hk_sparse_buffer_map_commit_ops(
+                     dev, e->buffer, e->va, rw_ops + e->rw_op_start,
+                     e->rw_op_count);
+                  if (map_res != VK_SUCCESS && result == VK_SUCCESS)
+                     result = map_res;
+               } else if (e->image) {
+                  hk_sparse_image_map_commit_ops(
+                     dev, e->image, e->va, rw_ops + e->rw_op_start,
+                     e->rw_op_count, &batch_sstt_updated);
+               }
+            }
          }
       }
    }
 
-   util_dynarray_fini(&b->alias_ops);
-   util_dynarray_fini(&b->binds);
-   return b->result;
+   for (unsigned i = 0; i < entry_count; ++i) {
+      struct hk_sparse_batch_entry *e = &entries[i];
+      if (e->buffer && e->tracked) {
+         if (kernel_bound)
+            hk_sparse_alias_commit_buffer(dev, e->buffer, e->buffer_bind);
+         else
+            hk_sparse_alias_abort_buffer(dev, e->buffer, e->buffer_bind);
+      }
+      if (e->alias_table && e->alias_op_count > 0) {
+         if (kernel_bound) {
+            if (e->deferred_alias_drop)
+               hk_sparse_alias_commit_drop(dev);
+         } else {
+            hk_sparse_alias_mark_overflow(dev, e->deferred_alias_drop);
+         }
+      }
+   }
+
+   hk_sparse_batch_unlock_buffers(batch);
+
+   const bool ro_shadow_began = batch->any_ro_shadow_began;
+   batch->any_ro_shadow_began = false;
+   util_dynarray_clear(&batch->entries);
+   util_dynarray_clear(&batch->raw_ops);
+   util_dynarray_clear(&batch->alias_ops);
+   util_dynarray_clear(&batch->binds);
+   util_dynarray_clear(&batch->ro_binds);
+   util_dynarray_clear(&batch->rw_binds);
+
+   if (ro_shadow_began)
+      hk_device_ro_shadow_began(dev);
+   if (result == VK_SUCCESS && batch_sstt_updated && sstt_updated)
+      *sstt_updated = true;
+   return result;
 }
 
 static void
@@ -3632,7 +4123,7 @@ hk_add_bind(struct hk_bind_builder *b, struct hk_device_memory *mem,
    }
 
    /* Otherwise, flush the previous bind and replace with the new one */
-   hk_flush_bind(b);
+   hk_flush_raw_bind(b);
    b->mem = mem;
    b->resourceOffset = resourceOffset;
    b->size = size;
@@ -3687,33 +4178,32 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
 }
 
 static VkResult
-hk_sparse_buffer_bind_memory(struct hk_device *device,
-                             const VkSparseBufferMemoryBindInfo *bind)
+hk_sparse_batch_add_buffer(struct hk_sparse_batch *batch,
+                           const VkSparseBufferMemoryBindInfo *bind)
 {
+   struct hk_device *device = batch->dev;
    VK_FROM_HANDLE(hk_buffer, buffer, bind->buffer);
    const bool lock_ro = buffer->ro_shadow_lock_init;
-   if (lock_ro)
-      simple_mtx_lock(&buffer->ro_shadow_lock);
 
-   bool ro_shadow_began = false;
    bool tracked = buffer->sparse_alias_tracked;
    if (tracked) {
       if (!hk_sparse_alias_prepare_buffer(device, buffer, bind)) {
          if (lock_ro && !__atomic_load_n(&buffer->ro_shadow_active,
                                          __ATOMIC_RELAXED)) {
+            bool ro_shadow_began = false;
             VkResult prom = hk_buffer_ensure_ro_shadow_locked(
                device, buffer, &ro_shadow_began);
-            if (prom != VK_SUCCESS) {
-               simple_mtx_unlock(&buffer->ro_shadow_lock);
+            if (ro_shadow_began)
+               batch->any_ro_shadow_began = true;
+            if (prom != VK_SUCCESS)
                return prom;
-            }
          }
          tracked = false;
       }
    }
 
    struct hk_bind_builder b =
-      hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL, NULL);
+      hk_bind_builder(batch, buffer->va, buffer, NULL, NULL);
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *cur_mem = NULL;
@@ -3728,27 +4218,33 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
                   bind->pBinds[i].size, bind->pBinds[i].memoryOffset);
    }
 
-   VkResult result = hk_bind_builder_finish(&b);
+   hk_bind_builder_commit_to_batch(&b, bind, tracked);
+   return VK_SUCCESS;
+}
 
-   if (tracked) {
-      if (b.kernel_bound)
-         hk_sparse_alias_commit_buffer(device, buffer, bind);
-      else
-         hk_sparse_alias_abort_buffer(device, buffer, bind);
-   }
+static UNUSED VkResult
+hk_sparse_buffer_bind_memory(struct hk_device *device,
+                             const VkSparseBufferMemoryBindInfo *bind)
+{
+   struct hk_sparse_batch batch;
+   hk_sparse_batch_init(&batch, device);
+   hk_sparse_batch_lock_buffers(&batch, bind, 1);
 
-   if (lock_ro)
-      simple_mtx_unlock(&buffer->ro_shadow_lock);
-   if (ro_shadow_began)
-      hk_device_ro_shadow_began(device);
+   VkResult result = hk_sparse_batch_add_buffer(&batch, bind);
+   if (result != VK_SUCCESS)
+      hk_sparse_batch_abort(&batch);
+   else
+      result = hk_sparse_batch_flush(&batch, NULL);
+
+   hk_sparse_batch_fini(&batch);
    return result;
 }
 
-static VkResult
-hk_sparse_image_opaque_bind_memory_ex(
-   struct hk_device *device, const VkSparseImageOpaqueMemoryBindInfo *bind,
-   bool *sstt_updated)
+static void
+hk_sparse_batch_add_image_opaque(
+   struct hk_sparse_batch *batch, const VkSparseImageOpaqueMemoryBindInfo *bind)
 {
+   struct hk_device *device = batch->dev;
    VK_FROM_HANDLE(hk_image, image, bind->image);
 
    for (unsigned p = 0; p < image->plane_count; ++p) {
@@ -3757,7 +4253,7 @@ hk_sparse_image_opaque_bind_memory_ex(
       const uint64_t plane_end = plane_start + plane->va->size_B;
 
       struct hk_bind_builder b = hk_bind_builder(
-         device, &image->vk.base, plane->va, NULL, image,
+         batch, plane->va, NULL, image,
          plane->sparse_alias_tracked ? &plane->sparse_va_table : NULL);
 
       for (uint32_t i = 0; i < bind->bindCount; ++i) {
@@ -3816,14 +4312,21 @@ hk_sparse_image_opaque_bind_memory_ex(
                      bind->pBinds[i].memoryOffset + (start - resourceOffset));
       }
 
-      VkResult result = hk_bind_builder_finish(&b);
-      if (result != VK_SUCCESS)
-         return result;
-      if (b.sstt_updated && sstt_updated)
-         *sstt_updated = true;
+      hk_bind_builder_commit_to_batch(&b, NULL, false);
    }
+}
 
-   return VK_SUCCESS;
+static UNUSED VkResult
+hk_sparse_image_opaque_bind_memory_ex(
+   struct hk_device *device, const VkSparseImageOpaqueMemoryBindInfo *bind,
+   bool *sstt_updated)
+{
+   struct hk_sparse_batch batch;
+   hk_sparse_batch_init(&batch, device);
+   hk_sparse_batch_add_image_opaque(&batch, bind);
+   VkResult result = hk_sparse_batch_flush(&batch, sstt_updated);
+   hk_sparse_batch_fini(&batch);
+   return result;
 }
 
 static UNUSED VkResult
@@ -3867,17 +4370,17 @@ bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
    hk_add_bind(b, mem, bo_offset_B, AIL_PAGESIZE, mem_offset_B);
 }
 
-static VkResult
-hk_sparse_image_bind_memory_ex(struct hk_device *device,
-                               const VkSparseImageMemoryBindInfo *bind,
-                               bool *sstt_updated)
+static void
+hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
+                          const VkSparseImageMemoryBindInfo *bind)
 {
+   struct hk_device *device = batch->dev;
    VK_FROM_HANDLE(hk_image, image, bind->image);
    struct ail_layout *layout = &image->planes[0].layout;
 
    struct hk_image_plane *plane = &image->planes[0];
    struct hk_bind_builder b = hk_bind_builder(
-      device, &image->vk.base, plane->va, NULL, image,
+      batch, plane->va, NULL, image,
       plane->sparse_alias_tracked ? &plane->sparse_va_table : NULL);
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
@@ -3927,9 +4430,19 @@ hk_sparse_image_bind_memory_ex(struct hk_device *device,
       }
    }
 
-   VkResult result = hk_bind_builder_finish(&b);
-   if (result == VK_SUCCESS && b.sstt_updated && sstt_updated)
-      *sstt_updated = true;
+   hk_bind_builder_commit_to_batch(&b, NULL, false);
+}
+
+static UNUSED VkResult
+hk_sparse_image_bind_memory_ex(struct hk_device *device,
+                               const VkSparseImageMemoryBindInfo *bind,
+                               bool *sstt_updated)
+{
+   struct hk_sparse_batch batch;
+   hk_sparse_batch_init(&batch, device);
+   hk_sparse_batch_add_image(&batch, bind);
+   VkResult result = hk_sparse_batch_flush(&batch, sstt_updated);
+   hk_sparse_batch_fini(&batch);
    return result;
 }
 
@@ -3938,6 +4451,59 @@ hk_sparse_image_bind_memory(struct hk_device *device,
                             const VkSparseImageMemoryBindInfo *bind)
 {
    return hk_sparse_image_bind_memory_ex(device, bind, NULL);
+}
+
+static uint32_t
+hk_sparse_buffer_unique_run_end(const VkSparseBufferMemoryBindInfo *binds,
+                                uint32_t start, uint32_t count)
+{
+   const uint32_t rem = count - start;
+   if (rem <= 1)
+      return count;
+
+   VkBuffer stack_ht[128] = {0};
+   VkBuffer *ht = stack_ht;
+   size_t cap = ARRAY_SIZE(stack_ht);
+
+   if (rem > ARRAY_SIZE(stack_ht) / 2) {
+      if (rem > (1u << 20))
+         return start + 1;
+      cap = (size_t)util_next_power_of_two64((uint64_t)rem * 2);
+      ht = calloc(cap, sizeof(*ht));
+      if (!ht)
+         return start + 1;
+   }
+
+   const size_t mask = cap - 1;
+   uint32_t end = start;
+   for (; end < count; ++end) {
+      const VkBuffer handle = binds[end].buffer;
+      if (handle == VK_NULL_HANDLE)
+         break;
+      uint64_t h = (uint64_t)(uintptr_t)handle;
+      h ^= h >> 33;
+      h *= UINT64_C(0xff51afd7ed558ccd);
+      h ^= h >> 33;
+      size_t slot = (size_t)h & mask;
+      bool dup = false;
+      for (;;) {
+         if (ht[slot] == VK_NULL_HANDLE) {
+            ht[slot] = handle;
+            break;
+         }
+         if (ht[slot] == handle) {
+            dup = true;
+            break;
+         }
+         slot = (slot + 1) & mask;
+      }
+      if (dup)
+         break;
+   }
+
+   if (ht != stack_ht)
+      free(ht);
+   return end > start ? end : start + 1;
 }
 
 static VkResult
@@ -4081,26 +4647,53 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
    }
 
    bool sstt_updated = false;
-   for (uint32_t i = 0; i < submission->buffer_bind_count; ++i) {
-      VkResult result =
-         hk_sparse_buffer_bind_memory(device, submission->buffer_binds + i);
-      if (result != VK_SUCCESS)
-         return result;
+   struct hk_sparse_batch batch;
+   hk_sparse_batch_init(&batch, device);
+
+   uint32_t buf_start = 0;
+   while (buf_start < submission->buffer_bind_count) {
+      const uint32_t buf_end = hk_sparse_buffer_unique_run_end(
+         submission->buffer_binds, buf_start, submission->buffer_bind_count);
+      const bool is_last_run = (buf_end == submission->buffer_bind_count);
+
+      hk_sparse_batch_lock_buffers(&batch,
+                                   submission->buffer_binds + buf_start,
+                                   buf_end - buf_start);
+
+      for (uint32_t i = buf_start; i < buf_end; ++i) {
+         VkResult result =
+            hk_sparse_batch_add_buffer(&batch, submission->buffer_binds + i);
+         if (result != VK_SUCCESS) {
+            hk_sparse_batch_abort(&batch);
+            hk_sparse_batch_fini(&batch);
+            return result;
+         }
+      }
+
+      if (!is_last_run) {
+         VkResult result = hk_sparse_batch_flush(&batch, &sstt_updated);
+         if (result != VK_SUCCESS) {
+            hk_sparse_batch_fini(&batch);
+            return result;
+         }
+      }
+
+      buf_start = buf_end;
    }
 
    for (uint32_t i = 0; i < submission->image_opaque_bind_count; ++i) {
-      VkResult result = hk_sparse_image_opaque_bind_memory_ex(
-         device, submission->image_opaque_binds + i, &sstt_updated);
-      if (result != VK_SUCCESS)
-         return result;
+      hk_sparse_batch_add_image_opaque(&batch,
+                                       submission->image_opaque_binds + i);
    }
 
    for (uint32_t i = 0; i < submission->image_bind_count; ++i) {
-      VkResult result = hk_sparse_image_bind_memory_ex(
-         device, submission->image_binds + i, &sstt_updated);
-      if (result != VK_SUCCESS)
-         return result;
+      hk_sparse_batch_add_image(&batch, submission->image_binds + i);
    }
+
+   VkResult result = hk_sparse_batch_flush(&batch, &sstt_updated);
+   hk_sparse_batch_fini(&batch);
+   if (result != VK_SUCCESS)
+      return result;
 
    if (sstt_updated_out)
       *sstt_updated_out = sstt_updated;
@@ -4113,6 +4706,97 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 {
    return hk_queue_submit_bind_sparse_memory_ex(device, NULL, submission, false,
                                                 NULL);
+}
+
+/* Wait for a sparse bind's input fences (if any) and execute the synchronous
+ * CPU-side VM_BIND batch + residency metadata updates before entering the
+ * queue-state critical section of hk_queue_submit(). When distinct logical
+ * queues share a backing kernel queue, vk_queue_submit_final() holds
+ * real_queue->lock across driver_submit(); releasing it across both the
+ * completion wait and the VM_BIND batch lets sibling logical queues on the
+ * same backing queue (for example Async Compute sharing a non-graphics kernel
+ * queue with Copy) keep submitting without stalling behind multi-millisecond
+ * sparse VM_BIND bursts.
+ */
+VkResult
+hk_queue_bind_sparse_for_submit(struct hk_device *device,
+                                struct hk_queue *queue,
+                                struct vk_queue_submit *submission,
+                                bool *inputs_waited_out,
+                                bool *bound_out,
+                                bool *sstt_updated_out)
+{
+   assert(submission->command_buffer_count == 0);
+   if (inputs_waited_out)
+      *inputs_waited_out = false;
+   if (bound_out)
+      *bound_out = false;
+   if (sstt_updated_out)
+      *sstt_updated_out = false;
+
+   const uint32_t sparse_wait_handle = queue->drm.sparse_wait_syncobj;
+   const uint64_t sparse_wait_point =
+      sparse_wait_handle ? queue->drm.sparse_wait_point : 0;
+   const bool has_waits = submission->wait_count > 0 || sparse_wait_point != 0;
+   const bool release_backing_lock =
+      queue->vk.real_queue != NULL && !queue->vk.internally_synchronized &&
+      !(device->dev.debug & AGX_DBG_1QUEUE);
+
+   if (!release_backing_lock) {
+      if (!has_waits)
+         return VK_SUCCESS;
+      VkResult wait_res = hk_queue_wait_sparse_bind_inputs_sync(
+         device, submission, sparse_wait_handle, sparse_wait_point);
+      if (wait_res == VK_SUCCESS) {
+         hk_queue_clear_waited_sparse_point(queue, sparse_wait_point);
+         if (inputs_waited_out)
+            *inputs_waited_out = true;
+      }
+      return wait_res;
+   }
+
+   simple_mtx_assert_locked(&queue->vk.lock);
+   simple_mtx_unlock(&queue->vk.lock);
+
+   VkResult result = VK_SUCCESS;
+   bool waited = false;
+   if (has_waits) {
+      result = hk_queue_wait_sparse_bind_inputs_sync(
+         device, submission, sparse_wait_handle, sparse_wait_point);
+      if (result == VK_SUCCESS)
+         waited = true;
+   }
+
+   bool sstt_updated = false;
+   bool bound = false;
+   if (result == VK_SUCCESS) {
+      if (vk_device_is_lost_no_report(&device->vk)) {
+         result = VK_ERROR_DEVICE_LOST;
+      } else if (unlikely(hk_device_lost_or_vm_error(device))) {
+         VkResult status = hk_check_status(&device->vk);
+         result = status != VK_SUCCESS
+                     ? status
+                     : vk_device_set_lost(&device->vk, "GPU VM error observed");
+      } else {
+         result = hk_queue_submit_bind_sparse_memory_ex(
+            device, NULL, submission, true, &sstt_updated);
+         if (result == VK_SUCCESS)
+            bound = true;
+      }
+   }
+
+   simple_mtx_lock(&queue->vk.lock);
+   if (waited)
+      hk_queue_clear_waited_sparse_point(queue, sparse_wait_point);
+   if (result == VK_SUCCESS) {
+      if (inputs_waited_out)
+         *inputs_waited_out = true;
+      if (bound_out)
+         *bound_out = bound;
+      if (sstt_updated_out)
+         *sstt_updated_out = sstt_updated;
+   }
+   return result;
 }
 
 /* The render stages (HK_RENDER_RQ_*) in which a command buffer runs ray
@@ -9017,10 +9701,14 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
 
    if (bound) {
       bool sstt_updated = false;
-      VkResult result = hk_queue_submit_bind_sparse_memory_ex(
-         dev, queue, submit, queue->sparse_inputs_waited, &sstt_updated);
-      if (result != VK_SUCCESS)
-         return result;
+      if (queue->sparse_bound_done) {
+         sstt_updated = queue->sparse_bound_sstt_updated;
+      } else {
+         VkResult result = hk_queue_submit_bind_sparse_memory_ex(
+            dev, queue, submit, queue->sparse_inputs_waited, &sstt_updated);
+         if (result != VK_SUCCESS)
+            return result;
+      }
 
       flush_sstt = agx_sparse_map_scheme(&dev->dev) && sstt_updated;
    }
@@ -20935,19 +21623,19 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                 submit->image_bind_count ||
                                 submit->image_opaque_bind_count;
    bool sparse_inputs_waited = false;
-   if (unlikely(has_sparse_bind) &&
-       (submit->wait_count > 0 ||
-        (queue->drm.sparse_wait_point != 0 &&
-         queue->drm.sparse_wait_syncobj != 0))) {
-      VkResult wait_res =
-         hk_queue_wait_sparse_bind_inputs_for_submit(dev, queue, submit);
-      if (wait_res != VK_SUCCESS) {
-         if (wait_res == VK_ERROR_DEVICE_LOST ||
-             wait_res == VK_ERROR_OUT_OF_HOST_MEMORY ||
-             wait_res == VK_ERROR_OUT_OF_DEVICE_MEMORY)
-            return wait_res;
+   bool sparse_bound_done = false;
+   bool sparse_bound_sstt_updated = false;
+   if (unlikely(has_sparse_bind)) {
+      VkResult bind_res = hk_queue_bind_sparse_for_submit(
+         dev, queue, submit, &sparse_inputs_waited, &sparse_bound_done,
+         &sparse_bound_sstt_updated);
+      if (bind_res != VK_SUCCESS) {
+         if (bind_res == VK_ERROR_DEVICE_LOST ||
+             bind_res == VK_ERROR_OUT_OF_HOST_MEMORY ||
+             bind_res == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            return bind_res;
          return vk_queue_set_lost(&queue->vk,
-                                  "Wait for sparse bind inputs failed");
+                                  "Sparse bind submission failed");
       }
       if (vk_device_is_lost_no_report(&dev->vk))
          return VK_ERROR_DEVICE_LOST;
@@ -20957,7 +21645,6 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             return status;
          return vk_device_set_lost(&dev->vk, "GPU VM error observed");
       }
-      sparse_inputs_waited = true;
    }
 
    /* Submitting a command buffer whose recording failed is invalid usage,
@@ -21146,6 +21833,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->cover_pending = pending_copies;
    queue->force_full_agx2_barriers = force_full_agx2_barriers;
    queue->sparse_inputs_waited = sparse_inputs_waited;
+   queue->sparse_bound_done = sparse_bound_done;
+   queue->sparse_bound_sstt_updated = sparse_bound_sstt_updated;
    queue->drm.last_submit_ext_wait_tracked = false;
    queue->drm.last_submit_ext_wait_uncovered = false;
    queue->drm.last_submit_ext_wait_point = 0;
@@ -21162,6 +21851,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
    queue->sparse_inputs_waited = false;
+   queue->sparse_bound_done = false;
+   queue->sparse_bound_sstt_updated = false;
    queue->force_full_agx2_barriers = false;
    queue->cover_pending = NULL;
    queue->cover_submit = NULL;
