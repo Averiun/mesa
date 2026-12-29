@@ -177,8 +177,8 @@ hk_cmd_slab_is_gpu_only(enum hk_cmd_slab_class class)
 }
 
 static struct hk_vdm_slab *
-hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
-                          uint64_t min_size)
+hk_device_create_vdm_slab_unlocked(struct hk_device *dev,
+                                   enum hk_cmd_slab_class class, uint32_t size)
 {
    static const char *const labels[HK_CMD_SLAB_COUNT] = {
       [HK_CMD_SLAB_VDM] = "VDM command slab",
@@ -199,7 +199,7 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       (!gpu_only && hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                          : 0);
 
-   if (min_size > HK_CMD_SLAB_MAX_SIZE)
+   if (!size || size > HK_CMD_SLAB_MAX_SIZE)
       return NULL;
 
    struct hk_vdm_slab *slab =
@@ -208,10 +208,6 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    if (!slab)
       return NULL;
 
-   uint32_t size = dev->vdm.next_size[class] ?: HK_CMD_BO_SIZE;
-   while (size < min_size && size < HK_CMD_SLAB_MAX_SIZE)
-      size = MIN2(size * 2, HK_CMD_SLAB_MAX_SIZE);
-   dev->vdm.next_size[class] = MIN2(size * 2, HK_CMD_SLAB_MAX_SIZE);
    slab->bo = agx_bo_create(&dev->dev, size, 0, flags, labels[class]);
    if (!slab->bo) {
       vk_free(&dev->vk.alloc, slab);
@@ -262,7 +258,6 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    slab->class = class;
    util_vma_heap_init(&slab->heap, slab->bo->va->addr, slab->bo->size);
    slab->heap.alloc_high = false;
-   list_addtail(&slab->link, &dev->vdm.slabs[class]);
 
    return slab;
 }
@@ -294,6 +289,10 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
     * any other, and the heap walks all of them for each allocation. */
    assert(size % alignment == 0);
 
+   struct hk_vdm_allocation *lease = calloc(1, sizeof(*lease));
+   if (!lease)
+      return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
+
    simple_mtx_lock(&dev->vdm.lock);
    uint64_t addr = 0;
    struct hk_vdm_slab *owner = NULL;
@@ -309,24 +308,30 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
    }
 
    if (!owner) {
-      owner = hk_device_create_vdm_slab(dev, class, size);
+      /* Create the backing BO, CPU map, and any VDM alias mapping outside
+       * dev->vdm.lock so BO allocation and VM_BIND ioctls never stall other
+       * command-recording threads behind sparse binds or kernel Vm::inner. */
+      uint32_t slab_size = dev->vdm.next_size[class] ?: HK_CMD_BO_SIZE;
+      while (slab_size < size && slab_size < HK_CMD_SLAB_MAX_SIZE)
+         slab_size = MIN2(slab_size * 2, HK_CMD_SLAB_MAX_SIZE);
+      dev->vdm.next_size[class] = MIN2(slab_size * 2, HK_CMD_SLAB_MAX_SIZE);
+      simple_mtx_unlock(&dev->vdm.lock);
+
+      owner = hk_device_create_vdm_slab_unlocked(dev, class, slab_size);
       if (!owner) {
-         simple_mtx_unlock(&dev->vdm.lock);
+         free(lease);
          return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
 
       addr = util_vma_heap_alloc(&owner->heap, size, alignment);
       if (!addr) {
-         simple_mtx_unlock(&dev->vdm.lock);
+         hk_vdm_slab_destroy(dev, owner);
+         free(lease);
          return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
-   }
 
-   struct hk_vdm_allocation *lease = calloc(1, sizeof(*lease));
-   if (!lease) {
-      util_vma_heap_free(&owner->heap, addr, size);
-      simple_mtx_unlock(&dev->vdm.lock);
-      return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
+      simple_mtx_lock(&dev->vdm.lock);
+      list_addtail(&owner->link, &dev->vdm.slabs[class]);
    }
 
    owner->spans++;
@@ -626,17 +631,20 @@ hk_cmd_gpu_abort(struct hk_cmd_buffer *cmd, struct hk_cmd_gpu_build *build)
 
 static void
 hk_device_free_span_locked(struct hk_device *dev,
-                           struct hk_vdm_allocation *allocation)
+                           struct hk_vdm_allocation *allocation,
+                           struct list_head *destroy_slabs)
 {
    struct hk_vdm_slab *slab = allocation->slab;
    util_vma_heap_free(&slab->heap, allocation->addr, allocation->size);
    list_move_to(&slab->link, &dev->vdm.slabs[slab->class]);
    /* An idle slab is kept only if it is the sole one with room, so that a
     * recording that frees its last span and starts again does not rebuild it,
-    * and a burst of one-shot recordings gives its memory back. */
+    * and a burst of one-shot recordings gives its memory back. Collect
+    * unlinked slabs and destroy them outside dev->vdm.lock so unbind/unref
+    * ioctls never stall concurrent span allocations. */
    if (!--slab->spans && !list_is_singular(&dev->vdm.slabs[slab->class])) {
       list_del(&slab->link);
-      hk_vdm_slab_destroy(dev, slab);
+      list_addtail(&slab->link, destroy_slabs);
    }
 }
 
@@ -646,10 +654,18 @@ hk_device_free_span_list(struct hk_device *dev, struct list_head *spans)
    if (list_is_empty(spans))
       return;
 
+   struct list_head destroy_slabs;
+   list_inithead(&destroy_slabs);
+
    simple_mtx_lock(&dev->vdm.lock);
    list_for_each_entry(struct hk_vdm_allocation, allocation, spans, link)
-      hk_device_free_span_locked(dev, allocation);
+      hk_device_free_span_locked(dev, allocation, &destroy_slabs);
    simple_mtx_unlock(&dev->vdm.lock);
+
+   list_for_each_entry_safe(struct hk_vdm_slab, slab, &destroy_slabs, link) {
+      list_del(&slab->link);
+      hk_vdm_slab_destroy(dev, slab);
+   }
 
    list_for_each_entry_safe(struct hk_vdm_allocation, allocation, spans, link) {
       list_del(&allocation->link);
@@ -663,9 +679,17 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
    if (!allocation)
       return;
 
+   struct list_head destroy_slabs;
+   list_inithead(&destroy_slabs);
+
    simple_mtx_lock(&dev->vdm.lock);
-   hk_device_free_span_locked(dev, allocation);
+   hk_device_free_span_locked(dev, allocation, &destroy_slabs);
    simple_mtx_unlock(&dev->vdm.lock);
+
+   list_for_each_entry_safe(struct hk_vdm_slab, slab, &destroy_slabs, link) {
+      list_del(&slab->link);
+      hk_vdm_slab_destroy(dev, slab);
+   }
    free(allocation);
 }
 
