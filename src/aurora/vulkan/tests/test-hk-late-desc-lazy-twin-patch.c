@@ -2866,6 +2866,67 @@ check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
    check_disjoint_ranges(loads);
 }
 
+/* Record what a draw with `fs` needs to get its linked fragment program, to
+ * `rt_count` RGBA32F targets of `samples` samples. An inline epilog has no
+ * blend constants, so it blends only on request and by one and one. */
+static struct hk_linked_shader *
+link_to_rgba32f_targets(struct patch_fixture *f, struct hk_image_view *rt,
+                        struct hk_api_shader *vs_api,
+                        struct hk_api_shader *fs_api, unsigned rt_count,
+                        unsigned samples, bool blend_inline,
+                        struct hk_fast_link_key_fs *fs_key)
+{
+   struct hk_shader *fs = hk_fs_variant(fs_api, samples);
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   rt->planes[0].emrt_pbe_valid = true;
+   rt->planes[0].emrt_read_heap_index = 1;
+   gfx->render.tilebuffer =
+      rgba32f_tilebuffer(f->dev.dev.chip, rt_count, samples);
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.color_att_count = rt_count;
+   const unsigned all_rts = BITFIELD_MASK(rt_count);
+   gfx->render.active_color_mask = all_rts;
+   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+   dyn->ms.rasterization_samples = samples;
+   dyn->ms.sample_mask = BITFIELD_MASK(samples);
+   dyn->cb.attachment_count = rt_count;
+   dyn->cb.color_write_enables = all_rts;
+   for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
+      dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
+   const bool inline_samples = fs->info.fs.m5_inline_sample_shading;
+   for (unsigned i = 0; i < rt_count; ++i) {
+      gfx->render.color_att[i].iview = rt;
+      gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
+         .blend_enable = !inline_samples || blend_inline,
+         .src_color_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .src_alpha_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .write_mask = 0xf,
+      };
+   }
+
+   /* Record the fragment program as a draw does. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   CHECK(hk_fill_fast_link_key_fs(
+      &f->cmd, fs, &vs_api->variants[HK_VS_VARIANT_HW], fs_key, true));
+   struct hk_linked_shader *linked_fs = hk_get_fast_linked(&f->dev, fs, fs_key);
+   CHECK(linked_fs);
+   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
+   gfx->fast_link_fs.key = *fs_key;
+   gfx->fast_link_fs.valid = true;
+   return linked_fs;
+}
+
 /* Draw a late-bound texture to RGBA32F targets with an epilog that has uniforms
  * of its own, then need the emulating twin at submit. */
 static void
@@ -2903,59 +2964,13 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    CHECK(fs->info.fs.m5_inline_sample_shading == inline_samples);
 
    struct hk_graphics_state *gfx = &f->cmd.state.gfx;
-   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
    struct hk_image_view *rt = calloc(1, sizeof(*rt));
    CHECK(rt);
-   rt->planes[0].emrt_pbe_valid = true;
-   rt->planes[0].emrt_read_heap_index = 1;
-   gfx->render.tilebuffer = rgba32f_tilebuffer(chip, rt_count, samples);
-   gfx->render.g17p_rt0_layout_supported = true;
-   gfx->render.color_att_count = rt_count;
-   const unsigned all_rts = BITFIELD_MASK(rt_count);
-   gfx->render.active_color_mask = all_rts;
-   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
-   CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
-   dyn->ms.rasterization_samples = samples;
-   const unsigned all_samples = BITFIELD_MASK(samples);
-   dyn->ms.sample_mask = all_samples;
-   dyn->cb.attachment_count = rt_count;
-   dyn->cb.color_write_enables = all_rts;
-   for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
-      dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
-   for (unsigned i = 0; i < rt_count; ++i) {
-      gfx->render.color_att[i].iview = rt;
-      gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
-      dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
-         /* An inline epilog has no blend constants. */
-         .blend_enable = !inline_samples,
-         .src_color_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
-         .src_alpha_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
-         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
-         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
-         .color_blend_op = VK_BLEND_OP_ADD,
-         .alpha_blend_op = VK_BLEND_OP_ADD,
-         .write_mask = 0xf,
-      };
-   }
-
-   /* Record the fragment program as a draw does. */
-   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
-   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
    struct hk_fast_link_key_fs fs_key;
-   CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs,
-                                  &vs_api->variants[HK_VS_VARIANT_HW], &fs_key,
-                                  true));
+   struct hk_linked_shader *linked_fs = link_to_rgba32f_targets(
+      f, rt, vs_api, fs_api, rt_count, samples, false, &fs_key);
+   CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
    CHECK(fs_key.epilog.native_spills == spills);
-   struct hk_linked_shader *linked_fs =
-      hk_get_fast_linked(&f->dev, fs, &fs_key);
-   CHECK(linked_fs);
-   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
-   gfx->fast_link_fs.key = fs_key;
-   gfx->fast_link_fs.valid = true;
    gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
    gfx->descriptors.buffer_active = BITFIELD_BIT(0);
    hk_root_mark_dirty(&gfx->descriptors);
