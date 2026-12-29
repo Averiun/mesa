@@ -1883,6 +1883,78 @@ agx_block_runs_once(nir_function_impl *impl, nir_block *block)
    return block->cf_node.parent == &impl->cf_node;
 }
 
+struct movable_read_state {
+   nir_function_impl *impl;
+   struct set *checked;
+};
+
+/* Whether an instruction and all it is computed from may run at the start of
+ * the shader. Tile loads may not be reordered. */
+static bool
+movable_read_source(nir_src *src, void *data)
+{
+   struct movable_read_state *state = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (_mesa_set_search(state->checked, instr))
+      return true;
+
+   if (!agx_block_runs_once(state->impl, instr->block))
+      return false;
+   if (instr->type == nir_instr_type_intrinsic) {
+      if (!nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr)))
+         return false;
+   } else if (instr->type != nir_instr_type_load_const &&
+              instr->type != nir_instr_type_undef &&
+              instr->type != nir_instr_type_alu &&
+              instr->type != nir_instr_type_tex) {
+      return false;
+   }
+   if (!nir_foreach_src(instr, movable_read_source, state))
+      return false;
+
+   _mesa_set_add(state->checked, instr);
+   return true;
+}
+
+/* Move all texture reads with their sources in order if they can all move. */
+static void
+move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
+{
+   /* A read may see what the shader itself writes to memory. */
+   const shader_info *info = &impl->function->shader->info;
+   if (info->writes_memory)
+      return;
+
+   /* Keep texture reads inside the application's interlock. */
+   if (info->fs.pixel_interlock_ordered || info->fs.pixel_interlock_unordered ||
+       info->fs.sample_interlock_ordered || info->fs.sample_interlock_unordered)
+      return;
+
+   struct movable_read_state state = {
+      .impl = impl,
+      .checked = _mesa_pointer_set_create(NULL),
+   };
+   struct util_dynarray reads;
+   util_dynarray_init(&reads, NULL);
+   bool movable = true;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (!movable || instr->type != nir_instr_type_tex)
+            continue;
+
+         movable = agx_block_runs_once(impl, block) &&
+                   nir_foreach_src(instr, movable_read_source, &state);
+         util_dynarray_append(&reads, instr);
+      }
+   }
+   if (movable) {
+      util_dynarray_foreach(&reads, nir_instr *, read)
+         move_with_sources(*read, move);
+   }
+   util_dynarray_fini(&reads);
+   _mesa_set_destroy(state.checked, NULL);
+}
+
 /*
  * Coalesce each sample's kill into one coverage update. Keep a complete,
  * disjoint depth-only sample set in its original order: native G17P fragments
@@ -1897,9 +1969,12 @@ agx_block_runs_once(nir_function_impl *impl, nir_block *block)
  * Only the AGX3B packer implements the interleaved form. On M5, finish every
  * sample's depth word before the first colour access
  * (agx_nir_hoist_m5_zs_writes).
+ *
+ * With `reads_first`, the shader may read the attachment it writes: its reads
+ * go ahead of every depth operation that moves here.
  */
 static bool
-hoist_zs_writes(nir_shader *shader, bool interleave_depth)
+hoist_zs_writes(nir_shader *shader, bool interleave_depth, bool reads_first)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_intrinsic_instr *kills[8];
@@ -1993,6 +2068,8 @@ hoist_zs_writes(nir_shader *shader, bool interleave_depth)
       .cursor = nir_before_impl(impl),
       .moved = _mesa_pointer_set_create(NULL),
    };
+   if (reads_first)
+      move_reads_first(impl, &state);
    nir_def *affected = NULL, *surviving = NULL;
    for (unsigned k = 0; k < kill_count; ++k) {
       nir_foreach_src(&kills[k]->instr, move_zs_source, &state);
@@ -2029,13 +2106,19 @@ hoist_zs_writes(nir_shader *shader, bool interleave_depth)
 bool
 agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
 {
-   return hoist_zs_writes(shader, true);
+   return hoist_zs_writes(shader, true, false);
+}
+
+bool
+agx_nir_hoist_m5_zs_writes_after_reads(nir_shader *shader)
+{
+   return hoist_zs_writes(shader, false, true);
 }
 
 bool
 agx_nir_hoist_m5_zs_writes(nir_shader *shader)
 {
-   return hoist_zs_writes(shader, false);
+   return hoist_zs_writes(shader, false, false);
 }
 
 /*

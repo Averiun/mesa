@@ -158,6 +158,26 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
    return VK_SUCCESS;
 }
 
+/* The fragment program that the draw-time link merged, while asked for. */
+static bool capture_merged_fs;
+static nir_shader *merged_fs;
+
+bool __real_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out);
+bool __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out);
+
+bool
+__wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                              struct agx_shader_part *out)
+{
+   if (capture_merged_fs && nir->info.stage == MESA_SHADER_FRAGMENT) {
+      CHECK(!merged_fs && key->fs.reads_own_zs);
+      merged_fs = nir_shader_clone(NULL, nir);
+   }
+   return __real_agx_compile_shader_nir(nir, key, out);
+}
+
 /* What the last generated vertex [0] and fragment [1] programs load. */
 static struct captured_ranges {
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -3030,6 +3050,125 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
                             8);
    }
 
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(rt);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* Write the texel of this sample, as a feedback loop reads its own depth. */
+static nir_shader *
+build_sample_fetch_fragment_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "feedback loop fs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, false, GLSL_TYPE_FLOAT),
+      "fs_attachment");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "col");
+   out->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *coord =
+      nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_def *texel =
+      nir_txf_ms(&b, coord, nir_load_sample_id(&b), .texture_deref = deref);
+   nir_store_var(&b, out, texel, 0xf);
+   return b.shader;
+}
+
+/* The program that M5 merges for eight shaded samples of six targets is one
+ * schedule for every sample, so all of them must read the attachment before
+ * any of them writes it, and no colour may be accessed before that. */
+static void
+test_m5_inline_feedback_loop_read_order(bool blend)
+{
+   const unsigned rt_count = 6, samples = 8;
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17S);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+   nir_shader *fs_nir =
+      use_uniform_constants(build_sample_fetch_fragment_shader());
+   fs_nir->info.fs.uses_sample_shading = true;
+   broadcast_colour(fs_nir, rt_count);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+   struct hk_api_shader *twin = hk_fbl_twin(&f->dev, fs_api);
+   CHECK(twin != NULL && twin != fs_api);
+   CHECK(hk_fs_build_sample_variant(&f->dev, twin, samples) == VK_SUCCESS);
+   CHECK(hk_fs_variant(twin, samples)->info.fs.m5_inline_sample_shading);
+
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   struct hk_fast_link_key_fs fs_key;
+   capture_merged_fs = true;
+   link_to_rgba32f_targets(f, rt, vs_api, twin, rt_count, samples, blend,
+                           &fs_key);
+   capture_merged_fs = false;
+
+   CHECK(merged_fs);
+   unsigned index = 0, reads = 0, writes = 0;
+   unsigned last_read = 0, first_write = 0, last_write = 0, first_colour = 0;
+   unsigned target_loads = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(merged_fs)) {
+      nir_foreach_instr(instr, block) {
+         ++index;
+         if (instr->type == nir_instr_type_tex) {
+            last_read = index;
+            reads++;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_store_zs_agx:
+            first_write = writes++ ? first_write : index;
+            last_write = index;
+            break;
+         case nir_intrinsic_bindless_image_load:
+            target_loads++;
+            FALLTHROUGH;
+         case nir_intrinsic_bindless_image_store:
+         case nir_intrinsic_load_local_pixel_agx:
+         case nir_intrinsic_store_local_pixel_agx:
+            first_colour = first_colour ? first_colour : index;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   fprintf(stderr,
+           "M5 merged feedback loop%s: %u reads, last at %u; %u depth writes "
+           "at %u..%u; %u target loads, first colour access at %u\n",
+           blend ? " with blending" : "", reads, last_read, writes, first_write,
+           last_write, target_loads, first_colour);
+   CHECK(reads == samples && writes == samples && first_colour);
+   /* Blending loads the spilled targets, and those loads stay where they are. */
+   CHECK(!target_loads == !blend);
+   CHECK(last_read < first_write);
+   CHECK(last_write < first_colour);
+
+   ralloc_free(merged_fs);
+   merged_fs = NULL;
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
    free(rt);
@@ -7036,6 +7175,8 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
+   test_m5_inline_feedback_loop_read_order(false);
+   test_m5_inline_feedback_loop_read_order(true);
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G15G);
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G16G);
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G17P);
