@@ -1852,18 +1852,25 @@ struct move_zs_state {
    struct set *moved;
 };
 
-static bool
-move_zs_source(nir_src *src, void *data)
+static bool move_zs_source(nir_src *src, void *data);
+
+/* Move `instr` to the cursor, behind everything it is computed from. */
+static void
+move_with_sources(nir_instr *instr, struct move_zs_state *state)
 {
-   struct move_zs_state *state = data;
-   nir_instr *instr = nir_def_instr(src->ssa);
    if (_mesa_set_search(state->moved, instr))
-      return true;
+      return;
 
    nir_foreach_src(instr, move_zs_source, state);
    nir_instr_move(state->cursor, instr);
    state->cursor = nir_after_instr(instr);
    _mesa_set_add(state->moved, instr);
+}
+
+static bool
+move_zs_source(nir_src *src, void *data)
+{
+   move_with_sources(nir_def_instr(src->ssa), data);
    return true;
 }
 
