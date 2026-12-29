@@ -3847,3 +3847,26 @@ TEST(G17PMsaaEpilog, FeedbackLoopReadThatCannotMoveKeepsDepthWritesInPlace)
    }
    glsl_type_singleton_decref();
 }
+
+TEST(G17PMsaaEpilog, M5MaskedDepthWritesPrecedeColour)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "M5 masked depth writes");
+   const unsigned api_mask = 0x03;
+   for (unsigned s = 0; s < 8; ++s) {
+      const unsigned covered = (1u << s) & api_mask;
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, covered, 16),
+                       nir_channel(&b, nir_load_frag_coord(&b), 2),
+                       nir_undef(&b, 1, 16), .base = 1);
+      if (covered)
+         equiv_test_store_pixel(&b, nir_imm_vec4(&b, 1, 0, 0, 1), 0, 0);
+   }
+
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes(b.shader));
+   nir_validate_shader(b.shader, "masked depth before colour");
+   const FeedbackOrder o = feedback_order(b.shader);
+   EXPECT_LT(o.last_depth, o.first_colour);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}

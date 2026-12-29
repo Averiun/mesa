@@ -21515,7 +21515,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       if (shader->g17p_mono_key.fs.reads_own_zs) {
          NIR_PASS(_, nir, agx_nir_hoist_m5_zs_writes_after_reads);
       } else {
-         NIR_PASS(_, nir, agx_nir_hoist_g17p_zs_writes);
+         NIR_PASS(_, nir, agx_nir_hoist_m5_zs_writes);
       }
       NIR_PASS(_, nir, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
       nir->info.fs.uses_sample_shading = false;
