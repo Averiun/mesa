@@ -357,10 +357,14 @@ hk_dec_probe_10bit_ctrl(const struct hk_v4l2_ops *ops, int fd,
 }
 
 static bool
-hk_dec_find_media_path(const struct hk_v4l2_ops *ops, const char *bus_info,
+hk_dec_find_media_path(const struct hk_v4l2_ops *ops,
+                       const char *bus_info, size_t bus_info_cap,
                        char out_path[HK_V4L2_PATH_MAX])
 {
-   if (!bus_info || !bus_info[0])
+   if (!bus_info || !bus_info_cap)
+      return false;
+   const size_t bus_len = strnlen(bus_info, bus_info_cap);
+   if (bus_len == 0)
       return false;
 
    for (int i = 0; i < 32; i++) {
@@ -372,11 +376,10 @@ hk_dec_find_media_path(const struct hk_v4l2_ops *ops, const char *bus_info,
 
       struct media_device_info minfo;
       memset(&minfo, 0, sizeof(minfo));
-      size_t bus_len = strlen(bus_info);
       bool match =
          hk_dec_xioctl(ops, mfd, MEDIA_IOC_DEVICE_INFO, &minfo) == 0 &&
          bus_len == strnlen((const char *)minfo.bus_info, sizeof(minfo.bus_info)) &&
-         strncmp((const char *)minfo.bus_info, bus_info, sizeof(minfo.bus_info)) == 0;
+         memcmp(minfo.bus_info, bus_info, bus_len) == 0;
       ops->close(ops->ctx, mfd);
       if (match) {
          snprintf(out_path, HK_V4L2_PATH_MAX, "%s", path);
@@ -442,7 +445,7 @@ hk_dec_probe_device(const struct hk_v4l2_ops *ops, const char *video_path,
             (int)sizeof(vcap.card), (const char *)vcap.card);
 
    if (!hk_dec_find_media_path(ops, (const char *)vcap.bus_info,
-                               probed.media_path)) {
+                               sizeof(vcap.bus_info), probed.media_path)) {
       ops->close(ops->ctx, fd);
       return false;
    }
@@ -3221,6 +3224,7 @@ hk_v4l2_dec_decode_vp9(
    struct hk_v4l2_dec_frame_out *out_frame)
 {
    if (!pic || !src_data || !src_size ||
+       !width || !height || width > 65536u || height > 65536u ||
        compressed_header_offset <= uncompressed_header_offset ||
        tiles_offset <= compressed_header_offset ||
        tiles_offset > src_size)

@@ -1744,10 +1744,13 @@ hk_video_query_write_result(struct hk_query_pool *pool, uint32_t query,
 static inline void
 hk_video_write_word(void *dst, uint32_t index, bool is_64, uint64_t val)
 {
-   if (is_64)
-      ((uint64_t *)dst)[index] = val;
-   else
-      ((uint32_t *)dst)[index] = (uint32_t)val;
+   uint8_t *out = (uint8_t *)dst;
+   if (is_64) {
+      memcpy(out + (size_t)index * sizeof(uint64_t), &val, sizeof(val));
+   } else {
+      uint32_t v32 = (uint32_t)val;
+      memcpy(out + (size_t)index * sizeof(uint32_t), &v32, sizeof(v32));
+   }
 }
 
 bool
@@ -2053,7 +2056,8 @@ hk_video_try_dmabuf_encode(struct hk_device *dev,
    for (uint32_t p = 0; p < 2; p++) {
       const struct hk_image_plane *pl = &img->planes[p];
       if (pl->layout.tiling != AIL_TILING_LINEAR || pl->layout.compressed ||
-          pl->ax03.enabled || !pl->mem || !pl->mem->bo)
+          pl->layout.sample_count_sa != 1 || pl->ax03.enabled ||
+          !pl->mem || !pl->mem->bo)
          return false;
       if (!(pl->mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED)))
          return false;
@@ -2131,6 +2135,9 @@ hk_video_prepare_cpu_plane(const struct hk_image_plane *pl,
 {
    *scratch_out = NULL;
    if (!pl || !pl->mem || !width_el || !height_el || layer >= array_layers)
+      return -EINVAL;
+   if (pl->layout.sample_count_sa != 1 || pl->ax03.enabled ||
+       pl->layout.compressed)
       return -EINVAL;
 
    const uint8_t *base = hk_device_memory_copy_map(pl->mem);
@@ -2365,6 +2372,9 @@ hk_video_write_decoded_plane(const struct hk_image_plane *pl,
 {
    if (!pl || !pl->mem || !src || !row_bytes || !rows ||
        row_bytes > src_stride || layer >= array_layers)
+      return;
+   if (pl->layout.sample_count_sa != 1 || pl->ax03.enabled ||
+       pl->layout.compressed)
       return;
    uint8_t *base = hk_device_memory_copy_map(pl->mem);
    if (!base)
