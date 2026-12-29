@@ -25683,6 +25683,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       /* After DCE, use counts are right so we can run the optimizer. */
       AGX_PASS(ctx, agx_optimizer_backward);
       AGX_PASS(ctx, agx_optimizer_forward);
+      AGX_PASS(ctx, agx_opt_fold_shared_bias_scale);
       AGX_PASS(ctx, agx_opt_sink_cold_cmp);
       AGX_PASS(ctx, agx_opt_pack_bool_or_branch);
       AGX_PASS(ctx, agx_opt_compact_constants);
@@ -27239,17 +27240,48 @@ static bool
 agx_normflt_is_scale_255(agx_index idx, const bool *is_mov_imm,
                          const uint64_t *mov_imm_val, unsigned nalloc)
 {
-   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 ||
+   if (idx.type != AGX_INDEX_NORMAL ||
+       (idx.size != AGX_SIZE_32 && idx.size != AGX_SIZE_16) ||
        agx_channels(idx) != 1 || idx.value >= nalloc ||
        !is_mov_imm[idx.value])
       return false;
 
-   float f = uif((uint32_t)mov_imm_val[idx.value]);
+   float f = idx.size == AGX_SIZE_16
+                ? _mesa_half_to_float((uint16_t)mov_imm_val[idx.value])
+                : uif((uint32_t)mov_imm_val[idx.value]);
    if (idx.abs)
       f = fabsf(f);
    if (idx.neg)
       f = -f;
    return f == 255.0f;
+}
+
+static bool
+agx_normflt_imm_bias_f32(agx_index idx, bool is_f16, const bool *is_mov_imm,
+                         const uint64_t *mov_imm_val, unsigned nalloc,
+                         float *out_bias)
+{
+   float f;
+   if (idx.type == AGX_INDEX_IMMEDIATE && idx.value <= UINT8_MAX) {
+      f = agx_minifloat_decode(idx.value);
+   } else if (idx.type == AGX_INDEX_NORMAL && agx_channels(idx) == 1 &&
+              idx.size == (is_f16 ? AGX_SIZE_16 : AGX_SIZE_32) &&
+              idx.value < nalloc && is_mov_imm[idx.value]) {
+      f = is_f16 ? _mesa_half_to_float((uint16_t)mov_imm_val[idx.value])
+                 : uif((uint32_t)mov_imm_val[idx.value]);
+   } else {
+      return false;
+   }
+
+   if (idx.abs)
+      f = fabsf(f);
+   if (idx.neg)
+      f = -f;
+   if (!isfinite(f) || f == 0.0f || fabsf(f) > 1024.0f)
+      return false;
+
+   *out_bias = f;
+   return true;
 }
 
 /* Whether a scale operand is provably bounded well below FLT_MAX / 255.0f so
@@ -27341,6 +27373,11 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
    bool *is_normflt_lane = rzalloc_array(memctx, bool, nalloc);
    agx_instr **scale_mul = rzalloc_array(memctx, agx_instr *, nalloc);
    agx_index *scale_lane = rzalloc_array(memctx, agx_index, nalloc);
+   agx_instr **bias_add = rzalloc_array(memctx, agx_instr *, nalloc);
+   agx_block **bias_blk = rzalloc_array(memctx, agx_block *, nalloc);
+   float *bias_const = rzalloc_array(memctx, float, nalloc);
+   agx_instr **bias_mul255 = rzalloc_array(memctx, agx_instr *, nalloc);
+   agx_index *bias_lane = rzalloc_array(memctx, agx_index, nalloc);
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -27399,8 +27436,10 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
          if (I->op != AGX_OPCODE_FMUL || I->saturate || I->no_contraction ||
              I->no_reassoc || I->round_toward_zero || I->nr_dests != 1 ||
              I->nr_srcs != 2 || I->dest[0].type != AGX_INDEX_NORMAL ||
-             I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
-             I->dest[0].value >= nalloc || uses[I->dest[0].value] != 1)
+             (I->dest[0].size != AGX_SIZE_32 &&
+              I->dest[0].size != AGX_SIZE_16) ||
+             agx_channels(I->dest[0]) != 1 || I->dest[0].value >= nalloc ||
+             uses[I->dest[0].value] != 1)
             continue;
 
          for (unsigned s = 0; s < 2; ++s) {
@@ -27423,6 +27462,50 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
       return;
    }
 
+   /* Also match single-use biased lanes on G18G (`emit_agx3d`):
+    * `hadd/fadd(fmul(lane, 255), bias)` (e.g. Q4_0 `(q - 8) * d` and Q6_K
+    * `(q - 32) * (d * sc)`) so a shared scale `d` collapses 3 ops/lane to
+    * `ffma(lane, d * 255, d * bias)` while leaving AGX3B and M5 untouched. */
+   bool any_bias_add = false;
+   if (ctx->key->dev.emit_agx3d) {
+      agx_foreach_block(ctx, block) {
+         agx_foreach_instr_in_block(block, I) {
+            if ((I->op != AGX_OPCODE_HADD && I->op != AGX_OPCODE_FADD) ||
+                I->saturate || I->no_contraction || I->no_reassoc ||
+                I->round_toward_zero || I->nr_dests != 1 || I->nr_srcs != 2 ||
+                I->dest[0].type != AGX_INDEX_NORMAL ||
+                agx_channels(I->dest[0]) != 1 || I->dest[0].value >= nalloc ||
+                uses[I->dest[0].value] != 1)
+               continue;
+
+            const bool is_f16 = I->op == AGX_OPCODE_HADD;
+            if (I->dest[0].size != (is_f16 ? AGX_SIZE_16 : AGX_SIZE_32))
+               continue;
+
+            for (unsigned s = 0; s < 2; ++s) {
+               const agx_index x = I->src[s];
+               const agx_index c = I->src[1 - s];
+               float bias = 0.0f;
+               if (x.type == AGX_INDEX_NORMAL && agx_channels(x) == 1 &&
+                   x.size == (is_f16 ? AGX_SIZE_16 : AGX_SIZE_32) &&
+                   !x.abs && !x.neg && x.value < nalloc &&
+                   scale_mul[x.value] &&
+                   agx_normflt_imm_bias_f32(c, is_f16, is_mov_imm, mov_imm_val,
+                                            nalloc, &bias)) {
+                  const unsigned dst = I->dest[0].value;
+                  bias_add[dst] = I;
+                  bias_blk[dst] = block;
+                  bias_const[dst] = bias;
+                  bias_mul255[dst] = scale_mul[x.value];
+                  bias_lane[dst] = scale_lane[x.value];
+                  any_bias_add = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+
    struct normflt_scale_use {
       agx_instr *consumer;
       agx_instr *mul255;
@@ -27435,11 +27518,27 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
       bool visited;
    };
 
+   struct normflt_bias_scale_use {
+      agx_instr *consumer;
+      agx_instr *bias_add;
+      agx_instr *mul255;
+      agx_index lane;
+      agx_index d_bare;
+      float bias;
+      uint32_t pos;
+      bool flip_sign;
+      bool narrows_f16;
+      bool visited;
+   };
+
    struct util_dynarray entries;
    util_dynarray_init(&entries, memctx);
+   struct util_dynarray bias_entries;
+   util_dynarray_init(&bias_entries, memctx);
 
    agx_foreach_block(ctx, block) {
       util_dynarray_clear(&entries);
+      util_dynarray_clear(&bias_entries);
       agx_index block_scale255 = agx_null();
       uint32_t block_scale255_pos = UINT32_MAX;
       uint32_t pos = 0;
@@ -27455,7 +27554,8 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
             continue;
          }
 
-         if ((I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_FMUL) ||
+         if ((I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_FMUL &&
+              I->op != AGX_OPCODE_HMUL) ||
              I->no_contraction || I->no_reassoc || I->round_toward_zero ||
              I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
              agx_channels(I->dest[0]) != 1 ||
@@ -27463,16 +27563,338 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
               I->dest[0].size != AGX_SIZE_16))
             continue;
 
+         bool matched_direct = false;
+         if (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FMUL) {
+            for (unsigned s = 0; s < 2; ++s) {
+               const agx_index x = I->src[s];
+               const agx_index d = I->src[1 - s];
+               if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+                   agx_channels(x) != 1 || x.value >= nalloc ||
+                   !scale_mul[x.value])
+                  continue;
+               if (d.type != AGX_INDEX_NORMAL || agx_channels(d) != 1 ||
+                   (d.size != AGX_SIZE_32 && d.size != AGX_SIZE_16) ||
+                   d.value >= nalloc || scale_mul[d.value])
+                  continue;
+
+               bool narrows_f16 = I->dest[0].size == AGX_SIZE_16;
+               if (!narrows_f16 && I->dest[0].value < nalloc &&
+                   uses[I->dest[0].value] == 1 && sole_use[I->dest[0].value] &&
+                   agx_normflt_is_fmov(sole_use[I->dest[0].value], AGX_SIZE_32,
+                                       AGX_SIZE_16))
+                  narrows_f16 = true;
+
+               agx_index d_bare = d;
+               d_bare.abs = false;
+               d_bare.neg = false;
+               d_bare.kill = false;
+
+               struct normflt_scale_use u = {
+                  .consumer = I,
+                  .mul255 = scale_mul[x.value],
+                  .lane = scale_lane[x.value],
+                  .d_bare = d_bare,
+                  .pos = pos,
+                  .x_slot = s,
+                  .d_slot = 1 - s,
+                  .narrows_f16 = narrows_f16,
+                  .visited = false,
+               };
+               util_dynarray_append(&entries, u);
+               matched_direct = true;
+               break;
+            }
+         }
+
+         if (!matched_direct && any_bias_add &&
+             (I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_FMUL)) {
+            for (unsigned s = 0; s < 2; ++s) {
+               const agx_index bsrc = I->src[s];
+               const agx_index d = I->src[1 - s];
+               if (bsrc.type != AGX_INDEX_NORMAL || agx_channels(bsrc) != 1 ||
+                   bsrc.abs || bsrc.value >= nalloc || !bias_add[bsrc.value] ||
+                   bias_blk[bsrc.value] != block)
+                  continue;
+               if (d.type != AGX_INDEX_NORMAL || agx_channels(d) != 1 ||
+                   (d.size != AGX_SIZE_32 && d.size != AGX_SIZE_16) ||
+                   d.abs || d.value >= nalloc || scale_mul[d.value] ||
+                   bias_add[d.value])
+                  continue;
+
+               bool narrows_f16 = I->dest[0].size == AGX_SIZE_16;
+               if (!narrows_f16 && I->dest[0].value < nalloc &&
+                   uses[I->dest[0].value] == 1 && sole_use[I->dest[0].value] &&
+                   agx_normflt_is_fmov(sole_use[I->dest[0].value], AGX_SIZE_32,
+                                       AGX_SIZE_16))
+                  narrows_f16 = true;
+
+               agx_index d_bare = d;
+               d_bare.abs = false;
+               d_bare.neg = false;
+               d_bare.kill = false;
+
+               struct normflt_bias_scale_use bu = {
+                  .consumer = I,
+                  .bias_add = bias_add[bsrc.value],
+                  .mul255 = bias_mul255[bsrc.value],
+                  .lane = bias_lane[bsrc.value],
+                  .d_bare = d_bare,
+                  .bias = bias_const[bsrc.value],
+                  .pos = pos,
+                  .flip_sign = bsrc.neg ^ d.neg,
+                  .narrows_f16 = narrows_f16,
+                  .visited = false,
+               };
+               util_dynarray_append(&bias_entries, bu);
+               break;
+            }
+         }
+      }
+
+      const unsigned nentries =
+         util_dynarray_num_elements(&entries, struct normflt_scale_use);
+      if (nentries >= 2) {
+         struct normflt_scale_use *arr = util_dynarray_begin(&entries);
+
+         for (unsigned i = 0; i < nentries; ++i) {
+            if (arr[i].visited)
+               continue;
+
+            const unsigned d_val = arr[i].d_bare.value;
+            unsigned count = 0;
+            bool all_narrow_f16 = true;
+            for (unsigned j = i; j < nentries; ++j) {
+               if (arr[j].visited || arr[j].d_bare.value != d_val)
+                  continue;
+               arr[j].visited = true;
+               count++;
+               all_narrow_f16 &= arr[j].narrows_f16;
+            }
+
+            if (count < 2)
+               continue;
+
+            if (!all_narrow_f16 &&
+                !agx_normflt_scale_bounded(arr[i].d_bare, def_instr, is_mov_imm,
+                                           mov_imm_val, nalloc, 1))
+               continue;
+
+            agx_builder b =
+               agx_init_builder(ctx, agx_before_instr(arr[i].consumer));
+            agx_index s255 =
+               (!agx_is_null(block_scale255) && block_scale255_pos < arr[i].pos)
+                  ? block_scale255
+                  : agx_mov_imm(&b, 32, fui(255.0f));
+            agx_index d255 = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmul_to(&b, d255, arr[i].d_bare, s255);
+
+            for (unsigned j = i; j < nentries; ++j) {
+               if (arr[j].d_bare.value != d_val)
+                  continue;
+               agx_instr *C = arr[j].consumer;
+               C->src[arr[j].d_slot] =
+                  agx_replace_index(C->src[arr[j].d_slot], d255);
+               C->src[arr[j].x_slot] =
+                  agx_replace_index(C->src[arr[j].x_slot], arr[j].lane);
+               agx_remove_instruction(arr[j].mul255);
+            }
+         }
+      }
+
+      const unsigned nbentries =
+         util_dynarray_num_elements(&bias_entries, struct normflt_bias_scale_use);
+      if (nbentries >= 2) {
+         struct normflt_bias_scale_use *barr =
+            util_dynarray_begin(&bias_entries);
+
+         for (unsigned i = 0; i < nbentries; ++i) {
+            if (barr[i].visited)
+               continue;
+
+            const unsigned d_val = barr[i].d_bare.value;
+            const uint32_t bias_bits = fui(barr[i].bias);
+            unsigned count = 0;
+            bool all_narrow_f16 = true;
+            for (unsigned j = i; j < nbentries; ++j) {
+               if (barr[j].visited || barr[j].d_bare.value != d_val ||
+                   fui(barr[j].bias) != bias_bits)
+                  continue;
+               barr[j].visited = true;
+               count++;
+               all_narrow_f16 &= barr[j].narrows_f16;
+            }
+
+            if (count < 2)
+               continue;
+
+            if (!all_narrow_f16 &&
+                !agx_normflt_scale_bounded(barr[i].d_bare, def_instr,
+                                           is_mov_imm, mov_imm_val, nalloc, 1))
+               continue;
+
+            agx_builder b =
+               agx_init_builder(ctx, agx_before_instr(barr[i].consumer));
+            agx_index s255 =
+               (!agx_is_null(block_scale255) && block_scale255_pos < barr[i].pos)
+                  ? block_scale255
+                  : agx_mov_imm(&b, 32, fui(255.0f));
+            agx_index d255 = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmul_to(&b, d255, barr[i].d_bare, s255);
+
+            agx_index bias_idx =
+               (agx_minifloat_exact(barr[i].bias) &&
+                barr[i].d_bare.size != AGX_SIZE_16)
+                  ? agx_immediate_f(barr[i].bias)
+                  : agx_mov_imm(&b, 32, bias_bits);
+            agx_index dbias = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmul_to(&b, dbias, barr[i].d_bare, bias_idx);
+
+            for (unsigned j = i; j < nbentries; ++j) {
+               if (barr[j].d_bare.value != d_val ||
+                   fui(barr[j].bias) != bias_bits)
+                  continue;
+               agx_instr *C = barr[j].consumer;
+               agx_builder bc = agx_init_builder(ctx, agx_before_instr(C));
+               agx_index d255_use = barr[j].flip_sign ? agx_neg(d255) : d255;
+               agx_index dbias_use = barr[j].flip_sign ? agx_neg(dbias) : dbias;
+               agx_instr *fma = agx_ffma_to(&bc, C->dest[0], barr[j].lane,
+                                            d255_use, dbias_use);
+               fma->saturate = C->saturate;
+               agx_remove_instruction(C);
+               agx_remove_instruction(barr[j].bias_add);
+               agx_remove_instruction(barr[j].mul255);
+            }
+         }
+      }
+   }
+
+   ralloc_free(memctx);
+}
+
+/* Fold shared-scale biased multiplies `(x_i + bias) * d -> ffma(x_i, d, d * bias)`
+ * when at least two non-exact `fmul`/`hmul` consumers in the same block share
+ * the same scale `d` and exact constant bias (e.g. Q5_0 `(q - 16.0) * d`). */
+void
+agx_opt_fold_shared_bias_scale(agx_context *ctx)
+{
+   if (ctx->is_preamble || !ctx->key->dev.emit_agx3d)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   const unsigned nalloc = MAX2(ctx->alloc, 1u);
+   agx_instr **def_instr = rzalloc_array(memctx, agx_instr *, nalloc);
+   uint32_t *uses = rzalloc_array(memctx, uint32_t, nalloc);
+   agx_instr **sole_use = rzalloc_array(memctx, agx_instr *, nalloc);
+   bool *is_mov_imm = rzalloc_array(memctx, bool, nalloc);
+   uint64_t *mov_imm_val = rzalloc_array(memctx, uint64_t, nalloc);
+   agx_instr **bias_add = rzalloc_array(memctx, agx_instr *, nalloc);
+   agx_block **bias_blk = rzalloc_array(memctx, agx_block *, nalloc);
+   agx_index *bias_x = rzalloc_array(memctx, agx_index, nalloc);
+   float *bias_const = rzalloc_array(memctx, float, nalloc);
+
+   bool any_fadd = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].value < nalloc) {
+            def_instr[I->dest[0].value] = I;
+            if (I->op == AGX_OPCODE_MOV_IMM) {
+               is_mov_imm[I->dest[0].value] = true;
+               mov_imm_val[I->dest[0].value] = I->imm;
+            }
+            if (I->op == AGX_OPCODE_FADD && !I->saturate &&
+                !I->no_contraction && !I->no_reassoc && !I->round_toward_zero)
+               any_fadd = true;
+         }
+         agx_foreach_ssa_src(I, s) {
+            const unsigned v = I->src[s].value;
+            if (v < nalloc) {
+               if (uses[v] == 0)
+                  sole_use[v] = I;
+               else
+                  sole_use[v] = NULL;
+               uses[v]++;
+            }
+         }
+      }
+   }
+   if (!any_fadd) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   bool any_bias = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_FADD || I->saturate || I->no_contraction ||
+             I->no_reassoc || I->round_toward_zero || I->nr_dests != 1 ||
+             I->nr_srcs != 2 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+             I->dest[0].value >= nalloc || uses[I->dest[0].value] != 1)
+            continue;
+
          for (unsigned s = 0; s < 2; ++s) {
             const agx_index x = I->src[s];
+            const agx_index c = I->src[1 - s];
+            float bias = 0.0f;
+            if (x.type == AGX_INDEX_NORMAL && agx_channels(x) == 1 &&
+                (x.size == AGX_SIZE_32 || x.size == AGX_SIZE_16) &&
+                x.value < nalloc && !is_mov_imm[x.value] &&
+                agx_normflt_imm_bias_f32(c, false, is_mov_imm, mov_imm_val,
+                                         nalloc, &bias)) {
+               const unsigned dst = I->dest[0].value;
+               bias_add[dst] = I;
+               bias_blk[dst] = block;
+               bias_x[dst] = x;
+               bias_const[dst] = bias;
+               any_bias = true;
+               break;
+            }
+         }
+      }
+   }
+   if (!any_bias) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   struct shared_bias_use {
+      agx_instr *consumer;
+      agx_instr *bias_add;
+      agx_index x;
+      agx_index d_bare;
+      float bias;
+      bool flip_sign;
+      bool narrows_f16;
+      bool visited;
+   };
+
+   struct util_dynarray entries;
+   util_dynarray_init(&entries, memctx);
+
+   agx_foreach_block(ctx, block) {
+      util_dynarray_clear(&entries);
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_FMUL || I->no_contraction || I->no_reassoc ||
+             I->round_toward_zero || I->nr_dests != 1 || I->nr_srcs != 2 ||
+             I->dest[0].type != AGX_INDEX_NORMAL ||
+             agx_channels(I->dest[0]) != 1 ||
+             (I->dest[0].size != AGX_SIZE_32 &&
+              I->dest[0].size != AGX_SIZE_16))
+            continue;
+
+         for (unsigned s = 0; s < 2; ++s) {
+            const agx_index bsrc = I->src[s];
             const agx_index d = I->src[1 - s];
-            if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
-                agx_channels(x) != 1 || x.value >= nalloc ||
-                !scale_mul[x.value])
+            if (bsrc.type != AGX_INDEX_NORMAL || bsrc.size != AGX_SIZE_32 ||
+                agx_channels(bsrc) != 1 || bsrc.abs ||
+                bsrc.value >= nalloc || !bias_add[bsrc.value] ||
+                bias_blk[bsrc.value] != block)
                continue;
             if (d.type != AGX_INDEX_NORMAL || agx_channels(d) != 1 ||
                 (d.size != AGX_SIZE_32 && d.size != AGX_SIZE_16) ||
-                d.value >= nalloc || scale_mul[d.value])
+                d.abs || d.value >= nalloc || is_mov_imm[d.value] ||
+                bias_add[d.value])
                continue;
 
             bool narrows_f16 = I->dest[0].size == AGX_SIZE_16;
@@ -27487,14 +27909,13 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
             d_bare.neg = false;
             d_bare.kill = false;
 
-            struct normflt_scale_use u = {
+            struct shared_bias_use u = {
                .consumer = I,
-               .mul255 = scale_mul[x.value],
-               .lane = scale_lane[x.value],
+               .bias_add = bias_add[bsrc.value],
+               .x = bias_x[bsrc.value],
                .d_bare = d_bare,
-               .pos = pos,
-               .x_slot = s,
-               .d_slot = 1 - s,
+               .bias = bias_const[bsrc.value],
+               .flip_sign = bsrc.neg ^ d.neg,
                .narrows_f16 = narrows_f16,
                .visited = false,
             };
@@ -27504,22 +27925,22 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
       }
 
       const unsigned nentries =
-         util_dynarray_num_elements(&entries, struct normflt_scale_use);
+         util_dynarray_num_elements(&entries, struct shared_bias_use);
       if (nentries < 2)
          continue;
 
-      struct normflt_scale_use *arr =
-         util_dynarray_begin(&entries);
-
+      struct shared_bias_use *arr = util_dynarray_begin(&entries);
       for (unsigned i = 0; i < nentries; ++i) {
          if (arr[i].visited)
             continue;
 
          const unsigned d_val = arr[i].d_bare.value;
+         const uint32_t bias_bits = fui(arr[i].bias);
          unsigned count = 0;
          bool all_narrow_f16 = true;
          for (unsigned j = i; j < nentries; ++j) {
-            if (arr[j].visited || arr[j].d_bare.value != d_val)
+            if (arr[j].visited || arr[j].d_bare.value != d_val ||
+                fui(arr[j].bias) != bias_bits)
                continue;
             arr[j].visited = true;
             count++;
@@ -27536,22 +27957,28 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
 
          agx_builder b =
             agx_init_builder(ctx, agx_before_instr(arr[i].consumer));
-         agx_index s255 =
-            (!agx_is_null(block_scale255) && block_scale255_pos < arr[i].pos)
-               ? block_scale255
-               : agx_mov_imm(&b, 32, fui(255.0f));
-         agx_index d255 = agx_temp(ctx, AGX_SIZE_32);
-         agx_fmul_to(&b, d255, arr[i].d_bare, s255);
+         agx_index bias_idx =
+            (agx_minifloat_exact(arr[i].bias) &&
+             arr[i].d_bare.size != AGX_SIZE_16)
+               ? agx_immediate_f(arr[i].bias)
+               : agx_mov_imm(&b, 32, bias_bits);
+         agx_index dbias = agx_temp(ctx, AGX_SIZE_32);
+         agx_fmul_to(&b, dbias, arr[i].d_bare, bias_idx);
 
          for (unsigned j = i; j < nentries; ++j) {
-            if (arr[j].d_bare.value != d_val)
+            if (arr[j].d_bare.value != d_val ||
+                fui(arr[j].bias) != bias_bits)
                continue;
             agx_instr *C = arr[j].consumer;
-            C->src[arr[j].d_slot] =
-               agx_replace_index(C->src[arr[j].d_slot], d255);
-            C->src[arr[j].x_slot] =
-               agx_replace_index(C->src[arr[j].x_slot], arr[j].lane);
-            agx_remove_instruction(arr[j].mul255);
+            agx_builder bc = agx_init_builder(ctx, agx_before_instr(C));
+            agx_index d_use =
+               arr[j].flip_sign ? agx_neg(arr[j].d_bare) : arr[j].d_bare;
+            agx_index dbias_use = arr[j].flip_sign ? agx_neg(dbias) : dbias;
+            agx_instr *fma = agx_ffma_to(&bc, C->dest[0], arr[j].x, d_use,
+                                         dbias_use);
+            fma->saturate = C->saturate;
+            agx_remove_instruction(C);
+            agx_remove_instruction(arr[j].bias_add);
          }
       }
    }
@@ -28157,8 +28584,12 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                   }
                }
 
-               narrow_remap[I->dest[0].value] =
-                  agx_hadd(&bh, narrow_remap[matched_v], bias_idx);
+               agx_index hadd_dst = agx_temp(ctx, AGX_SIZE_16);
+               agx_instr *hadd =
+                  agx_hadd_to(&bh, hadd_dst, narrow_remap[matched_v], bias_idx);
+               hadd->no_contraction = I->no_contraction;
+               hadd->no_reassoc = I->no_reassoc;
+               narrow_remap[I->dest[0].value] = hadd_dst;
                agx_remove_instruction(I);
             }
          }
@@ -28184,8 +28615,11 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                          &d_f16, &f2f16))
                      continue;
                   agx_builder bm = agx_init_builder(ctx, agx_before_instr(I));
-                  agx_hmul_to(&bm, f2f16->dest[0], narrow_remap[I->src[s].value],
-                              d_f16);
+                  agx_instr *hmul =
+                     agx_hmul_to(&bm, f2f16->dest[0],
+                                 narrow_remap[I->src[s].value], d_f16);
+                  hmul->no_contraction = I->no_contraction;
+                  hmul->no_reassoc = I->no_reassoc;
                   if (f2f16->dest[0].value < nalloc) {
                      dead_f2f16[f2f16->dest[0].value] = true;
                      any_dead_f2f16 = true;
@@ -28222,7 +28656,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
 
    ralloc_free(memctx);
 
-   if (has_normflt || any_f32_pair)
+   if (has_normflt || any_f32_pair || (any_narrow && ctx->key->dev.emit_agx3d))
       agx_opt_agx3_normflt_fold_scale_255(ctx);
 }
 
