@@ -806,11 +806,133 @@ test_early_ret_vs_g15s(void)
    ralloc_free(vs);
 }
 
+/* What a pixel shader reads in the test below: 5 from the varying of register
+ * 1, a front face, primitive 7. */
+static bool
+set_shared_register_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_def *value;
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_front_face) {
+      value = nir_imm_true(b);
+   } else if (intr->intrinsic == nir_intrinsic_load_deref &&
+              nir_src_as_deref(intr->src[0])->modes == nir_var_shader_in) {
+      nir_variable *var = nir_intrinsic_get_var(intr, 0);
+      CHECK(var->data.interpolation == INTERP_MODE_FLAT);
+      if (var->data.location == VARYING_SLOT_PRIMITIVE_ID) {
+         CHECK(intr->def.num_components == 1);
+         value = nir_imm_int(b, 7);
+      } else {
+         CHECK(var->data.location == VARYING_SLOT_VAR1);
+         value = nir_replicate(b, nir_imm_int(b, 5), intr->def.num_components);
+      }
+   } else {
+      return false;
+   }
+
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
+/* Registers are shared: fxc puts SV_IsFrontFace beside a flat varying, as in
+ * Unity's instanced shaders, which index constants with the varying. Each
+ * component must read what it was declared as, whatever was declared last. */
+static void
+test_ps_register_shared_with_system_value(void)
+{
+   const struct {
+      const char *name;
+      uint32_t sysval[2]; /* of v1.x and v1.y, 0 for a varying */
+      uint32_t expect[2];
+   } cases[] = {
+      {"varying, front face", {0, SM5_NAME_IS_FRONT_FACE}, {5, UINT32_MAX}},
+      {"front face, varying", {SM5_NAME_IS_FRONT_FACE, 0}, {UINT32_MAX, 5}},
+      {"primitive, front face",
+       {SM5_NAME_PRIMITIVE_ID, SM5_NAME_IS_FRONT_FACE}, {7, UINT32_MAX}},
+      {"varyings", {0, 0}, {5, 5}},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned y_first = 0; y_first < 2; ++y_first) {
+         uint32_t code[64] = {0x00000050u, 0};
+         unsigned n = 2;
+         struct aurora_sm5_sig_elem sig[2] = {{0}};
+         for (unsigned k = 0; k < 2; ++k) {
+            const unsigned comp = y_first ? 1 - k : k;
+            const uint32_t sv = cases[i].sysval[comp];
+            code[n++] = TOK_OP(sv ? SM5_OP_DCL_INPUT_PS_SGV : SM5_OP_DCL_INPUT_PS,
+                               sv ? 4 : 3, INTERP_CONST);
+            code[n++] = TOK_MASK(SM5_OPERAND_INPUT, 1u << comp, 1);
+            code[n++] = 1;
+            if (sv)
+               code[n++] = sv;
+            sig[k].reg = 1;
+            sig[k].mask = 1u << comp;
+            sig[k].sysval = sv;
+         }
+         const uint32_t body[] = {
+            TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+            TOK_OP(SM5_OP_MOV, 5, 0),
+               TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+               TOK_SWZ(SM5_OPERAND_INPUT, SWZ(0, 1, 0, 1), 1), 1,
+            TOK_OP(SM5_OP_RET, 1, 0),
+         };
+         memcpy(&code[n], body, sizeof(body));
+         n += ARRAY_SIZE(body);
+         code[1] = n;
+
+         struct aurora_sm5_info info = {0};
+         nir_shader *ps = aurora_sm5_to_nir(code, n, sig, 2, NULL, 0,
+                                            &agx_nir_options, &info);
+         CHECK(ps != NULL);
+         nir_validate_shader(ps, "ps_shared_register");
+         nir_shader_intrinsics_pass(ps, set_shared_register_inputs,
+                                    nir_metadata_control_flow, NULL);
+         bool progress;
+         do {
+            progress = false;
+            NIR_PASS(progress, ps, nir_lower_alu_to_scalar, NULL, NULL);
+            NIR_PASS(progress, ps, nir_opt_copy_prop);
+            NIR_PASS(progress, ps, nir_opt_constant_folding);
+            NIR_PASS(progress, ps, nir_opt_dce);
+         } while (progress);
+
+         unsigned stores = 0;
+         nir_foreach_block(block, nir_shader_get_entrypoint(ps)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic ||
+                   nir_instr_as_intrinsic(instr)->intrinsic !=
+                      nir_intrinsic_store_deref)
+                  continue;
+               nir_def *value = nir_instr_as_intrinsic(instr)->src[1].ssa;
+               ++stores;
+               for (unsigned c = 0; c < 4; ++c) {
+                  nir_scalar s = nir_scalar_resolved(value, c);
+                  CHECK(nir_scalar_is_const(s));
+                  const uint32_t got = nir_scalar_as_uint(s);
+                  if (got != cases[i].expect[c & 1]) {
+                     fprintf(stderr, "FAIL: %s, %s declared first: v1.%c is "
+                                     "0x%x, not 0x%x\n",
+                             cases[i].name, y_first ? "y" : "x", "xy"[c & 1],
+                             got, cases[i].expect[c & 1]);
+                     exit(1);
+                  }
+               }
+            }
+         }
+         CHECK(stores == 1);
+         ralloc_free(ps);
+      }
+   }
+   printf("PASS: pixel shader registers shared with system values\n");
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    test_packed_ps_inputs();
+   test_ps_register_shared_with_system_value();
    test_gears_vs_ps();
    test_early_ret_vs_g15s();
    test_cleartype_textured_ps();

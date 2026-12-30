@@ -722,26 +722,22 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
    if (!--slab->spans) {
 #ifdef _WIN32
       const bool gpu_only = hk_cmd_slab_is_gpu_only(slab->class);
-      /* Scale idle slab retention with unified RAM so 8 GiB Macs stay bounded
-       * while 16-24 GiB Macs keep 2x 128 MiB IOTO slabs (256 MiB) and >= 32 GiB
-       * Macs (> 24 GiB usable after firmware carveout) keep 3x 128 MiB slabs
-       * (384 MiB) resident across frames in flight without per-frame destroy/
-       * UNMAP + recreate/MAP thrash. */
+      /* Scale idle slab retention with unified RAM so <= 20 GiB Macs (8/16/18 GiB
+       * systems, e.g. 16.87 GiB OS-visible on 18 GB J514s) keep Dec 26's bounded
+       * 128 MiB / 8 MiB cap and never spill Local Seg 2 into Aperture shadows,
+       * while 24 GiB Macs keep 256 MiB / 16 MiB and >= 32 GiB Macs (> 24 GiB
+       * usable after firmware carveout) keep 384 MiB / 32 MiB. */
       uint64_t idle_budget;
       if (dev->dev.total_ram_B > 0 &&
-          dev->dev.total_ram_B <= 8ull * 1024ull * 1024ull * 1024ull) {
+          dev->dev.total_ram_B <= 20ull * 1024ull * 1024ull * 1024ull) {
          idle_budget = gpu_only ? (128ull * 1024ull * 1024ull)
                                 : (8ull * 1024ull * 1024ull);
-      } else if (dev->dev.total_ram_B > 0 &&
-                 dev->dev.total_ram_B <= 16ull * 1024ull * 1024ull * 1024ull) {
-         idle_budget = gpu_only ? (256ull * 1024ull * 1024ull)
-                                : (16ull * 1024ull * 1024ull);
       } else if (dev->dev.total_ram_B > 24ull * 1024ull * 1024ull * 1024ull) {
          idle_budget = gpu_only ? (384ull * 1024ull * 1024ull)
                                 : (32ull * 1024ull * 1024ull);
       } else {
          idle_budget = gpu_only ? (256ull * 1024ull * 1024ull)
-                                : (32ull * 1024ull * 1024ull);
+                                : (16ull * 1024ull * 1024ull);
       }
       uint64_t idle_bytes = 0;
       unsigned idle_count = 0;
