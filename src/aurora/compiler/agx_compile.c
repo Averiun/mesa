@@ -26582,8 +26582,6 @@ after_schedule:
        !impl->function->is_preamble && !ctx->key->secondary)
       agx_set_st_vary_final(ctx);
 
-   agx_opt_preinit_else(ctx);
-
    /* AGX3 has no scoreboard `wait`; dependency fences ride on the terminal
     * `end`, and every real kernel ends with mask 0. Wait insertion is
     * therefore an AGX2-only pass. */
