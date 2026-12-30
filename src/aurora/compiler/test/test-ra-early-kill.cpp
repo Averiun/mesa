@@ -744,3 +744,299 @@ TEST(RAEarlyKill, Matmad16SharedOperandDoesNotPoisonCooldown)
    EXPECT_LE(b->shader->max_reg + 1u, 104u);
    ralloc_free(mem);
 }
+
+TEST(RAEarlyKill, FallbackLoopPreheaderPreservesMatrixAccumulatorWebs)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 128;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *fast_pre = agx_test_block(b->shader);
+   agx_block *fast_loop = agx_test_block(b->shader);
+   agx_block *fast_latch = agx_test_block(b->shader);
+   agx_block *fast_exit = agx_test_block(b->shader);
+   agx_block *else_pre = agx_test_block(b->shader);
+   agx_block *else_loop = agx_test_block(b->shader);
+   agx_block *else_latch = agx_test_block(b->shader);
+   agx_block *else_exit = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+   fast_loop->loop_header = true;
+   else_loop->loop_header = true;
+
+   /* Fill r0..r7 with live-in values so the accumulator phi web starts at r8
+    * (half 16) in the fast loop. */
+   agx_index addr = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index cond = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index live[5];
+   for (unsigned i = 0; i < 5; ++i)
+      live[i] = agx_preload(b, agx_register(6 + 2 * i, AGX_SIZE_32));
+   agx_begin_cf(b);
+   agx_if_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, false, else_pre);
+   agx_block_add_successor(entry, fast_pre);
+   agx_block_add_successor(entry, else_pre);
+
+   auto load_mat = [&](agx_builder *lb, unsigned off0, unsigned off1) {
+      agx_index v0 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_index v1 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_local_load_to(lb, v0, agx_immediate(off0), addr, AGX_FORMAT_I16, 0xf);
+      agx_instr *s0 = agx_split(lb, 4, v0);
+      agx_local_load_to(lb, v1, agx_immediate(off1), addr, AGX_FORMAT_I16, 0xf);
+      agx_instr *s1 = agx_split(lb, 4, v1);
+      agx_index mat = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+      agx_instr *col = agx_collect_to(lb, mat, 8);
+      for (unsigned i = 0; i < 4; ++i) {
+         s0->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         s1->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         col->src[i] = s0->dest[i];
+         col->src[i + 4] = s1->dest[i];
+      }
+      return mat;
+   };
+
+   auto collect_n = [&](agx_builder *lb, agx_index dst, unsigned n,
+                        agx_index *srcs) {
+      agx_instr *col = agx_collect_to(lb, dst, n);
+      for (unsigned i = 0; i < n; ++i)
+         col->src[i] = srcs[i];
+   };
+   auto split_n = [&](agx_builder *lb, agx_index *dsts, agx_index src,
+                      unsigned n) {
+      agx_instr *sp = agx_split(lb, n, src);
+      for (unsigned i = 0; i < n; ++i) {
+         dsts[i] = agx_temp(b->shader, src.size);
+         sp->dest[i] = dsts[i];
+      }
+   };
+
+   /* Fast-path preheader -> loop. */
+   agx_block_add_successor(fast_pre, fast_loop);
+   agx_builder fb = agx_init_builder(b->shader, agx_after_block(fast_loop));
+   agx_index f_phi[8], f_next[8];
+   agx_instr *f_phi_i[8];
+   for (unsigned i = 0; i < 8; ++i) {
+      f_phi[i] = agx_temp(b->shader, AGX_SIZE_32);
+      f_phi_i[i] = agx_phi_to(&fb, f_phi[i], 2);
+      f_phi_i[i]->src[0] = agx_zero();
+   }
+   agx_index f_a = load_mat(&fb, 0, 16);
+   agx_index f_b = load_mat(&fb, 32, 48);
+   agx_index f_acc_in = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   collect_n(&fb, f_acc_in, 8, f_phi);
+   agx_index f_acc_out = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(&fb, f_acc_out, f_a, f_b, f_acc_in,
+                        AGX3_MATRIX_INPUT_F16);
+   split_n(&fb, f_next, f_acc_out, 8);
+   for (unsigned i = 0; i < 8; ++i)
+      f_phi_i[i]->src[1] = f_next[i];
+   agx_if_icmp(&fb, cond, agx_zero(), 1, AGX_ICOND_UEQ, false, fast_exit);
+   agx_block_add_successor(fast_loop, fast_latch);
+   agx_block_add_successor(fast_loop, fast_exit);
+   agx_block_add_successor(fast_latch, fast_loop);
+   agx_block_add_successor(fast_exit, merge);
+
+   /* Fallback preheader: construct a 64-bit collected pointer via icmpsel
+    * before entering else_loop. Without reserving else_loop's already-assigned
+    * matrix accumulator phi web registers, pick_collect_affinity() places the
+    * collected pointer at r8:r9 and shifts else_loop's accumulator away from
+    * fast_loop's accumulator register. */
+   agx_builder epb = agx_init_builder(b->shader, agx_after_block(else_pre));
+   agx_else_fcmp(&epb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, merge);
+   agx_index ptr_lo = agx_icmpsel(&epb, cond, agx_immediate(8), agx_zero(),
+                                  agx_uniform(0, AGX_SIZE_32), AGX_ICOND_ULT);
+   agx_index ptr_hi = agx_icmpsel(&epb, cond, agx_immediate(8),
+                                  agx_immediate(1), agx_uniform(2, AGX_SIZE_32),
+                                  AGX_ICOND_ULT);
+   agx_index ptr_parts[2] = {ptr_lo, ptr_hi};
+   agx_index ptr64 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   collect_n(&epb, ptr64, 2, ptr_parts);
+   agx_block_add_successor(else_pre, else_loop);
+
+   agx_builder elb = agx_init_builder(b->shader, agx_after_block(else_loop));
+   agx_index e_phi[8], e_next[8];
+   agx_instr *e_phi_i[8];
+   for (unsigned i = 0; i < 8; ++i) {
+      e_phi[i] = agx_temp(b->shader, AGX_SIZE_32);
+      e_phi_i[i] = agx_phi_to(&elb, e_phi[i], 2);
+      e_phi_i[i]->src[0] = agx_zero();
+   }
+   agx_index loaded = agx_temp(b->shader, AGX_SIZE_32);
+   agx_device_load_to(&elb, loaded, ptr64, agx_zero(), AGX_FORMAT_I32, 1, 0,
+                      false);
+   agx_unit_test(&elb, loaded);
+   agx_index e_a = load_mat(&elb, 0, 16);
+   agx_index e_b = load_mat(&elb, 32, 48);
+   agx_index e_acc_in = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   collect_n(&elb, e_acc_in, 8, e_phi);
+   agx_index e_acc_out = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_matmad16_agx3_to(&elb, e_acc_out, e_a, e_b, e_acc_in,
+                        AGX3_MATRIX_INPUT_F16);
+   split_n(&elb, e_next, e_acc_out, 8);
+   for (unsigned i = 0; i < 8; ++i)
+      e_phi_i[i]->src[1] = e_next[i];
+   agx_if_icmp(&elb, cond, agx_zero(), 1, AGX_ICOND_UEQ, false, else_exit);
+   agx_block_add_successor(else_loop, else_latch);
+   agx_block_add_successor(else_loop, else_exit);
+   agx_block_add_successor(else_latch, else_loop);
+   agx_block_add_successor(else_exit, merge);
+
+   agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge));
+   agx_index joined[8];
+   for (unsigned i = 0; i < 8; ++i) {
+      joined[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *p = agx_phi_to(&mb, joined[i], 2);
+      p->src[0] = f_next[i];
+      p->src[1] = e_next[i];
+   }
+   agx_pop_exec(&mb, 1);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_unit_test(&mb, live[i]);
+   for (unsigned i = 0; i < 8; ++i)
+      agx_unit_test(&mb, joined[i]);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned fast_acc = ~0u, else_acc = ~0u;
+   agx_foreach_instr_in_block(fast_loop, I) {
+      if (I->op == AGX_OPCODE_MATMAD16_AGX3)
+         fast_acc = I->dest[0].value;
+   }
+   agx_foreach_instr_in_block(else_loop, I) {
+      if (I->op == AGX_OPCODE_MATMAD16_AGX3)
+         else_acc = I->dest[0].value;
+   }
+   ASSERT_NE(fast_acc, ~0u);
+   ASSERT_NE(else_acc, ~0u);
+   EXPECT_EQ(else_acc, fast_acc);
+   ralloc_free(mem);
+}
+
+TEST(RAEarlyKill, FallbackMatmadLoopStaysWithinFastPathOccupancyTier)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 128;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block *else_blk = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+
+   /* Fill r0..r15 (32 halves) so 4 matmad16 accumulators occupy r16..r47
+    * (64 halves -> r47 = half 95) and 5 4-GPR matrix groups fit in r48..r67
+    * (136 halves, 768 threads/CU). */
+   agx_index addr = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index cond = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index keep[13];
+   for (unsigned i = 0; i < 13; ++i)
+      keep[i] = agx_preload(b, agx_register(6 + 2 * i, AGX_SIZE_32));
+   agx_begin_cf(b);
+   agx_if_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, false, else_blk);
+   agx_block_add_successor(entry, then_blk);
+   agx_block_add_successor(entry, else_blk);
+
+   auto load_mat = [&](agx_builder *lb, unsigned off0, unsigned off1,
+                       agx_index a_reg) {
+      agx_index v0 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_index v1 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_local_load_to(lb, v0, agx_immediate(off0), a_reg, AGX_FORMAT_I16, 0xf);
+      agx_instr *s0 = agx_split(lb, 4, v0);
+      agx_local_load_to(lb, v1, agx_immediate(off1), a_reg, AGX_FORMAT_I16, 0xf);
+      agx_instr *s1 = agx_split(lb, 4, v1);
+      agx_index mat = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+      agx_instr *col = agx_collect_to(lb, mat, 8);
+      for (unsigned i = 0; i < 4; ++i) {
+         s0->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         s1->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         col->src[i] = s0->dest[i];
+         col->src[i + 4] = s1->dest[i];
+      }
+      return mat;
+   };
+
+   auto emit_tile = [&](agx_builder *lb, agx_index a_reg) {
+      agx_index b0 = load_mat(lb, 0, 16, a_reg);
+      agx_index a0 = load_mat(lb, 32, 48, a_reg);
+      agx_index b1 = load_mat(lb, 64, 80, a_reg);
+      agx_index acc0 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+      agx_index acc1 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+      agx_matmad16_agx3_to(lb, acc0, a0, b0, agx_null(),
+                           AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+      agx_matmad16_agx3_to(lb, acc1, a0, b1, agx_null(),
+                           AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+
+      agx_index a1 = load_mat(lb, 96, 112, a_reg);
+      agx_index acc2 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+      agx_index acc3 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+      agx_matmad16_agx3_to(lb, acc2, a1, b0, agx_null(),
+                           AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+      agx_matmad16_agx3_to(lb, acc3, a1, b1, agx_null(),
+                           AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+
+      agx_index b2 = load_mat(lb, 128, 144, a_reg);
+      agx_index a2 = load_mat(lb, 160, 176, a_reg);
+      agx_index acc0b = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+      agx_matmad16_agx3_to(lb, acc0b, a2, b2, acc0, AGX3_MATRIX_INPUT_F16);
+      agx_unit_test(lb, acc0b);
+      agx_unit_test(lb, acc1);
+      agx_unit_test(lb, acc2);
+      agx_unit_test(lb, acc3);
+   };
+
+   agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+   emit_tile(&tb, addr);
+   agx_block_add_successor(then_blk, merge);
+
+   /* Else arm adds one extra live scalar that sits in r48..r51, which would
+    * push place_matrix_group() past 136 halves into 144 halves unless the
+    * sibling else fallback stays within the fast-path occupancy tier. */
+   agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+   agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, merge);
+   agx_index extra_addr = agx_iadd(&eb, addr, agx_immediate(4), 0);
+   emit_tile(&eb, extra_addr);
+   agx_block_add_successor(else_blk, merge);
+
+   agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge));
+   agx_pop_exec(&mb, 1);
+   for (unsigned i = 0; i < 13; ++i)
+      agx_unit_test(&mb, keep[i]);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(b->shader->max_reg + 1u, 136u);
+
+   unsigned fast_a[5] = {};
+   unsigned nfast = 0;
+   agx_foreach_instr_in_block(then_blk, I) {
+      if (I->op == AGX_OPCODE_MATMAD16_AGX3 && nfast < 5)
+         fast_a[nfast++] = I->src[0].value;
+   }
+   ASSERT_EQ(nfast, 5u);
+   /* Fast path still preserves full non-overlapping operand cooling. */
+   EXPECT_NE(fast_a[0], fast_a[2]);
+   EXPECT_NE(fast_a[2], fast_a[4]);
+   ralloc_free(mem);
+}
