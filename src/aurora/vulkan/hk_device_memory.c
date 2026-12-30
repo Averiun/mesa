@@ -49,8 +49,9 @@
  * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
  * anonymous pages that kswapd has not yet reclaimed under default
  * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
- * with conservative SwapFree credit (capped for ~2:1 zram compression and
- * withheld below the reserve / 8 physical RAM floor) so allocations are not
+ * with conservative SwapFree credit (capped at two-thirds for zram/wkdm
+ * compression, tapered smoothly between reserve / 64 and reserve / 256, and
+ * withheld completely at or below reserve / 256) so allocations are not
  * rejected prematurely while swap remains unused.
  */
 #define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)
@@ -106,13 +107,13 @@ hk_system_memory_fits(uint64_t size)
    }
 
    const bool ram_fits =
-      hk_system_memory_budget_allows(size, available, 0, total_ram);
+      hk_system_memory_budget_allows(size, available, 0, 0, total_ram);
    bool fits = ram_fits;
    if (!ram_fits) {
-      uint64_t swap_free;
-      if (hk_get_free_swap_memory(&swap_free) && swap_free > 0)
-         fits = hk_system_memory_budget_allows(size, available, swap_free,
-                                               total_ram);
+      uint64_t free_ram, swap_free;
+      if (hk_get_free_memory(&free_ram, &swap_free) && swap_free > 0)
+         fits = hk_system_memory_budget_allows(size, available, free_ram,
+                                               swap_free, total_ram);
    }
 
    simple_mtx_lock(&hk_meminfo_cache_lock);
@@ -122,8 +123,8 @@ hk_system_memory_fits(uint64_t size)
       hk_meminfo_cache_valid = true;
    } else {
       /* Never cache swap-backed or refused admissions: re-check live
-       * MemAvailable and SwapFree on the next allocation so drops below the
-       * physical RAM floor and BO-cache eviction retries stay accurate. */
+       * MemAvailable, MemFree and SwapFree on the next allocation so drops
+       * below the physical floor and BO-cache eviction retries stay accurate. */
       hk_meminfo_cache_valid = false;
    }
    simple_mtx_unlock(&hk_meminfo_cache_lock);

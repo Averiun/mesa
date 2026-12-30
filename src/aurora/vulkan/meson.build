@@ -346,7 +346,7 @@ if with_tests
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
-    include_directories : include_directories('.'),
+    include_directories : [include_directories('.'), inc_src],
     dependencies : [dep_thread]),
     suite : ['asahi'])
   test('hk_host_alias', executable('hk_host_alias_test',
@@ -2033,7 +2033,7 @@ if with_tests
       '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=agx_bo_bind',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
-      '-Wl,--wrap=hk_get_free_swap_memory']),
+      '-Wl,--wrap=hk_get_free_memory']),
     suite : ['asahi'])
   hk_memory_types_env = environment()
   hk_memory_types_env.set('DRIRC_CONFIGDIR', meson.current_source_dir())
@@ -2059,7 +2059,7 @@ if with_tests
       '-Wl,--wrap=agx_bo_export', '-Wl,--wrap=agx_bo_import',
       '-Wl,--wrap=agx_bo_import_host_ptr',
       '-Wl,--wrap=hk_get_cgroup_memory_available',
-      '-Wl,--wrap=hk_get_free_swap_memory', '-Wl,--wrap=__vk_errorf',
+      '-Wl,--wrap=hk_get_free_memory', '-Wl,--wrap=__vk_errorf',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
       '-Wl,--wrap=os_time_get_nano']),
@@ -4520,7 +4520,9 @@ if with_tests
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
       '-Wl,--wrap=hk_get_cgroup_memory_available',
-      '-Wl,--wrap=hk_get_free_swap_memory']),
+      '-Wl,--wrap=hk_get_free_memory',
+      '-Wl,--wrap=hk_get_total_swap_memory',
+      '-Wl,--wrap=hk_dynamic_swap_daemon_active']),
     timeout : 30, suite : ['asahi'])
 
   # Entry points are declared weak, and a weak reference does not take its
