@@ -62,9 +62,6 @@
 #include <xf86drm.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
-#if DETECT_OS_LINUX
-#include <sys/sysinfo.h>
-#endif
 
 static uint32_t
 hk_get_vk_version()
@@ -2484,12 +2481,22 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
 #endif
 }
 
-static bool
+bool
 hk_system_is_swapless(void)
 {
 #if DETECT_OS_LINUX
-   struct sysinfo info;
-   return sysinfo(&info) == 0 && info.totalswap == 0;
+   uint64_t swap_total = 0;
+   if (!hk_get_total_swap_memory(&swap_total) || swap_total > 0)
+      return false;
+
+   /* Dynamic on-demand swap daemons (such as aurora-pagerd.service) tear down
+    * idle swapfiles so SwapTotal == 0 at rest, then activate gigabytes of swap
+    * immediately under pressure. Avoid permanently clamping VkMemoryHeap::size
+    * to half of RAM when an active dynamic pager is present; live admission
+    * and VK_EXT_memory_budget still enforce physical RAM reserves whenever
+    * SwapFree is zero. */
+   return !hk_dynamic_swap_daemon_active(HK_DYNAMIC_SWAP_SOCKET_PATH,
+                                         HK_PROC_NET_UNIX_PATH);
 #else
    return false;
 #endif

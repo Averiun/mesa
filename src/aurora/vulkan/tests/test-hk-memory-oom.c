@@ -822,22 +822,73 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    assert(meminfo_reads == 1);
 
    /* 3. Swap-backed admissions must NOT populate the 10 ms meminfo cache:
-    * MemAvailable at 64 MiB (below the old 128 MiB cliff, typical under active
-    * zram paging on 8 GiB Macs) still admits allocations while swap is free,
-    * and dropping MemAvailable below the 16 MiB physical floor without
-    * advancing fake_now_ns must immediately refuse the next allocation and
-    * report over-budget (heapBudget < heapUsage). */
+    * MemAvailable at 64 MiB (full credit) and during a transient 12 MiB dip
+    * (inside the 4-16 MiB smooth taper) both read live meminfo and admit
+    * bounded allocations while swap is free, whereas dropping to or below the
+    * 4 MiB hard physical floor without advancing fake_now_ns must immediately
+    * refuse the next allocation and report over-budget (heapBudget < heapUsage). */
    fake_available = 64 * MIB;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    assert(meminfo_reads == 2);
    hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
-   fake_available = 16 * MIB - 1;
-   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   fake_available = 12 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    assert(meminfo_reads == 3);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   fake_available = 4 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 4);
+   fake_available = 4 * MIB - 1;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 5);
    pdev->budget_sample.when_ns = 0;
    assert(heap_budget(pdev) < *heap->used);
    assert(heap_budget(pdev) == 1);
+
+   /* 3b. Live 8 GiB MacBook Neo dynamic-swap burst (7680 MiB RAM, 2474 MiB
+    * free swap): a brief dip to 12 MiB admits a 64 MiB BLAS allocation while
+    * rejecting an oversized 512 MiB spike; dropping to 8 MiB or exhausting
+    * swap cleanly fails with VK_ERROR_OUT_OF_DEVICE_MEMORY, and BO-cache
+    * eviction recovers if freeing idle BOs lifts MemAvailable above the 4 MiB
+    * hard floor. */
+   fake_total = 7680 * MIB;
+   heap->capacity = heap->size = heap->allocation_limit = 6304 * MIB;
+   fake_swap_free = 2474 * MIB;
+   fake_available = 12 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   bo_calls = 0;
+   assert(alloc(dev, 512 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+   fake_available = 8 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+   fake_available = 12 * MIB;
+   fake_swap_free = gib;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+
+   /* Evicting an idle 8 MiB cached BO lifts MemAvailable from 4 MiB (hard
+    * floor, zero swap credit) to 12 MiB (smooth taper) and admits a 64 MiB
+    * request with 2474 MiB free swap. */
+   fake_swap_free = 2474 * MIB;
+   free_returns_available = true;
+   cache_bo(dev, 8 * MIB);
+   set_fake_available(4 * MIB);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   free_returns_available = false;
+
+   fake_total = 16 * gib;
+   heap->capacity = heap->size = heap->allocation_limit = 13 * gib;
+   fake_swap_free = 6 * gib;
 
    /* 4. Unreadable swap falls back cleanly to physical RAM only. */
    set_fake_available(768 * MIB);

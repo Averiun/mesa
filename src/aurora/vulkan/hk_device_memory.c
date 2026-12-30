@@ -49,8 +49,9 @@
  * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
  * anonymous pages that kswapd has not yet reclaimed under default
  * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
- * with conservative SwapFree credit (capped for ~2:1 zram compression and
- * withheld below the reserve / 8 physical RAM floor) so allocations are not
+ * with conservative SwapFree credit (capped at two-thirds for zram/wkdm
+ * compression, tapered smoothly between reserve / 64 and reserve / 256, and
+ * withheld completely at or below reserve / 256) so allocations are not
  * rejected prematurely while swap remains unused.
  */
 #define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)

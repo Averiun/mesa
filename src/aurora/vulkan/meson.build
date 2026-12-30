@@ -4520,7 +4520,9 @@ if with_tests
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
       '-Wl,--wrap=hk_get_cgroup_memory_available',
-      '-Wl,--wrap=hk_get_free_swap_memory']),
+      '-Wl,--wrap=hk_get_free_swap_memory',
+      '-Wl,--wrap=hk_get_total_swap_memory',
+      '-Wl,--wrap=hk_dynamic_swap_daemon_active']),
     timeout : 30, suite : ['asahi'])
 
   # Entry points are declared weak, and a weak reference does not take its
