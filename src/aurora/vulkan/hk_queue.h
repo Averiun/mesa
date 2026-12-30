@@ -135,10 +135,15 @@ struct hk_host_qcopy_worker {
    uint64_t unpublished_bda_seq;
    uint64_t unpublished_bda_flush_point;
    uint64_t unpublished_bda_flush_seq;
-   /* Highest dev->host_qcopy_op_seq observed when this queue executed a
-    * semaphore wait (including empty submits); sticky so a wait on submit N
-    * still orders BDA reads or shareable output signals on submit N+1. */
-   uint64_t sem_wait_qcopy_seq;
+   /* This queue's slot in struct hk_qcopy_clock, and the number of VkBuffer
+    * copy jobs it has enqueued (hk_host_qcopy_job::op_seq of the last). */
+   uint32_t clock_slot;
+   uint64_t op_seq;
+   /* Copy jobs that happen-before this queue's next submission through the
+    * semaphores it waited on (hk_gpu_waits.h). The second scope of a wait holds
+    * all later submissions, so this only grows. Guarded by the queue lock. */
+   bool has_causal;
+   struct hk_qcopy_clock causal;
    /* True after a submission on this queue waited on any semaphore without
     * emitting a memory-scoped CDM host flush; prevents host_flush elision from
     * dropping a flush required for another queue's writes. */
@@ -922,6 +927,8 @@ void hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
                                            uint32_t pool_handle,
                                            uint64_t start_B, uint64_t end_B);
 void hk_device_flush_ready_host_qcopies(struct hk_device *dev);
+void hk_device_wait_host_qcopy_clock(struct hk_device *dev,
+                                     const struct hk_qcopy_clock *clock);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
 bool hk_device_host_qcopy_overlaps_resets(

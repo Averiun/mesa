@@ -1064,15 +1064,68 @@ hk_host_qcopy_must_defer_signals(const struct hk_device *dev,
    return false;
 }
 
+/* Take over the host query copies that this submission's waits depend on
+ * (struct hk_qcopy_clock). Without kernel signals no semaphore is signalled
+ * before the copies it covers have finished. */
 static inline void
-hk_queue_note_host_qcopy_sem_wait(struct hk_device *dev, struct hk_queue *queue)
+hk_queue_note_qcopy_waits(struct hk_device *dev, struct hk_queue *queue,
+                          const struct vk_queue_submit *submit)
 {
-   if (!dev->host_qcopy_enabled)
+   if (dev->host_qcopy_kernel_signals && submit->wait_count > 0 &&
+       unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0) &&
+       hk_gpu_waits_collect_qcopies(dev, submit->wait_count, submit->waits,
+                                    &queue->host_qcopy.causal))
+      queue->host_qcopy.has_causal = true;
+}
+
+/* Host-deferred signals publish only after all causal copies on this and other
+ * queues complete: drop stale binary entries and advance higher timeline floors
+ * without taking gw->lock when no payloads are tracked. */
+static inline void
+hk_queue_note_qcopy_deferred_signals(struct hk_device *dev,
+                                     const struct vk_queue_submit *submit)
+{
+   if (dev->host_qcopy_kernel_signals && submit->signal_count > 0 &&
+       unlikely(p_atomic_read(&dev->gpu_waits.qcopy.active) > 0))
+      hk_gpu_waits_stamp_qcopies(dev, submit->signal_count, submit->signals,
+                                 NULL);
+}
+
+/* Record on the kernel-signalled outputs of this submission every copy that
+ * happens-before them: this queue's own, including this submission's (already
+ * enqueued), and those it depends on through earlier waits. */
+static inline void
+hk_queue_note_qcopy_signals(struct hk_device *dev, struct hk_queue *queue,
+                            const struct vk_queue_submit *submit)
+{
+   if (!dev->host_qcopy_kernel_signals || !submit->signal_count ||
+       likely(p_atomic_read(&dev->host_qcopy_op_inflight) == 0))
       return;
-   const uint64_t qseq =
-      __atomic_load_n(&dev->host_qcopy_op_seq, __ATOMIC_ACQUIRE);
-   if (qseq > queue->host_qcopy.sem_wait_qcopy_seq)
-      queue->host_qcopy.sem_wait_qcopy_seq = qseq;
+
+   const struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   const bool own_live =
+      w->lock_init &&
+      w->op_seq > p_atomic_read_u64(&dev->qcopy_done_seq[w->clock_slot]);
+   if (!own_live && !w->has_causal) {
+      hk_queue_note_qcopy_deferred_signals(dev, submit);
+      return;
+   }
+
+   struct hk_qcopy_clock clock = w->causal;
+   if (w->lock_init)
+      clock.seq[w->clock_slot] = MAX2(clock.seq[w->clock_slot], w->op_seq);
+   hk_gpu_waits_stamp_qcopies(dev, submit->signal_count, submit->signals,
+                              &clock);
+}
+
+/* Whether copy job op_seq (0: no VkBuffer copies) of queue q happens-before
+ * self_queue's current submission through semaphores. */
+static inline bool
+hk_queue_waited_on_qcopy(const struct hk_queue *self_queue,
+                         const struct hk_queue *q, uint64_t op_seq)
+{
+   return op_seq > 0 &&
+          self_queue->host_qcopy.causal.seq[q->host_qcopy.clock_slot] >= op_seq;
 }
 
 static void hk_device_wait_other_queues_host_qcopy_ops(
@@ -1096,7 +1149,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
          if (wait_res != VK_SUCCESS)
             return wait_res;
       }
-      hk_queue_note_host_qcopy_sem_wait(dev, queue);
+      hk_queue_note_qcopy_waits(dev, queue, submit);
    }
 
    /* If this submit exports a shareable signal after waiting on a semaphore
@@ -1125,6 +1178,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       if (!host_job)
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
+      hk_queue_note_qcopy_deferred_signals(dev, submit);
+   } else {
+      hk_queue_note_qcopy_signals(dev, queue, submit);
    }
 
    bool pure_gpu_internal =
@@ -5869,6 +5925,7 @@ struct hk_host_qcopy_job {
    uint64_t host_point;
    uint64_t wait_point;
    uint64_t empty_wait_point;
+   /* Position among this queue's jobs with VkBuffer copies, 0 without. */
    uint64_t op_seq;
    uint32_t alias_gen;
    unsigned stripped_cs;
@@ -7220,6 +7277,19 @@ hk_host_qcopy_signal_user_outputs(struct hk_device *dev,
    }
 }
 
+/* w->lock held. A job with VkBuffer copies left the list: it ran, or it was
+ * the newest and was cancelled. */
+static void
+hk_host_qcopy_note_op_done_locked(struct hk_device *dev,
+                                  struct hk_host_qcopy_worker *w,
+                                  uint64_t op_seq)
+{
+   if (p_atomic_dec_zero(&w->op_inflight))
+      p_atomic_set_u64(&dev->qcopy_done_seq[w->clock_slot], w->op_seq);
+   else if (op_seq < w->op_seq)
+      p_atomic_set_u64(&dev->qcopy_done_seq[w->clock_slot], op_seq);
+}
+
 static int
 hk_host_qcopy_worker_main(void *arg)
 {
@@ -7329,7 +7399,7 @@ hk_host_qcopy_worker_main(void *arg)
       if (host_point > w->completed_point)
          p_atomic_set_u64(&w->completed_point, host_point);
       if (has_ops) {
-         p_atomic_dec(&w->op_inflight);
+         hk_host_qcopy_note_op_done_locked(dev, w, job->op_seq);
          p_atomic_dec(&dev->host_qcopy_op_inflight);
       }
       if (has_signal_barrier)
@@ -7373,6 +7443,14 @@ hk_host_qcopy_worker_init(struct hk_device *dev, struct hk_queue *queue)
    list_inithead(&w->jobs);
 
    if (!dev->host_qcopy_enabled) {
+      w->disabled = true;
+      return;
+   }
+
+   /* More than the queue families can offer; past that, copy on the GPU. */
+   w->clock_slot = p_atomic_inc_return(&dev->qcopy_clock_queues) - 1;
+   if (w->clock_slot >= HK_QCOPY_CLOCK_QUEUES) {
+      w->clock_slot = 0;
       w->disabled = true;
       return;
    }
@@ -7673,20 +7751,26 @@ hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
    }
 }
 
+/* Wait for the copies in clock on every queue except skip_queue (NULL waits on
+ * all queues in clock). Never waits for copies outside clock: they may depend
+ * on what the caller is about to signal. */
 static void
-hk_device_wait_other_queues_host_qcopy_ops(struct hk_device *dev,
-                                           struct hk_queue *self_queue)
+hk_device_wait_host_qcopy_clock_ex(struct hk_device *dev,
+                                   const struct hk_queue *skip_queue,
+                                   const struct hk_qcopy_clock *clock)
 {
-   const uint64_t sem_seq = self_queue->host_qcopy.sem_wait_qcopy_seq;
-   if (!sem_seq || likely(p_atomic_read(&dev->host_qcopy_op_inflight) == 0))
+   if (likely(p_atomic_read(&dev->host_qcopy_op_inflight) == 0))
       return;
 
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
-      if (q == self_queue)
+      if (q == skip_queue)
          continue;
       struct hk_host_qcopy_worker *w = &q->host_qcopy;
-      if (!w->lock_init || p_atomic_read(&w->op_inflight) == 0)
+      if (!w->lock_init)
+         continue;
+      const uint64_t target_seq = clock->seq[w->clock_slot];
+      if (target_seq <= p_atomic_read_u64(&dev->qcopy_done_seq[w->clock_slot]))
          continue;
 
       uint64_t target_point = 0;
@@ -7695,7 +7779,7 @@ hk_device_wait_other_queues_host_qcopy_ops(struct hk_device *dev,
          target_point = 0;
          bool wait_unarmed = false;
          list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
-            if (!job->op_count || !job->op_seq || job->op_seq > sem_seq)
+            if (!job->op_seq || job->op_seq > target_seq)
                continue;
             if (__atomic_load_n(&job->ops_done, __ATOMIC_ACQUIRE))
                continue;
@@ -7716,6 +7800,25 @@ hk_device_wait_other_queues_host_qcopy_ops(struct hk_device *dev,
       if (target_point > 0)
          hk_host_qcopy_worker_wait_point(dev, q, target_point);
    }
+}
+
+void
+hk_device_wait_host_qcopy_clock(struct hk_device *dev,
+                                const struct hk_qcopy_clock *clock)
+{
+   hk_device_wait_host_qcopy_clock_ex(dev, NULL, clock);
+}
+
+/* Wait for the copies on other queues that self_queue's current submission
+ * depends on. Never for others: they may depend on what it will signal. */
+static void
+hk_device_wait_other_queues_host_qcopy_ops(struct hk_device *dev,
+                                           struct hk_queue *self_queue)
+{
+   if (!self_queue->host_qcopy.has_causal)
+      return;
+   hk_device_wait_host_qcopy_clock_ex(dev, self_queue,
+                                      &self_queue->host_qcopy.causal);
 }
 
 /* Flush all in-flight host_qcopy VkBuffer copy jobs whose cumulative FIFO
@@ -8189,10 +8292,7 @@ hk_host_qcopy_enqueue_unarmed(struct hk_device *dev, struct hk_queue *queue,
    job->empty_wait_point = 0;
    job->armed = false;
    __atomic_store_n(&job->published, false, __ATOMIC_RELAXED);
-   job->op_seq = job->op_count > 0
-                    ? __atomic_add_fetch(&dev->host_qcopy_op_seq, 1,
-                                         __ATOMIC_SEQ_CST)
-                    : 0;
+   job->op_seq = job->op_count > 0 ? ++w->op_seq : 0;
    list_addtail(&job->link, &w->jobs);
    p_atomic_inc(&w->inflight);
    p_atomic_inc(&dev->host_qcopy_inflight);
@@ -8279,6 +8379,7 @@ hk_host_qcopy_cancel_unarmed(struct hk_device *dev, struct hk_queue *queue,
 {
    struct hk_host_qcopy_worker *w = &queue->host_qcopy;
    const bool has_ops = job->op_count > 0;
+   const uint64_t op_seq = job->op_seq;
    const bool has_signal_barrier = job->op_count > 0 || job->signal_count > 0;
    const bool has_deferred_signals = job->signal_count > 0;
    const bool has_private_signals = job->has_private_signals;
@@ -8291,7 +8392,7 @@ hk_host_qcopy_cancel_unarmed(struct hk_device *dev, struct hk_queue *queue,
 
    mtx_lock(&w->lock);
    if (has_ops) {
-      p_atomic_dec(&w->op_inflight);
+      hk_host_qcopy_note_op_done_locked(dev, w, op_seq);
       p_atomic_dec(&dev->host_qcopy_op_inflight);
    }
    if (has_signal_barrier)
@@ -8454,8 +8555,7 @@ hk_host_qcopy_wait_conflicts_ex(struct hk_device *dev,
                             job->ops, job->op_count, job->alias_gen, alias_gen,
                             cmds, count, skip_mask, skip_count);
             const bool sem_bar =
-               job->op_seq > 0 &&
-               self_queue->host_qcopy.sem_wait_qcopy_seq >= job->op_seq;
+               hk_queue_waited_on_qcopy(self_queue, q, job->op_seq);
             if (job->op_count > 0 && (q == self_queue || sem_bar)) {
                const bool init_mem =
                   (q == self_queue && job->trailing_xfer_mem_barrier) ||
@@ -8500,8 +8600,7 @@ hk_host_qcopy_wait_conflicts_ex(struct hk_device *dev,
                   count, skip_mask, skip_count) &
                HK_HOST_QCOPY_CONFLICT_WAW_DST;
             const bool job_sem_bar =
-               job->op_seq > 0 &&
-               self_queue->host_qcopy.sem_wait_qcopy_seq >= job->op_seq;
+               hk_queue_waited_on_qcopy(self_queue, q, job->op_seq);
             const uint32_t job_bda =
                (q == self_queue || job_sem_bar)
                   ? hk_host_qcopy_ops_bda_conflict_mask(
@@ -10094,7 +10193,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             return wait_res;
          }
       }
-      hk_queue_note_host_qcopy_sem_wait(dev, queue);
+      hk_queue_note_qcopy_waits(dev, queue, submit);
    }
 
    /* Gather recorded control streams, leading unordered start timestamp,
@@ -10638,6 +10737,8 @@ check_ts_aliases:
        hk_host_qcopy_worker_ensure(dev, queue)) {
       const bool defer_empty_signals =
          hk_host_qcopy_must_defer_signals(dev, submit);
+      if (dev->host_qcopy_kernel_signals && defer_empty_signals)
+         hk_device_wait_other_queues_host_qcopy_ops(dev, queue);
       struct hk_host_qcopy_job *empty_job = hk_host_qcopy_job_create(
          dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
          submit->command_buffer_count, strip_mask, stream_count, host_op_count,
@@ -10759,6 +10860,7 @@ check_ts_aliases:
             if (submit->wait_count > 0)
                queue->host_qcopy.foreign_wait_unflushed = true;
             if (defer_empty_signals && submit->signal_count > 0) {
+               hk_queue_note_qcopy_deferred_signals(dev, submit);
                hk_gpu_waits_taint_signals(dev, submit->signal_count,
                                           submit->signals);
                const uint64_t tok = hk_gpu_waits_begin_submit(
@@ -13234,6 +13336,11 @@ check_ts_aliases:
    if (has_signals && (!pure_gpu_internal || host_owns_signals))
       hk_gpu_waits_taint_signals_ext(dev, submit->signal_count,
                                      submit->signals, eff_signal_ext);
+
+   if (!host_owns_signals)
+      hk_queue_note_qcopy_signals(dev, queue, submit);
+   else
+      hk_queue_note_qcopy_deferred_signals(dev, submit);
 
    hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count, submit->waits);
    uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];

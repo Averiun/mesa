@@ -1798,6 +1798,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->host_qcopy_flush_ready =
       dev->host_qcopy_kernel_signals ? hk_device_flush_ready_host_qcopies
                                      : NULL;
+   dev->host_qcopy_wait_clock =
+      dev->host_qcopy_kernel_signals ? hk_device_wait_host_qcopy_clock
+                                     : NULL;
    dev->host_qcopy_stats =
       dev->host_qcopy_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
    dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);

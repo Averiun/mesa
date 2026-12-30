@@ -413,16 +413,18 @@ struct hk_device {
    bool host_qcopy_enabled;
    bool host_qcopy_kernel_signals;
    void (*host_qcopy_flush_ready)(struct hk_device *dev);
+   void (*host_qcopy_wait_clock)(struct hk_device *dev,
+                                 const struct hk_qcopy_clock *clock);
    bool host_qcopy_stats;
    bool ts_alias_pack_enabled;
    int32_t host_qcopy_inflight;
    int32_t host_qcopy_op_inflight;
    int32_t host_qcopy_signal_inflight;
    int32_t host_qcopy_private_signal_inflight;
-   /* Monotonic sequence bumped whenever a VkBuffer host_qcopy job (op_count > 0)
-    * is enqueued; queues snapshot it on semaphore waits to order cross-queue
-    * BDA readers and shareable output signals without blanket stalls. */
-   uint64_t host_qcopy_op_seq;
+   /* Slots of struct hk_qcopy_clock handed out to queues, and per slot the
+    * last VkBuffer copy job of that queue that has finished. */
+   uint32_t qcopy_clock_queues;
+   uint64_t qcopy_done_seq[HK_QCOPY_CLOCK_QUEUES];
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
