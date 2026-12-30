@@ -826,6 +826,9 @@ agx_cdm_ordering_memory_scope(const struct agx_device *dev)
  * kernel-owned PM metrics mapping begins exactly at +0x80000. */
 #define AGX_G17P_RENDER_CONTEXT_BASE UINT64_C(0x1000000000)
 #define AGX_G17P_RENDER_CONTEXT_SIZE UINT64_C(0x00080000)
+/* On Windows: the first 64-KiB page that a low slot of the context touches.
+ * The low mapping reaches from here to AGX_G17P_RENDER_CONTEXT_SIZE. */
+#define AGX_G17P_RENDER_CONTEXT_LOW_START UINT64_C(0x00010000)
 
 static uint32_t
 agx_usc_addr(struct agx_device *dev, uint64_t addr)

@@ -9247,6 +9247,17 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
       memcpy(ranges + guard_count, plan.ranges,
              plan.count * sizeof(ranges[0]));
       n = guard_count + plan.count;
+      if (agx_chip_has_native_render_context(dev->chip)) {
+         /* The low mapping of the render context's slots */
+         if (n >= ARRAY_SIZE(ranges)) {
+            errno = EINVAL;
+            return -1;
+         }
+         ranges[n].base = AGX_G17P_RENDER_CONTEXT_LOW_START;
+         ranges[n].size =
+            AGX_G17P_RENDER_CONTEXT_SIZE - AGX_G17P_RENDER_CONTEXT_LOW_START;
+         n++;
+      }
    } else {
       uint64_t base = dev->params.vm_start;
       uint64_t end = vm->kernel_start;
