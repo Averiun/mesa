@@ -1866,21 +1866,6 @@ if with_tests
     protocol : 'gtest',
   )
 
-  test(
-    'agx_opt_preinit_else',
-    executable(
-      'agx_opt_preinit_else_test',
-      files('test/test-opt-preinit-else.cpp', '../lib/agx_chip.c'),
-      cpp_args : agx_test_cpp_args,
-      gnu_symbol_visibility : 'hidden',
-      include_directories : [inc_include, inc_src],
-      dependencies : [idep_gtest, idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
-    suite : ['asahi'],
-    protocol : 'gtest',
-  )
-
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
   # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
   # The meson test runs strict in-domain mode (-x); edge probing stays

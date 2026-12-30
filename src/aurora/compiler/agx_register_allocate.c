@@ -154,13 +154,6 @@ struct ra_ctx {
    /* Per-header output bitset populated after assigning phis in a loop header. */
    BITSET_WORD *loop_header_phi_out;
 
-   /* Soft-avoidance mask for SSA values feeding trivial-else PHIs of enclosing
-    * async-producing if diamonds so post-RA agx_opt_preinit_else() can hoist
-    * their else definitions before `if_*` without colliding with `if_*`
-    * condition reads or `then` live-ins. */
-   const BITSET_WORD *else_preinit_ssa;
-   const BITSET_WORD *else_preinit_avoid;
-
    /* Matrix operand groups, and for each phi web root its group plus one
     * (zero for none).
     */
@@ -2459,11 +2452,6 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
    enum ra_class cls = ra_class_for_index(I->dest[dest_idx]);
    unsigned minimum = dest_minimum(rctx, I, dest_idx);
    unsigned limit = dest_limit(rctx, I, dest_idx);
-   const BITSET_WORD *else_avoid =
-      (cls == RA_GPR && rctx->else_preinit_avoid && rctx->else_preinit_ssa &&
-       BITSET_TEST(rctx->else_preinit_ssa, I->dest[dest_idx].value))
-         ? rctx->else_preinit_avoid
-         : NULL;
 
    bool high_bank = false;
    bool simple = prefer_high_bank(rctx, I, dest_idx, cls, minimum, limit) &&
@@ -2476,8 +2464,7 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
       simple = find_regs_simple(rctx, cls, count, align, minimum, limit, &reg);
    unsigned transient;
    if (pick_transient_texture_region(rctx, I, dest_idx, count,
-                                    simple ? reg : ~0u, &transient) &&
-       !(else_avoid && BITSET_TEST_COUNT(else_avoid, transient, count))) {
+                                    simple ? reg : ~0u, &transient)) {
       rctx->transient_texture_used = true;
       return transient;
    }
@@ -2493,26 +2480,6 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
          unsigned other;
          if (find_regs_simple(rctx, cls, count, align, reg + count, cap, &other))
             reg = other;
-      }
-
-      /* Softly steer trivial-else PHI producers off registers read by the
-       * enclosing `if_*` or live-in to `then`, strictly below the current
-       * register high-water mark so we never raise peak register count, cross
-       * an occupancy cliff, or steal an enclosing loop-header phi target. */
-      if (else_avoid && BITSET_TEST_COUNT(else_avoid, reg, count)) {
-         const unsigned hwm_limit = MIN2(limit, *rctx->count[RA_GPR]);
-         const unsigned lo = high_bank ? G17P_LOW_BANK_HALVES : minimum;
-         const unsigned start = ALIGN_POT(lo, align);
-         for (unsigned cand = start; cand + count <= hwm_limit; cand += align) {
-            if (!BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], cand, count) &&
-                !BITSET_TEST_COUNT(else_avoid, cand, count) &&
-                !BITSET_TEST_COUNT(rctx->matrix_reserved, cand, count) &&
-                !(rctx->loop_phi_targets &&
-                  BITSET_TEST_COUNT(rctx->loop_phi_targets, cand, count))) {
-               reg = cand;
-               break;
-            }
-         }
       }
 
       if (cls == RA_GPR &&
@@ -2540,15 +2507,9 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
          const unsigned lo = high_bank ? G17P_LOW_BANK_HALVES : minimum;
          const unsigned hi =
             high_bank ? MIN2(*rctx->count[cls], limit) : limit;
-         BITSET_DECLARE(pick_avoid_buf, AGX_NUM_REGS);
-         const BITSET_WORD *pick_avoid = rctx->matrix_reserved;
-         if (else_avoid) {
-            for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
-               pick_avoid_buf[w] = rctx->matrix_reserved[w] | else_avoid[w];
-            pick_avoid = pick_avoid_buf;
-         }
          reg = g17p_pick_bank_free_reg(rctx, I->dest[dest_idx].value, count,
-                                       align, lo, hi, reg, pick_avoid,
+                                       align, lo, hi, reg,
+                                       rctx->matrix_reserved,
                                        I->op != AGX_OPCODE_PHI);
       }
       return reg;
@@ -7461,188 +7422,6 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                   sizeof(BITSET_WORD))
          : NULL;
 
-   /* Identify structured `if` diamonds with an empty-in-SSA `else` block and
-    * an async producer in `then` whose merge PHIs can be pre-initialized
-    * before `if_*` by agx_opt_preinit_else() if their `then` producers avoid
-    * colliding with `if_*` condition reads and `then` live-ins. */
-   BITSET_WORD *else_preinit_ssa = NULL;
-   agx_block **else_preinit_if_else = NULL;
-   if (nr_blocks > 2 && !ctx->is_preamble) {
-      agx_foreach_block(ctx, first_blk) {
-         if (list_is_empty(&first_blk->instructions) ||
-             first_blk->index >= nr_blocks)
-            continue;
-         agx_instr *if_I = agx_last_instr(first_blk);
-         if ((if_I->op != AGX_OPCODE_IF_ICMP &&
-              if_I->op != AGX_OPCODE_IF_FCMP) ||
-             if_I->nest != 1)
-            continue;
-         if (if_I->nr_srcs >= 2 && !if_I->invert_cond &&
-             if_I->src[0].type == AGX_INDEX_IMMEDIATE &&
-             if_I->src[0].value == 0 &&
-             if_I->src[1].type == AGX_INDEX_IMMEDIATE &&
-             if_I->src[1].value == 0 &&
-             ((if_I->op == AGX_OPCODE_IF_ICMP &&
-               if_I->icond == AGX_ICOND_UEQ) ||
-              (if_I->op == AGX_OPCODE_IF_FCMP &&
-               if_I->fcond == AGX_FCOND_EQ)))
-            continue;
-         agx_block *then_blk = first_blk->successors[0];
-         agx_block *else_blk = first_blk->successors[1];
-         if (!then_blk || !else_blk || if_I->target != else_blk ||
-             first_blk->link.next == &ctx->blocks ||
-             agx_next_block(first_blk) != then_blk ||
-             agx_num_predecessors(else_blk) != 1)
-            continue;
-         if (list_length(&else_blk->instructions) != 2)
-            continue;
-         agx_instr *else_first = agx_first_instr(else_blk);
-         agx_instr *else_last = agx_last_instr(else_blk);
-         if (else_first->nest != 1 || else_first->nr_srcs < 2 ||
-             else_first->invert_cond ||
-             else_first->src[0].type != AGX_INDEX_IMMEDIATE ||
-             else_first->src[0].value != 0 ||
-             else_first->src[1].type != AGX_INDEX_IMMEDIATE ||
-             else_first->src[1].value != 0 ||
-             !((else_first->op == AGX_OPCODE_ELSE_FCMP &&
-                else_first->fcond == AGX_FCOND_EQ) ||
-               (else_first->op == AGX_OPCODE_ELSE_ICMP &&
-                else_first->icond == AGX_ICOND_UEQ)) ||
-             else_last->op != AGX_OPCODE_POP_EXEC || else_last->nest != 1)
-            continue;
-         agx_block *merge_blk = else_blk->successors[0];
-         if (!merge_blk || else_blk->successors[1] != NULL)
-            continue;
-         int else_pred_idx = -1;
-         unsigned pidx = 0;
-         agx_foreach_predecessor(merge_blk, pred) {
-            if (*pred == else_blk) {
-               else_pred_idx = (int)pidx;
-               break;
-            }
-            pidx++;
-         }
-         if (else_pred_idx < 0)
-            continue;
-
-         bool has_async = false;
-         bool found_else = false;
-         for (agx_block *b = then_blk; &b->link != &ctx->blocks;
-              b = agx_next_block(b)) {
-            if (b == else_blk) {
-               found_else = true;
-               break;
-            }
-            if (has_async)
-               continue;
-            agx_foreach_instr_in_block(b, T) {
-               switch (T->op) {
-               case AGX_OPCODE_TEXTURE_SAMPLE:
-               case AGX_OPCODE_TEXTURE_LOAD:
-               case AGX_OPCODE_IMAGE_LOAD:
-               case AGX_OPCODE_DEVICE_LOAD:
-               case AGX_OPCODE_LOCAL_LOAD:
-               case AGX_OPCODE_STACK_LOAD:
-               case AGX_OPCODE_INTERSECT_RAY_GEN1:
-               case AGX_OPCODE_CONTINUE_RAY_GEN1:
-               case AGX_OPCODE_INTERSECT_RAY_M5:
-               case AGX_OPCODE_CONTINUE_RAY_M5:
-               case AGX_OPCODE_ENTER_QUERY_M5:
-               case AGX_OPCODE_SCS_LOAD_AGX3:
-               case AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3:
-               case AGX_OPCODE_SCS_LOAD_REGISTER_INDEXED_AGX3:
-                  has_async = true;
-                  break;
-               default:
-                  break;
-               }
-               if (has_async)
-                  break;
-            }
-         }
-         if (!found_else || !has_async)
-            continue;
-
-         bool any_phi = false;
-         agx_foreach_phi_in_block(merge_blk, P) {
-            if (P->dest[0].type != AGX_INDEX_NORMAL || P->dest[0].memory)
-               continue;
-            if ((unsigned)else_pred_idx >= P->nr_srcs)
-               continue;
-            agx_index esrc = P->src[else_pred_idx];
-            if (esrc.type != AGX_INDEX_IMMEDIATE &&
-                esrc.type != AGX_INDEX_UNIFORM)
-               continue;
-            if (!else_preinit_ssa) {
-               else_preinit_ssa = calloc(alloc_words, sizeof(BITSET_WORD));
-               else_preinit_if_else = calloc(nr_blocks, sizeof(agx_block *));
-               if (!else_preinit_ssa || !else_preinit_if_else) {
-                  free(else_preinit_ssa);
-                  free(else_preinit_if_else);
-                  else_preinit_ssa = NULL;
-                  else_preinit_if_else = NULL;
-                  break;
-               }
-            }
-            BITSET_SET(else_preinit_ssa, P->dest[0].value);
-            agx_foreach_src(P, s) {
-               if ((int)s != else_pred_idx &&
-                   P->src[s].type == AGX_INDEX_NORMAL && !P->src[s].memory)
-                  BITSET_SET(else_preinit_ssa, P->src[s].value);
-            }
-            any_phi = true;
-         }
-         if (any_phi && else_preinit_if_else)
-            else_preinit_if_else[first_blk->index] = else_blk;
-      }
-
-      /* Propagate backwards through SPLIT, MOV, and chained PHIs so the actual
-       * producer (e.g. a vector texture_sample split into scalar PHI inputs)
-       * avoids the enclosing if's condition and live-in registers. */
-      if (else_preinit_ssa) {
-         bool prop_changed = true;
-         for (unsigned pass = 0; pass < 4 && prop_changed; ++pass) {
-            prop_changed = false;
-            for (unsigned ssa = 0; ssa < ctx->alloc; ++ssa) {
-               if (!split_source[ssa] || !BITSET_TEST(else_preinit_ssa, ssa))
-                  continue;
-               unsigned src = split_source[ssa] - 1;
-               if (!BITSET_TEST(else_preinit_ssa, src)) {
-                  BITSET_SET(else_preinit_ssa, src);
-                  prop_changed = true;
-               }
-            }
-            agx_foreach_block_rev(ctx, b) {
-               if (b->loop_header)
-                  continue;
-               agx_foreach_instr_in_block_rev(b, I) {
-                  if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
-                      I->dest[0].memory ||
-                      !BITSET_TEST(else_preinit_ssa, I->dest[0].value))
-                     continue;
-                  if (I->op == AGX_OPCODE_PHI) {
-                     bool has_const_arm = false;
-                     agx_foreach_src(I, s) {
-                        if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                            I->src[s].type == AGX_INDEX_UNIFORM)
-                           has_const_arm = true;
-                     }
-                     if (!has_const_arm)
-                        continue;
-                     agx_foreach_ssa_src(I, s) {
-                        if (!I->src[s].memory &&
-                            !BITSET_TEST(else_preinit_ssa, I->src[s].value)) {
-                           BITSET_SET(else_preinit_ssa, I->src[s].value);
-                           prop_changed = true;
-                        }
-                     }
-                  }
-               }
-            }
-         }
-      }
-   }
-
    BITSET_WORD low_any = 0, tex_any = 0, tex_low128_any = 0,
                g18g_sample_any = 0, log2_any = 0, high_any = 0;
    for (unsigned w = 0; w < alloc_words; ++w) {
@@ -7728,25 +7507,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
           (max_ncomps >= 8 ? max_ncomps : 0u) >
           pack_ceiling);
 
-   struct {
-      agx_block *else_blk;
-      BITSET_DECLARE(avoid, AGX_NUM_REGS);
-   } else_avoid_stack[32];
-   unsigned else_avoid_depth = 0;
-
    agx_foreach_block(ctx, block) {
-      while (else_avoid_depth > 0 &&
-             else_avoid_stack[else_avoid_depth - 1].else_blk == block)
-         else_avoid_depth--;
-
-      BITSET_DECLARE(enclosing_else_avoid, AGX_NUM_REGS) = {0};
-      if (else_avoid_depth > 0) {
-         for (unsigned d = 0; d < else_avoid_depth; ++d) {
-            for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
-               enclosing_else_avoid[w] |= else_avoid_stack[d].avoid[w];
-         }
-      }
-
       BITSET_DECLARE(enclosing_phi_targets, AGX_NUM_REGS) = {0};
       bool has_enclosing_phis = false;
       if (hdr_phi_targets && block->index < nr_blocks) {
@@ -7781,9 +7542,6 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                ? &hdr_phi_targets[(size_t)block->index *
                                   BITSET_WORDS(AGX_NUM_REGS)]
                : NULL,
-         .else_preinit_ssa = else_preinit_ssa,
-         .else_preinit_avoid =
-            else_avoid_depth > 0 ? enclosing_else_avoid : NULL,
          .matrix_groups = matrix_groups.data,
          .web_matrix_group = web_matrix_group,
          .ncomps = ncomps,
@@ -7811,35 +7569,6 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          .count[RA_GPR] = &reg_count,
          .count[RA_MEM] = &mem_slot_count,
       });
-
-      if (else_preinit_if_else && block->index < nr_blocks &&
-          else_preinit_if_else[block->index] &&
-          else_avoid_depth < ARRAY_SIZE(else_avoid_stack)) {
-         agx_block *else_blk = else_preinit_if_else[block->index];
-         agx_block *then_blk = block->successors[0];
-         agx_instr *if_I = agx_last_instr(block);
-         BITSET_ZERO(else_avoid_stack[else_avoid_depth].avoid);
-         BITSET_WORD *av = else_avoid_stack[else_avoid_depth].avoid;
-         else_avoid_stack[else_avoid_depth].else_blk = else_blk;
-         agx_foreach_ssa_src(if_I, s) {
-            unsigned v = if_I->src[s].value;
-            if (classes[v] == RA_GPR && BITSET_TEST(visited, v)) {
-               unsigned r = ssa_to_reg[v];
-               unsigned c = ncomps[v];
-               if (c && r + c <= AGX_NUM_REGS)
-                  BITSET_SET_COUNT(av, r, c);
-            }
-         }
-         U_SPARSE_BITSET_FOREACH_SET(&then_blk->live_in, v) {
-            if (classes[v] == RA_GPR && BITSET_TEST(visited, v)) {
-               unsigned r = ssa_to_reg[v];
-               unsigned c = ncomps[v];
-               if (c && r + c <= AGX_NUM_REGS)
-                  BITSET_SET_COUNT(av, r, c);
-            }
-         }
-         else_avoid_depth++;
-      }
    }
 
    ctx->ra_abort = NULL;
@@ -8037,8 +7766,6 @@ cleanup:
    free(rmw_phi);
    free(loop_last);
    free(hdr_phi_targets);
-   free(else_preinit_ssa);
-   free(else_preinit_if_else);
    free(agx3c_late_read);
    free(g17p_coread);
    util_dynarray_fini(&matrix_groups);
