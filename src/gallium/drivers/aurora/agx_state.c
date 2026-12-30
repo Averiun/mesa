@@ -16681,6 +16681,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    const struct agx_cf_binding *color = NULL;
    bool cf_flat = false, cf_interp = false, cf_persp = false, cf_linear = false;
    unsigned point_coords = 0;
+   /* A primitive ID without a matching vertex export comes from the
+    * rasterizer. It consumes a coefficient, but no user UVS component.
+    * A geometry shader can instead supply a regular flat varying. */
+   const bool raster_id = dev->chip == AGX_CHIP_G17G &&
+      !batch->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID];
+   unsigned id_bindings = 0;
    if (cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 16) {
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          if (cf->bindings[i].slot == VARYING_SLOT_POS)
@@ -16688,6 +16694,14 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          if (agx_slot_is_point_coord(cf->bindings[i].slot,
                                      sprite_coord_enable)) {
             ++point_coords;
+            continue;
+         }
+         if (raster_id && cf->bindings[i].slot == VARYING_SLOT_PRIMITIVE_ID) {
+            const struct agx_cf_binding *id = &cf->bindings[i];
+            if (id_bindings || id->offset || id->count != 1 ||
+                id->smooth || id->perspective)
+               return NULL;
+            ++id_bindings;
             continue;
          }
          if (cf->bindings[i].smooth) {
@@ -16705,7 +16719,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear)) {
          color = &cf->bindings[cf->nr_bindings - 1];
          while (color > cf->bindings &&
-                agx_slot_is_point_coord(color->slot, sprite_coord_enable))
+                (agx_slot_is_point_coord(color->slot, sprite_coord_enable) ||
+                 (id_bindings && color->slot == VARYING_SLOT_PRIMITIVE_ID)))
             --color;
       }
    }
@@ -16734,6 +16749,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          const struct agx_cf_binding *b = &cf->bindings[i];
          coefficient_count += b->count;
+         if (id_bindings && b->slot == VARYING_SLOT_PRIMITIVE_ID)
+            continue;
          if (b->slot == VARYING_SLOT_POS) {
             /* W for perspective-correct varyings, Z (and W) when the
              * fragment reads gl_FragCoord.z (fragment_reads_z). */
@@ -16787,12 +16804,16 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * position and flags the coefficient read in OUTPUT_SELECT
     * (gpu/g17g-witness/ppp/state-plain, position_coefficients). */
    bool position_only = vs && cf && cf->nr_bindings >= 1 &&
-      cf->nr_bindings <= 2 + point_coords &&
+      cf->nr_bindings <= 2 + point_coords + id_bindings &&
       ((vs->uvs.user_size == 0 &&
         vs->uvs.size == 4 + psiz + clip_dist_words) || vertex_color_output);
    unsigned position_components = 0;
    for (unsigned i = 0; position_only && i < cf->nr_bindings; ++i) {
       const struct agx_cf_binding *b = &cf->bindings[i];
+      if (id_bindings && b->slot == VARYING_SLOT_PRIMITIVE_ID) {
+         position_components += b->count;
+         continue;
+      }
       /* gl_PointCoord is a coefficient the rasterizer generates (the
        * linker's point-coord source), so it reads no vertex export either.
        * It is undefined in other primitives, but they are still drawn. */
@@ -16933,7 +16954,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    batch->varyings = 0;
    const unsigned interpolation_shift =
       !color ? 0 : color->perspective ? 0 : color->smooth ? 16 : 8;
-   general_varyings = position_only;
+   batch->generate_primitive_id = false;
+   general_varyings = position_only || id_bindings;
    if (cf->nr_bindings) {
       const size_t size = AGX_CF_BINDING_HEADER_LENGTH +
                           cf->nr_bindings * AGX_CF_BINDING_LENGTH;
@@ -16974,7 +16996,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          general_varyings = true;
       const bool counts_ok =
          general_varyings ? counts_32_sum_ok : single_mode_counts;
-      if (batch->generate_primitive_id ||
+      if (batch->generate_primitive_id != (id_bindings != 0) ||
           batch->linked_varyings.counts_16.opaque[0] != 0 || !counts_ok) {
          static bool reported;
          if (!reported) {
@@ -17063,6 +17085,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          .template_info = {
             .pipeline = vertex_program,
             .raw_vs_output_count_0 = vs->uvs.size,
+            .raw_vs_output_count_1_extra = batch->generate_primitive_id,
+            .raw_vs_output_flag_6 = batch->generate_primitive_id,
             .raw_active_context_selector = UINT32_MAX,
          },
       };
@@ -17112,6 +17136,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
             ctx->fs->so && ctx->fs->so->info.writes_memory),
          .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
          .general_varyings = general_varyings,
+         .needs_primitive_id = batch->generate_primitive_id,
          .varying_counts_32 = counts_32,
          .cf_register_count = cf->nr_cf,
          .uvs_words = vs->uvs.size,
