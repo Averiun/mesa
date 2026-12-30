@@ -373,6 +373,15 @@ struct aurora_uav {
    struct pipe_image_view img_templ;
 };
 
+/* What a pass-through stream output GS copies: the output registers, and a layer
+ * or viewport index that shares its register with something else, which then has
+ * a varying slot of its own (sm5_register_slot()). */
+enum {
+   AURORA_SO_PT_LAYER = 32,
+   AURORA_SO_PT_VIEWPORT,
+   AURORA_SO_PT_SLOTS,
+};
+
 #define AURORA_MAX_SO_DECLS 64u
 struct aurora_shader {
    mesa_shader_stage stage;
@@ -393,7 +402,7 @@ struct aurora_shader {
     * so_pt_cso[] was built from; rebuilt when the source layout changes
     * (NULL-code SO GS follows whichever VS/DS is bound). */
    uint32_t so_pt_present[3];
-   uint32_t so_pt_sysval[3][32];
+   uint32_t so_pt_sysval[3][AURORA_SO_PT_SLOTS];
    /* Output signature. For a pass-through SO GS: of the VS/DS bytecode it
     * was created from (empty for NULL code). For VS/DS shaders: their own
     * outputs, used by a NULL-code SO GS. */
