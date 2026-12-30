@@ -887,6 +887,12 @@ postra_liveness(agx_context *ctx)
    u_worklist_fini(&worklist);
 }
 
+void
+agx_postra_liveness(agx_context *ctx)
+{
+   postra_liveness(ctx);
+}
+
 /*
  * What the whole SIMD-group needs in divergent control flow.
  *
