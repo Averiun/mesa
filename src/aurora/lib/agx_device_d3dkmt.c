@@ -2738,6 +2738,17 @@ d3dkmt_uop_touches_fixed_alias(const struct agx_device *dev,
    return false;
 }
 
+static uint64_t
+d3dkmt_expected_usc_size(const struct agx_device *dev)
+{
+   if (dev->chip == AGX_CHIP_G15G) {
+      if (dev->shader_base >= AGX_T8122_RUNTIME_WINDOW_HIGH)
+         return 0;
+      return AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base;
+   }
+   return AGX_D3DKMT_USC_SIZE;
+}
+
 static int
 d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                uint32_t count)
@@ -2794,8 +2805,8 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       };
    }
 
-   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy, &bind_policy) !=
-       AGX_D3DKMT_OK) {
+   if (agx_d3dkmt_bind_policy(dev->shader_base, d3dkmt_expected_usc_size(dev),
+                              &ws->policy, &bind_policy) != AGX_D3DKMT_OK) {
       d3dkmt_gpuva_guard_report("policy", dev, ws, binds, count, NULL, 0);
       errno = EIO;
       goto out;
@@ -2887,8 +2898,8 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    }
 
    struct agx_d3dkmt_policy submit_policy;
-   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy,
-                              &submit_policy) != AGX_D3DKMT_OK ||
+   if (agx_d3dkmt_bind_policy(dev->shader_base, d3dkmt_expected_usc_size(dev),
+                              &ws->policy, &submit_policy) != AGX_D3DKMT_OK ||
        agx_d3dkmt_validate_translated_binds(
           binds, count, &submit_policy, uops, nops) != AGX_D3DKMT_OK) {
       simple_mtx_unlock(&ext->va_op_lock);
@@ -8829,8 +8840,8 @@ d3dkmt_proc_boot_holder_promote_entry(
       return false;
 
    struct agx_d3dkmt_policy bind_policy;
-   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy, &bind_policy) !=
-       AGX_D3DKMT_OK)
+   if (agx_d3dkmt_bind_policy(dev->shader_base, d3dkmt_expected_usc_size(dev),
+                              &ws->policy, &bind_policy) != AGX_D3DKMT_OK)
       return false;
 
    struct agx_d3dkmt_fns raw_fns;
@@ -9205,9 +9216,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
       struct agx_d3dkmt_vm_plan plan;
       const bool native_agx3 = agx_chip_native_agx3(dev->chip);
       const bool is_g15g = (dev->chip == AGX_CHIP_G15G);
-      const uint64_t usc_size = is_g15g
-         ? (AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base)
-         : AGX_M5_SHADER_SIZE;
+      const uint64_t usc_size = d3dkmt_expected_usc_size(dev);
       const int plan_rc = native_agx3
          ? agx_d3dkmt_plan_native_agx3_vm_ex(&ws->policy.layout,
                                              dev->params.vm_start,
@@ -9295,9 +9304,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
     * window is knowable.
     */
    ws->policy.usc_base = dev->shader_base;
-   ws->policy.usc_size = (dev->chip == AGX_CHIP_G15G)
-      ? (AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base)
-      : AGX_D3DKMT_USC_SIZE;
+   ws->policy.usc_size = d3dkmt_expected_usc_size(dev);
 
    /* UpdateGpuVirtualAddress is defined against a real rendering context and
     * its monitored fence. Establish that interlock after the VA reservations
