@@ -9204,6 +9204,8 @@ struct hk_ioto_gfx_loader {
    struct hk_ioto_gfx_loader *next;
    const struct hk_shader *s;
    uint64_t independent_mask;
+   uint64_t reloc_range_mask;
+   uint64_t short_range_mask;
    uint16_t length;
    uint16_t bytes_offset;
    uint16_t cold_offset;
@@ -9308,6 +9310,47 @@ hk_ioto_gfx_loader_fits(const struct hk_ioto_gfx_loader *l,
       hk_ioto_gfx_loader_short_relocs(l), hk_ioto_gfx_loader_relocs(l), ranges);
 }
 
+static ALWAYS_INLINE bool
+hk_ioto_gfx_loader_fits_delta(const struct hk_ioto_gfx_loader *l,
+                              const struct agx3_ioto_uniform_range *ranges,
+                              uint64_t changed_mask)
+{
+   if (unlikely(l->shared_pair_count) &&
+       !hk_ioto_patch_shared_pairs_fit(
+          l->shared_pair_count, hk_ioto_gfx_loader_shared_pairs(l), ranges))
+      return false;
+
+   const uint64_t check_mask = changed_mask & l->short_range_mask;
+   if (!check_mask)
+      return true;
+
+   const struct hk_ioto_patch_reloc *relocs = hk_ioto_gfx_loader_relocs(l);
+   if (likely(l->partitioned_long_hi)) {
+      if (check_mask == l->short_range_mask) {
+         return hk_ioto_patch_compact_fits_all_short_hi(
+            false, l->range_count, NULL, NULL, l->short_count, relocs, ranges);
+      }
+      uint64_t hi_or = 0;
+      for (unsigned r = 0; r < l->short_count; ++r) {
+         const struct hk_ioto_patch_reloc *rel = &relocs[r];
+         if (check_mask & BITFIELD64_BIT(rel->range))
+            hi_or |= ranges[rel->range].address + rel->delta;
+      }
+      return (hi_or >> 39) == 0;
+   }
+
+   const uint8_t *short_relocs = hk_ioto_gfx_loader_short_relocs(l);
+   for (unsigned k = 0; k < l->short_count; ++k) {
+      const struct hk_ioto_patch_reloc *rel = &relocs[short_relocs[k]];
+      if (!(check_mask & BITFIELD64_BIT(rel->range)))
+         continue;
+      const uint64_t base = ranges[rel->range].address + rel->delta;
+      if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
+         return false;
+   }
+   return true;
+}
+
 static inline void
 hk_ioto_gfx_loader_apply(const struct hk_ioto_gfx_loader *restrict l,
                          const struct agx3_ioto_uniform_range *restrict ranges,
@@ -9324,6 +9367,61 @@ hk_ioto_gfx_loader_apply(const struct hk_ioto_gfx_loader *restrict l,
       return;
    }
    hk_ioto_patch_relocs_apply(relocs, l->reloc_count, ranges, dst);
+}
+
+static inline void
+hk_ioto_gfx_loader_apply_delta(
+   const struct hk_ioto_gfx_loader *restrict l,
+   const struct agx3_ioto_uniform_range *restrict ranges,
+   uint64_t changed_mask, uint8_t *restrict dst)
+{
+   const uint64_t patch_mask = changed_mask & l->reloc_range_mask;
+   if (unlikely(!patch_mask))
+      return;
+   if (patch_mask == l->reloc_range_mask) {
+      hk_ioto_gfx_loader_apply(l, ranges, dst);
+      return;
+   }
+
+   const struct hk_ioto_patch_reloc *relocs = hk_ioto_gfx_loader_relocs(l);
+   if (likely(l->partitioned_long_hi)) {
+      const unsigned short_n = l->short_count;
+      if (patch_mask & l->short_range_mask) {
+         for (unsigned r = 0; r < short_n; ++r) {
+            const struct hk_ioto_patch_reloc *rel = &relocs[r];
+            if (!(patch_mask & BITFIELD64_BIT(rel->range)))
+               continue;
+            const uint64_t base = ranges[rel->range].address + rel->delta;
+            uint8_t *out = dst + rel->offset;
+            hk_ioto_patch_ldimm_long(out, rel->dest[0], (uint32_t)base);
+            out[9] = (uint8_t)(base >> 32);
+         }
+      }
+      const unsigned long_n = l->reloc_count - short_n;
+      if (unlikely(long_n)) {
+         const struct hk_ioto_patch_reloc *lrels = relocs + short_n;
+         for (unsigned r = 0; r < long_n; ++r) {
+            const struct hk_ioto_patch_reloc *rel = &lrels[r];
+            if (!(patch_mask & BITFIELD64_BIT(rel->range)))
+               continue;
+            const uint64_t base = ranges[rel->range].address + rel->delta;
+            uint8_t *out = dst + rel->offset;
+            hk_ioto_patch_ldimm_long(out, rel->dest[0], (uint32_t)base);
+            hk_ioto_patch_ldimm_long(out + 8, rel->dest[1],
+                                     (uint32_t)(base >> 32));
+         }
+      }
+      return;
+   }
+
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_ioto_patch_reloc *rel = &relocs[r];
+      if (!(patch_mask & BITFIELD64_BIT(rel->range)))
+         continue;
+      const uint64_t base = ranges[rel->range].address + rel->delta;
+      hk_ioto_patch_reloc_apply(dst, rel->offset, rel->short_mask,
+                                rel->dest[0], rel->dest[1], base);
+   }
 }
 
 static inline bool
@@ -9942,6 +10040,19 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
 
    l->s = s;
    l->independent_mask = ind_mask;
+   uint64_t reloc_range_mask = 0;
+   uint64_t short_range_mask = 0;
+   for (unsigned r = 0; r < plan.reloc_count; ++r) {
+      const uint64_t bit = BITFIELD64_BIT(plan.relocs[r].range);
+      reloc_range_mask |= bit;
+      const uint8_t sm = plan.relocs[r].short_mask;
+      const bool is_short =
+         is_agx3d ? (sm & HK_IOTO_RELOC_AGX3D_CONSTRAINED) != 0 : sm != 0;
+      if (is_short)
+         short_range_mask |= bit;
+   }
+   l->reloc_range_mask = reloc_range_mask;
+   l->short_range_mask = short_range_mask;
    l->imageblock = desc->imageblock;
    l->threadgroup_memory_size_B = desc->threadgroup_memory_size_B;
    l->range_count = plan.range_count;
@@ -10021,6 +10132,61 @@ hk_ioto_gfx_loader_emit(struct hk_cmd_buffer *cmd,
    hk_ioto_gfx_loader_apply(l, ranges, r.map);
 
    return hk_cmd_publish_ioto_program(cmd, &r, len);
+}
+
+/* Same-primary delta emit: when command memory is CPU-cached and prev_program
+ * lives in the active ioto arena BO, copy from the L1-hot previous program and
+ * patch only the relocations whose ranges changed. Falls back to full template
+ * emit across BO growth, uncached memory, or out-of-arena prev_program. */
+static uint64_t
+hk_ioto_gfx_loader_emit_delta(struct hk_cmd_buffer *cmd,
+                              const struct hk_ioto_gfx_loader *l,
+                              const struct agx3_ioto_uniform_range *ranges,
+                              uint64_t prev_program, uint64_t changed_mask)
+{
+   struct hk_ioto_arena *arena = &cmd->ioto;
+   const uint32_t len = l->length;
+   const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
+   const bool cached_mem =
+      hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev);
+
+   if (likely(len != 0 && arena->map && arena->cursor <= arena->capacity &&
+              arena->cursor <= UINT32_MAX - mask)) {
+      const uint32_t offset = (arena->cursor + mask) & ~mask;
+      if (likely(offset <= arena->capacity && len <= arena->capacity - offset)) {
+         uint8_t *dst = arena->map + offset;
+         const uint64_t va = arena->base + offset;
+         const uint32_t prev_cursor = arena->cursor;
+         arena->cursor = offset + len;
+         arena->programs++;
+         arena->program_bytes += len;
+         if (unlikely(!cached_mem))
+            agx_bo_assert_range(arena->bo, offset, len);
+
+         if (likely(cached_mem && prev_program >= arena->base &&
+                    prev_program - arena->base <= prev_cursor &&
+                    len <= prev_cursor - (prev_program - arena->base))) {
+            const uint8_t *prev_bytes =
+               arena->map + (size_t)(prev_program - arena->base);
+            if (likely(len <= 512))
+               hk_copy_small_inline(dst, prev_bytes, len);
+            else
+               memcpy(dst, prev_bytes, len);
+            hk_ioto_gfx_loader_apply_delta(l, ranges, changed_mask, dst);
+            return va;
+         }
+
+         const uint8_t *src_bytes = hk_ioto_gfx_loader_bytes(l);
+         if (likely(len <= 512))
+            hk_copy_small_inline(dst, src_bytes, len);
+         else
+            memcpy(dst, src_bytes, len);
+         hk_ioto_gfx_loader_apply(l, ranges, dst);
+         return va;
+      }
+   }
+
+   return hk_ioto_gfx_loader_emit(cmd, l, ranges);
 }
 
 static bool
@@ -10615,16 +10781,18 @@ hk_ioto_inline_push_loader_publish(
 }
 
 static inline bool
-hk_ioto_gfx_loader_ranges_equal(const struct agx3_ioto_uniform_range *a,
-                                const struct agx3_ioto_uniform_range *b,
-                                size_t range_count)
+hk_ioto_gfx_loader_ranges_diff(const struct agx3_ioto_uniform_range *a,
+                               const struct agx3_ioto_uniform_range *b,
+                               size_t range_count, uint64_t *changed_mask_out)
 {
+   uint64_t changed_mask = 0;
    for (size_t i = 0; i < range_count; ++i) {
-      if (a[i].address != b[i].address ||
-          a[i].start_halfs != b[i].start_halfs ||
-          a[i].size_halfs != b[i].size_halfs)
+      if (unlikely(a[i].start_halfs != b[i].start_halfs ||
+                   a[i].size_halfs != b[i].size_halfs))
          return false;
+      changed_mask |= (uint64_t)(a[i].address != b[i].address) << i;
    }
+   *changed_mask_out = changed_mask;
    return true;
 }
 
@@ -10891,9 +11059,12 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
     * Compare fields explicitly rather than with memcmp():
     * struct agx3_ioto_uniform_range has 4 bytes of internal padding that
     * compilers leave indeterminate on struct assignment. */
-   if (same_primary &&
-       hk_ioto_gfx_loader_ranges_equal(cached->loader_ranges, ranges,
-                                       range_count)) {
+   uint64_t changed_mask = 0;
+   const bool ranges_layout_match =
+      same_primary && cached->loader_range_count == range_count &&
+      hk_ioto_gfx_loader_ranges_diff(cached->loader_ranges, ranges, range_count,
+                                     &changed_mask);
+   if (ranges_layout_match && changed_mask == 0) {
       cached->history_miss_streak = 0;
       if (unlikely(capture_fs))
          hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
@@ -10950,7 +11121,11 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
       }
    }
 
-   const uint64_t published = hk_ioto_gfx_loader_emit(cmd, l, ranges);
+   const uint64_t published =
+      ranges_layout_match
+         ? hk_ioto_gfx_loader_emit_delta(cmd, l, ranges, cached->loader_program,
+                                         changed_mask)
+         : hk_ioto_gfx_loader_emit(cmd, l, ranges);
    if (!published)
       return 0;
 
@@ -11593,7 +11768,7 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
    const bool same_primary = cached->loader == l &&
                              cached->loader_linked == linked &&
                              cached->loader_program != 0;
-   bool cache_match = same_primary;
+   uint64_t changed_mask = 0;
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
 
    if (likely(launch->simple_sources)) {
@@ -11615,7 +11790,7 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
                }
                return cached->loader_program;
             }
-            cache_match = false;
+            changed_mask = BITFIELD64_MASK(count);
          } else {
             for (unsigned i = 0; i < count; ++i) {
                uint64_t address;
@@ -11634,8 +11809,11 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
                } else {
                   address = launch->offset[i];
                }
-               if (cache_match && cached->loader_ranges[i].address != address)
-                  cache_match = false;
+               if (same_primary) {
+                  changed_mask |=
+                     (uint64_t)(cached->loader_ranges[i].address != address)
+                     << i;
+               }
                ranges[i].address = address;
             }
          }
@@ -11662,8 +11840,10 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
             } else {
                address = launch->offset[i];
             }
-            if (cache_match && cached->loader_ranges[i].address != address)
-               cache_match = false;
+            if (same_primary) {
+               changed_mask |=
+                  (uint64_t)(cached->loader_ranges[i].address != address) << i;
+            }
             ranges[i].address = address;
          }
       }
@@ -11787,8 +11967,10 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
                   return 0;
             }
          }
-         if (cache_match && cached->loader_ranges[i].address != address)
-            cache_match = false;
+         if (same_primary) {
+            changed_mask |=
+               (uint64_t)(cached->loader_ranges[i].address != address) << i;
+         }
          ranges[i].address = address;
       }
    } else {
@@ -11882,13 +12064,15 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
             address = launch->offset[i];
             break;
          }
-         if (cache_match && cached->loader_ranges[i].address != address)
-            cache_match = false;
+         if (same_primary) {
+            changed_mask |=
+               (uint64_t)(cached->loader_ranges[i].address != address) << i;
+         }
          ranges[i].address = address;
       }
    }
 
-   if (likely(cache_match)) {
+   if (likely(same_primary && changed_mask == 0)) {
       cached->history_miss_streak = 0;
       if (unlikely(capture_fs)) {
          hk_superset_capture_agx3_fs_launch_ranges(cmd, launch, ranges, count,
@@ -11935,7 +12119,10 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (unlikely(!hk_ioto_gfx_loader_fits(l, ranges))) {
+   const bool fits =
+      same_primary ? hk_ioto_gfx_loader_fits_delta(l, ranges, changed_mask)
+                   : hk_ioto_gfx_loader_fits(l, ranges);
+   if (unlikely(!fits)) {
       for (unsigned i = 0; i < count; ++i) {
          ranges[i].start_halfs = launch->start_halfs[i];
          ranges[i].size_halfs = launch->size_halfs[i];
@@ -11992,7 +12179,11 @@ hk_ioto_launch_replay_ex(struct hk_cmd_buffer *cmd,
       }
    }
 
-   const uint64_t published = hk_ioto_gfx_loader_emit(cmd, l, ranges);
+   const uint64_t published =
+      same_primary
+         ? hk_ioto_gfx_loader_emit_delta(cmd, l, ranges, cached->loader_program,
+                                         changed_mask)
+         : hk_ioto_gfx_loader_emit(cmd, l, ranges);
    if (unlikely(!published))
       return 0;
 

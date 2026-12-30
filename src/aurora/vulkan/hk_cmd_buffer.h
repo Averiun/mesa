@@ -7,6 +7,12 @@
 
 #pragma once
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
@@ -1338,6 +1344,77 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
    const uint8_t *src = src_v;
    uint32_t off = 0;
 
+#if defined(__SSE2__)
+   if (size >= 16) {
+      while (off + 64 <= size) {
+         const __m128i v0 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+         const __m128i v1 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 16));
+         const __m128i v2 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 32));
+         const __m128i v3 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 48));
+         _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 16), v1);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 32), v2);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 48), v3);
+         off += 64;
+      }
+      if (off + 32 <= size) {
+         const __m128i v0 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+         const __m128i v1 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 16));
+         _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 16), v1);
+         off += 32;
+      }
+      if (off + 16 <= size) {
+         const __m128i v0 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+         _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+         off += 16;
+      }
+      if (off < size) {
+         const __m128i tail =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + size - 16));
+         _mm_storeu_si128((__m128i *)(void *)(dst + size - 16), tail);
+      }
+      return;
+   }
+#elif defined(__ARM_NEON)
+   if (size >= 16) {
+      while (off + 64 <= size) {
+         const uint8x16_t v0 = vld1q_u8(src + off);
+         const uint8x16_t v1 = vld1q_u8(src + off + 16);
+         const uint8x16_t v2 = vld1q_u8(src + off + 32);
+         const uint8x16_t v3 = vld1q_u8(src + off + 48);
+         vst1q_u8(dst + off, v0);
+         vst1q_u8(dst + off + 16, v1);
+         vst1q_u8(dst + off + 32, v2);
+         vst1q_u8(dst + off + 48, v3);
+         off += 64;
+      }
+      if (off + 32 <= size) {
+         const uint8x16_t v0 = vld1q_u8(src + off);
+         const uint8x16_t v1 = vld1q_u8(src + off + 16);
+         vst1q_u8(dst + off, v0);
+         vst1q_u8(dst + off + 16, v1);
+         off += 32;
+      }
+      if (off + 16 <= size) {
+         const uint8x16_t v0 = vld1q_u8(src + off);
+         vst1q_u8(dst + off, v0);
+         off += 16;
+      }
+      if (off < size) {
+         const uint8x16_t tail = vld1q_u8(src + size - 16);
+         vst1q_u8(dst + size - 16, tail);
+      }
+      return;
+   }
+#else
    while (off + 64 <= size) {
       uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
       memcpy(&a0, src + off, 8);
@@ -1378,6 +1455,7 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
       memcpy(dst + off + 8, &b, 8);
       off += 16;
    }
+#endif
    if (off + 8 <= size) {
       uint64_t a;
       memcpy(&a, src + off, 8);

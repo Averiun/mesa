@@ -1153,6 +1153,33 @@ test_pass_merge_buf_reads_and_seen_sets(void)
    printf("PASS test_pass_merge_buf_reads_and_seen_sets\n");
 }
 
+static void
+test_copy_small_inline_simd(void)
+{
+   uint8_t src_buf[256];
+   uint8_t dst_buf[256];
+   for (unsigned i = 0; i < sizeof(src_buf); ++i)
+      src_buf[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+
+   for (unsigned len = 0; len <= 160; ++len) {
+      for (unsigned src_off = 0; src_off < 16; ++src_off) {
+         for (unsigned dst_off = 0; dst_off < 16; ++dst_off) {
+            memset(dst_buf, 0xa5, sizeof(dst_buf));
+            const unsigned guard_lo = 16 + dst_off;
+            hk_copy_small_inline(dst_buf + guard_lo, src_buf + src_off, len);
+            for (unsigned i = 0; i < guard_lo; ++i)
+               CHECK(dst_buf[i] == 0xa5);
+            if (len)
+               CHECK(memcmp(dst_buf + guard_lo, src_buf + src_off, len) == 0);
+            for (unsigned i = guard_lo + len; i < sizeof(dst_buf); ++i)
+               CHECK(dst_buf[i] == 0xa5);
+         }
+      }
+   }
+
+   printf("PASS test_copy_small_inline_simd\n");
+}
+
 int
 main(void)
 {
@@ -1164,5 +1191,6 @@ main(void)
    test_uvs_stale();
    test_fast_link_l2_and_ordered_hazard_and_pass_merge();
    test_pass_merge_buf_reads_and_seen_sets();
+   test_copy_small_inline_simd();
    return 0;
 }
