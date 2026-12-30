@@ -86,8 +86,10 @@ struct hk_host_qcopy_worker {
    uint64_t next_point;
    uint64_t completed_point;
    int32_t inflight;
+   /* Active jobs that write application VkBuffers (op_count > 0). */
+   int32_t op_inflight;
    /* Active jobs that write VkBuffers (op_count > 0) or own deferred user
-    * output signals (signal_count > 0), requiring subsequent signal-bearing
+    * output signals (signal_count > 0), requiring subsequent deferred-signal
     * submissions on this queue to FIFO-defer their signals behind the worker.
     * Pure ts_alias jobs with signal_count == 0 do not increment this counter. */
    int32_t signal_barrier_inflight;
@@ -133,6 +135,15 @@ struct hk_host_qcopy_worker {
    uint64_t unpublished_bda_seq;
    uint64_t unpublished_bda_flush_point;
    uint64_t unpublished_bda_flush_seq;
+   /* This queue's slot in struct hk_qcopy_clock, and the number of VkBuffer
+    * copy jobs it has enqueued (hk_host_qcopy_job::op_seq of the last). */
+   uint32_t clock_slot;
+   uint64_t op_seq;
+   /* Copy jobs that happen-before this queue's next submission through the
+    * semaphores it waited on (hk_gpu_waits.h). The second scope of a wait holds
+    * all later submissions, so this only grows. Guarded by the queue lock. */
+   bool has_causal;
+   struct hk_qcopy_clock causal;
    /* True after a submission on this queue waited on any semaphore without
     * emitting a memory-scoped CDM host flush; prevents host_flush elision from
     * dropping a flush required for another queue's writes. */
@@ -915,6 +926,9 @@ void hk_device_wait_host_qcopy_range(struct hk_device *dev,
 void hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
                                            uint32_t pool_handle,
                                            uint64_t start_B, uint64_t end_B);
+void hk_device_flush_ready_host_qcopies(struct hk_device *dev);
+void hk_device_wait_host_qcopy_clock(struct hk_device *dev,
+                                     const struct hk_qcopy_clock *clock);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
 bool hk_device_host_qcopy_overlaps_resets(

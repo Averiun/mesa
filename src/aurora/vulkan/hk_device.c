@@ -1792,6 +1792,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
    dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
+   dev->host_qcopy_kernel_signals =
+      dev->host_qcopy_enabled &&
+      hk_gpu_waits_type_is_wrapped(&pdev->syncobj_sync_type);
+   dev->host_qcopy_flush_ready =
+      dev->host_qcopy_kernel_signals ? hk_device_flush_ready_host_qcopies
+                                     : NULL;
+   dev->host_qcopy_wait_clock =
+      dev->host_qcopy_kernel_signals ? hk_device_wait_host_qcopy_clock
+                                     : NULL;
    dev->host_qcopy_stats =
       dev->host_qcopy_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
    dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);
