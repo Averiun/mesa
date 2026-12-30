@@ -1040,3 +1040,94 @@ TEST(RAEarlyKill, FallbackMatmadLoopStaysWithinFastPathOccupancyTier)
    EXPECT_NE(fast_a[2], fast_a[4]);
    ralloc_free(mem);
 }
+
+TEST(RAEarlyKill, Matmad16TwoSlotCooldownFallbackAvoidsCurrentWAR)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 832;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   /* Occupy halves 0..79 with live-through preloads so the 128-half register
+    * bound leaves room for acc (16h) and four 8-half slots (two A/B pairs).
+    * Without falling back to matmad_cool_cur before dropping cooldown
+    * altogether, the fourth matmad16 falls back to lowest-first and reuses
+    * the third matmad16's just-read A/B slots immediately. */
+   agx_index addr = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index pad[39];
+   for (unsigned i = 0; i < ARRAY_SIZE(pad); ++i)
+      pad[i] = agx_preload(b, agx_register(2u + i * 2u, AGX_SIZE_32));
+
+   auto load_operand = [&](unsigned off0, unsigned off1) -> agx_index {
+      agx_index v0 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_index v1 = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_local_load_to(b, v0, agx_immediate(off0), addr, AGX_FORMAT_I16, 0xf);
+      agx_local_load_to(b, v1, agx_immediate(off1), addr, AGX_FORMAT_I16, 0xf);
+      agx_instr *s0 = agx_split(b, 4, v0);
+      agx_instr *s1 = agx_split(b, 4, v1);
+      agx_index mat = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+      agx_instr *col = agx_collect_to(b, mat, 8);
+      for (unsigned i = 0; i < 4; ++i) {
+         s0->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         s1->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+         col->src[i] = s0->dest[i];
+         col->src[i + 4] = s1->dest[i];
+      }
+      return mat;
+   };
+
+   agx_index acc = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   for (unsigned step = 0; step < 4; ++step) {
+      agx_index a = load_operand(step * 64u, step * 64u + 16u);
+      agx_index bb = load_operand(step * 64u + 32u, step * 64u + 48u);
+      agx_index next_acc = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+      if (step == 0) {
+         agx_matmad16_agx3_to(b, next_acc, a, bb, agx_null(),
+                              AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+      } else {
+         agx_matmad16_agx3_to(b, next_acc, a, bb, acc, AGX3_MATRIX_INPUT_F16);
+      }
+      acc = next_acc;
+   }
+
+   agx_unit_test(b, acc);
+   for (unsigned i = 0; i < ARRAY_SIZE(pad); ++i)
+      agx_unit_test(b, pad[i]);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned movs = 0;
+   unsigned mm_a[4] = {~0u, ~0u, ~0u, ~0u};
+   unsigned mm_b[4] = {~0u, ~0u, ~0u, ~0u};
+   unsigned mm_idx = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV)
+         movs++;
+      else if (I->op == AGX_OPCODE_MATMAD16_AGX3 && mm_idx < 4) {
+         mm_a[mm_idx] = I->src[0].value;
+         mm_b[mm_idx] = I->src[1].value;
+         mm_idx++;
+      }
+   }
+
+   EXPECT_EQ(movs, 0u);
+   ASSERT_EQ(mm_idx, 4u);
+   EXPECT_LE(b->shader->max_reg + 1u, 128u);
+   for (unsigned i = 1; i < 4; ++i) {
+      EXPECT_NE(mm_a[i], mm_a[i - 1]) << "back-to-back A WAR at matmad " << i;
+      EXPECT_NE(mm_a[i], mm_b[i - 1]) << "back-to-back A/B WAR at matmad " << i;
+      EXPECT_NE(mm_b[i], mm_a[i - 1]) << "back-to-back B/A WAR at matmad " << i;
+      EXPECT_NE(mm_b[i], mm_b[i - 1]) << "back-to-back B WAR at matmad " << i;
+   }
+   ralloc_free(mem);
+}
