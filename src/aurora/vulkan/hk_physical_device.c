@@ -3158,12 +3158,12 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
          if (!os_get_total_physical_memory(&total_ram))
             total_ram = 0;
 
-         uint64_t swap_free;
-         if (!hk_get_free_swap_memory(&swap_free))
-            swap_free = 0;
+         uint64_t free_ram, swap_free;
+         if (!hk_get_free_memory(&free_ram, &swap_free))
+            free_ram = swap_free = 0;
 
-         *available = hk_effective_available_memory(avail_ram, swap_free,
-                                                    total_ram);
+         *available = hk_effective_available_memory(avail_ram, free_ram,
+                                                    swap_free, total_ram);
          if (!pdev->dev.is_virtio) {
             uint64_t cgroup_avail;
             if (hk_get_cgroup_memory_available("/proc/self/cgroup",

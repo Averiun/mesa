@@ -9,14 +9,9 @@
 
 /* Reserve max(1 GiB, 2% of RAM) of system memory for the kernel and desktop.
  * Refuse allocations of 1 MiB or more that would dip below this reserve.
- * When swap or RAM-backed zram is active, full swap credit applies while
- * physical MemAvailable is at or above reserve / 64 (16 MiB at the 1 GiB
- * reserve floor). Between reserve / 256 (4 MiB) and reserve / 64 (16 MiB),
- * swap credit tapers smoothly to zero so a brief physical-RAM dip during an
- * allocation burst does not discontinuously drop gigabytes of swap credit
- * while still progressively tightening admission and VK_EXT_memory_budget.
- * At or below reserve / 256 (4 MiB at the 1 GiB reserve floor), all swap
- * credit is withheld to protect against unswappable pinned-RAM exhaustion.
+ * Taper swap credit using the greater of MemAvailable and MemFree. At the
+ * minimum reserve, full credit applies at 16 MiB and falls to zero when
+ * both counters are at or below 4 MiB.
  */
 #define HK_MEMORY_RESERVE_MIN             (UINT64_C(1) << 30)
 #define HK_MEMORY_CHECK_MIN               (UINT64_C(1) << 20)
@@ -65,9 +60,9 @@ bool hk_get_cgroup_memory_available_cached(struct hk_cgroup_memory_cache *cache,
                                            int64_t now_ns,
                                            uint64_t *available);
 
-/* Query current total and free swap space in bytes (including RAM-backed zram). */
+/* Query SwapTotal or a single sample of MemFree and SwapFree, in bytes. */
 bool hk_get_total_swap_memory(uint64_t *swap_total);
-bool hk_get_free_swap_memory(uint64_t *swap_free);
+bool hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free);
 
 /* Return whether a dynamic on-demand swap daemon (such as aurora-pagerd) is
  * actively listening on socket_path, falling back to proc_net_unix when
@@ -81,18 +76,14 @@ bool hk_dynamic_swap_daemon_active(const char *socket_path,
 uint64_t hk_memory_reserve_for_total(uint64_t total_ram);
 
 /* Compute effective available memory for UMA GPU budgeting and admission.
- * Preserves raw avail_ram on swapless hosts (swap_free == 0) or when physical
- * MemAvailable has dropped to or below the hard physical RAM floor
- * (reserve / 256). Above reserve / 64, credits at most two-thirds of swap_free
- * (accounting for ~2.5-3:1 zram/wkdm compression overhead) and at most
- * two-thirds of currently occupied physical RAM, so swap credit never
- * over-promises physical RAM. Between reserve / 256 and reserve / 64, swap
- * credit tapers smoothly to zero to avoid a discontinuous budget cliff on
- * transient physical-RAM dips. */
-uint64_t hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
-                                       uint64_t total_ram);
+ * Add at most two-thirds of free swap to MemAvailable, capped at two-thirds
+ * of occupied RAM to account for zram compression overhead. MemFree only
+ * affects the swap-credit taper and never contributes to the RAM budget. */
+uint64_t hk_effective_available_memory(uint64_t avail_ram, uint64_t free_ram,
+                                       uint64_t swap_free, uint64_t total_ram);
 
 /* Pure admission helper for hk_system_memory_fits(): returns whether a new
  * GPU allocation of alloc_size bytes fits while keeping the reserve margin. */
 bool hk_system_memory_budget_allows(uint64_t alloc_size, uint64_t avail_ram,
-                                    uint64_t swap_free, uint64_t total_ram);
+                                    uint64_t free_ram, uint64_t swap_free,
+                                    uint64_t total_ram);

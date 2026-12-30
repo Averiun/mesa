@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_memory_budget.h"
+#include "util/macros.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -384,6 +385,15 @@ hk_get_cgroup_memory_available(const char *proc_cgroup,
                                                 proc_mountinfo, 0, available);
 }
 
+#ifdef __linux__
+static uint64_t
+sysinfo_bytes(uint64_t count, unsigned int mem_unit)
+{
+   const uint64_t unit = mem_unit ? mem_unit : 1;
+   return count > UINT64_MAX / unit ? UINT64_MAX : count * unit;
+}
+#endif
+
 bool
 hk_get_total_swap_memory(uint64_t *swap_total)
 {
@@ -395,10 +405,7 @@ hk_get_total_swap_memory(uint64_t *swap_total)
    if (sysinfo(&info) != 0)
       return false;
 
-   const uint64_t unit = info.mem_unit ? (uint64_t)info.mem_unit : 1u;
-   const uint64_t total_swap = (uint64_t)info.totalswap;
-   *swap_total =
-      total_swap > UINT64_MAX / unit ? UINT64_MAX : total_swap * unit;
+   *swap_total = sysinfo_bytes(info.totalswap, info.mem_unit);
    return true;
 #else
    return false;
@@ -406,9 +413,9 @@ hk_get_total_swap_memory(uint64_t *swap_total)
 }
 
 bool
-hk_get_free_swap_memory(uint64_t *swap_free)
+hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
 {
-   if (!swap_free)
+   if (!free_ram || !swap_free)
       return false;
 
 #ifdef __linux__
@@ -416,9 +423,9 @@ hk_get_free_swap_memory(uint64_t *swap_free)
    if (sysinfo(&info) != 0)
       return false;
 
-   const uint64_t unit = info.mem_unit ? (uint64_t)info.mem_unit : 1u;
-   const uint64_t free_swap = (uint64_t)info.freeswap;
-   *swap_free = free_swap > UINT64_MAX / unit ? UINT64_MAX : free_swap * unit;
+   /* Linux exports these same counters as MemFree and SwapFree in meminfo. */
+   *free_ram = sysinfo_bytes(info.freeram, info.mem_unit);
+   *swap_free = sysinfo_bytes(info.freeswap, info.mem_unit);
    return true;
 #else
    return false;
@@ -596,13 +603,18 @@ mul_div_u64(uint64_t a, uint64_t b, uint64_t d)
 }
 
 uint64_t
-hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
-                              uint64_t total_ram)
+hk_effective_available_memory(uint64_t avail_ram, uint64_t free_ram,
+                              uint64_t swap_free, uint64_t total_ram)
 {
    const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
    const uint64_t full_floor = reserve / HK_MEMORY_PHYSICAL_FLOOR_DIV;
    const uint64_t hard_floor = reserve / HK_MEMORY_PHYSICAL_HARD_FLOOR_DIV;
-   if (swap_free == 0 || avail_ram <= hard_floor)
+
+   /* When pinned shmem BOs leave little reclaimable memory, subtracting
+    * kernel reserves can drive MemAvailable to zero despite free pages.
+    * Use MemFree only for the taper so we never budget those reserves. */
+   const uint64_t phys_floor_ram = MAX2(avail_ram, free_ram);
+   if (swap_free == 0 || phys_floor_ram <= hard_floor)
       return avail_ram;
 
    uint64_t swap_credit = two_thirds_u64(swap_free);
@@ -614,14 +626,11 @@ hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
          swap_credit = max_credit;
    }
 
-   if (avail_ram < full_floor) {
-      /* Smooth concave taper from full credit at full_floor (reserve / 64)
-       * down to zero at hard_floor (reserve / 256):
-       *   credit *= 1 - ((full_floor - avail_ram) / (full_floor - hard_floor))^2
-       * Applying two monotonic mul_div_u64() steps keeps the curve continuous
-       * and non-decreasing in both avail_ram and swap_credit without overflow. */
+   if (phys_floor_ram < full_floor) {
+      /* Withhold (rem / span)^2 of the credit. Two mul_div_u64() steps
+       * keep the taper monotonic without overflowing. */
       const uint64_t span = full_floor - hard_floor;
-      const uint64_t rem = full_floor - avail_ram;
+      const uint64_t rem = full_floor - phys_floor_ram;
       const uint64_t withheld =
          mul_div_u64(mul_div_u64(swap_credit, rem, span), rem, span);
       swap_credit -= withheld;
@@ -633,13 +642,14 @@ hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
 
 bool
 hk_system_memory_budget_allows(uint64_t alloc_size, uint64_t avail_ram,
-                               uint64_t swap_free, uint64_t total_ram)
+                               uint64_t free_ram, uint64_t swap_free,
+                               uint64_t total_ram)
 {
    if (alloc_size < HK_MEMORY_CHECK_MIN)
       return true;
 
    const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
    const uint64_t effective =
-      hk_effective_available_memory(avail_ram, swap_free, total_ram);
+      hk_effective_available_memory(avail_ram, free_ram, swap_free, total_ram);
    return effective >= reserve && alloc_size <= effective - reserve;
 }

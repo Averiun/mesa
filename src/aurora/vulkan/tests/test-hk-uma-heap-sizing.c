@@ -26,7 +26,7 @@ __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
-__typeof__(hk_get_free_swap_memory) __wrap_hk_get_free_swap_memory;
+__typeof__(hk_get_free_memory) __wrap_hk_get_free_memory;
 __typeof__(hk_get_total_swap_memory) __wrap_hk_get_total_swap_memory;
 __typeof__(hk_dynamic_swap_daemon_active) __wrap_hk_dynamic_swap_daemon_active;
 
@@ -79,8 +79,9 @@ __wrap_os_get_available_system_memory(uint64_t *size)
 }
 
 bool
-__wrap_hk_get_free_swap_memory(uint64_t *swap_free)
+__wrap_hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
 {
+   *free_ram = 0;
    *swap_free = fake_swap_free_B;
    return true;
 }
