@@ -10715,6 +10715,8 @@ agx_hoist_loads(agx_context *ctx)
       const bool block_no_hoist_past_local_store =
          g18_block_has_direct_matmad_local_stores(ctx, block, NULL,
                                                   &direct_defs, false);
+      unsigned block_dev_loads = 0;
+      bool block_moved_dev_load = false;
       if (ra_size16 && agx3 && hoist_tex && !block->no_hoist_tex) {
          if (agx3_hoist_shared_grad_sample_groups(
                 ctx, block, ra_size16, ra_cap, orig_demand, prog_ra_peak,
@@ -10783,6 +10785,8 @@ agx_hoist_loads(agx_context *ctx)
          }
          if (!is_dev_load && !is_tex_load)
             continue;
+         if (is_dev_load && hoist_pass == 0)
+            block_dev_loads++;
          if (narrow_first_cap && ra_size16) {
             unsigned dest_halves = 0;
             agx_foreach_ssa_dest(I, d)
@@ -10931,11 +10935,15 @@ agx_hoist_loads(agx_context *ctx)
 
             if (chosen >= 0) {
                moved = true;
+               if (is_dev_load)
+                  block_moved_dev_load = true;
                ctx->m5_hoist_max_dist =
                   MAX2(ctx->m5_hoist_max_dist, cands[chosen].dist);
             }
          } else if (best_target) {
             moved = true;
+            if (is_dev_load)
+               block_moved_dev_load = true;
             ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, best_dist);
             for (int ci = (int)best_chain_len - 1; ci >= 0; --ci) {
                agx_remove_instruction(chain[ci]);
@@ -10944,6 +10952,18 @@ agx_hoist_loads(agx_context *ctx)
          }
          }
       }
+
+      /* Narrowing f2f16 matmad tile loops (e.g. G18G f32 mul_mm) skip
+       * agx_ilp_schedule_ex() load hoisting so agx_hoist_loads() forms their
+       * multi-load [LDx4, STx2] waves. Record m5_matmad_ilp_capped once a
+       * device load actually hoists in such a multi-load block so
+       * check_compute_hoist does not fall back to m5_hoist_window = 0 and
+       * serialize the tile loads back to 1x MLP for a single occupancy step. */
+      if (block_moved_dev_load && block_dev_loads >= 2 && ctx->out &&
+          !block_no_hoist_past_local_store &&
+          g18_block_has_direct_matmad_local_stores(ctx, block, NULL,
+                                                   &direct_defs, true))
+         ctx->out->m5_matmad_ilp_capped = true;
    }
 
    agx_foreach_instr_global(ctx, I) {
