@@ -257,6 +257,7 @@ struct hk_gpu_waits {
  * still holds. base keeps the original operations. */
 void hk_gpu_waits_wrap_type(struct vk_sync_type *type,
                             const struct vk_sync_type *base);
+bool hk_gpu_waits_type_is_wrapped(const struct vk_sync_type *type);
 
 void hk_gpu_waits_init(struct hk_device *dev);
 void hk_gpu_waits_finish(struct hk_device *dev);

@@ -86,8 +86,10 @@ struct hk_host_qcopy_worker {
    uint64_t next_point;
    uint64_t completed_point;
    int32_t inflight;
+   /* Active jobs that write application VkBuffers (op_count > 0). */
+   int32_t op_inflight;
    /* Active jobs that write VkBuffers (op_count > 0) or own deferred user
-    * output signals (signal_count > 0), requiring subsequent signal-bearing
+    * output signals (signal_count > 0), requiring subsequent deferred-signal
     * submissions on this queue to FIFO-defer their signals behind the worker.
     * Pure ts_alias jobs with signal_count == 0 do not increment this counter. */
    int32_t signal_barrier_inflight;
@@ -133,6 +135,10 @@ struct hk_host_qcopy_worker {
    uint64_t unpublished_bda_seq;
    uint64_t unpublished_bda_flush_point;
    uint64_t unpublished_bda_flush_seq;
+   /* Highest dev->host_qcopy_op_seq observed when this queue executed a
+    * semaphore wait (including empty submits); sticky so a wait on submit N
+    * still orders BDA reads or shareable output signals on submit N+1. */
+   uint64_t sem_wait_qcopy_seq;
    /* True after a submission on this queue waited on any semaphore without
     * emitting a memory-scoped CDM host flush; prevents host_flush elision from
     * dropping a flush required for another queue's writes. */
@@ -915,6 +921,7 @@ void hk_device_wait_host_qcopy_range(struct hk_device *dev,
 void hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
                                            uint32_t pool_handle,
                                            uint64_t start_B, uint64_t end_B);
+void hk_device_flush_ready_host_qcopies(struct hk_device *dev);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
 bool hk_device_host_qcopy_overlaps_resets(

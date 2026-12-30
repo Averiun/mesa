@@ -687,15 +687,20 @@ static VkResult
 gw_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
         enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
    const uint64_t pre_seq = p_atomic_read(&gw->done_seq);
    VkResult result =
       gw_base(vk)->wait(vk, sync, wait_value, wait_flags, abs_timeout_ns);
-   if (result == VK_SUCCESS && gw->done_enabled &&
-       !(wait_flags & VK_SYNC_WAIT_PENDING)) {
-      simple_mtx_lock(&gw->lock);
-      gw_done_observe_locked(gw, sync, wait_value, pre_seq);
-      simple_mtx_unlock(&gw->lock);
+   if (result == VK_SUCCESS && !(wait_flags & VK_SYNC_WAIT_PENDING)) {
+      if (gw->done_enabled) {
+         simple_mtx_lock(&gw->lock);
+         gw_done_observe_locked(gw, sync, wait_value, pre_seq);
+         simple_mtx_unlock(&gw->lock);
+      }
+      if (unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0) &&
+          dev->host_qcopy_flush_ready)
+         dev->host_qcopy_flush_ready(dev);
    }
    return result;
 }
@@ -705,17 +710,24 @@ gw_wait_many(struct vk_device *vk, uint32_t wait_count,
              const struct vk_sync_wait *waits,
              enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
    const uint64_t pre_seq = p_atomic_read(&gw->done_seq);
    VkResult result = gw_base(vk)->wait_many(vk, wait_count, waits, wait_flags,
                                           abs_timeout_ns);
-   if (result == VK_SUCCESS && gw->done_enabled && wait_count > 0 &&
-       !(wait_flags & VK_SYNC_WAIT_PENDING) &&
-       (wait_count == 1 || !(wait_flags & VK_SYNC_WAIT_ANY))) {
-      simple_mtx_lock(&gw->lock);
-      for (uint32_t i = 0; i < wait_count; ++i)
-         gw_done_observe_locked(gw, waits[i].sync, waits[i].wait_value, pre_seq);
-      simple_mtx_unlock(&gw->lock);
+   if (result == VK_SUCCESS && wait_count > 0 &&
+       !(wait_flags & VK_SYNC_WAIT_PENDING)) {
+      if (gw->done_enabled &&
+          (wait_count == 1 || !(wait_flags & VK_SYNC_WAIT_ANY))) {
+         simple_mtx_lock(&gw->lock);
+         for (uint32_t i = 0; i < wait_count; ++i)
+            gw_done_observe_locked(gw, waits[i].sync, waits[i].wait_value,
+                                   pre_seq);
+         simple_mtx_unlock(&gw->lock);
+      }
+      if (unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0) &&
+          dev->host_qcopy_flush_ready)
+         dev->host_qcopy_flush_ready(dev);
    }
    return result;
 }
@@ -724,12 +736,18 @@ static VkResult
 gw_get_value(struct vk_device *vk, struct vk_sync *sync, uint64_t *value)
 {
    VkResult result = gw_base(vk)->get_value(vk, sync, value);
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (result == VK_SUCCESS && gw->done_enabled) {
-      simple_mtx_lock(&gw->lock);
-      /* Only timeline syncs have a counter value. */
-      gw_done_observe_locked(gw, sync, *value, 0);
-      simple_mtx_unlock(&gw->lock);
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (result == VK_SUCCESS) {
+      if (gw->done_enabled) {
+         simple_mtx_lock(&gw->lock);
+         /* Only timeline syncs have a counter value. */
+         gw_done_observe_locked(gw, sync, *value, 0);
+         simple_mtx_unlock(&gw->lock);
+      }
+      if (unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0) &&
+          dev->host_qcopy_flush_ready)
+         dev->host_qcopy_flush_ready(dev);
    }
    return result;
 }
@@ -830,6 +848,12 @@ hk_gpu_waits_wrap_type(struct vk_sync_type *type,
       type->import_sync_file = gw_import_sync_file;
    if (base->export_sync_file)
       type->export_sync_file = gw_export_sync_file;
+}
+
+bool
+hk_gpu_waits_type_is_wrapped(const struct vk_sync_type *type)
+{
+   return type && (type->wait_many == gw_wait_many || type->wait == gw_wait);
 }
 
 void

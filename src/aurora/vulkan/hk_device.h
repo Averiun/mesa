@@ -403,15 +403,26 @@ struct hk_device {
     * host_qcopy_enabled is computed once at device creation from
     * hk_queue_host_qcopy_supported(): every admitted chip has it on, and only
     * virtio devices and AURORA_MESA_DEBUG=sync go without the tracking.
-    * When host_qcopy_inflight == 0, submits and teardown
-    * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
-    * jobs that own deferred user output signals (excluding pure ts_alias jobs
-    * whose signals stayed on the kernel submit). */
+    * When host_qcopy_kernel_signals is true (syncobj_sync_type is wrapped so
+    * host wait/get_value flushes ready host_qcopy jobs), private non-shareable
+    * submit signals stay on the kernel submission instead of being deferred to
+    * the host worker. When host_qcopy_inflight == 0, submits and teardown
+    * skip all host-qcopy worker locks. host_qcopy_op_inflight counts only jobs
+    * with VkBuffer copy ops (op_count > 0), and host_qcopy_signal_inflight
+    * counts only jobs that own deferred user output signals. */
    bool host_qcopy_enabled;
+   bool host_qcopy_kernel_signals;
+   void (*host_qcopy_flush_ready)(struct hk_device *dev);
    bool host_qcopy_stats;
    bool ts_alias_pack_enabled;
    int32_t host_qcopy_inflight;
+   int32_t host_qcopy_op_inflight;
    int32_t host_qcopy_signal_inflight;
+   int32_t host_qcopy_private_signal_inflight;
+   /* Monotonic sequence bumped whenever a VkBuffer host_qcopy job (op_count > 0)
+    * is enqueued; queues snapshot it on semaphore waits to order cross-queue
+    * BDA readers and shareable output signals without blanket stalls. */
+   uint64_t host_qcopy_op_seq;
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
