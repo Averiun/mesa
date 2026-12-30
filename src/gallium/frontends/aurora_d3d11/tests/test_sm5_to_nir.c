@@ -95,7 +95,7 @@ check_agx_compile_for_chip(nir_shader *nir, const char *label,
                nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
                nir_def *idx;
                if (clone->info.stage == MESA_SHADER_VERTEX) {
-                  idx = nir_load_vertex_id_zero_base(&b);
+                  idx = nir_load_vertex_id(&b);
                } else if (clone->info.stage == MESA_SHADER_FRAGMENT) {
                   nir_def *xy = nir_load_pixel_coord(&b);
                   idx = nir_u2u32(&b, nir_channel(&b, xy, 0));
@@ -251,6 +251,93 @@ test_gears_vs_ps(void)
    CHECK(found_flat);
    check_agx_g17g_compile(ps, "gears_ps");
    ralloc_free(ps);
+}
+
+/* A constant-color draw cannot distinguish flat interpolation from smooth.
+ * Follow the translated stores back to the actual input slots and lanes. */
+static void
+test_packed_ps_inputs(void)
+{
+   static const struct {
+      enum sm5_sysval_name sv;
+      unsigned lane;
+      enum sm5_interp_mode interp;
+      unsigned sgv_mode;
+      int slot;
+      enum glsl_interp_mode expected;
+   } cases[] = {
+      { SM5_NAME_UNDEFINED, 0, SM5_INTERP_CONSTANT, 0,
+        VARYING_SLOT_VAR1, INTERP_MODE_FLAT },
+      { SM5_NAME_UNDEFINED, 2, SM5_INTERP_LINEAR_NOPERSPECTIVE_CENTROID,
+        INTERP_CONST, VARYING_SLOT_VAR1, INTERP_MODE_NOPERSPECTIVE },
+      { SM5_NAME_RENDER_TARGET_ARRAY_INDEX, 1, SM5_INTERP_CONSTANT,
+        INTERP_CONST, VARYING_SLOT_LAYER, INTERP_MODE_FLAT },
+      { SM5_NAME_VIEWPORT_ARRAY_INDEX, 3, SM5_INTERP_CONSTANT,
+        INTERP_CONST, VARYING_SLOT_VIEWPORT, INTERP_MODE_FLAT },
+      { SM5_NAME_CLIP_DISTANCE, 2, SM5_INTERP_LINEAR, 0,
+        VARYING_SLOT_CLIP_DIST0, INTERP_MODE_SMOOTH },
+      { SM5_NAME_CULL_DISTANCE, 3, SM5_INTERP_LINEAR, 0,
+        VARYING_SLOT_CLIP_DIST0, INTERP_MODE_SMOOTH },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const unsigned lane = cases[i].lane;
+      const unsigned face = lane == 0 ? 1 : 0;
+      const bool siv = cases[i].sv != SM5_NAME_UNDEFINED;
+      const uint32_t input[] = {
+         TOK_OP(siv ? SM5_OP_DCL_INPUT_PS_SIV : SM5_OP_DCL_INPUT_PS,
+                siv ? 4 : 3, cases[i].interp << 11),
+         TOK_MASK(SM5_OPERAND_INPUT, 1u << lane, 1), 1, cases[i].sv,
+      };
+      const uint32_t generated[] = {
+         TOK_OP(SM5_OP_DCL_INPUT_PS_SGV, 4, cases[i].sgv_mode),
+         TOK_MASK(SM5_OPERAND_INPUT, 1u << face, 1), 1, SM5_NAME_IS_FRONT_FACE,
+      };
+      const uint32_t body[] = {
+         TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+         TOK_OP(SM5_OP_MOV, 5, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_INPUT, SWZ(lane, face, lane, face), 1), 1,
+         TOK_OP(SM5_OP_RET, 1, 0),
+      };
+      const unsigned n = siv ? 4 : 3;
+      for (unsigned reverse = 0; reverse < 2; ++reverse) {
+         uint32_t code[2 + 4 + 4 + ARRAY_SIZE(body)] = { 0x50u, 2 + n + 4 + ARRAY_SIZE(body) };
+         memcpy(code + 2 + (reverse ? 4 : 0), input, n * sizeof(uint32_t));
+         memcpy(code + 2 + (reverse ? 0 : n), generated, sizeof(generated));
+         memcpy(code + 2 + n + 4, body, sizeof(body));
+
+         nir_shader *ps = aurora_sm5_to_nir(code, code[1], NULL, 0, NULL, 0,
+                                           &agx_nir_options, NULL);
+         CHECK(ps);
+         nir_validate_shader(ps, "packed_ps_inputs");
+         CHECK(ps->info.clip_distance_array_size == (cases[i].sv == SM5_NAME_CLIP_DISTANCE));
+         CHECK(ps->info.cull_distance_array_size == (cases[i].sv == SM5_NAME_CULL_DISTANCE));
+         bool checked = false;
+         nir_foreach_block(block, nir_shader_get_entrypoint(ps)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+               if (store->intrinsic != nir_intrinsic_store_deref ||
+                   nir_intrinsic_get_var(store, 0)->data.mode != nir_var_shader_out)
+                  continue;
+               nir_scalar v = nir_scalar_resolved(store->src[1].ssa, 0);
+               nir_intrinsic_instr *load = nir_scalar_as_intrinsic(v);
+               CHECK(load && load->intrinsic == nir_intrinsic_load_deref);
+               nir_variable *var = nir_intrinsic_get_var(load, 0);
+               CHECK(var->data.location == cases[i].slot);
+               CHECK(v.comp == (siv ? 0 : lane));
+               CHECK(var->data.interpolation == cases[i].expected);
+               CHECK(var->data.centroid ==
+                     (cases[i].interp == SM5_INTERP_LINEAR_NOPERSPECTIVE_CENTROID));
+               CHECK(!nir_scalar_is_const(nir_scalar_resolved(store->src[1].ssa, 1)));
+               checked = true;
+            }
+         }
+         CHECK(checked);
+         ralloc_free(ps);
+      }
+   }
 }
 
 static void
@@ -723,6 +810,7 @@ int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   test_packed_ps_inputs();
    test_gears_vs_ps();
    test_early_ret_vs_g15s();
    test_cleartype_textured_ps();
