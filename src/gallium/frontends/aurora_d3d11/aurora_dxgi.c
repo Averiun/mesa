@@ -675,9 +675,10 @@ aurora_DxgiGetMultiplaneOverlayGroupCaps(
       args->MultiplaneOverlayGroupCaps.OverlayCaps =
          DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
    } else {
-      /* What the kernel driver answers for the same question. */
+      /* What the kernel driver answers for the same question. Both factors
+       * are the size on the screen divided by the size of the video. */
       args->MultiplaneOverlayGroupCaps.MaxStretchFactor = 4.0f;
-      args->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 2.0f;
+      args->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 0.5f;
       args->MultiplaneOverlayGroupCaps.OverlayCaps =
          DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV |
          DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_BILINEAR_FILTER;
