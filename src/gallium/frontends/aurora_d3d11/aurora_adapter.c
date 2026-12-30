@@ -1031,7 +1031,8 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
 
    p->pfnDrawIndexedInstancedIndirect             = aurora_DrawIndexedInstancedIndirect;
    p->pfnDrawInstancedIndirect                    = aurora_DrawInstancedIndirect;
-   p->pfnCommandListExecute                       = aurora_CommandListExecute;
+   /* Match THREADING caps. The runtime owns deferred playback. */
+   p->pfnCommandListExecute                       = NULL;
    p->pfnHsSetShaderResources                     = aurora_HsSetShaderResources;
    p->pfnHsSetShader                              = aurora_HsSetShader;
    p->pfnHsSetSamplers                            = aurora_HsSetSamplers;
@@ -1042,14 +1043,14 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
    p->pfnDsSetConstantBuffers                     = aurora_DsSetConstantBuffers10;
    p->pfnCreateHullShader                         = (PFND3D11DDI_CREATEHULLSHADER)aurora_CreateHullShader;
    p->pfnCreateDomainShader                       = (PFND3D11DDI_CREATEDOMAINSHADER)aurora_CreateDomainShader;
-   p->pfnCheckDeferredContextHandleSizes          = aurora_CheckDeferredContextHandleSizes;
-   p->pfnCalcDeferredContextHandleSize            = aurora_CalcDeferredContextHandleSize;
-   p->pfnCalcPrivateDeferredContextSize           = aurora_CalcPrivateDeferredContextSize;
-   p->pfnCreateDeferredContext                    = aurora_CreateDeferredContext;
-   p->pfnAbandonCommandList                       = aurora_IcAbandonCommandList;
-   p->pfnCalcPrivateCommandListSize               = aurora_CalcPrivateCommandListSize;
-   p->pfnCreateCommandList                        = aurora_CreateCommandList;
-   p->pfnDestroyCommandList                       = aurora_DestroyCommandList;
+   p->pfnCheckDeferredContextHandleSizes          = NULL;
+   p->pfnCalcDeferredContextHandleSize            = NULL;
+   p->pfnCalcPrivateDeferredContextSize           = NULL;
+   p->pfnCreateDeferredContext                    = NULL;
+   p->pfnAbandonCommandList                       = NULL;
+   p->pfnCalcPrivateCommandListSize               = NULL;
+   p->pfnCreateCommandList                        = NULL;
+   p->pfnDestroyCommandList                       = NULL;
    p->pfnCalcPrivateTessellationShaderSize        = (PFND3D11DDI_CALCPRIVATETESSELLATIONSHADERSIZE)aurora_CalcPrivateTessShaderSize;
    p->pfnPsSetShaderWithIfaces                    = aurora_PsSetShaderWithIfaces;
    p->pfnVsSetShaderWithIfaces                    = aurora_VsSetShaderWithIfaces;
@@ -1072,11 +1073,12 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
    p->pfnDispatchIndirect                         = aurora_DispatchIndirect;
    p->pfnSetResourceMinLOD                        = aurora_SetResourceMinLOD;
    p->pfnCopyStructureCount                       = aurora_CopyStructureCount;
+   /* Pre-build-2 tables end before the four recycle slots. */
    if (has_build2) {
-      p->pfnRecycleCommandList                    = aurora_RecycleCommandList;
-      p->pfnRecycleCreateCommandList              = aurora_RecycleCreateCommandList;
-      p->pfnRecycleCreateDeferredContext          = aurora_RecycleCreateDeferredContext;
-      p->pfnRecycleDestroyCommandList             = aurora_RecycleDestroyCommandList;
+      p->pfnRecycleCommandList                    = NULL;
+      p->pfnRecycleCreateCommandList              = NULL;
+      p->pfnRecycleCreateDeferredContext          = NULL;
+      p->pfnRecycleDestroyCommandList             = NULL;
    }
 }
 
@@ -1451,8 +1453,12 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
    case D3D11DDICAPS_THREADING: {
       if (pArgs->DataSize >= sizeof(D3D11DDI_THREADING_CAPS)) {
          D3D11DDI_THREADING_CAPS *c = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
-         c->Caps = D3D11DDICAPS_FREETHREADED |
-                   D3D11DDICAPS_COMMANDLISTS_BUILD_2;
+         /* Build 2 requires a complete context-local handle size table.
+          * Our CheckDeferredContextHandleSizes reports no entries, so even
+          * immediate texture creation can fail with E_OUTOFMEMORY. Let the
+          * runtime emulate command lists until we support local handles.
+          */
+         c->Caps = D3D11DDICAPS_FREETHREADED;
       }
       break;
    }
