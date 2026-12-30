@@ -13678,7 +13678,7 @@ TEST(AGX3NativeFormRegressions, Shift16BitImmediateBfiBfeilAsr)
                ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
                   << (why ? why : "transcode failed") << " at " << fail_off;
             }
-            if (shift >= 9) {
+            if (shift >= (agx3d ? 5u : 9u)) {
                const unsigned expect_len = m5 ? 14u : 12u;
                ASSERT_GE(bin.size, expect_len);
                uint64_t f[AGX3_MAX_FIELDS] = {};

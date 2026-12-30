@@ -31370,15 +31370,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             continue;
          }
 
-         /* Native G17G/G18G half shifts through eight bits use the same
-          * one/two shift-add lowering as G17P, with the GPU1 iadd32 field
-          * layout. Keep the temporary in the destination's own half and
-          * put the producer wait on the first instruction only. */
+         /* Native G17G half shifts through eight bits (G18G through four;
+          * G18G 5..8 fall through to single-instruction agx3_alu_sll_imm16())
+          * use the same one/two shift-add lowering as G17P, with the GPU1
+          * iadd32 field layout. Keep the temporary in the destination's own
+          * half and put the producer wait on the first instruction only. */
          if (enc == AGX_ISA_ENCODING_AGX3C && I->op == AGX_OPCODE_BFI &&
              I->nr_dests == 1 && I->nr_srcs == 3 && !I->bfi_mask && !I->saturate &&
              agx3_src_is_zero_imm(I->src[0]) && agx3_half_reg(I->dest[0]) &&
              agx3_half_reg(I->src[1]) && !I->src[1].abs && !I->src[1].neg &&
-             I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value <= 8) {
+             I->src[2].type == AGX_INDEX_IMMEDIATE &&
+             I->src[2].value <= (agx_is_agx3d(&ctx->key->dev) ? 4 : 8)) {
             const unsigned amount = I->src[2].value;
             const bool split = amount > 4;
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
