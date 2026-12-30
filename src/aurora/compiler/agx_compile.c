@@ -20586,7 +20586,7 @@ agx3_merge_cross_block_word_pair(agx_context *ctx, agx_block *block,
 bool
 agx3_merge_m5_word_loads(agx_context *ctx)
 {
-   /* AGX3C merges fragment word loads; AGX3B and G18G (emit_agx3d) additionally
+   /* AGX3B and AGX3C (M5 and G18G) merge fragment word loads and additionally
     * merge vertex and compute word loads under an exact occupancy/budget guard
     * so wider vector register alignment can never cross an occupancy step or
     * introduce spills.
@@ -20597,7 +20597,7 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       return false;
 
    if (ctx->stage != MESA_SHADER_FRAGMENT &&
-       !((agx3b || (agx3c && ctx->key->dev.emit_agx3d)) &&
+       !((agx3b || agx3c) &&
          (ctx->stage == MESA_SHADER_VERTEX ||
           ctx->stage == MESA_SHADER_COMPUTE)))
       return false;
