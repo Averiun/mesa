@@ -14408,9 +14408,9 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
          NIR_PASS(progress, nir, nir_opt_select_to_phi);
          break;
       case OPT_FOLD_D3D:
-         /* AGX3 (both AGX3B and AGX3C) hardware conversions have D3D's
-          * saturating, NaN-to-zero semantics. Fold before nir_opt_algebraic
-          * distributes a following add into the clamping selects. */
+         /* The hardware conversions saturate and map NaN to zero.
+          * Fold before nir_opt_algebraic distributes a following add
+          * into the clamping selects. */
          NIR_PASS(progress, nir, agx_nir_fold_d3d_float_to_int);
          break;
       case OPT_ALGEBRAIC:
@@ -18556,17 +18556,16 @@ pre_preamble_resumed:
          }
       }
 
-      /* AGX3: collapse surviving 64-byte UBO granule bounds_agx groups in main
-       * and non-DMA @preamble into one zero-page pointer mux per granule. */
-      if (byte_indices || m5) {
-         bool collapsed = false;
-         NIR_PASS(collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
-         if (collapsed) {
-            pre_fuse_dirty = true;
-            NIR_PASS(_, nir, nir_opt_copy_prop);
-            NIR_PASS(_, nir, nir_opt_cse);
-            NIR_PASS(_, nir, nir_opt_dce);
-         }
+      /* All targets bind the read-only zero page. Collapse marked 64-byte
+       * UBO bounds groups in main and @preamble to one mux per granule.
+       */
+      bool collapsed = false;
+      NIR_PASS(collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
+      if (collapsed) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
       }
 
       /* AGX3: check surviving constant-program constant-offset buffer reads
@@ -29105,11 +29104,12 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                             bool g18g, bool m5, bool signed_zero_select,
                             bool shader_quad_control,
                             bool post_lower,
-                            bool defer_idiv, bool preserve_branches)
+                            bool defer_idiv, enum agx_isa_encoding encoding)
 {
    if (!nir)
       return;
 
+   const bool preserve_branches = encoding == AGX_ISA_ENCODING_AGX3B;
    if (post_lower && agx_nir_has_temp_vars(nir))
       post_lower = false;
 
@@ -29240,15 +29240,16 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        * will run through the loop later, once we have the shader key, but if we
        * run now, that run will ideally be almost a no-op.
        */
-      /* Keep conditional load sinking on its existing targets. All AGX3
-       * paths (AGX3B, M5/AGX3C, and G18G/AGX3D) fold D3D float-to-int clamps,
-       * sink conditional loads, preserve expensive branches, and unroll up to
-       * 64 iterations during preprocessing. */
+      /* AGX2 fragment conversions already implement D3D saturation and
+       * NaN-to-zero. Fold the clamps without changing the branch sinking,
+       * flattening or unroll policy, and leave unknown targets alone. */
+      const bool agx2_fs = encoding == AGX_ISA_ENCODING_AGX2 &&
+                           nir->info.stage == MESA_SHADER_FRAGMENT;
       const bool preserve_agx3_branches = preserve_branches || m5 || g18g;
       if (preserve_agx3_branches)
          NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
-      agx_optimize_loop_nir(nir, g17p || native_fragment_depth || g18g,
-                            preserve_agx3_branches,
+      const bool fold_d3d = agx2_fs || g17p || native_fragment_depth || g18g;
+      agx_optimize_loop_nir(nir, fold_d3d, preserve_agx3_branches,
                             g17p || m5 || g18g);
    } else {
       NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -29416,7 +29417,7 @@ void
 agx_preprocess_nir_for_encoding(nir_shader *nir, enum agx_isa_encoding encoding)
 {
    agx_preprocess_nir_internal(nir, false, false, false, false, false, false, false,
-                               false, encoding == AGX_ISA_ENCODING_AGX3B);
+                               false, encoding);
 
    /* AGX3B's stack forms move whole 16-bit or 32-bit components, and the
     * call above can lower local arrays of any type to scratch (Borealis's
@@ -29438,7 +29439,7 @@ agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip)
       nir, true, true, false, false,
       agx_chip_agx3_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, false,
-      agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
+      agx_chip_isa_encoding(chip));
 }
 
 void
@@ -29448,7 +29449,7 @@ agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip)
       nir, true, true, false, false,
       agx_chip_agx3_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, true,
-      agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
+      agx_chip_isa_encoding(chip));
 }
 
 void
@@ -29463,7 +29464,8 @@ agx_preprocess_nir_g18g(nir_shader *nir)
    /* Select G18 trig without inheriting G17P subgroup/shared-memory rules. */
    agx_preprocess_nir_internal(
       nir, false, false, true, false, true,
-      agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, false, false);
+      agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, false,
+      agx_chip_isa_encoding(AGX_CHIP_G18G));
 }
 
 void
@@ -29474,7 +29476,8 @@ agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir)
     * hk_lower_nir() runs agx_preprocess_nir_post_lower(). */
    agx_preprocess_nir_internal(
       nir, false, false, true, false, true,
-      agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, true, false);
+      agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, true,
+      agx_chip_isa_encoding(AGX_CHIP_G18G));
 }
 
 void
@@ -29485,13 +29488,11 @@ agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
    const bool signed_zero_select = agx_chip_agx3_path(chip);
-   const bool preserve_branches =
-      agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
 
    agx_preprocess_nir_internal(nir, g17p, native_fragment_depth, g18g, m5,
                                signed_zero_select,
                                agx_chip_agx3_shader_quad_control(chip),
-                               true, false, preserve_branches);
+                               true, false, agx_chip_isa_encoding(chip));
 }
 
 static bool
@@ -43205,7 +43206,7 @@ agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip)
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
       agx_chip_agx3_path(chip), true, false,
-      false, false);
+      false, agx_chip_isa_encoding(chip));
 }
 
 void
@@ -43214,7 +43215,7 @@ agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip)
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
       agx_chip_agx3_path(chip), true, false,
-      true, false);
+      true, agx_chip_isa_encoding(chip));
 }
 
 /* Single-die M5 convenience entry points (for callers without a device). */
