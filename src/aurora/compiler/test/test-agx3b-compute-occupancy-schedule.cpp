@@ -4055,3 +4055,127 @@ TEST_F(Agx3bComputeOccupancySchedule,
    run_case(CASE_F2F16_NARROW, false);
    run_case(CASE_POST_MATMAD_LOCAL_STORE, false);
 }
+
+TEST_F(Agx3bComputeOccupancySchedule,
+       G18GF2F16MatmadLoadHoistSetsMatmadIlpCapped)
+{
+   enum case_kind {
+      CASE_F2F16_HOISTED,
+      CASE_RAW_DIRECT,
+      CASE_NO_HOIST,
+      CASE_SINGLE_LOAD,
+      CASE_NON_G18G,
+   };
+
+   auto run_case = [&](case_kind kind, bool expect_capped) {
+      struct agx_shader_key key;
+      struct agx_shader_info out;
+      memset(&out, 0, sizeof(out));
+      const enum agx_chip chip =
+         kind == CASE_NON_G18G ? AGX_CHIP_G17G : AGX_CHIP_G18G;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, chip, 128);
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+      ctx->out = &out;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      if (kind == CASE_NO_HOIST)
+         loop->no_hoist_loads = true;
+      agx_block *latch = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, latch);
+      agx_block_add_successor(latch, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index laddr = agx_preload(b, agx_register(4, AGX_SIZE_16));
+
+      b->cursor = agx_after_block(loop);
+      agx_index idx = agx_mov_imm(b, 32, 0);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      const unsigned nr_loads = kind == CASE_SINGLE_LOAD ? 1u : 4u;
+      for (unsigned i = 0; i < nr_loads; ++i) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(i * 16), 0);
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         if (kind == CASE_RAW_DIRECT) {
+            agx_local_store(b, sp->dest[0], agx_immediate(i * 4), laddr,
+                            AGX_FORMAT_I32, 0x1);
+         } else {
+            agx_index h0 = agx_temp(ctx, AGX_SIZE_16);
+            agx_index h1 = agx_temp(ctx, AGX_SIZE_16);
+            agx_fadd_to(b, h0, sp->dest[0], agx_negzero());
+            agx_fadd_to(b, h1, sp->dest[1], agx_negzero());
+            agx_index st_val = agx_vec_temp(ctx, AGX_SIZE_16, 2);
+            agx_instr *col = agx_collect_to(b, st_val, 2);
+            col->src[0] = h0;
+            col->src[1] = h1;
+            agx_local_store(b, st_val, agx_immediate(i * 4), laddr,
+                            AGX_FORMAT_I16, 0x3);
+         }
+         acc = agx_fadd(b, acc, sp->dest[2]);
+      }
+
+      const unsigned f16_type =
+         AGX3_MATRIX_INPUT_F16 | (AGX3_MATRIX_INPUT_F16 << 4) |
+         AGX3_MATRIX_ZERO_ACCUM;
+      std::vector<agx_index> a_elems, b_elems;
+      for (unsigned c = 0; c < 8; ++c) {
+         a_elems.push_back(agx_mov_imm(b, 16, 0x3c00u + c));
+         b_elems.push_back(agx_mov_imm(b, 16, 0x3c00u + c));
+      }
+      agx_index mat_a = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+      agx_instr *col_a = agx_collect_to(b, mat_a, 8);
+      agx_index mat_b = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+      agx_instr *col_b = agx_collect_to(b, mat_b, 8);
+      for (unsigned c = 0; c < 8; ++c) {
+         col_a->src[c] = a_elems[c];
+         col_b->src[c] = b_elems[c];
+      }
+      agx_index mm_dst = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+      agx_matmad16_agx3_to(b, mm_dst, mat_a, mat_b, agx_null(), f16_type);
+      agx_instr *mm_sp = agx_split(b, 8, mm_dst);
+      for (unsigned c = 0; c < 8; ++c)
+         mm_sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, mm_sp->dest[0]);
+      agx_unit_test(b, acc);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, acc);
+
+      agx_validate(ctx, "before g18g f2f16 matmad hoist cap check");
+      agx_ilp_schedule(ctx);
+      EXPECT_FALSE(ctx->out->m5_matmad_ilp_capped);
+
+      ctx->m5_hoist_window = AGX_HOIST_WINDOW;
+      agx_hoist_loads(ctx);
+      agx_validate(ctx, "after g18g f2f16 matmad hoist cap check");
+
+      EXPECT_EQ(ctx->out->m5_matmad_ilp_capped, expect_capped);
+      if (kind == CASE_F2F16_HOISTED) {
+         unsigned loads_before_first_store = 0;
+         agx_foreach_instr_in_block(loop, I) {
+            if (I->op == AGX_OPCODE_LOCAL_STORE)
+               break;
+            if (I->op == AGX_OPCODE_DEVICE_LOAD)
+               loads_before_first_store++;
+         }
+         EXPECT_GT(loads_before_first_store, 1u);
+      }
+   };
+
+   run_case(CASE_F2F16_HOISTED, true);
+   run_case(CASE_RAW_DIRECT, false);
+   run_case(CASE_NO_HOIST, false);
+   run_case(CASE_SINGLE_LOAD, false);
+   run_case(CASE_NON_G18G, false);
+}
