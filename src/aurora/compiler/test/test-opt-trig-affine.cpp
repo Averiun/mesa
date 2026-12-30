@@ -1824,7 +1824,7 @@ TEST(OptTrigIdentities, PairedRcpPostHoistOrderAndFpMathCtrl)
                                nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
       nir_def *x1 = nir_fclamp(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4), .align_mul = 4),
                                nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
-      b.fp_math_ctrl = nir_fp_no_reassoc;
+      b.fp_math_ctrl = nir_fp_no_transform | nir_fp_no_reassoc;
       nir_def *r0 = nir_frcp(&b, x0);
       b.fp_math_ctrl = nir_fp_fast_math;
       nir_def *r1 = nir_frcp(&b, x1);
