@@ -2766,16 +2766,25 @@ place_matrix_group(struct ra_ctx *rctx, unsigned root, unsigned minimum,
    }
 
    if (!placed) {
-      for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
-         avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w] |
-                    rctx->matmad_cool_cur[w] | rctx->matmad_cool_prev[w];
-      if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base)) {
-         for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
-            avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
-         if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base) &&
-             !find_regs_simple(rctx, RA_GPR, run, run, minimum, limit, &base))
-            return;
+      /* If only two operand slots fit below limit, drop the older cooldown
+       * first so consecutive matmad instructions still ping-pong instead of
+       * immediately reusing matmad_cool_cur on the next load. */
+      for (unsigned lvl = 0; lvl < 3 && !placed; ++lvl) {
+         for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w) {
+            BITSET_WORD m =
+               rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
+            if (lvl < 2)
+               m |= rctx->matmad_cool_cur[w];
+            if (lvl < 1)
+               m |= rctx->matmad_cool_prev[w];
+            avoid[w] = m;
+         }
+         placed = agx_ra_find_regs_simple(avoid, run, run, minimum, limit,
+                                          &base);
       }
+      if (!placed &&
+          !find_regs_simple(rctx, RA_GPR, run, run, minimum, limit, &base))
+         return;
    }
 
    for (unsigned k = 0; k < group->count; ++k) {
