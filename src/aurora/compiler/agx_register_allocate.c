@@ -225,6 +225,13 @@ struct ra_ctx {
     * matrix_group so unrelated intervening instructions do not steal them
     * before the sibling is defined. */
    BITSET_DECLARE(matrix_reserved, AGX_NUM_REGS);
+
+   /* Peak GPR high-water mark reached in the `then` arm of an enclosing
+    * `if/else` that already executed matmad16 (e.g. the fast-path loop of a
+    * versioned cmat shader). The sibling `else` fallback prefers staying
+    * within this occupancy tier over extra operand cooling. */
+   unsigned fast_matmad_hwm;
+   bool block_has_matmad16;
 };
 
 #define AGX3C_LATE_READ_MAX_ENTRIES  16u
@@ -2488,6 +2495,7 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
          for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
             avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
          unsigned used = MAX2(*rctx->count[RA_GPR], reg + count);
+         used = MAX2(used, (unsigned)BITSET_LAST_BIT(rctx->matrix_reserved));
          unsigned cap = MIN2(
             limit, agx_isa_is_agx3(rctx->shader->key->dev.encoding)
                       ? agx3_occupancy_tier_cap(
@@ -2733,17 +2741,41 @@ place_matrix_group(struct ra_ctx *rctx, unsigned root, unsigned minimum,
    const unsigned run = group->count * group->size;
    unsigned base;
 
+   bool placed = false;
    BITSET_DECLARE(avoid, AGX_NUM_REGS);
-   for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
-      avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w] |
-                 rctx->matmad_cool_cur[w] | rctx->matmad_cool_prev[w];
+   if (rctx->fast_matmad_hwm &&
+       agx_isa_is_agx3(rctx->shader->key->dev.encoding)) {
+      const unsigned tier_cap = MIN2(
+         limit, agx3_occupancy_tier_cap(rctx->shader->key->dev.encoding,
+                                        rctx->fast_matmad_hwm, limit));
+      if (tier_cap < limit) {
+         for (unsigned lvl = 0; lvl < 3 && !placed; ++lvl) {
+            for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w) {
+               BITSET_WORD m =
+                  rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
+               if (lvl < 2)
+                  m |= rctx->matmad_cool_cur[w];
+               if (lvl < 1)
+                  m |= rctx->matmad_cool_prev[w];
+               avoid[w] = m;
+            }
+            placed = agx_ra_find_regs_simple(avoid, run, run, minimum, tier_cap,
+                                             &base);
+         }
+      }
+   }
 
-   if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base)) {
+   if (!placed) {
       for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
-         avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
-      if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base) &&
-          !find_regs_simple(rctx, RA_GPR, run, run, minimum, limit, &base))
-         return;
+         avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w] |
+                    rctx->matmad_cool_cur[w] | rctx->matmad_cool_prev[w];
+      if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base)) {
+         for (unsigned w = 0; w < BITSET_WORDS(AGX_NUM_REGS); ++w)
+            avoid[w] = rctx->used_regs[RA_GPR][w] | rctx->matrix_reserved[w];
+         if (!agx_ra_find_regs_simple(avoid, run, run, minimum, limit, &base) &&
+             !find_regs_simple(rctx, RA_GPR, run, run, minimum, limit, &base))
+            return;
+      }
    }
 
    for (unsigned k = 0; k < group->count; ++k) {
@@ -2884,6 +2916,9 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
             continue;
          if (check_cool && g17p_late_read_recency(rctx, reg, count))
             continue;
+         if (cls == RA_GPR &&
+             BITSET_TEST_COUNT(rctx->matrix_reserved, reg, count))
+            continue;
          if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
             *out = reg;
             return true;
@@ -2892,6 +2927,19 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       unsigned collect_align = rctx->ncomps[collect->dest[0].value];
       unsigned collect_span = collect->nr_srcs * align;
       unsigned offset = our_source * align;
+      const unsigned res_last =
+         cls == RA_GPR ? (unsigned)BITSET_LAST_BIT(rctx->matrix_reserved) : 0;
+      const unsigned res_cap =
+         res_last
+            ? MIN2(limit, agx_isa_is_agx3(rctx->shader->key->dev.encoding)
+                             ? agx3_occupancy_tier_cap(
+                                  rctx->shader->key->dev.encoding,
+                                  MAX2(*rctx->count[RA_GPR], res_last),
+                                  rctx->g17p_tier_cap)
+                             : agx_round_registers(
+                                  MAX2(*rctx->count[RA_GPR], res_last)))
+            : limit;
+      unsigned reserved_fallback = ~0u;
       unsigned best_reg = ~0u;
       uint32_t best_cool = UINT32_MAX;
       unsigned cool_limit = limit;
@@ -2899,9 +2947,18 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
            base += collect_align) {
          if (best_reg != ~0u && base + collect_span > cool_limit)
             break;
+         if (res_last && best_reg == ~0u && reserved_fallback != ~0u &&
+             base + collect_span > res_cap)
+            break;
          if (base + offset >= minimum &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_span)) {
             unsigned cand = base + offset;
+            if (res_last &&
+                BITSET_TEST_COUNT(rctx->matrix_reserved, base, collect_span)) {
+               if (reserved_fallback == ~0u)
+                  reserved_fallback = cand;
+               continue;
+            }
             if (!check_cool) {
                *out = cand;
                return true;
@@ -2934,6 +2991,10 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       }
       if (best_reg != ~0u) {
          *out = best_reg;
+         return true;
+      }
+      if (reserved_fallback != ~0u) {
+         *out = reserved_fallback;
          return true;
       }
       if (collect_align > align) {
@@ -4332,6 +4393,30 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       }
    }
 
+   /* In a loop preheader, reserve registers already assigned to matrix-group
+    * phi webs of the loop header (e.g. accumulators initialized to 0 in a
+    * fallback loop whose webs were already placed by the fast-path loop) so
+    * preheader setup does not trample them and force accumulator copies. */
+   if (rctx->web_matrix_group) {
+      agx_foreach_successor(block, succ) {
+         if (!succ->loop_header || succ->index <= block->index)
+            continue;
+         agx_foreach_phi_in_block(succ, phi) {
+            if (phi->dest[0].type != AGX_INDEX_NORMAL ||
+                ra_class_for_index(phi->dest[0]) != RA_GPR)
+               continue;
+            unsigned root = phi_web_find(rctx->phi_web, phi->dest[0].value);
+            if (!rctx->web_matrix_group[root] || !rctx->phi_web[root].assigned)
+               continue;
+            unsigned reg = rctx->phi_web[root].reg;
+            unsigned nr = rctx->ncomps[phi->dest[0].value];
+            if (reg + nr <= AGX_NUM_REGS &&
+                !BITSET_TEST_COUNT(used_regs_gpr, reg, nr))
+               BITSET_SET_COUNT(rctx->matrix_reserved, reg, nr);
+         }
+      }
+   }
+
    agx_foreach_instr_in_block(block, I) {
       rctx->instr = I;
 
@@ -4546,6 +4631,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                kill_source(rctx, I, s);
          }
          record_matmad_cool(rctx, I);
+         rctx->block_has_matmad16 = true;
          if (rctx->agx3c_late_read)
             agx3c_late_read_after_instr(rctx, I);
          agx_set_sources(rctx, I);
@@ -4738,6 +4824,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       } else if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
                  I->op == AGX_OPCODE_MATMAD8_AGX3) {
          record_matmad_cool(rctx, I);
+         if (I->op == AGX_OPCODE_MATMAD16_AGX3)
+            rctx->block_has_matmad16 = true;
       }
 
       if (rctx->agx3c_late_read) {
@@ -7507,7 +7595,26 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
           (max_ncomps >= 8 ? max_ncomps : 0u) >
           pack_ceiling);
 
+   struct matmad_if_entry {
+      agx_block *else_blk;
+      agx_block *merge_blk;
+      unsigned then_matmad_hwm;
+      bool in_else;
+   } matmad_if_stack[32];
+   unsigned matmad_if_depth = 0;
+
    agx_foreach_block(ctx, block) {
+      while (matmad_if_depth > 0 &&
+             matmad_if_stack[matmad_if_depth - 1].merge_blk == block)
+         matmad_if_depth--;
+      unsigned else_matmad_hwm = 0;
+      for (unsigned d = 0; d < matmad_if_depth; ++d) {
+         if (matmad_if_stack[d].else_blk == block)
+            matmad_if_stack[d].in_else = true;
+         if (matmad_if_stack[d].in_else && matmad_if_stack[d].then_matmad_hwm)
+            else_matmad_hwm =
+               MAX2(else_matmad_hwm, matmad_if_stack[d].then_matmad_hwm);
+      }
       BITSET_DECLARE(enclosing_phi_targets, AGX_NUM_REGS) = {0};
       bool has_enclosing_phis = false;
       if (hdr_phi_targets && block->index < nr_blocks) {
@@ -7523,7 +7630,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
             }
          }
       }
-      agx_ra_assign_local(&(struct ra_ctx){
+      struct ra_ctx lctx = {
          .shader = ctx,
          .block = block,
          .ssa_to_reg = ssa_to_reg,
@@ -7564,11 +7671,37 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          .agx3c_late_read = agx3c_late_read,
          .has_vec8 = is_agx3 && !ctx->is_preamble && !any_mem && has_vec8,
          .pack_single_16bit_splits = pack_single_16bit_splits,
+         .fast_matmad_hwm = else_matmad_hwm,
          .bound[RA_GPR] = max_regs,
          .bound[RA_MEM] = mem_bound,
          .count[RA_GPR] = &reg_count,
          .count[RA_MEM] = &mem_slot_count,
-      });
+      };
+      agx_ra_assign_local(&lctx);
+      if (lctx.block_has_matmad16) {
+         for (unsigned d = 0; d < matmad_if_depth; ++d) {
+            if (!matmad_if_stack[d].in_else)
+               matmad_if_stack[d].then_matmad_hwm =
+                  MAX2(matmad_if_stack[d].then_matmad_hwm, reg_count);
+         }
+      }
+
+      if (any_matrix && matmad_if_depth < ARRAY_SIZE(matmad_if_stack) &&
+          block->successors[0] && block->successors[1]) {
+         agx_block *else_blk = block->successors[1];
+         agx_instr *else_first = agx_first_instr(else_blk);
+         if (else_first &&
+             (else_first->op == AGX_OPCODE_ELSE_FCMP ||
+              else_first->op == AGX_OPCODE_ELSE_ICMP) &&
+             else_first->target && else_blk->index > block->index &&
+             else_first->target->index > else_blk->index) {
+            struct matmad_if_entry entry = {
+               .else_blk = else_blk,
+               .merge_blk = else_first->target,
+            };
+            matmad_if_stack[matmad_if_depth++] = entry;
+         }
+      }
    }
 
    ctx->ra_abort = NULL;
