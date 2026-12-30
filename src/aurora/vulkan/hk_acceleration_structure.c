@@ -95,6 +95,14 @@ static const uint32_t agx3_gen1_range_batch_build_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
 };
 
+static const uint32_t agx3_gen1_range_batch_build_leaf_triangles_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_triangles.spv.h"
+};
+
+static const uint32_t agx3_gen1_range_batch_build_leaf_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
+};
+
 static const uint32_t soft_range_batch_build_leaf_spv[] = {
 #include "bvh/hk_soft_range_batch_build_leaf.spv.h"
 };
@@ -3512,12 +3520,11 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
       if (!direct_count[m] || direct_uses_grid[m])
          continue;
-      assert(direct_count[m] == 1u && direct_total_groups[m] == 1u);
       const struct hk_gen1_program *prog = hk_gen1_direct_refit_program(leaf, m);
       VkPipeline direct_pipe;
       VkPipelineLayout direct_layout;
-      /* Keep the live metadata lookup and workgroup barrier out of the
-       * regular encoder. Only this one-workgroup variant skips grid sizing. */
+      /* Keep the live metadata lookup out of the grid-sized encoder; only the
+       * direct no-grid variant reads retained-job source from metadata. */
       const VkBool32 tiny = VK_TRUE;
       const VkSpecializationMapEntry entry = {
          .constantID = HK_AGX3_REFIT_TINY_ID, .size = sizeof(tiny),
@@ -3534,17 +3541,12 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          &direct_pipe, &direct_layout);
       if (result != VK_SUCCESS)
          goto out;
-      const struct hk_agx3_refit_direct_batch_args push = {
-         .tasks = direct_upload[m].gpu,
-         .group_ends = 0,
-         .count = 1u,
-         .base_group = 0u,
-      };
-      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                direct_pipe);
-      vk_common_CmdPushConstants(commandBuffer, direct_layout,
-         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-      hk_cmd_dispatch_unaligned(commandBuffer, HK_AGX3_GEN1_NODE_GROUP_LANES, 1, 1);
+      hk_agx3_dispatch_batched_groups(
+         commandBuffer, device, direct_pipe, direct_layout,
+         direct_upload[m].gpu,
+         direct_count[m] > 1u ? direct_ends_gpu[m] : 0,
+         direct_count[m], (uint32_t)direct_total_groups[m],
+         HK_AGX3_GEN1_NODE_GROUP_LANES);
    }
 
    /* The first barrier behind prepare and the direct-refit grid pass makes
@@ -4001,6 +4003,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
                               const struct vk_acceleration_structure_build_args *args,
                               struct vk_acceleration_structure_build_state *states,
                               uint32_t build_count, uint32_t build_flags,
+                              enum vk_meta_object_key_type key_type,
                               const uint32_t *spv, size_t spv_size)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
@@ -4037,7 +4040,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_spv(
-      device, meta, VK_META_OBJECT_KEY_LEAF,
+      device, meta, key_type,
       spv, spv_size, sizeof(struct hk_leaf_range_batch_consts),
       args, build_flags, &pipeline, false);
    if (result != VK_SUCCESS)
@@ -4143,8 +4146,43 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                              struct vk_acceleration_structure_build_state *states,
                              uint32_t build_count, uint32_t build_flags)
 {
+   bool all_triangles = true;
+   bool all_instances = true;
+   bool any = false;
+   for (unsigned i = 0; i < build_count; ++i) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          states[i].fused_leaf_morton ||
+          (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
+         continue;
+      const VkAccelerationStructureBuildGeometryInfoKHR *info =
+         states[i].build_info;
+      for (unsigned j = 0; j < info->geometryCount; ++j) {
+         if (!states[i].build_range_infos[j].primitiveCount)
+            continue;
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j];
+         any = true;
+         all_triangles &= geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+         all_instances &= geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+      }
+   }
+   if (any && all_triangles) {
+      return hk_build_leaves_range_batched(
+         commandBuffer, device, meta, args, states, build_count, build_flags,
+         VK_META_OBJECT_KEY_LEAF_TRIANGLES,
+         agx3_gen1_range_batch_build_leaf_triangles_spv,
+         sizeof(agx3_gen1_range_batch_build_leaf_triangles_spv));
+   }
+   if (any && all_instances) {
+      return hk_build_leaves_range_batched(
+         commandBuffer, device, meta, args, states, build_count, build_flags,
+         VK_META_OBJECT_KEY_LEAF_INSTANCES,
+         agx3_gen1_range_batch_build_leaf_instances_spv,
+         sizeof(agx3_gen1_range_batch_build_leaf_instances_spv));
+   }
    return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
                                         states, build_count, build_flags,
+                                        VK_META_OBJECT_KEY_LEAF,
                                         agx3_gen1_range_batch_build_leaf_spv,
                                         sizeof(agx3_gen1_range_batch_build_leaf_spv));
 }
@@ -4158,6 +4196,7 @@ hk_soft_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
 {
    return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
                                         states, build_count, build_flags,
+                                        VK_META_OBJECT_KEY_LEAF,
                                         soft_range_batch_build_leaf_spv,
                                         sizeof(soft_range_batch_build_leaf_spv));
 }
@@ -4660,10 +4699,13 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       /* This software node format does not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      /* Workgroups that sort more keys leave fewer passes over all of them.
-       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory,
-       * within HK_MAX_SHARED_SIZE (32 KiB) across every Apple GPU family. */
+      /* Single-WG 8-byte builds (<= 4096 leaves) use 512x8 (32 KiB) to finish
+       * in 1 pass with 0 merge barriers. Multi-WG 8-byte builds switch to
+       * 256x4 (8 KiB shared, 1024 keys/WG) so 4-way merge passes fill every
+       * GPU core at high occupancy instead of under-filling with 10 WGs. */
       .morton_sort_kvs_per_thread = 4,
+      .morton_sort_kvs_per_thread_8b = 8,
+      .morton_sort_workgroup_size_8b_multi = 256,
       .propagate_cull_flags = false,
       .has_update = true,
       /* One dispatch per sort pass. The single-dispatch sort has later

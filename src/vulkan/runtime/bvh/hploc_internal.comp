@@ -145,12 +145,21 @@ main(void)
    uint32_t internal_node_count = active_leaf_count - 1;
 
    bool is_active = global_id < active_leaf_count;
+   /* Cache boundary deltas across climb iterations: each climb extends only
+    * one side of [range_start, range_end], leaving the other side's delta
+    * unchanged and cutting delta() global loads in half. */
+   uint32_t delta_left = 0xffffffffu;
+   uint32_t delta_right = 0xffffffffu;
+   if (is_active && range_start > 0u && range_end < internal_node_count) {
+      delta_left = delta(range_start - 1u);
+      delta_right = delta(range_end);
+   }
 
    while (subgroupAny(is_active)) {
       uint32_t parent_index = 0xffffffff;
       if (is_active) {
          /* The parent node has either the index range_start-1 or range_end. Avoid indexing -1 or active_leaf_count. */
-         bool use_right_parent = range_start == 0 || (range_end < internal_node_count && delta(range_end) < delta(range_start - 1));
+         bool use_right_parent = range_start == 0 || (range_end < internal_node_count && delta_right < delta_left);
 
          parent_index = use_right_parent ? range_end : (range_start - 1);
          if (parent_index == internal_node_count) {
@@ -166,10 +175,15 @@ main(void)
                 * the merge phase loads them. */
                memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
                              gl_SemanticsAcquire | gl_SemanticsMakeVisible);
-               if (use_right_parent)
+               if (use_right_parent) {
                   range_end = prev_range;
-               else
+                  if (range_start > 0u && range_end < internal_node_count)
+                     delta_right = delta(range_end);
+               } else {
                   range_start = prev_range;
+                  if (range_start > 0u && range_end < internal_node_count)
+                     delta_left = delta(range_start - 1u);
+               }
             }
          }
       }
@@ -233,7 +247,9 @@ main(void)
             node_aabbs[node_prefix_sum] = DEREF(REF(vk_ir_node)(OFFSET(args.bvh, ir_id_to_offset(node_id)))).aabb;
          }
 
-         while (node_count > (range_is_root ? 1 : cluster_threshold)) {
+         bool cluster_is_root = (end - start + 1u) == active_leaf_count;
+
+         while (node_count > (cluster_is_root ? 1 : cluster_threshold)) {
             node_id = VK_BVH_INVALID_NODE;
             vk_aabb node_aabb = node_aabbs[gl_SubgroupInvocationID];
             /* A candidate has the merged surface area in the high bits and the
@@ -250,13 +266,24 @@ main(void)
              * each left neighbour and hands it to that neighbour by a
              * shuffle, so no shared atomics order the steps. Uniform control
              * flow; past node_count - 1 steps no candidate exists. */
+            float my_area = 0.0;
+            if ((BUILD_FLAGS & VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0)
+               my_area = aabb_half_surface_area(node_aabb);
             uint32_t best_candidate = 0xffffffff;
             [[unroll]]
             for (uint32_t i = 1u; i <= SEARCH_RADIUS; i++) {
                if (i >= node_count)
                   break;
                int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
-               uint32_t cost = (floatBitsToUint(merge_cost(node_aabbs[max(index, 0)], node_aabb)) << 1u) & (~(SUBGROUP_SIZE - 1));
+               float other_area = 0.0;
+               if ((BUILD_FLAGS & VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0)
+                  other_area = subgroupShuffleUp(my_area, i);
+               vk_aabb other_aabb = node_aabbs[max(index, 0)];
+               float mcost = aabb_half_surface_area(
+                  vk_aabb(min(other_aabb.min, node_aabb.min), max(other_aabb.max, node_aabb.max)));
+               if ((BUILD_FLAGS & VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0)
+                  mcost -= MERGE_CREDIT * (other_area + my_area);
+               uint32_t cost = (floatBitsToUint(mcost) << 1u) & (~(SUBGROUP_SIZE - 1));
                if (index >= 0)
                   best_candidate = min(best_candidate, cost | (gl_SubgroupInvocationID ^ uint32_t(index)));
                /* The invocation i to the right computed this pair's cost. */
@@ -266,6 +293,9 @@ main(void)
                   best_candidate = min(best_candidate, right_cost | (gl_SubgroupInvocationID ^ right));
             }
 #endif
+            bool is_merge_winner = false;
+            uint32_t other_node_id = VK_BVH_INVALID_NODE;
+            vk_aabb shared_bounds;
             if (gl_SubgroupInvocationID < node_count) {
 #ifndef HPLOC_SHUFFLE_SEARCH
                candidate_infos[gl_SubgroupInvocationID] = 0xffffffff;
@@ -284,9 +314,8 @@ main(void)
                best_candidate = min(best_candidate, candidate_infos[gl_SubgroupInvocationID]);
 #endif
                uint32_t best_index = gl_SubgroupInvocationID ^ (best_candidate & (SUBGROUP_SIZE - 1));
-               uint32_t other_node_id = node_ids[best_index];
+               other_node_id = node_ids[best_index];
 
-               vk_aabb shared_bounds;
                shared_bounds.min = min(node_aabbs[best_index].min, node_aabb.min);
                shared_bounds.max = max(node_aabbs[best_index].max, node_aabb.max);
 
@@ -300,48 +329,70 @@ main(void)
 
                if (merge) {
                   if (gl_SubgroupInvocationID < best_index) {
-                     uint32_t dst_index = atomicAdd(DEREF(header).ir_internal_node_count, 1);
-                     uint32_t dst_offset = args.internal_node_base + dst_index * SIZEOF(vk_ir_box_node);
-
-                     node_aabb = shared_bounds;
-
-                     REF(vk_ir_box_node) node = REF(vk_ir_box_node)(OFFSET(args.bvh, dst_offset));
-                     DEREF(node).base.aabb = shared_bounds;
-                     DEREF(node).children[0] = node_id;
-                     DEREF(node).children[1] = other_node_id;
-                     DEREF(node).bvh_offset = VK_UNKNOWN_BVH_OFFSET;
-                     if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS) {
-                        DEREF(node).flags = fetch_child_flags(args.bvh, node_id) & fetch_child_flags(args.bvh, other_node_id);
-                     }
-
-                     node_id = pack_ir_node_id(dst_offset, vk_ir_node_internal);
+                     is_merge_winner = true;
                   } else {
                      node_id = VK_BVH_INVALID_NODE;
                   }
                }
             }
 
-            node_count = subgroupBallotBitCount(subgroupBallot(node_id != VK_BVH_INVALID_NODE));
-            uint32_t node_prefix_sum = subgroupBallotExclusiveBitCount(subgroupBallot(node_id != VK_BVH_INVALID_NODE));
+            /* Aggregate internal node allocations across the subgroup so each
+             * merge step issues a single global atomicAdd instead of one per
+             * merged pair. All pairs created in one step are independent of
+             * each other and the root merge always has winner_count == 1, so
+             * children-before-parent and root-is-last remain exact. */
+            uvec4 winner_ballot = subgroupBallot(is_merge_winner);
+            uint32_t winner_count = subgroupBallotBitCount(winner_ballot);
+            uint32_t winner_base = 0u;
+            if (winner_count > 0u) {
+               uint32_t leader = subgroupBallotFindLSB(winner_ballot);
+               if (gl_SubgroupInvocationID == leader)
+                  winner_base = atomicAdd(DEREF(header).ir_internal_node_count, winner_count);
+               winner_base = subgroupShuffle(winner_base, leader);
+            }
+
+            if (is_merge_winner) {
+               uint32_t dst_index = winner_base + subgroupBallotExclusiveBitCount(winner_ballot);
+               uint32_t dst_offset = args.internal_node_base + dst_index * SIZEOF(vk_ir_box_node);
+
+               node_aabb = shared_bounds;
+
+               REF(vk_ir_box_node) node = REF(vk_ir_box_node)(OFFSET(args.bvh, dst_offset));
+               DEREF(node).base.aabb = shared_bounds;
+               DEREF(node).children[0] = node_id;
+               DEREF(node).children[1] = other_node_id;
+               DEREF(node).bvh_offset = VK_UNKNOWN_BVH_OFFSET;
+               if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS) {
+                  DEREF(node).flags = fetch_child_flags(args.bvh, node_id) & fetch_child_flags(args.bvh, other_node_id);
+               }
+
+               node_id = pack_ir_node_id(dst_offset, vk_ir_node_internal);
+            }
+
+            uvec4 valid_ballot = subgroupBallot(node_id != VK_BVH_INVALID_NODE);
+            node_count = subgroupBallotBitCount(valid_ballot);
+            uint32_t node_prefix_sum = subgroupBallotExclusiveBitCount(valid_ballot);
             if (node_id != VK_BVH_INVALID_NODE) {
                node_ids[node_prefix_sum] = node_id;
                node_aabbs[node_prefix_sum] = node_aabb;
             }
          }
 
-         if (gl_SubgroupInvocationID < min(end - start + 1, cluster_threshold)) {
-            uint32_t dst_node = gl_SubgroupInvocationID < node_count ? node_ids[gl_SubgroupInvocationID] : VK_BVH_INVALID_NODE;
-            if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
-               DEREF(INDEX(uint32_t, args.cluster_ids, start + gl_SubgroupInvocationID)) = dst_node;
-            } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
-               DEREF(INDEX(key64_id_pair, args.ids, start + gl_SubgroupInvocationID)).id = dst_node;
-            } else {
-               DEREF(INDEX(key32_id_pair, args.ids, start + gl_SubgroupInvocationID)).id = dst_node;
+         if (!cluster_is_root) {
+            if (gl_SubgroupInvocationID < min(end - start + 1, cluster_threshold)) {
+               uint32_t dst_node = gl_SubgroupInvocationID < node_count ? node_ids[gl_SubgroupInvocationID] : VK_BVH_INVALID_NODE;
+               if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+                  DEREF(INDEX(uint32_t, args.cluster_ids, start + gl_SubgroupInvocationID)) = dst_node;
+               } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+                  DEREF(INDEX(key64_id_pair, args.ids, start + gl_SubgroupInvocationID)).id = dst_node;
+               } else {
+                  DEREF(INDEX(key32_id_pair, args.ids, start + gl_SubgroupInvocationID)).id = dst_node;
+               }
             }
-         }
 
-         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
-                       gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+            memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                          gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+         }
       }
    }
 }

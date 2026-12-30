@@ -26,6 +26,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -65,6 +66,65 @@ layout(buffer_reference, buffer_reference_align = 4, scalar) buffer refit_bounds
 {
    nonprivate vk_aabb value;
 };
+
+layout(buffer_reference, buffer_reference_align = 8, scalar) buffer direct_meta_ref
+{
+   nonprivate libagx_gen1_as_metadata value;
+};
+
+/* Load invariant retained-job source for the multi-WG no-grid path with
+ * device-scope acquire semantics on version so concurrent workgroups cannot
+ * observe newly published version ahead of zeroed retained_bytes on the
+ * !prev_valid publication path. Run the acquire atomicLoad, nonprivate
+ * metadata reads, and retained header load once per subgroup on the elected
+ * lane and broadcast the uniform source across the subgroup; non-elected
+ * lanes never read metadata or retained_state, so the elected lane's
+ * device-scope Acquire|MakeVisible establishes all required visibility under
+ * the Vulkan memory model. */
+hk_agx3_refit_direct_source
+load_direct_metadata_nogrid(uint64_t metadata, uint32_t node_bound)
+{
+   uint retained_lo = 0u;
+   uint retained_hi = 0u;
+   uint job_count = 0u;
+   uint active_leaves = 0u;
+   uint leaf_jobs = 0u;
+   if (metadata != 0ul && subgroupElect()) {
+      direct_meta_ref meta_ref = direct_meta_ref(metadata);
+      uint version = atomicLoad(meta_ref.value.version, gl_ScopeDevice,
+                                gl_StorageSemanticsBuffer,
+                                gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+      if (version == LIBAGX_GEN1_AS_METADATA_VERSION) {
+         uint64_t retained_bytes = meta_ref.value.retained_bytes;
+         uint64_t native_base = meta_ref.value.native_base;
+         uint64_t retained_offset = meta_ref.value.retained_offset;
+         if (retained_bytes != 0ul && native_base != 0ul) {
+            uint64_t retained = native_base + retained_offset;
+            hk_agx3_retained_state saved =
+               DEREF(RO_REF(hk_agx3_retained_state)(retained));
+            if (saved.job_count <= node_bound) {
+               uvec2 r = unpackUint2x32(retained);
+               retained_lo = r.x;
+               retained_hi = r.y;
+               job_count = saved.job_count;
+               active_leaves = saved.active_leaves;
+               leaf_jobs = saved.leaf_jobs;
+               if (leaf_jobs > job_count ||
+                   leaf_jobs + saved.inner_jobs != job_count)
+                  leaf_jobs = job_count;
+            }
+         }
+      }
+   }
+   hk_agx3_refit_direct_source src;
+   src.retained = packUint2x32(uvec2(subgroupBroadcastFirst(retained_lo),
+                                     subgroupBroadcastFirst(retained_hi)));
+   src.job_count = subgroupBroadcastFirst(job_count);
+   src.active_leaves = subgroupBroadcastFirst(active_leaves);
+   src.leaf_jobs = subgroupBroadcastFirst(leaf_jobs);
+   src.first_group = 0u;
+   return src;
+}
 
 /* This read follows the final arrival's acquire barrier. */
 vk_aabb
@@ -276,23 +336,43 @@ publish_direct_metadata(hk_agx3_refit_direct_task task, uint64_t image_bytes)
 {
    if (task.metadata == 0ul)
       return;
-   REF(libagx_gen1_as_metadata) meta_ref =
-      REF(libagx_gen1_as_metadata)(task.metadata);
-   libagx_gen1_as_metadata previous = DEREF(meta_ref);
+   direct_meta_ref meta_ref = direct_meta_ref(task.metadata);
+   libagx_gen1_as_metadata previous = meta_ref.value;
    bool prev_valid = previous.version == LIBAGX_GEN1_AS_METADATA_VERSION;
-   libagx_gen1_as_metadata live;
-   live.native_base = task.output_bvh;
-   live.image_bytes = image_bytes;
-   live.retained_offset = prev_valid ? previous.retained_offset : 0ul;
-   live.retained_bytes = prev_valid ? previous.retained_bytes : 0ul;
-   live.storage_bytes = max(image_bytes, live.retained_offset + live.retained_bytes);
-   live.build_flags = task.build_flags;
-   live.leaf_bound = prev_valid ? previous.leaf_bound : task.leaf_bound;
-   live.node_bound = prev_valid ? previous.node_bound : task.node_bound;
-   live.geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-   live.resource_id = task.resource_id;
-   live.version = LIBAGX_GEN1_AS_METADATA_VERSION;
-   DEREF(meta_ref) = live;
+   uint64_t retained_offset = prev_valid ? previous.retained_offset : 0ul;
+   uint64_t retained_bytes = prev_valid ? previous.retained_bytes : 0ul;
+   uint64_t storage_bytes = max(image_bytes, retained_offset + retained_bytes);
+   /* Keep invariant fields read by load_direct_metadata_nogrid() untouched when
+    * previous metadata is already valid so concurrent no-grid workgroups cannot
+    * race with envelope publication. On the !prev_valid path, order all
+    * metadata field stores before publishing version with device-scope release
+    * semantics so concurrent workgroups cannot observe version with stale
+    * retained_bytes / native_base. */
+   if (prev_valid) {
+      if (previous.native_base != task.output_bvh)
+         meta_ref.value.native_base = task.output_bvh;
+      meta_ref.value.image_bytes = image_bytes;
+      meta_ref.value.storage_bytes = storage_bytes;
+      meta_ref.value.build_flags = task.build_flags;
+      meta_ref.value.geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+      meta_ref.value.resource_id = task.resource_id;
+   } else {
+      meta_ref.value.native_base = task.output_bvh;
+      meta_ref.value.image_bytes = image_bytes;
+      meta_ref.value.retained_offset = 0ul;
+      meta_ref.value.retained_bytes = 0ul;
+      meta_ref.value.storage_bytes = image_bytes;
+      meta_ref.value.build_flags = task.build_flags;
+      meta_ref.value.leaf_bound = task.leaf_bound;
+      meta_ref.value.node_bound = task.node_bound;
+      meta_ref.value.geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+      meta_ref.value.resource_id = task.resource_id;
+      memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                    gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+      atomicStore(meta_ref.value.version, LIBAGX_GEN1_AS_METADATA_VERSION,
+                  gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+   }
 }
 
 void
@@ -487,8 +567,8 @@ direct_task_index(uint group)
 void
 main()
 {
-   uint global_wg = tiny ? 0u : batch.base_group + gl_WorkGroupID.x;
-   uint task_idx = tiny ? 0u : direct_task_index(global_wg);
+   uint global_wg = batch.base_group + gl_WorkGroupID.x;
+   uint task_idx = batch.count == 1u ? 0u : direct_task_index(global_wg);
    RO_REF(hk_agx3_refit_direct_task) task_ref =
       RO_INDEX(hk_agx3_refit_direct_task, batch.tasks, task_idx);
    hk_agx3_refit_direct_source src;
@@ -496,12 +576,14 @@ main()
       /* The grid-to-encode barrier publishes this along with the grid. */
       src = DEREF(task_ref).source;
    } else {
-      /* Only a single tiny BLAS skips grid sizing. Finish all metadata reads
-       * in its sole workgroup before write_envelope() can publish an update. */
-      src = hk_agx3_refit_direct_load(DEREF(task_ref).metadata,
-                                      DEREF(task_ref).node_bound);
-      controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
-                     gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+      /* Direct no-grid path: load invariant retained-job source from live
+       * metadata and derive first_group from host cumulative group_ends. */
+      src = load_direct_metadata_nogrid(DEREF(task_ref).metadata,
+                                        DEREF(task_ref).node_bound);
+      src.first_group =
+         task_idx > 0u
+            ? DEREF(RO_INDEX(uint32_t, batch.group_ends, task_idx - 1u))
+            : 0u;
    }
 
    uint wg = global_wg - src.first_group;

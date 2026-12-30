@@ -993,19 +993,19 @@ run_batch_refit(struct context *ctx, struct gen1_as *ases, uint32_t count,
          .build_flags = BUILD_FLAGS,
       };
       worst_groups += MAX2(1u, DIV_ROUND_UP(as->capacity, HK_AGX3_NODE_JOBS_PER_GROUP));
+      group_ends[i] = worst_groups;
    }
 
    if (!use_grid) {
-      assert(count == 1u);
       const struct hk_agx3_refit_direct_batch_args push = {
          .tasks = va(ctx, tasks),
-         .group_ends = 0,
-         .count = 1u,
+         .group_ends = count > 1u ? va(ctx, group_ends) : 0,
+         .count = count,
          .base_group = 0u,
       };
       begin(ctx);
       bind_push(ctx, ctx->tiny[records_first][mode], &push, sizeof(push));
-      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+      vkCmdDispatch(ctx->cmd, worst_groups, 1, 1);
       submit(ctx);
       return;
    }
@@ -1092,6 +1092,40 @@ test_single_tiny_no_grid(struct context *ctx, enum refit_mode mode,
       verify_image_matches_ref(ctx, &as);
       if (phase != 3)
          assert(as.status[0] == HK_AGX3_LEAF_SUCCESS);
+   }
+}
+
+static void
+test_multi_no_grid(struct context *ctx, enum refit_mode mode,
+                   bool records_first)
+{
+   ctx->used = 0;
+   enum { NUM = 4 };
+   static const struct {
+      uint32_t active, capacity, slot_bias, res_id;
+      bool multiple, skewed;
+   } specs[NUM] = {
+      {   0,   8,  0,  3, false, false },
+      {   1,   1,  5,  4, false, false },
+      {  13,  13, 13,  5, true,  false },
+      { 257, 257,  9,  6, true,  true  }, /* depth 33 (> 16 levels!) */
+   };
+   struct gen1_as ases[NUM];
+   for (unsigned i = 0; i < NUM; ++i) {
+      setup_as(ctx, &ases[i], mode, specs[i].active, specs[i].capacity,
+               specs[i].multiple, specs[i].skewed, specs[i].slot_bias,
+               specs[i].res_id, records_first);
+   }
+   for (uint32_t phase = 1; phase <= 3; ++phase) {
+      for (unsigned i = 0; i < NUM; ++i) {
+         update_vertices(&ases[i], phase, 1.0f + 0.1f * i, phase == 2);
+         run_reference_build(ctx, &ases[i], records_first);
+      }
+      run_batch_refit(ctx, ases, NUM, mode, records_first, false, phase == 3, 17);
+      for (unsigned i = 0; i < NUM; ++i) {
+         verify_arrivals_zero(&ases[i]);
+         verify_image_matches_ref(ctx, &ases[i]);
+      }
    }
 }
 
@@ -1276,7 +1310,71 @@ test_invalid_metadata_and_bounds(struct context *ctx)
          assert(hdr[160 / 4] == 0u);
          for (unsigned i = 0; i < 6; ++i)
             assert(hdr[80 / 4 + i] == 0x7fc00000u);
+         assert(as.meta->version == LIBAGX_GEN1_AS_METADATA_VERSION);
+         assert(as.meta->native_base == va(ctx, as.image));
+         assert(as.meta->image_bytes == 192u);
+         assert(as.meta->geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR);
+         assert(as.meta->resource_id == as.resource_id);
+         if (mode_case == 0) {
+            /* !prev_valid publication must reset retained span and bounds. */
+            assert(as.meta->retained_offset == 0u);
+            assert(as.meta->retained_bytes == 0u);
+            assert(as.meta->storage_bytes == 192u);
+            assert(as.meta->leaf_bound == as.capacity);
+            assert(as.meta->node_bound == as.nodes);
+         }
       }
+   }
+
+   /* Multi-WG concurrent no-grid batch mixing !prev_valid metadata (poisoned
+    * with non-zero stale retained_bytes / bogus native_base) alongside valid
+    * multi-WG BLASes: verifies device-scope release/acquire ordering on
+    * version publication and zero cross-BLAS interference. */
+   for (unsigned rf = 0; rf < 2; ++rf) {
+      ctx->used = 0;
+      enum { MIX_NUM = 3 };
+      struct gen1_as ases[MIX_NUM];
+      setup_as(ctx, &ases[0], MODE_F32, 64, 64, true, false, 3, 11, rf != 0);
+      setup_as(ctx, &ases[1], MODE_F32, 64, 64, false, false, 5, 12, rf != 0);
+      setup_as(ctx, &ases[2], MODE_F32, 33, 33, true, true, 7, 13, rf != 0);
+
+      /* Poison BLAS 1 metadata with !prev_valid version + stale bogus pointers
+       * that would fault if concurrent workgroups observed version before
+       * retained_bytes=0 became visible. */
+      ases[1].meta->version = 0xdeadbeefu;
+      ases[1].meta->native_base = 0xbad0000000ull;
+      ases[1].meta->retained_offset = 0x100000ull;
+      ases[1].meta->retained_bytes = 0x10000ull;
+      ases[1].meta->leaf_bound = 0u;
+      ases[1].meta->node_bound = 0u;
+
+      update_vertices(&ases[0], 1, 1.0f, false);
+      run_reference_build(ctx, &ases[0], rf != 0);
+      update_vertices(&ases[2], 1, 1.25f, true);
+      run_reference_build(ctx, &ases[2], rf != 0);
+
+      run_batch_refit(ctx, ases, MIX_NUM, MODE_F32, rf != 0, false, false, 64);
+
+      verify_arrivals_zero(&ases[0]);
+      verify_image_matches_ref(ctx, &ases[0]);
+      verify_arrivals_zero(&ases[2]);
+      verify_image_matches_ref(ctx, &ases[2]);
+
+      assert(*ases[1].env_status == HK_AGX3_LEAF_SUCCESS);
+      const uint32_t *hdr1 = (const uint32_t *)ases[1].image;
+      assert(hdr1[160 / 4] == 0u);
+      for (unsigned i = 0; i < 6; ++i)
+         assert(hdr1[80 / 4 + i] == 0x7fc00000u);
+      assert(ases[1].meta->version == LIBAGX_GEN1_AS_METADATA_VERSION);
+      assert(ases[1].meta->native_base == va(ctx, ases[1].image));
+      assert(ases[1].meta->image_bytes == 192u);
+      assert(ases[1].meta->retained_offset == 0u);
+      assert(ases[1].meta->retained_bytes == 0u);
+      assert(ases[1].meta->storage_bytes == 192u);
+      assert(ases[1].meta->leaf_bound == ases[1].capacity);
+      assert(ases[1].meta->node_bound == ases[1].nodes);
+      assert(ases[1].meta->geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR);
+      assert(ases[1].meta->resource_id == ases[1].resource_id);
    }
    puts("gen1_direct_refit invalid metadata+bounds ok");
 }
@@ -1293,6 +1391,7 @@ main(void)
    for (unsigned rf = 0; rf < 2; ++rf) {
       for (enum refit_mode mode = MODE_GENERIC; mode < MODE_COUNT; ++mode) {
          test_single_tiny_no_grid(&ctx, mode, rf != 0);
+         test_multi_no_grid(&ctx, mode, rf != 0);
          test_mixed_size_batch(&ctx, mode, rf != 0);
       }
       test_refused_and_recovery(&ctx, rf != 0);

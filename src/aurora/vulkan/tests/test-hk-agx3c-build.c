@@ -2887,7 +2887,7 @@ run_morton_sort(struct context *ctx, VkPipeline pipeline, uint32_t keys_per_thre
 {
    /* As vk_acceleration_structure_build_state_init() counts them. */
    const uint32_t groups = DIV_ROUND_UP(count, SORT_WORKGROUP * keys_per_thread);
-   const uint32_t passes = util_logbase2_ceil(groups) + 1;
+   const uint32_t passes = (util_logbase2_ceil(groups) + 1) / 2 + 1;
    begin(ctx, pipeline);
    for (uint32_t pass = 0; pass < passes; ++pass) {
       const struct morton_sort_args push = {
@@ -2925,25 +2925,29 @@ check_morton_sort(struct context *ctx)
    enum { MAX = 70000 };
    /* Threadgroup memory of an Apple GPU. */
    static_assert(SORT_WORKGROUP * 4 * sizeof(struct key64_id_pair) <= 32 * 1024,
-                 "four of the largest keys per thread");
+                 "four 12-byte keys per thread");
+   static_assert(SORT_WORKGROUP * 8 * sizeof(struct key_packed64_pair) <= 32 * 1024,
+                 "eight 8-byte keys per thread");
 
    for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
       const uint32_t key_words = formats[f].key_bytes / 4;
-      VkPipeline pipelines[2];
-      for (unsigned p = 0; p < 2; ++p)
+      const uint32_t kvs_opts[3] = { 2, 4, 8 };
+      const unsigned n_opts = formats[f].key_bytes <= 8 ? 3 : 2;
+      VkPipeline pipelines[3] = {0};
+      for (unsigned p = 0; p < n_opts; ++p)
          pipelines[p] = make_sort_pipeline(ctx, &formats[f],
-                                           VK_BUILD_FLAG_UNIFORM_MORTON, p ? 4 : 2);
+                                           VK_BUILD_FLAG_UNIFORM_MORTON, kvs_opts[p]);
 
       for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
          const uint32_t count = sizes[s];
          if (count > formats[f].max_leaves)
             continue;
          ctx->used = 0;
-         uint64_t ir_gpu, header_gpu, buffers_gpu[2][2];
+         uint64_t ir_gpu, header_gpu, buffers_gpu[3][2];
          struct vk_ir_aabb_node *ir = alloc_arena(ctx, MAX * sizeof(*ir), 64, &ir_gpu);
          struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
-         uint32_t *buffers[2][2];
-         for (unsigned p = 0; p < 2; ++p)
+         uint32_t *buffers[3][2];
+         for (unsigned p = 0; p < n_opts; ++p)
             for (unsigned b = 0; b < 2; ++b)
                buffers[p][b] = alloc_arena(ctx, (count + 1) * 4 * key_words, 64,
                                            &buffers_gpu[p][b]);
@@ -2952,24 +2956,26 @@ check_morton_sort(struct context *ctx)
          for (unsigned a = 0; a < 3; ++a)
             memcpy(&header->max_bounds[a], &side, 4);
          uint32_t active = 0;
+         /* Also exercise heavy duplicate-key partitions on one large size. */
+         const bool heavy_dups = (count == 16385);
          for (uint32_t i = 0; i < count; ++i) {
             /* Many leaves share a place, and some are inactive. */
-            const uint32_t place = hash(i) % 5 ? i : i % 16;
+            const uint32_t place = heavy_dups ? (hash(i) % 3) : (hash(i) % 5 ? i : i % 16);
             float *box = (float *)&ir[i].base.aabb;
             for (unsigned a = 0; a < 3; ++a)
                box[a] = box[a + 3] = (float)(hash(place * 3 + a) % 1024);
             const bool inactive = hash(i + 7) % 9 == 0;
             active += !inactive;
-            for (unsigned p = 0; p < 2; ++p)
+            for (unsigned p = 0; p < n_opts; ++p)
                buffers[p][0][i] =
                   inactive ? VK_BVH_INVALID_NODE : i * sizeof(*ir) | vk_ir_node_aabb;
          }
 
-         const uint32_t *sorted[2];
-         for (unsigned p = 0; p < 2; ++p) {
+         const uint32_t *sorted[3];
+         for (unsigned p = 0; p < n_opts; ++p) {
             for (unsigned b = 0; b < 2; ++b)
                memset(buffers[p][b] + count * key_words, 0xab, 4 * key_words);
-            sorted[p] = buffers[p][run_morton_sort(ctx, pipelines[p], p ? 4 : 2, ir_gpu,
+            sorted[p] = buffers[p][run_morton_sort(ctx, pipelines[p], kvs_opts[p], ir_gpu,
                                                    header_gpu, buffers_gpu[p], count)];
             for (unsigned b = 0; b < 2; ++b)
                for (uint32_t w = 0; w < key_words; ++w)
@@ -2984,7 +2990,7 @@ check_morton_sort(struct context *ctx)
          uint64_t *keys = calloc(count, sizeof(*keys));
          uint8_t *seen = calloc(count, 1);
          assert(keys && seen);
-         for (unsigned p = 0; p < 2; ++p) {
+         for (unsigned p = 0; p < n_opts; ++p) {
             uint64_t last = 0;
             for (uint32_t i = 0; i < count; ++i) {
                const uint32_t *kv = sorted[p] + i * key_words;
@@ -3009,9 +3015,10 @@ check_morton_sort(struct context *ctx)
          free(keys);
          free(seen);
       }
-      for (unsigned p = 0; p < 2; ++p)
+      for (unsigned p = 0; p < n_opts; ++p)
          vkDestroyPipeline(ctx->device, pipelines[p], NULL);
-      printf("Morton sort, %s keys: two and four keys per thread agree\n", formats[f].name);
+      printf("Morton sort, %s keys: 4-way merge (2/4%s keys/thread) agrees\n",
+             formats[f].name, n_opts == 3 ? "/8" : "");
    }
 }
 

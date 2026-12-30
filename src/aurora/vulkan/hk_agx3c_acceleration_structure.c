@@ -2724,6 +2724,8 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
       .morton_sort_kvs_per_thread = 4,
+      .morton_sort_kvs_per_thread_8b = 8,
+      .morton_sort_workgroup_size_8b_multi = 256,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
