@@ -34378,12 +34378,23 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
    if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
       return false;
 
-   /* Bound static instruction, native, and staging-copy growth. */
+   /* Bound static instruction, native, and staging-copy growth. When a trial
+    * recovers a large multi-tap sample overlap burst (>= 32 overlaps and
+    * >= 512 issue-to-use instructions) with zero extra wait carriers, allow
+    * up to 1/16 instruction slack (matching clean_big_occ_lift). */
+   const bool big_overlap_win =
+      ovl_gain >= 32u && dist_gain >= 512u &&
+      cand->stats.carriers <= base->stats.carriers;
    const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
    const unsigned base_native = agx_pre_dead_copy_native(base);
-   const unsigned air_slack = MAX2(8u, base_instrs / 32);
-   const unsigned native_slack = MAX2(8u, base_native / 32);
-   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
+   const unsigned air_slack =
+      MAX2(8u, big_overlap_win ? base_instrs / 16u : base_instrs / 32u);
+   const unsigned native_slack =
+      MAX2(8u, big_overlap_win ? base_native / 16u : base_native / 32u);
+   const unsigned staging_slack =
+      MAX2(8u, big_overlap_win
+                  ? MAX2(base->stats.staging_copies / 4u, ovl_gain / 2u)
+                  : base->stats.staging_copies / 8u);
    if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
        agx_pre_dead_copy_native(cand) > base_native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
@@ -39017,11 +39028,18 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          const struct {
             unsigned hw;
             unsigned hcap;
+            unsigned dcap;
          } dense_trials[] = {
-            {hoist_window, selected_hoist_ra_cap},
-            {AGX_HOIST_WINDOW, dense_cap},
+            {hoist_window, selected_hoist_ra_cap, dense_cap},
+            {hoist_window, selected_hoist_ra_cap, tier_limit},
+            {hoist_window, selected_hoist_ra_cap, dense_cap | AGX_DENSE_CAP_DRAIN},
+            {hoist_window, selected_hoist_ra_cap, tier_limit | AGX_DENSE_CAP_DRAIN},
+            {AGX_HOIST_WINDOW, dense_cap, dense_cap},
+            {AGX_HOIST_WINDOW, tier_limit, tier_limit},
+            {AGX_HOIST_WINDOW, dense_cap, dense_cap | AGX_DENSE_CAP_DRAIN},
+            {AGX_HOIST_WINDOW, tier_limit, tier_limit | AGX_DENSE_CAP_DRAIN},
          };
-         const unsigned nr_dense_trials = hoist_window == 0 ? 2u : 1u;
+         const unsigned nr_dense_trials = hoist_window == 0 ? 8u : 4u;
          for (unsigned di = 0; di < nr_dense_trials; ++di) {
             struct util_dynarray trial = {0};
             char refusal[AGX_REFUSAL_SIZE];
@@ -39039,7 +39057,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                selected_sampled_cap, selected_budget, opt_select_shifted_half,
                &shifted, selected_remat_cap, selected_split_remat,
                selected_sched_mode, dense_trials[di].hw, dense_trials[di].hcap,
-               0, 0, dense_cap, NULL, NULL, &snap, &dense_gate);
+               0, 0, dense_trials[di].dcap, NULL, NULL, &snap, &dense_gate);
             const bool dcs_win = ok && info.nr_gprs <= tier_limit &&
                 agx_m5_dense_sample_sched_better(out, &info);
             if (dcs_win) {
@@ -39052,7 +39070,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   *did_select_shifted_half = shifted;
                hoist_window = dense_trials[di].hw;
                selected_hoist_ra_cap = dense_trials[di].hcap;
-               selected_dense_cap = dense_cap;
+               selected_dense_cap = dense_trials[di].dcap;
             } else {
                agx_drop_trial(&trial, refusal);
             }

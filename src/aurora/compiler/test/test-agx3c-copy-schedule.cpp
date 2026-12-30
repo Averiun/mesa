@@ -5299,6 +5299,38 @@ TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
       EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &huge));
       huge.stats.carriers = base.stats.carriers + 3;
       EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &huge));
+
+      /* Large carrier-neutral overlap recovery (>= +32 overlaps and >= +512
+       * issue distance) permits up to 1/16 instruction/native slack and
+       * max(staging/4, ovl_gain/2) staging-copy slack, while still rejecting
+       * when extra carriers are added or gains fall below either threshold. */
+      auto burst = base;
+      burst.nr_gprs = 128;
+      burst.stats.instrs = 1600;
+      burst.stats.staging_copies = 64;
+      auto burst_cand = burst;
+      burst_cand.nonloop_sample_overlaps = burst.nonloop_sample_overlaps + 64;
+      burst_cand.nonloop_sample_issue_dist =
+         burst.nonloop_sample_issue_dist + 1024;
+      burst_cand.stats.instrs = burst.stats.instrs + 64;
+      burst_cand.stats.staging_copies = burst.stats.staging_copies + 32;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&burst, &burst_cand));
+
+      auto burst_too_many_stg = burst_cand;
+      burst_too_many_stg.stats.staging_copies =
+         burst.stats.staging_copies + 33;
+      EXPECT_FALSE(
+         agx_m5_dense_sample_sched_better(&burst, &burst_too_many_stg));
+
+      auto burst_extra_car = burst_cand;
+      burst_extra_car.stats.carriers = burst.stats.carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&burst, &burst_extra_car));
+
+      auto burst_short_dist = burst_cand;
+      burst_short_dist.nonloop_sample_issue_dist =
+         burst.nonloop_sample_issue_dist + 511;
+      EXPECT_FALSE(
+         agx_m5_dense_sample_sched_better(&burst, &burst_short_dist));
    }
 }
 
