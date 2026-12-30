@@ -3999,12 +3999,16 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                               bool strict_ra_cap, bool vertex_sfu_ilp,
                               unsigned width_budget_halves,
                               bool drain_samples,
+                              bool drain_over_cap,
                               struct sched_dag_state *dag_state)
 {
    struct util_dynarray all;
+   const bool reorder_indep_loads =
+      (chained_loads && hoist_loads && loads_in_flight) ||
+      (ctx->is_preamble && chained_loads);
    struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all,
                                 dag_state, hoist_past_writes,
-                                chained_loads && hoist_loads && loads_in_flight);
+                                reorder_indep_loads);
    if (!dag)
       return false;
 
@@ -4720,6 +4724,9 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             better = fits;
          else if (!fits && grow != best_grow)
             better = grow < best_grow;
+         else if (!fits && drain_over_cap && live > eff_fwd_cap &&
+                  height[i] != height[best])
+            better = height[i] < height[best];
          else if (width_mode) {
             const unsigned ord_i = first_sample[i];
             const unsigned ord_b = first_sample[best];
@@ -5307,7 +5314,7 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
       cap, size16, place_exit_compare, order_edges_free, fwd_cap,
       hoist_samples, hoist_past_writes, hoist_loads, loads_in_flight,
       interleave_alu, split_int_pipes, interleave_in_flight, chained_loads,
-      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, false,
+      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, false, false,
       dag_state);
 }
 
@@ -5330,7 +5337,7 @@ ilp_schedule_block_drain(agx_context *ctx, agx_block *block, void *memctx,
       cap, size16, place_exit_compare, order_edges_free, fwd_cap,
       hoist_samples, hoist_past_writes, hoist_loads, loads_in_flight,
       interleave_alu, split_int_pipes, interleave_in_flight, chained_loads,
-      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, true,
+      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, true, false,
       dag_state);
 }
 
@@ -7228,7 +7235,7 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                16 * alu_latency, w_slack, w_cap, ra_size16, false, true,
                AGX_ILP_FS_SAMPLE_HALVES, eff_wb, false, true,
                true, false, false, pass == 0, chained, false, false, true,
-               false, eff_wb, false, &dag_state);
+               false, eff_wb, false, false, &dag_state);
          }
          block->no_hoist_loads = true;
          continue;
@@ -9797,6 +9804,15 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
           * spill into legacy scratch. */
          signed cprog_cap = AGX_ILP_CPROG_HALVES;
          signed cprog_slack = AGX_ILP_SLACK;
+         if (is_agx3 && !ctx->key->dev.emit_agx3d) {
+            /* Keep the same 64-half RA headroom below the physical register
+             * file on larger dynamic-allocation files (252h on AGX3C vs 192h
+             * on AGX3B) so wide constant programs parallelize without
+             * spilling. */
+            signed arch_cap = (signed)agx3_register_budget(ctx) - 64;
+            if (arch_cap > cprog_cap)
+               cprog_cap = arch_cap;
+         }
          if ((!is_agx3 || ctx->key->dev.emit_agx3d) &&
              mesa_shader_stage_is_compute(ctx->stage)) {
             signed static_cap = ilp_static_compute_cap(ctx);
@@ -9806,12 +9822,31 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
             }
          }
          if (cprog_cap > 16) {
-            ilp_schedule_block(ctx, block, memctx, native_uniforms, alu_latency,
-                               16 * alu_latency, cprog_slack,
-                               cprog_cap, size16, false, true,
-                               cprog_cap - 16, 0, false, false, false,
-                               false, false, false, false, false, false, false,
-                               false, &dag_state);
+            const bool has_indep_loads =
+               has_independent_load_candidate(block);
+            const struct {
+               signed fwd;
+               bool drain;
+            } cprog_tries[] = {
+               {cprog_cap - 16, false},
+               {has_indep_loads ? cprog_cap - 16 : 0, true},
+               {(has_indep_loads && cprog_cap > 40) ? cprog_cap - 32 : 0, true},
+               {(has_indep_loads && cprog_cap > 56) ? cprog_cap / 2 : 0, true},
+            };
+            bool scheduled = false;
+            for (unsigned i = 0; i < ARRAY_SIZE(cprog_tries) && !scheduled;
+                 ++i) {
+               if (cprog_tries[i].fwd <= 0)
+                  continue;
+               scheduled = ilp_schedule_block_with_width(
+                  ctx, block, memctx, native_uniforms, alu_latency,
+                  16 * alu_latency, cprog_slack, cprog_cap, size16, false, true,
+                  cprog_tries[i].fwd, 0, false, false, false, false, false,
+                  false, has_indep_loads, false, false, false, false, 0, false,
+                  cprog_tries[i].drain, &dag_state);
+            }
+            if (scheduled)
+               block->no_hoist_loads = true;
          }
       }
    }
