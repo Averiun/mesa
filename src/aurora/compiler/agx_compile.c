@@ -27754,7 +27754,7 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
 
       const unsigned nentries =
          util_dynarray_num_elements(&entries, struct normflt_scale_use);
-      if (nentries >= 2) {
+      if (nentries > 0) {
          struct normflt_scale_use *arr = util_dynarray_begin(&entries);
 
          for (unsigned i = 0; i < nentries; ++i) {
@@ -27770,6 +27770,50 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
                arr[j].visited = true;
                count++;
                all_narrow_f16 &= arr[j].narrows_f16;
+            }
+
+            float imm_prod = 0.0f;
+            bool is_imm_fold = false;
+            if (is_mov_imm[d_val]) {
+               const float d_f =
+                  arr[i].d_bare.size == AGX_SIZE_16
+                     ? _mesa_half_to_float((uint16_t)mov_imm_val[d_val])
+                     : uif((uint32_t)mov_imm_val[d_val]);
+               imm_prod = d_f * 255.0f;
+               is_imm_fold = isfinite(imm_prod);
+            }
+
+            if (is_imm_fold) {
+               const bool is_unit = fabsf(imm_prod) == 1.0f;
+               for (unsigned j = i; j < nentries; ++j) {
+                  if (arr[j].d_bare.value != d_val)
+                     continue;
+                  agx_instr *C = arr[j].consumer;
+                  agx_builder cb = agx_init_builder(ctx, agx_before_instr(C));
+                  if (is_unit) {
+                     const agx_index d_src = C->src[arr[j].d_slot];
+                     const bool d_neg =
+                        d_src.abs ? d_src.neg : ((imm_prod < 0.0f) ^ d_src.neg);
+                     agx_index lane =
+                        agx_replace_index(C->src[arr[j].x_slot], arr[j].lane);
+                     if (d_neg)
+                        lane.neg = !lane.neg;
+                     agx_instr *rep =
+                        C->op == AGX_OPCODE_FMUL
+                           ? agx_fadd_to(&cb, C->dest[0], lane, agx_negzero())
+                           : agx_fadd_to(&cb, C->dest[0], lane, C->src[2]);
+                     rep->saturate = C->saturate;
+                     agx_remove_instruction(C);
+                  } else {
+                     agx_index d255 = agx_mov_imm(&cb, 32, fui(imm_prod));
+                     C->src[arr[j].d_slot] =
+                        agx_replace_index(C->src[arr[j].d_slot], d255);
+                     C->src[arr[j].x_slot] =
+                        agx_replace_index(C->src[arr[j].x_slot], arr[j].lane);
+                  }
+                  agx_remove_instruction(arr[j].mul255);
+               }
+               continue;
             }
 
             if (count < 2)
@@ -38023,11 +38067,11 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          {remat_cap, true, agx3_gfx_cliff_split_remat && hoist_window != 0, false, true, false, true},
          {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3_main, true, true, false, false},
          {0, true, compute_spill_remat, false, false, false, false},
-         {0, true, compute_spill_remat && hoist_window != 0 && agx3_main, false, true, false, false},
          {0, true,
           compute_spill_remat &&
              selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT,
           true, false, false, false},
+         {0, true, compute_spill_remat && hoist_window != 0 && agx3_main, false, true, false, false},
          {0, true, agx3_gfx_spill_remat, false, false, false, false},
          {0, true, agx3_gfx_spill_remat && hoist_window != 0, false, true, false, true},
          {0, true,
@@ -38142,15 +38186,17 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   .cur_spills = out->stats.spills,
                   .cur_fills = out->stats.fills,
                   .cur_scratch = agx_effective_scratch_B(out),
-                  .require_no_more_spills = true,
+                  .require_no_more_total_spills = true,
                   .require_occ_or_spill_win = true,
                   .allow_same_occ_tie_spills = true,
                };
             }
          }
+         const unsigned trial_sampled_cap =
+            target ? AGX_SAMPLED_CAP_OFF : selected_sampled_cap;
          const bool ok = agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
-            target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
+            trial_sampled_cap,
             selected_budget, opt_select_shifted_half, &shifted, target,
             split_remat, trial_sched_mode, trial_hoist_window,
             trial_hoist_window ? selected_hoist_ra_cap : 0u, 0, 0, 0,
@@ -38232,12 +38278,21 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   ? agx_m5_rt_fixed_frame_remat_fits(out, &info, target)
                   : (info.nr_gprs <= target && !agx_spill_ops(&info.stats) &&
                      !agx_effective_scratch_B(&info)))
-            : info.stats.spills <= out->stats.spills &&
-              info.stats.fills <= out->stats.fills;
+            : agx_spill_ops(&info.stats) <= agx_spill_ops(&out->stats) &&
+              agx_effective_scratch_B(&info) <= agx_effective_scratch_B(out);
          const bool spill_eliminated =
             spilling && !agx_spill_ops(&info.stats) &&
             !agx_effective_scratch_B(&info);
-         const unsigned carrier_slack =
+         const unsigned spill_wait_slack =
+            (!target && spilling &&
+             (!trials[i].unhoist ||
+              info.loop_ra_spill_ops < out->loop_ra_spill_ops) &&
+             info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+             (!has_loop ||
+              agx_trial_loop_carriers(&info) <= agx_trial_loop_carriers(out)))
+               ? agx_spill_saving_wait_slack(out, &info)
+               : 0u;
+         const unsigned carrier_slack = MAX2(
             !info.stats.loop_cf_drains &&
                info.stats.cf_drains <= out->stats.cf_drains &&
                ((target != 0 && cand_threads > threads) ||
@@ -38245,7 +38300,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                ? MAX2(agx3_main && info.stats.native <= out->stats.native ? 2u
                                                                           : 1u,
                       clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u)
-               : 0u;
+               : 0u,
+            spill_wait_slack);
          const bool clean_occ_better =
             clean_big_occ_lift &&
             (!m5_fragment ||
@@ -38275,7 +38331,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   agx_trial_carriers(&info) <=
                      agx_trial_carriers(out) + carrier_slack) &&
                  (!split_remat || g18g_unhoist_occ_fallback ||
-                  info.stats.cf_drains <= out->stats.cf_drains);
+                  info.stats.cf_drains <=
+                     out->stats.cf_drains + spill_wait_slack);
          const bool m5_strict_occ_remat = !agx3b_main && target != 0 && !spilling;
          const bool ssbo_loads_ok =
             (!agx3_ssbo_remat && !m5_strict_occ_remat) ||
@@ -38344,8 +38401,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                pending_sched_mode = trial_sched_mode;
                pending_remat_cap = target;
                pending_split_remat = split_remat;
-               pending_sampled_cap =
-                  target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
+               pending_sampled_cap = trial_sampled_cap;
                pending_clear_hoist = trials[i].unhoist || !trial_hoist_window;
                pending_hoist_dist = trial_hoist_dist;
             } else {
@@ -38379,8 +38435,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                pending_sched_mode = trial_sched_mode;
                pending_remat_cap = target;
                pending_split_remat = split_remat;
-               pending_sampled_cap =
-                  target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
+               pending_sampled_cap = trial_sampled_cap;
                pending_clear_hoist = trials[i].unhoist || !trial_hoist_window;
                pending_hoist_dist = trial_hoist_dist;
                continue;
@@ -38395,8 +38450,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             selected_sched_mode = trial_sched_mode;
             selected_remat_cap = target;
             selected_split_remat = split_remat;
-            selected_sampled_cap =
-               target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
+            selected_sampled_cap = trial_sampled_cap;
             if (trials[i].unhoist || !trial_hoist_window) {
                hoist_window = 0;
                selected_hoist_ra_cap = 0;
