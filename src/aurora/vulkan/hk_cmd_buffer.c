@@ -13641,12 +13641,17 @@ hk_agx3_fs_root_slice_upload_slow(struct hk_cmd_buffer *cmd,
       memcpy(up.cpu, &copy_root, sizeof(copy_root));
       memcpy((uint8_t *)up.cpu + sizeof(copy_root), table->sets, sets_B);
    }
-   memcpy(cpu, root + start0, size0);
-   memcpy(cpu + (start1 - start_B), root + start1, size1);
+   if (size0)
+      memcpy(cpu, root + start0, size0);
+   if (size1)
+      memcpy(cpu + (start1 - start_B), root + start1, size1);
 
-   memcpy(bytes, table->sets, sets_B);
-   memcpy(bytes + sets_B, root + start0, size0);
-   memcpy(bytes + sets_B + size0, root + start1, size1);
+   if (sets_B)
+      memcpy(bytes, table->sets, sets_B);
+   if (size0)
+      memcpy(bytes + sets_B, root + start0, size0);
+   if (size1)
+      memcpy(bytes + sets_B + size0, root + start1, size1);
    gfx->fs_root_slice.cpu = cpu;
    gfx->fs_root_slice.root = copy_root;
    gfx->fs_root_slice.header = header_B ? up.gpu : 0;
@@ -16499,53 +16504,8 @@ static bool
 hk_agx3_fs_root_slice(struct hk_cmd_buffer *cmd,
                       const struct hk_ioto_launch *launch)
 {
-   struct hk_graphics_state *gfx = &cmd->state.gfx;
-   const struct hk_root_descriptor_table *table = &gfx->descriptors.root;
-   const uint8_t *root = (const uint8_t *)table;
-   const struct hk_root_spans *spans = &launch->fs_root_copy;
-   const unsigned start0 = spans->start_B[0], start1 = spans->start_B[1];
-   const unsigned size0 = spans->end_B[0] - start0;
-   const unsigned size1 = spans->end_B[1] - start1;
-   const unsigned header_B = launch->fs_root_header_B;
-   const unsigned sets_B = header_B ? header_B - sizeof(uint64_t) : 0;
-   uint8_t *bytes = gfx->fs_root_slice.bytes;
-   assert(sets_B + size0 + size1 <= sizeof(gfx->fs_root_slice.bytes));
-
-   if (gfx->fs_root_slice.cpu && gfx->fs_root_slice.header_B == header_B &&
-       memcmp(&gfx->fs_root_slice.spans, spans, sizeof(*spans)) == 0 &&
-       memcmp(bytes, table->sets, sets_B) == 0 &&
-       memcmp(bytes + sets_B, root + start0, size0) == 0 &&
-       memcmp(bytes + sets_B + size0, root + start1, size1) == 0)
-      return true;
-
-   /* The bytes keep their distances and alignment. What lies between the
-    * spans stays unwritten, and unread. */
-   const unsigned start_B = size0 ? start0 : start1;
-   const unsigned end_B = MAX2(spans->end_B[0], spans->end_B[1]);
-   const unsigned payload_B = align(header_B, 16);
-   const struct agx_ptr up =
-      hk_pool_alloc(cmd, payload_B + end_B - start_B, header_B ? 16 : 4);
-   if (unlikely(!up.cpu))
-      return false;
-
-   uint8_t *cpu = (uint8_t *)up.cpu + payload_B;
-   const uint64_t copy_root = up.gpu + payload_B - start_B;
-   if (header_B) {
-      memcpy(up.cpu, &copy_root, sizeof(copy_root));
-      memcpy((uint8_t *)up.cpu + sizeof(copy_root), table->sets, sets_B);
-   }
-   memcpy(cpu, root + start0, size0);
-   memcpy(cpu + (start1 - start_B), root + start1, size1);
-
-   memcpy(bytes, table->sets, sets_B);
-   memcpy(bytes + sets_B, root + start0, size0);
-   memcpy(bytes + sets_B + size0, root + start1, size1);
-   gfx->fs_root_slice.cpu = cpu;
-   gfx->fs_root_slice.root = copy_root;
-   gfx->fs_root_slice.header = header_B ? up.gpu : 0;
-   gfx->fs_root_slice.spans = *spans;
-   gfx->fs_root_slice.header_B = (uint8_t)header_B;
-   return true;
+   return hk_agx3_fs_root_slice_ensure(cmd, &launch->fs_root_copy,
+                                        launch->fs_root_header_B);
 }
 
 /* The fragment program for a draw that changed only bytes of the root that a
