@@ -95,6 +95,14 @@ static const uint32_t agx3_gen1_range_batch_build_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
 };
 
+static const uint32_t agx3_gen1_range_batch_build_leaf_triangles_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_triangles.spv.h"
+};
+
+static const uint32_t agx3_gen1_range_batch_build_leaf_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
+};
+
 static const uint32_t soft_range_batch_build_leaf_spv[] = {
 #include "bvh/hk_soft_range_batch_build_leaf.spv.h"
 };
@@ -3985,6 +3993,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
                               const struct vk_acceleration_structure_build_args *args,
                               struct vk_acceleration_structure_build_state *states,
                               uint32_t build_count, uint32_t build_flags,
+                              enum vk_meta_object_key_type key_type,
                               const uint32_t *spv, size_t spv_size)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
@@ -4021,7 +4030,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_spv(
-      device, meta, VK_META_OBJECT_KEY_LEAF,
+      device, meta, key_type,
       spv, spv_size, sizeof(struct hk_leaf_range_batch_consts),
       args, build_flags, &pipeline, false);
    if (result != VK_SUCCESS)
@@ -4127,8 +4136,43 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                              struct vk_acceleration_structure_build_state *states,
                              uint32_t build_count, uint32_t build_flags)
 {
+   bool all_triangles = true;
+   bool all_instances = true;
+   bool any = false;
+   for (unsigned i = 0; i < build_count; ++i) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          states[i].fused_leaf_morton ||
+          (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
+         continue;
+      const VkAccelerationStructureBuildGeometryInfoKHR *info =
+         states[i].build_info;
+      for (unsigned j = 0; j < info->geometryCount; ++j) {
+         if (!states[i].build_range_infos[j].primitiveCount)
+            continue;
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j];
+         any = true;
+         all_triangles &= geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+         all_instances &= geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+      }
+   }
+   if (any && all_triangles) {
+      return hk_build_leaves_range_batched(
+         commandBuffer, device, meta, args, states, build_count, build_flags,
+         VK_META_OBJECT_KEY_LEAF_TRIANGLES,
+         agx3_gen1_range_batch_build_leaf_triangles_spv,
+         sizeof(agx3_gen1_range_batch_build_leaf_triangles_spv));
+   }
+   if (any && all_instances) {
+      return hk_build_leaves_range_batched(
+         commandBuffer, device, meta, args, states, build_count, build_flags,
+         VK_META_OBJECT_KEY_LEAF_INSTANCES,
+         agx3_gen1_range_batch_build_leaf_instances_spv,
+         sizeof(agx3_gen1_range_batch_build_leaf_instances_spv));
+   }
    return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
                                         states, build_count, build_flags,
+                                        VK_META_OBJECT_KEY_LEAF,
                                         agx3_gen1_range_batch_build_leaf_spv,
                                         sizeof(agx3_gen1_range_batch_build_leaf_spv));
 }
@@ -4142,6 +4186,7 @@ hk_soft_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
 {
    return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
                                         states, build_count, build_flags,
+                                        VK_META_OBJECT_KEY_LEAF,
                                         soft_range_batch_build_leaf_spv,
                                         sizeof(soft_range_batch_build_leaf_spv));
 }

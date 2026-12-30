@@ -2279,6 +2279,56 @@ check_triangle_presplit_thin_axis_coverage(void)
    glsl_type_singleton_decref();
 }
 
+static const uint32_t gen1_range_batch_leaf_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
+};
+static const uint32_t gen1_range_batch_leaf_triangles_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_triangles.spv.h"
+};
+static const uint32_t gen1_range_batch_leaf_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
+};
+
+static void
+check_gen1_range_batch_leaf_compile(void)
+{
+   const enum agx_chip chips[] = { AGX_CHIP_G15S, AGX_CHIP_G17P };
+   const uint32_t constants[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+   };
+   struct nir_spirv_specialization *spec =
+      vtn_alloc_specialization(ARRAY_SIZE(constants));
+   assert(spec);
+   for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+      const bool added = vtn_add_specialization_entry(
+         spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false);
+      assert(added);
+   }
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct compiled gen = compile_spirv(
+         chips[c], "gen1_range_leaf_generic", gen1_range_batch_leaf_spv,
+         sizeof(gen1_range_batch_leaf_spv), spec);
+      const struct compiled tri = compile_spirv(
+         chips[c], "gen1_range_leaf_triangles",
+         gen1_range_batch_leaf_triangles_spv,
+         sizeof(gen1_range_batch_leaf_triangles_spv), spec);
+      const struct compiled inst = compile_spirv(
+         chips[c], "gen1_range_leaf_instances",
+         gen1_range_batch_leaf_instances_spv,
+         sizeof(gen1_range_batch_leaf_instances_spv), spec);
+      assert(gen.scratch_size == 0 && gen.spill_ops == 0);
+      assert(tri.scratch_size == 0 && tri.spill_ops == 0);
+      assert(inst.scratch_size == 0 && inst.spill_ops == 0);
+      assert(tri.threads >= gen.threads && inst.threads >= gen.threads);
+   }
+   vtn_free_specialization(spec);
+   glsl_type_singleton_decref();
+}
+
 static void
 check_gen1_direct_refit_compile(void)
 {
@@ -2567,6 +2617,7 @@ main(void)
       }
    }
    check_gen1_direct_refit_compile();
+   check_gen1_range_batch_leaf_compile();
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
