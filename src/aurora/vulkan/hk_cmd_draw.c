@@ -483,18 +483,21 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
       cmd->current_cs.gfx->sync.read_img_desc_gen = 0;
       hk_sync_reset_vtx_range_checked(&cmd->current_cs.gfx->sync);
       cmd->current_cs.gfx->pass_merge_buf_memo_valid = false;
+      cmd->current_cs.gfx->pass_merge_buf_seen_sets_valid = 0;
    }
    if (cmd->pass_merge.valid && cmd->pass_merge.cs) {
       cmd->pass_merge.cs->m5_read_img_view_desc_gen = 0;
       cmd->pass_merge.cs->sync.read_img_desc_gen = 0;
       hk_sync_reset_vtx_range_checked(&cmd->pass_merge.cs->sync);
       cmd->pass_merge.cs->pass_merge_buf_memo_valid = false;
+      cmd->pass_merge.cs->pass_merge_buf_seen_sets_valid = 0;
    }
    if (cmd->suspended_pass.valid && cmd->suspended_pass.cs) {
       cmd->suspended_pass.cs->m5_read_img_view_desc_gen = 0;
       cmd->suspended_pass.cs->sync.read_img_desc_gen = 0;
       hk_sync_reset_vtx_range_checked(&cmd->suspended_pass.cs->sync);
       cmd->suspended_pass.cs->pass_merge_buf_memo_valid = false;
+      cmd->suspended_pass.cs->pass_merge_buf_seen_sets_valid = 0;
    }
 
    /* Every bound stage is gone, so vk_graphics_pipeline_cmd_bind() must not
@@ -38751,38 +38754,87 @@ hk_agx3_fast_direct_draw_note_primitives(struct hk_cmd_buffer *cmd,
 static bool
 hk_pass_merge_buf_reads_add(struct hk_cs *cs, uint64_t lo, uint64_t hi)
 {
-   if (cs->pass_merge_buf_reads_unsafe)
+   if (unlikely(cs->pass_merge_buf_reads_unsafe))
       return false;
-   if (lo >= hi)
+   if (unlikely(lo >= hi))
       return true;
 
+   /* Keep pass_merge_buf_reads[] sorted and strictly non-adjacent
+    * (reads[i].hi < reads[i + 1].lo). Check the MRU slot first for O(1)
+    * containment and forward/backward streaming ring-buffer extends. */
    const unsigned count = cs->pass_merge_buf_read_count;
-   for (unsigned i = 0; i < count; ++i) {
-      if (cs->pass_merge_buf_reads[i].lo <= lo &&
-          hi <= cs->pass_merge_buf_reads[i].hi)
+   const unsigned last = cs->pass_merge_buf_last_idx;
+   if (likely(last < count)) {
+      const uint64_t rlo = cs->pass_merge_buf_reads[last].lo;
+      const uint64_t rhi = cs->pass_merge_buf_reads[last].hi;
+      if (likely(rlo <= lo && hi <= rhi))
          return true;
-   }
-
-   unsigned dst = 0;
-   for (unsigned i = 0; i < count; ++i) {
-      const uint64_t rlo = cs->pass_merge_buf_reads[i].lo;
-      const uint64_t rhi = cs->pass_merge_buf_reads[i].hi;
-      if (lo <= rhi && rlo <= hi) {
-         lo = MIN2(lo, rlo);
-         hi = MAX2(hi, rhi);
-      } else {
-         if (dst != i)
-            cs->pass_merge_buf_reads[dst] = cs->pass_merge_buf_reads[i];
-         dst++;
+      if (lo >= rlo && lo <= rhi) {
+         if (likely(last + 1u == count ||
+                    hi < cs->pass_merge_buf_reads[last + 1u].lo)) {
+            cs->pass_merge_buf_reads[last].hi = hi;
+            return true;
+         }
+      } else if (hi >= rlo && hi <= rhi) {
+         if (likely(last == 0 ||
+                    lo > cs->pass_merge_buf_reads[last - 1u].hi)) {
+            cs->pass_merge_buf_reads[last].lo = lo;
+            return true;
+         }
       }
    }
-   if (dst >= HK_PASS_MERGE_BUF_READS_MAX) {
-      cs->pass_merge_buf_reads_unsafe = true;
-      return false;
+
+   /* Lower bound: first index with reads[i].hi >= lo. */
+   unsigned lo_i = 0, hi_i = count;
+   while (lo_i < hi_i) {
+      const unsigned mid = (lo_i + hi_i) >> 1;
+      if (cs->pass_merge_buf_reads[mid].hi < lo)
+         lo_i = mid + 1;
+      else
+         hi_i = mid;
    }
-   cs->pass_merge_buf_reads[dst].lo = lo;
-   cs->pass_merge_buf_reads[dst].hi = hi;
-   cs->pass_merge_buf_read_count = (uint8_t)(dst + 1);
+
+   if (lo_i < count && cs->pass_merge_buf_reads[lo_i].lo <= lo &&
+       hi <= cs->pass_merge_buf_reads[lo_i].hi) {
+      cs->pass_merge_buf_last_idx = (uint8_t)lo_i;
+      return true;
+   }
+
+   if (lo_i == count || hi < cs->pass_merge_buf_reads[lo_i].lo) {
+      if (unlikely(count >= HK_PASS_MERGE_BUF_READS_MAX)) {
+         cs->pass_merge_buf_reads_unsafe = true;
+         return false;
+      }
+      if (lo_i < count) {
+         memmove(&cs->pass_merge_buf_reads[lo_i + 1],
+                 &cs->pass_merge_buf_reads[lo_i],
+                 (count - lo_i) * sizeof(cs->pass_merge_buf_reads[0]));
+      }
+      cs->pass_merge_buf_reads[lo_i].lo = lo;
+      cs->pass_merge_buf_reads[lo_i].hi = hi;
+      cs->pass_merge_buf_read_count = (uint8_t)(count + 1);
+      cs->pass_merge_buf_last_idx = (uint8_t)lo_i;
+      return true;
+   }
+
+   /* Merge [lo, hi) with all overlapping/adjacent ranges starting at lo_i. */
+   unsigned end = lo_i + 1;
+   while (end < count && cs->pass_merge_buf_reads[end].lo <= hi)
+      end++;
+   cs->pass_merge_buf_reads[lo_i].lo =
+      MIN2(lo, cs->pass_merge_buf_reads[lo_i].lo);
+   cs->pass_merge_buf_reads[lo_i].hi =
+      MAX2(hi, cs->pass_merge_buf_reads[end - 1].hi);
+   if (end > lo_i + 1) {
+      const unsigned tail = count - end;
+      if (tail) {
+         memmove(&cs->pass_merge_buf_reads[lo_i + 1],
+                 &cs->pass_merge_buf_reads[end],
+                 tail * sizeof(cs->pass_merge_buf_reads[0]));
+      }
+      cs->pass_merge_buf_read_count = (uint8_t)(lo_i + 1 + tail);
+   }
+   cs->pass_merge_buf_last_idx = (uint8_t)lo_i;
    return true;
 }
 
@@ -38913,6 +38965,58 @@ hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                cs->pass_merge_buf_reads_unsafe = true;
                return;
             }
+            const uint64_t alloc_id =
+               __atomic_load_n(&set->alloc_id, __ATOMIC_RELAXED);
+            const uint32_t update_seq =
+               __atomic_load_n(&set->update_seq, __ATOMIC_RELAXED);
+            const unsigned seen_slot = hk_pass_merge_seen_set_slot(set);
+            const uint64_t seen_bit = BITFIELD64_BIT(seen_slot);
+            struct hk_pass_merge_seen_set *seen =
+               &cs->pass_merge_buf_seen_sets[seen_slot];
+            const bool seen_match =
+               alloc_id != 0 &&
+               (cs->pass_merge_buf_seen_sets_valid & seen_bit) &&
+               seen->set == set && seen->alloc_id == alloc_id &&
+               seen->update_seq == update_seq;
+            if (seen_match && (seen->flags & HK_PASS_MERGE_SEEN_BUF)) {
+               if (unlikely(seen->buf_desc_count > budget)) {
+                  cs->pass_merge_buf_reads_unsafe = true;
+                  return;
+               }
+               budget -= seen->buf_desc_count;
+               const uint64_t rel_mask = seen->dynbuf_rel_mask;
+               if (rel_mask) {
+                  if (unlikely(!(desc->dynbuf_valid_mask & BITFIELD_BIT(s)))) {
+                     cs->pass_merge_buf_reads_unsafe = true;
+                     return;
+                  }
+                  const unsigned dyn_start =
+                     desc->root.set_dynamic_buffer_start[s];
+                  u_foreach_bit64(rel, rel_mask) {
+                     const unsigned slot = dyn_start + rel;
+                     if (slot >= HK_MAX_DYNAMIC_BUFFERS ||
+                         slot >= desc->dynamic_buffer_end) {
+                        cs->pass_merge_buf_reads_unsafe = true;
+                        return;
+                     }
+                     dynbuf_mask |= BITFIELD64_BIT(slot);
+                     const struct hk_buffer_address *addr =
+                        &desc->root.dynamic_buffers[slot];
+                     if (addr->sparse_map_page) {
+                        cs->pass_merge_buf_reads_unsafe = true;
+                        return;
+                     }
+                     const uint64_t size =
+                        MAX2((uint64_t)addr->size,
+                             desc->root.dynamic_buffer_sizes[slot]);
+                     if (!hk_pass_merge_buf_reads_add_range(cs, addr->base_addr,
+                                                            size))
+                        return;
+                  }
+               }
+               continue;
+            }
+
             const struct hk_descriptor_set_layout *layout = set->layout;
             if (!hk_descriptor_generation_is_agx3(layout->descriptor_generation) &&
                 !hk_descriptor_generation_is_agx2(layout->descriptor_generation)) {
@@ -38920,6 +39024,8 @@ hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                return;
             }
 
+            const unsigned budget_before = budget;
+            uint64_t set_dynbuf_rel_mask = 0;
             for (unsigned b = 0; b < layout->binding_count; ++b) {
                const struct hk_descriptor_set_binding_layout *bl =
                   &layout->binding[b];
@@ -39003,13 +39109,15 @@ hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   budget -= bl->array_size;
                   const unsigned dyn_start = desc->root.set_dynamic_buffer_start[s];
                   for (uint32_t e = 0; e < bl->array_size; ++e) {
-                     const unsigned slot = dyn_start + bl->dynamic_buffer_index + e;
+                     const unsigned rel = bl->dynamic_buffer_index + e;
+                     const unsigned slot = dyn_start + rel;
                      if (slot >= HK_MAX_DYNAMIC_BUFFERS ||
                          slot >= desc->dynamic_buffer_end) {
                         cs->pass_merge_buf_reads_unsafe = true;
                         return;
                      }
                      dynbuf_mask |= BITFIELD64_BIT(slot);
+                     set_dynbuf_rel_mask |= BITFIELD64_BIT(rel);
                      const struct hk_buffer_address *addr =
                         &desc->root.dynamic_buffers[slot];
                      if (addr->sparse_map_page) {
@@ -39028,6 +39136,24 @@ hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                default:
                   cs->pass_merge_buf_reads_unsafe = true;
                   return;
+               }
+            }
+            if (alloc_id != 0) {
+               const uint16_t used_budget = (uint16_t)(budget_before - budget);
+               if (seen_match) {
+                  seen->dynbuf_rel_mask = set_dynbuf_rel_mask;
+                  seen->buf_desc_count = used_budget;
+                  seen->flags |= HK_PASS_MERGE_SEEN_BUF;
+               } else {
+                  *seen = (struct hk_pass_merge_seen_set){
+                     .set = set,
+                     .alloc_id = alloc_id,
+                     .dynbuf_rel_mask = set_dynbuf_rel_mask,
+                     .update_seq = update_seq,
+                     .buf_desc_count = used_budget,
+                     .flags = HK_PASS_MERGE_SEEN_BUF,
+                  };
+                  cs->pass_merge_buf_seen_sets_valid |= seen_bit;
                }
             }
          }
