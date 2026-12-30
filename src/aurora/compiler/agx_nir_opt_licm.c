@@ -3934,6 +3934,192 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
  * per-chain hoisting (net_live_halves <= 0) and high-ROI cut-set / conditional-
  * block hoisting strictly bounded by the shader's occupancy ceiling.
  */
+static void
+collect_loops_innermost_first(struct exec_list *list,
+                              struct util_dynarray *loops)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         collect_loops_innermost_first(&loop->body, loops);
+         collect_loops_innermost_first(&loop->continue_list, loops);
+         util_dynarray_append(loops, loop);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         collect_loops_innermost_first(&nif->then_list, loops);
+         collect_loops_innermost_first(&nif->else_list, loops);
+      }
+   }
+}
+
+static bool
+sim_visit_single_loop_cf_list(struct exec_list *list, struct licm_sim *sim)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         if (!nir_block_is_unreachable(block) &&
+             nir_block_dominates(block, nir_loop_successor_block(sim->loop))) {
+            progress |= sim_visit_block(block, sim, true, false);
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= sim_visit_single_loop_cf_list(&nif->then_list, sim);
+         progress |= sim_visit_single_loop_cf_list(&nif->else_list, sim);
+         break;
+      }
+      case nir_cf_node_loop:
+         break;
+      case nir_cf_node_function:
+         UNREACHABLE("Unsupported cf_node type");
+      }
+   }
+   return progress;
+}
+
+/* When whole-shader LICM rejects a multi-loop shader (for example, a
+ * versioned fast/fallback loop pair where hoisting the heavier fallback loop
+ * would cross an occupancy step), try hoisting each individual loop whose own
+ * exit-dominating invariants keep the whole function within its baseline
+ * occupancy tier and register budget. */
+static bool
+agx_nir_opt_licm_per_loop(nir_shader *shader, enum agx_isa_encoding encoding,
+                          unsigned budget, bool cap_rt_compute)
+{
+   bool any_progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance |
+                                    nir_metadata_live_defs);
+      if (cf_list_has_unsafe_preheader_loop(&impl->body, true))
+         continue;
+
+      struct util_dynarray loops;
+      util_dynarray_init(&loops, NULL);
+      collect_loops_innermost_first(&impl->body, &loops);
+
+      const unsigned nr_loops = util_dynarray_num_elements(&loops, nir_loop *);
+      if (nr_loops < 2) {
+         util_dynarray_fini(&loops);
+         continue;
+      }
+
+      bool impl_progress = false;
+      util_dynarray_foreach(&loops, nir_loop *, lp) {
+         nir_loop *loop = *lp;
+         if (!loop_hoists(loop) ||
+             loop_has_unreachable_block_in_no_exit_loop(loop))
+            continue;
+
+         nir_metadata_require(impl, nir_metadata_block_index |
+                                       nir_metadata_dominance |
+                                       nir_metadata_live_defs);
+
+         void *mem_ctx = ralloc_context(NULL);
+         BITSET_DECLARE(stack_live, 4096);
+         BITSET_WORD *est_live =
+            impl->ssa_alloc <= 4096 ? stack_live
+                                    : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
+         struct licm_estimate est = {
+            .encoding = encoding,
+            .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+            .mem_ctx = mem_ctx,
+            .live = est_live,
+            .ssa_alloc = impl->ssa_alloc,
+         };
+
+         const unsigned max_file =
+            encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
+         unsigned impl_limit = MIN2(budget, max_file);
+         if (cap_rt_compute && !impl->function->is_preamble)
+            impl_limit = MIN2(impl_limit,
+                              encoding == AGX_ISA_ENCODING_AGX3B
+                                 ? AGX_AGX3B_RT_REGISTER_BUDGET
+                                 : AGX_M5_RT_REGISTER_BUDGET);
+         scan_shader_ra_props(&est, impl, &impl_limit);
+
+         struct sim_block *blocks =
+            rzalloc_array(mem_ctx, struct sim_block, impl->num_blocks);
+         unsigned *def_block = rzalloc_array(mem_ctx, unsigned, impl->ssa_alloc);
+         unsigned func_base = 0;
+
+         nir_foreach_block(block, impl) {
+            struct sim_block *sb = &blocks[block->index];
+            sb->block = block;
+            util_dynarray_init(&sb->instrs, mem_ctx);
+
+            nir_foreach_instr(instr, block) {
+               nir_def *def = nir_instr_def(instr);
+               if (def)
+                  def_block[def->index] = block->index;
+               if (instr->type != nir_instr_type_phi)
+                  util_dynarray_append(&sb->instrs, instr);
+            }
+
+            unsigned pk = block_peak_instrs(
+               &est, block, &block->live_out, NULL,
+               util_dynarray_begin(&sb->instrs),
+               util_dynarray_num_elements(&sb->instrs, nir_instr *));
+            func_base = MAX2(func_base, pk);
+         }
+
+         nir_block *pre = nir_loop_predecessor_block(loop);
+         struct sim_block *pre_sb = &blocks[pre->index];
+         const unsigned pre_orig_nr =
+            util_dynarray_num_elements(&pre_sb->instrs, nir_instr *);
+
+         struct licm_sim sim = {
+            .blocks = blocks,
+            .def_block = def_block,
+            .loop = loop,
+            .spec_mode = LICM_SPEC_NONE,
+         };
+         bool hoisted = sim_visit_single_loop_cf_list(&loop->body, &sim);
+         hoisted |= sim_visit_single_loop_cf_list(&loop->continue_list, &sim);
+
+         bool commit = false;
+         if (hoisted && sim.hoisted_non_const) {
+            compute_sim_liveness(impl, blocks, mem_ctx);
+
+            unsigned func_post = 0;
+            nir_foreach_block(block, impl) {
+               struct sim_block *sb = &blocks[block->index];
+               unsigned pk = block_peak_instrs(
+                  &est, block, &sb->sparse_live_out, sb->dense_live_out,
+                  util_dynarray_begin(&sb->instrs),
+                  util_dynarray_num_elements(&sb->instrs, nir_instr *));
+               func_post = MAX2(func_post, pk);
+            }
+
+            if (demand_fits(&est, func_base, func_post, impl_limit))
+               commit = true;
+         }
+
+         if (commit) {
+            const unsigned pre_new_nr =
+               util_dynarray_num_elements(&pre_sb->instrs, nir_instr *);
+            nir_instr **data = util_dynarray_begin(&pre_sb->instrs);
+            for (unsigned i = pre_orig_nr; i < pre_new_nr; ++i)
+               nir_instr_move(nir_after_block_before_jump(pre), data[i]);
+            nir_progress(true, impl, nir_metadata_control_flow);
+            impl_progress = true;
+         }
+
+         ralloc_free(mem_ctx);
+      }
+
+      util_dynarray_fini(&loops);
+      any_progress |= impl_progress;
+   }
+
+   return any_progress;
+}
+
 bool
 agx_nir_opt_licm_for_encoding(nir_shader *shader, enum agx_isa_encoding encoding,
                               unsigned budget, bool cap_rt_compute)
@@ -3960,10 +4146,13 @@ agx_nir_opt_licm_for_encoding(nir_shader *shader, enum agx_isa_encoding encoding
       return progress;
    }
 
-   if (simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
-                            LICM_SPEC_NONE, &any_hoist) &&
-       any_hoist) {
+   const bool whole_ok = simulate_shader_licm(
+      shader, encoding, budget, cap_rt_compute, LICM_SPEC_NONE, &any_hoist);
+   if (whole_ok && any_hoist) {
       progress |= nir_opt_licm(shader, NULL);
+   } else if (!whole_ok) {
+      progress |= agx_nir_opt_licm_per_loop(shader, encoding, budget,
+                                            cap_rt_compute);
    }
 
    progress |= agx_nir_opt_licm_pressure_neutral(shader, encoding);

@@ -8737,6 +8737,8 @@ g16_version_aligned_robust_loops(
       struct set *loop_blocks = _mesa_pointer_set_create(NULL);
       unsigned instr_count = 0;
       bool has_nonlocal_jump = false;
+      bool has_cmat_muladd = false;
+      bool has_sub16_bounded_load = false;
       nir_foreach_block_in_cf_node(block, &loop->cf_node) {
          _mesa_set_add(loop_blocks, block);
          nir_foreach_instr(instr, block) {
@@ -8745,6 +8747,18 @@ g16_version_aligned_robust_loops(
                nir_jump_type jt = nir_instr_as_jump(instr)->type;
                if (jt == nir_jump_return || jt == nir_jump_halt)
                   has_nonlocal_jump = true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_cmat_muladd ||
+                   intr->intrinsic == nir_intrinsic_cmat_muladd_agx) {
+                  has_cmat_muladd = true;
+               } else if ((intr->intrinsic ==
+                              nir_intrinsic_load_global_bounded ||
+                           intr->intrinsic ==
+                              nir_intrinsic_load_global_constant_bounded) &&
+                          intr->num_components * (intr->def.bit_size / 8) < 16) {
+                  has_sub16_bounded_load = true;
+               }
             }
          }
       }
@@ -8780,11 +8794,13 @@ g16_version_aligned_robust_loops(
          util_dynarray_num_elements(&escaping, nir_def *) > 0;
 
       /* On soft-fault targets, version larger compute loops (>= 400 instrs,
-       * such as quantized cooperative-matrix matmul K-loops) to drop per-load
-       * robustness bounds checks, factor aligned row strides, and unlock
-       * 128-bit load vectorization, while leaving small loops on the fast-path
-       * alignment/soft-fault path. */
-      if ((!soft_fault || instr_count >= 400) &&
+       * such as quantized cooperative-matrix matmul K-loops) and smaller
+       * cooperative-matrix loops with sub-16-byte bounded loads (e.g. f16/q4_0
+       * mul_mm) to drop per-load robustness bounds checks, factor aligned row
+       * strides, and unlock 128-bit load vectorization, while leaving small
+       * non-vectorizable loops on the fast-path alignment/soft-fault path. */
+      if ((!soft_fault || instr_count >= 400 ||
+           (has_cmat_muladd && has_sub16_bounded_load)) &&
           nir->info.stage == MESA_SHADER_COMPUTE &&
           g16_try_version_bounded_loop(nir, impl, loop, loop_blocks,
                                        &escaping)) {

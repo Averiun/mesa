@@ -2198,6 +2198,84 @@ run_aligned_stride_b3_case(void)
    return ok;
 }
 
+static bool
+run_soft_fault_cmat_sub16_case(const char *name, bool with_cmat,
+                               unsigned load_comps, unsigned load_bits,
+                               bool expect_versioned)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                                  "%s", name);
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
+   nir_def *k_lim =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *bound =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(k_phi, preheader, zero);
+   b.cursor = nir_after_phis(header);
+
+   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *idx = nir_iadd(&b, &k_phi->def, nir_iand_imm(&b, lid, 0x1f));
+   nir_def *blk = nir_ushr_imm(&b, idx, 6);
+   nir_def *blk_off = nir_imul_imm(&b, blk, 144u);
+   const unsigned step_bytes = load_comps * (load_bits / 8);
+   nir_def *acc = zero;
+   for (unsigned f = 0; f < 4; f++) {
+      nir_def *off = nir_uadd_sat(&b, blk_off, nir_imm_int(&b, f * step_bytes));
+      nir_def *v = nir_load_global_constant_bounded(
+         &b, load_comps, load_bits, base_ptr, off, bound,
+         .align_mul = load_bits / 8);
+      nir_def *c0 = nir_channel(&b, v, 0);
+      if (load_bits == 16)
+         c0 = nir_u2u32(&b, c0);
+      acc = nir_iadd(&b, acc, c0);
+   }
+   if (with_cmat) {
+      nir_def *a = nir_undef(&b, 8, 16);
+      nir_def *bm = nir_undef(&b, 8, 16);
+      nir_def *c = nir_undef(&b, 8, 32);
+      nir_def *d = nir_cmat_muladd_agx(&b, a, bm, c);
+      acc = nir_iadd(&b, acc, nir_channel(&b, d, 0));
+   }
+   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
+
+   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 32u);
+   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
+   nir_instr_insert(nir_before_block(header), &k_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "soft_fault_cmat_sub16 pre");
+   bool versioned = hk_nir_version_aligned_robust_loops(
+      b.shader,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT, true);
+   nir_validate_shader(b.shader, "soft_fault_cmat_sub16 post");
+
+   bool ok = versioned == expect_versioned;
+   if (!ok) {
+      fprintf(stderr, "FAIL %s: versioned=%d (want %d)\n", name, versioned,
+              expect_versioned);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -2239,8 +2317,14 @@ main(void)
    ok &= run_top_tested_body_in_branch_case("top_tested_body_in_else", false);
    ok &= run_f16_stride16_no_wide_shift_case();
    ok &= run_aligned_stride_b3_case();
+   ok &= run_soft_fault_cmat_sub16_case("soft_fault_cmat_sub16_versioned",
+                                        true, 4, 16, true);
+   ok &= run_soft_fault_cmat_sub16_case("soft_fault_cmat_16b_skipped",
+                                        true, 4, 32, false);
+   ok &= run_soft_fault_cmat_sub16_case("soft_fault_non_cmat_sub16_skipped",
+                                        false, 4, 16, false);
    if (!ok)
       return 1;
-   printf("PASS: hk_bounded_loop (27/27 cases)\n");
+   printf("PASS: hk_bounded_loop (30/30 cases)\n");
    return 0;
 }
