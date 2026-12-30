@@ -2955,9 +2955,23 @@ TEST_F(AGX3PackBinary, G17PNarrowShiftSevenMatchesNativePair)
    append(want, end.bytes, end.length);
    EXPECT_EQ(pack(b), want);
 
+   /* Counts 9..15 now encode directly via agx3_alu_sll_imm16(); 16+ remains
+    * out of range for a 16-bit immediate left shift and must still refuse. */
+   agx_builder *wide = builder(AGX_ISA_ENCODING_AGX3B);
+   agx_bfi_to(wide, agx_register(0, AGX_SIZE_16), agx_immediate(0),
+              agx_register(2, AGX_SIZE_16), agx_immediate(11), 0);
+   agx_stop(wide);
+   uint8_t sll_bytes[AGX3_ALU_MAX_LENGTH], sll_len = 0;
+   ASSERT_TRUE(agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 0, 2, 11,
+                                  AGX3_ALU_HINT_NONE, false, 0, sll_bytes,
+                                  &sll_len));
+   std::vector<uint8_t> want_wide(sll_bytes, sll_bytes + sll_len);
+   append(want_wide, end.bytes, end.length);
+   EXPECT_EQ(pack(wide), want_wide);
+
    agx_builder *bad = builder(AGX_ISA_ENCODING_AGX3B);
    agx_bfi_to(bad, agx_register(0, AGX_SIZE_16), agx_immediate(0),
-              agx_register(2, AGX_SIZE_16), agx_immediate(9), 0);
+              agx_register(2, AGX_SIZE_16), agx_immediate(16), 0);
    agx_stop(bad);
    pack(bad, /*expect_ok=*/false);
 }
