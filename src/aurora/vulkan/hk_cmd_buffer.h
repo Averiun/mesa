@@ -7,6 +7,12 @@
 
 #pragma once
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
@@ -1338,6 +1344,77 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
    const uint8_t *src = src_v;
    uint32_t off = 0;
 
+#if defined(__SSE2__)
+   if (size >= 16) {
+      while (off + 64 <= size) {
+         const __m128i v0 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+         const __m128i v1 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 16));
+         const __m128i v2 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 32));
+         const __m128i v3 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 48));
+         _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 16), v1);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 32), v2);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 48), v3);
+         off += 64;
+      }
+      if (off + 32 <= size) {
+         const __m128i v0 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+         const __m128i v1 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off + 16));
+         _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+         _mm_storeu_si128((__m128i *)(void *)(dst + off + 16), v1);
+         off += 32;
+      }
+      if (off + 16 <= size) {
+         const __m128i v0 =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+         _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+         off += 16;
+      }
+      if (off < size) {
+         const __m128i tail =
+            _mm_loadu_si128((const __m128i *)(const void *)(src + size - 16));
+         _mm_storeu_si128((__m128i *)(void *)(dst + size - 16), tail);
+      }
+      return;
+   }
+#elif defined(__ARM_NEON)
+   if (size >= 16) {
+      while (off + 64 <= size) {
+         const uint8x16_t v0 = vld1q_u8(src + off);
+         const uint8x16_t v1 = vld1q_u8(src + off + 16);
+         const uint8x16_t v2 = vld1q_u8(src + off + 32);
+         const uint8x16_t v3 = vld1q_u8(src + off + 48);
+         vst1q_u8(dst + off, v0);
+         vst1q_u8(dst + off + 16, v1);
+         vst1q_u8(dst + off + 32, v2);
+         vst1q_u8(dst + off + 48, v3);
+         off += 64;
+      }
+      if (off + 32 <= size) {
+         const uint8x16_t v0 = vld1q_u8(src + off);
+         const uint8x16_t v1 = vld1q_u8(src + off + 16);
+         vst1q_u8(dst + off, v0);
+         vst1q_u8(dst + off + 16, v1);
+         off += 32;
+      }
+      if (off + 16 <= size) {
+         const uint8x16_t v0 = vld1q_u8(src + off);
+         vst1q_u8(dst + off, v0);
+         off += 16;
+      }
+      if (off < size) {
+         const uint8x16_t tail = vld1q_u8(src + size - 16);
+         vst1q_u8(dst + size - 16, tail);
+      }
+      return;
+   }
+#else
    while (off + 64 <= size) {
       uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
       memcpy(&a0, src + off, 8);
@@ -1378,6 +1455,7 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
       memcpy(dst + off + 8, &b, 8);
       off += 16;
    }
+#endif
    if (off + 8 <= size) {
       uint64_t a;
       memcpy(&a, src + off, 8);
@@ -2621,6 +2699,37 @@ struct hk_agx3_direct_draw_fast {
    struct hk_agx3_vb_slot vb_slots[AGX_MAX_VBUFS];
    /* Pre-baked vertex-stage Ioto program with all static relocations applied. */
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+
+   /* Lazy pre-baked fragment-stage root-bypass Ioto template and relocations.
+    * Prepared on the first fs_reads_dirty bypass draw and synced on descriptor
+    * rebinds or blend-constant FS program updates. */
+   const struct hk_ioto_gfx_loader *fs_loader;
+   const struct hk_ioto_gfx_loader *fs_arm_loader;
+   struct hk_root_spans fs_root_copy;
+   uint32_t fs_buf_set_mask;
+   uint32_t fs_buf_static_check_mask;
+   uint16_t fs_ioto_length;
+   uint16_t fs_header_root_offset;
+   uint8_t fs_loader_range_count;
+   uint8_t fs_root_header_B;
+   uint8_t fs_dynbuf_reloc_count;
+   uint8_t fs_dynbuf_range_count;
+   uint8_t fs_push_reloc_count;
+   uint8_t fs_push_range_count;
+   uint8_t fs_header_reloc_count;
+   uint8_t fs_header_range;
+   bool fs_template_pending;
+   bool fs_template_stale;
+   bool fs_template_ready;
+   bool fs_has_header_range;
+   bool fs_buf_root_static_check;
+   struct hk_agx3_dynbuf_ioto_reloc fs_dynbuf_relocs[HK_IOTO_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_range_sync
+      fs_dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_push_ioto_reloc fs_push_relocs[HK_IOTO_PATCH_MAX_RELOCS];
+   struct hk_agx3_push_range_sync fs_push_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_push_ioto_reloc fs_header_relocs[4];
+   uint8_t fs_ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
 /* shortcut: more active occlusion queries fail the command buffer; grow the
  * set if a workload nests deeper. */
@@ -4606,6 +4715,10 @@ struct hk_cs {
     * (or an aliasing image) to a layout that descriptors may name. */
    bool m5_att_descriptor_reachable;
 #define HK_PASS_MERGE_BUF_READS_MAX 64u
+#define HK_PASS_MERGE_SEEN_SETS_SLOTS 64u
+#define HK_PASS_MERGE_SEEN_BUF      (1u << 0)
+#define HK_PASS_MERGE_SEEN_IMG_VIEW (1u << 1)
+#define HK_PASS_MERGE_SEEN_IMG      (1u << 2)
 #define HK_M5_ORDERED_ATT_IMGS_MAX (HK_MAX_RTS + 2 + 16)
 
    /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
@@ -5130,10 +5243,12 @@ struct hk_cs {
     * sits in Section 3 below. */
    uint32_t pass_merge_buf_tracked_cmds;
    uint8_t pass_merge_buf_read_count;
+   uint8_t pass_merge_buf_last_idx;
    bool pass_merge_buf_reads_unsafe;
    bool pass_merge_buf_memo_valid;
    bool pass_merge_buf_memo_indexed;
    uint16_t pass_merge_buf_memo_dynbuf_valid_mask;
+   uint64_t pass_merge_buf_seen_sets_valid;
    uint64_t pass_merge_buf_memo_desc_gen;
    uint64_t pass_merge_buf_memo_non_dynbuf_gen;
    uint64_t pass_merge_buf_memo_dynbuf_mask;
@@ -5190,8 +5305,21 @@ struct hk_cs {
     * attachment command must travel with the control stream it describes. */
    struct hk_drm_attachment_set fragment_attachments;
 
+   /* Direct-mapped cache of descriptor sets whose static buffer reads and/or
+    * image-view / image blooms have already been folded into this VDM stream;
+    * valid slots are indicated by pass_merge_buf_seen_sets_valid above. */
+   struct hk_pass_merge_seen_set {
+      const struct hk_descriptor_set *set;
+      uint64_t alloc_id;
+      uint64_t dynbuf_rel_mask;
+      uint32_t update_seq;
+      uint16_t buf_desc_count;
+      uint8_t flags;
+   } pass_merge_buf_seen_sets[HK_PASS_MERGE_SEEN_SETS_SLOTS];
+
    /* Exact GPU byte subranges [lo, hi) read by graphics draws in this VDM
-    * stream; guarded by pass_merge_buf_read_count above. */
+    * stream, kept sorted and non-adjacent; guarded by
+    * pass_merge_buf_read_count above. */
    struct {
       uint64_t lo, hi;
    } pass_merge_buf_reads[HK_PASS_MERGE_BUF_READS_MAX];
@@ -12355,6 +12483,44 @@ bool hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
 void hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
                                    struct hk_agx3_direct_draw_fast *fast);
 
+bool hk_agx3_fs_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
+                                    struct hk_shader *s,
+                                    struct hk_linked_shader *linked,
+                                    const struct hk_shader *hw_vs,
+                                    struct hk_agx3_direct_draw_fast *fast);
+
+void hk_agx3_fast_sync_fs_template(struct hk_cmd_buffer *cmd,
+                                   struct hk_agx3_direct_draw_fast *fast);
+
+bool hk_agx3_fs_root_slice_upload_slow(struct hk_cmd_buffer *cmd,
+                                       const struct hk_root_spans *spans,
+                                       unsigned header_B);
+
+static inline bool
+hk_agx3_fs_root_slice_ensure(struct hk_cmd_buffer *cmd,
+                             const struct hk_root_spans *spans,
+                             unsigned header_B)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_root_descriptor_table *table = &gfx->descriptors.root;
+   const uint8_t *root = (const uint8_t *)table;
+   const unsigned start0 = spans->start_B[0], start1 = spans->start_B[1];
+   const unsigned size0 = spans->end_B[0] - start0;
+   const unsigned size1 = spans->end_B[1] - start1;
+   const unsigned sets_B = header_B ? header_B - sizeof(uint64_t) : 0;
+   const uint8_t *bytes = gfx->fs_root_slice.bytes;
+
+   if (likely(gfx->fs_root_slice.cpu &&
+              gfx->fs_root_slice.header_B == header_B &&
+              memcmp(&gfx->fs_root_slice.spans, spans, sizeof(*spans)) == 0 &&
+              memcmp(bytes, table->sets, sets_B) == 0 &&
+              memcmp(bytes + sets_B, root + start0, size0) == 0 &&
+              memcmp(bytes + sets_B + size0, root + start1, size1) == 0))
+      return true;
+
+   return hk_agx3_fs_root_slice_upload_slow(cmd, spans, header_B);
+}
+
 bool hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
                                        struct hk_agx3_direct_draw_fast *fast,
                                        bool vb_base_changed,
@@ -12690,6 +12856,15 @@ hk_sync_cs_covers_cdm_ro_frag(const struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static inline unsigned
+hk_pass_merge_seen_set_slot(const struct hk_descriptor_set *set)
+{
+   static_assert(HK_PASS_MERGE_SEEN_SETS_SLOTS == 64u,
+                 "Fibonacci shift assumes 64 seen-set slots");
+   return (unsigned)(((uint64_t)(uintptr_t)set *
+                      UINT64_C(0x9e3779b97f4a7c15)) >> 58);
+}
+
 /* Record the plane-VA bloom of attachment-capable VkImageView descriptors
  * read by graphics shaders in this render pass (and whether any draw used a
  * non-translucent pass type or depth export), across all chips supporting
@@ -12748,14 +12923,45 @@ hk_note_gfx_read_image_views(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   view_bloom |= desc->push[s]->gfx_img_view_bloom;
                } else {
                   const struct hk_descriptor_set *set = desc->sets[s];
-                  if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-                      __atomic_load_n(&set->gfx_img_view_unsafe,
+                  if (!set || !set->layout || set->layout->has_uab_gfx_images) {
+                     view_bloom = UINT64_MAX;
+                     break;
+                  }
+                  const uint64_t alloc_id =
+                     __atomic_load_n(&set->alloc_id, __ATOMIC_RELAXED);
+                  const uint32_t update_seq =
+                     __atomic_load_n(&set->update_seq, __ATOMIC_RELAXED);
+                  const unsigned seen_slot = hk_pass_merge_seen_set_slot(set);
+                  const uint64_t seen_bit = BITFIELD64_BIT(seen_slot);
+                  struct hk_pass_merge_seen_set *seen =
+                     &cs->pass_merge_buf_seen_sets[seen_slot];
+                  const bool seen_match =
+                     alloc_id != 0 &&
+                     (cs->pass_merge_buf_seen_sets_valid & seen_bit) &&
+                     seen->set == set && seen->alloc_id == alloc_id &&
+                     seen->update_seq == update_seq;
+                  if (seen_match && (seen->flags & HK_PASS_MERGE_SEEN_IMG_VIEW))
+                     continue;
+                  if (__atomic_load_n(&set->gfx_img_view_unsafe,
                                       __ATOMIC_RELAXED)) {
                      view_bloom = UINT64_MAX;
                      break;
                   }
                   view_bloom |= __atomic_load_n(&set->gfx_img_view_bloom,
                                                 __ATOMIC_RELAXED);
+                  if (alloc_id != 0) {
+                     if (seen_match) {
+                        seen->flags |= HK_PASS_MERGE_SEEN_IMG_VIEW;
+                     } else {
+                        *seen = (struct hk_pass_merge_seen_set){
+                           .set = set,
+                           .alloc_id = alloc_id,
+                           .update_seq = update_seq,
+                           .flags = HK_PASS_MERGE_SEEN_IMG_VIEW,
+                        };
+                        cs->pass_merge_buf_seen_sets_valid |= seen_bit;
+                     }
+                  }
                }
             }
             cs->m5_read_img_view_bloom |= view_bloom;
@@ -12850,7 +13056,24 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      gfx_bloom = UINT64_MAX;
                      break;
                   }
-                  if (__atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                  const uint64_t alloc_id =
+                     __atomic_load_n(&set->alloc_id, __ATOMIC_RELAXED);
+                  const uint32_t update_seq =
+                     __atomic_load_n(&set->update_seq, __ATOMIC_RELAXED);
+                  const unsigned seen_slot = hk_pass_merge_seen_set_slot(set);
+                  const uint64_t seen_bit = BITFIELD64_BIT(seen_slot);
+                  struct hk_pass_merge_seen_set *seen =
+                     &cs->pass_merge_buf_seen_sets[seen_slot];
+                  const bool seen_match =
+                     alloc_id != 0 &&
+                     (cs->pass_merge_buf_seen_sets_valid & seen_bit) &&
+                     seen->set == set && seen->alloc_id == alloc_id &&
+                     seen->update_seq == update_seq;
+                  if (seen_match && (seen->flags & HK_PASS_MERGE_SEEN_IMG))
+                     continue;
+                  const bool img_unsafe =
+                     __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED);
+                  if (img_unsafe) {
                      const uint64_t alias_state = __atomic_load_n(
                         &set->gfx_img_alias_state, __ATOMIC_ACQUIRE);
                      if (__atomic_load_n(&set->gfx_img_alias_unsafe,
@@ -12869,6 +13092,21 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   }
                   gfx_bloom |=
                      __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+                  /* Do not cache alias-checked sets: dev->image_va_alias_gen
+                   * may advance between draws and requires re-verification. */
+                  if (!img_unsafe && alloc_id != 0) {
+                     if (seen_match) {
+                        seen->flags |= HK_PASS_MERGE_SEEN_IMG;
+                     } else {
+                        *seen = (struct hk_pass_merge_seen_set){
+                           .set = set,
+                           .alloc_id = alloc_id,
+                           .update_seq = update_seq,
+                           .flags = HK_PASS_MERGE_SEEN_IMG,
+                        };
+                        cs->pass_merge_buf_seen_sets_valid |= seen_bit;
+                     }
+                  }
                }
             }
             const uint64_t prev_bloom = cs->sync.read_img_bloom;
