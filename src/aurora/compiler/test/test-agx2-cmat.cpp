@@ -2458,3 +2458,162 @@ TEST(AGX3Cmat, PreservesCoherentAndVolatileAccess)
 
    glsl_type_singleton_decref();
 }
+
+TEST(AGX2Cmat, F16AccumChainFoldsConsecutiveSameBlock)
+{
+   for (unsigned scalarize = 0; scalarize < 2; ++scalarize) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_f16_chain_fold");
+      nir_def *a0 = nir_load_preamble(&b, 8, 16);
+      nir_def *b0 = nir_load_preamble(&b, 8, 16);
+      nir_def *a1 = nir_load_preamble(&b, 8, 16);
+      nir_def *b1 = nir_load_preamble(&b, 8, 16);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *z8 = nir_replicate(&b, zero, 8);
+
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *m0 = nir_cmat_muladd_agx(
+         &b, a0, b0, z8, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_def *h0 = nir_f2f16(&b, m0);
+      nir_def *w0 = nir_f2f32(&b, h0);
+      nir_def *m1 = nir_cmat_muladd_agx(
+         &b, a1, b1, w0, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_def *h1 = nir_f2f16(&b, m1);
+      nir_store_global(&b, h1, nir_imm_int64(&b, 0x1000), .align_mul = 16);
+
+      if (scalarize) {
+         nir_lower_alu_to_scalar(b.shader, NULL, NULL);
+         nir_opt_copy_prop(b.shader);
+         nir_opt_dce(b.shader);
+      }
+
+      ASSERT_TRUE(agx_nir_opt_cmat_f16_accum_chain(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after cmat f16 chain fold");
+
+      nir_intrinsic_instr *m1_intr = nir_def_as_intrinsic(m1);
+      EXPECT_EQ(m1_intr->src[2].ssa, m0);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_f2f32), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_f2f16), scalarize ? 8u : 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX2Cmat, F16AccumChainSkipsInterleavedAccumulators)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_f16_chain_interleaved");
+   nir_def *a = nir_load_preamble(&b, 8, 16);
+   nir_def *b0 = nir_load_preamble(&b, 8, 16);
+   nir_def *b1 = nir_load_preamble(&b, 8, 16);
+   nir_def *z8 = nir_replicate(&b, nir_imm_float(&b, 0.0f), 8);
+
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *m0 = nir_cmat_muladd_agx(
+      &b, a, b0, z8, .src_type = nir_type_float16,
+      .src_type2 = nir_type_float16);
+   nir_def *h0 = nir_f2f16(&b, m0);
+   /* Intervening muladd for a second accumulator tile prevents widening both
+    * accumulators to f32 simultaneously. */
+   nir_def *m_other = nir_cmat_muladd_agx(
+      &b, a, b1, z8, .src_type = nir_type_float16,
+      .src_type2 = nir_type_float16);
+   nir_def *h_other = nir_f2f16(&b, m_other);
+   nir_def *w0 = nir_f2f32(&b, h0);
+   nir_def *m1 = nir_cmat_muladd_agx(
+      &b, a, b0, w0, .src_type = nir_type_float16,
+      .src_type2 = nir_type_float16);
+   nir_def *h1 = nir_f2f16(&b, m1);
+
+   nir_store_global(&b, h1, nir_imm_int64(&b, 0x1000), .align_mul = 16);
+   nir_store_global(&b, h_other, nir_imm_int64(&b, 0x2000), .align_mul = 16);
+
+   EXPECT_FALSE(agx_nir_opt_cmat_f16_accum_chain(b.shader));
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_f2f32), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(AGX2Cmat, F16AccumChainSkipsBarrierExtraUseAndCrossBlock)
+{
+   /* 1. Workgroup barrier between muladds. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_f16_chain_barrier");
+      nir_def *a = nir_load_preamble(&b, 8, 16);
+      nir_def *bb = nir_load_preamble(&b, 8, 16);
+      nir_def *z8 = nir_replicate(&b, nir_imm_float(&b, 0.0f), 8);
+
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *m0 = nir_cmat_muladd_agx(
+         &b, a, bb, z8, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_def *h0 = nir_f2f16(&b, m0);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *w0 = nir_f2f32(&b, h0);
+      nir_def *m1 = nir_cmat_muladd_agx(
+         &b, a, bb, w0, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_store_global(&b, nir_f2f16(&b, m1), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 16);
+
+      EXPECT_FALSE(agx_nir_opt_cmat_f16_accum_chain(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Extra consumer of intermediate f16 result. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_f16_chain_multi_use");
+      nir_def *a = nir_load_preamble(&b, 8, 16);
+      nir_def *bb = nir_load_preamble(&b, 8, 16);
+      nir_def *z8 = nir_replicate(&b, nir_imm_float(&b, 0.0f), 8);
+
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *m0 = nir_cmat_muladd_agx(
+         &b, a, bb, z8, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_def *h0 = nir_f2f16(&b, m0);
+      nir_store_global(&b, h0, nir_imm_int64(&b, 0x2000), .align_mul = 16);
+      nir_def *w0 = nir_f2f32(&b, h0);
+      nir_def *m1 = nir_cmat_muladd_agx(
+         &b, a, bb, w0, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_store_global(&b, nir_f2f16(&b, m1), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 16);
+
+      EXPECT_FALSE(agx_nir_opt_cmat_f16_accum_chain(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Cross-block accumulator. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_f16_chain_cross_block");
+      nir_def *a = nir_load_preamble(&b, 8, 16);
+      nir_def *bb = nir_load_preamble(&b, 8, 16);
+      nir_def *cond = nir_i2b(&b, nir_load_preamble(&b, 1, 32));
+      nir_def *z8 = nir_replicate(&b, nir_imm_float(&b, 0.0f), 8);
+
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *m0 = nir_cmat_muladd_agx(
+         &b, a, bb, z8, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_def *h0 = nir_f2f16(&b, m0);
+      nir_push_if(&b, cond);
+      nir_def *w0 = nir_f2f32(&b, h0);
+      nir_def *m1 = nir_cmat_muladd_agx(
+         &b, a, bb, w0, .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      nir_store_global(&b, nir_f2f16(&b, m1), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 16);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_cmat_f16_accum_chain(b.shader));
+      ralloc_free(b.shader);
+   }
+}
