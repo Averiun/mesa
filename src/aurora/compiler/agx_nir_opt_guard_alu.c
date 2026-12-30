@@ -263,7 +263,8 @@ guard_group(nir_builder *b, nir_alu_instr *const *sels, unsigned ngrp)
 }
 
 static bool
-scalar_is_proven_nonneg_fp(nir_scalar s, unsigned depth)
+scalar_is_proven_nonneg_fp_impl(nir_scalar s, unsigned depth,
+                                bool require_non_nan)
 {
    if (depth == 0 || !s.def ||
        (s.def->bit_size != 16 && s.def->bit_size != 32))
@@ -278,47 +279,66 @@ scalar_is_proven_nonneg_fp(nir_scalar s, unsigned depth)
 
    nir_alu_instr *alu = nir_def_as_alu(s.def);
    switch (alu->op) {
-   case nir_op_fabs:
    case nir_op_fsat:
+      /* AGX/NIR fsat clamps NaN to 0.0, so the result is in [0, 1] and non-NaN. */
       return true;
+   case nir_op_fabs:
+      return !require_non_nan;
    case nir_op_fmul: {
+      if (require_non_nan)
+         return false;
       nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
       nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
       return nir_scalar_equal(a, b) ||
-             (scalar_is_proven_nonneg_fp(a, depth - 1) &&
-              scalar_is_proven_nonneg_fp(b, depth - 1));
+             (scalar_is_proven_nonneg_fp_impl(a, depth - 1, false) &&
+              scalar_is_proven_nonneg_fp_impl(b, depth - 1, false));
    }
    case nir_op_fadd: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      return scalar_is_proven_nonneg_fp(a, depth - 1) &&
-             scalar_is_proven_nonneg_fp(b, depth - 1);
+      return scalar_is_proven_nonneg_fp_impl(a, depth - 1, require_non_nan) &&
+             scalar_is_proven_nonneg_fp_impl(b, depth - 1, require_non_nan);
    }
    case nir_op_ffma: {
+      if (require_non_nan)
+         return false;
       nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
       nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
       nir_scalar c = nir_scalar_chase_alu_src(s, 2);
       bool prod_nonneg = nir_scalar_equal(a, b) ||
-                         (scalar_is_proven_nonneg_fp(a, depth - 1) &&
-                          scalar_is_proven_nonneg_fp(b, depth - 1));
-      return prod_nonneg && scalar_is_proven_nonneg_fp(c, depth - 1);
+                         (scalar_is_proven_nonneg_fp_impl(a, depth - 1, false) &&
+                          scalar_is_proven_nonneg_fp_impl(b, depth - 1, false));
+      return prod_nonneg && scalar_is_proven_nonneg_fp_impl(c, depth - 1, false);
    }
    case nir_op_fmax:
    case nir_op_fmax_agx: {
+      /* Under IEEE maxNum, fmax(NaN, -1.0) == -1.0. To prove fmax(a, b) >= 0,
+       * either both operands must be non-negative (or NaN) OR at least one
+       * operand must be both non-negative and non-NaN. */
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      return scalar_is_proven_nonneg_fp(a, depth - 1) ||
-             scalar_is_proven_nonneg_fp(b, depth - 1);
+      if (scalar_is_proven_nonneg_fp_impl(a, depth - 1, true) ||
+          scalar_is_proven_nonneg_fp_impl(b, depth - 1, true))
+         return true;
+      return !require_non_nan &&
+             scalar_is_proven_nonneg_fp_impl(a, depth - 1, false) &&
+             scalar_is_proven_nonneg_fp_impl(b, depth - 1, false);
    }
    case nir_op_bcsel: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 1);
       nir_scalar b = nir_scalar_chase_alu_src(s, 2);
-      return scalar_is_proven_nonneg_fp(a, depth - 1) &&
-             scalar_is_proven_nonneg_fp(b, depth - 1);
+      return scalar_is_proven_nonneg_fp_impl(a, depth - 1, require_non_nan) &&
+             scalar_is_proven_nonneg_fp_impl(b, depth - 1, require_non_nan);
    }
    default:
       return false;
    }
+}
+
+static bool
+scalar_is_proven_nonneg_fp(nir_scalar s, unsigned depth)
+{
+   return scalar_is_proven_nonneg_fp_impl(s, depth, false);
 }
 
 static bool

@@ -909,3 +909,39 @@ TEST(GuardAlu, SqrtThresholdCmpRejectsSubnormalSquare)
       ralloc_free(b.shader);
    }
 }
+
+TEST(GuardAlu, SqrtThresholdCmpRejectsFmaxWithPossiblyNaNNonnegAndNegative)
+{
+   /* Under IEEE maxNum, fmax(fabs(NaN), -1.0f) evaluates to -1.0f, so
+    * sqrt(x) < 2.0f is false while x < 4.0f would be true. Must NOT fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fmax_nan_reject");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *y = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, y), nir_imm_float(&b, -1.0f));
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_flt(&b, sq, nir_imm_float(&b, 2.0f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fmax_nan_reject");
+      ralloc_free(b.shader);
+   }
+
+   /* fmax(y, 0.0f) has a proven non-NaN non-negative operand, so it MUST fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fmax_const0_fold");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *y = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *x = nir_fmax(&b, y, nir_imm_float(&b, 0.0f));
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_flt(&b, sq, nir_imm_float(&b, 2.0f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fmax_const0_fold");
+      ralloc_free(b.shader);
+   }
+}
