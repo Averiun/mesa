@@ -1040,6 +1040,7 @@ static void hk_host_qcopy_arm(struct hk_device *dev, struct hk_queue *queue,
 static void hk_host_qcopy_cancel_unarmed(struct hk_device *dev,
                                          struct hk_queue *queue,
                                          struct hk_host_qcopy_job *job);
+static void hk_host_qcopy_mark_published(struct hk_host_qcopy_job *job);
 
 static inline bool
 hk_sync_is_shareable(const struct vk_sync *sync)
@@ -1138,8 +1139,9 @@ static void hk_device_wait_other_queues_host_qcopy_ops(
  * we simply tie the fences together.
  */
 static VkResult
-queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
-                   struct vk_queue_submit *submit)
+queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
+                      struct vk_queue_submit *submit,
+                      struct hk_host_qcopy_job *publish_job)
 {
    int fd = dev->dev.fd;
 
@@ -1362,6 +1364,8 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                                 NULL, 0);
 
       if (!sparse_timeline_pending) {
+         if (publish_job)
+            hk_host_qcopy_mark_published(publish_job);
          return hk_queue_finish_submit_signals(
             dev, queue, submit, 0, VK_SUCCESS, sparse_ordered, 0,
             sparse_wait_pending ? queue_signal_sparse_wait
@@ -1390,6 +1394,8 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       }
       queue->drm.sparse_signal_point =
          MAX2(queue->drm.sparse_signal_point, queue->drm.timeline_value);
+      if (publish_job)
+         hk_host_qcopy_mark_published(publish_job);
       return hk_queue_finish_submit_signals(
          dev, queue, submit, 0, VK_SUCCESS, sparse_ordered, 0,
          queue_signal_timeline);
@@ -1472,6 +1478,8 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
    hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
                              host_seq_gens, ARRAY_SIZE(host_seq_gens));
+   if (publish_job)
+      hk_host_qcopy_mark_published(publish_job);
    VkResult res = hk_queue_finish_submit_signals_ext(
       dev, queue, submit, 0, VK_SUCCESS, ordered, 0, queue_signal_timeline,
       empty_ext);
@@ -1485,6 +1493,13 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                                queue->drm.timeline_value);
    }
    return res;
+}
+
+static VkResult
+queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
+                   struct vk_queue_submit *submit)
+{
+   return queue_submit_empty_ex(dev, queue, submit, NULL);
 }
 
 /* The ray-query stage state of a G17P render whose vertex or fragment
@@ -8282,6 +8297,12 @@ hk_host_qcopy_reset_binary_signals(struct hk_device *dev,
 }
 
 static void
+hk_host_qcopy_mark_published(struct hk_host_qcopy_job *job)
+{
+   __atomic_store_n(&job->published, true, __ATOMIC_RELEASE);
+}
+
+static void
 hk_host_qcopy_enqueue_unarmed(struct hk_device *dev, struct hk_queue *queue,
                               struct hk_host_qcopy_job *job)
 {
@@ -10800,8 +10821,8 @@ check_ts_aliases:
                                                 qreset_mask, stream_count);
                }
                *untouched = false;
-               __atomic_store_n(&empty_job->published, true, __ATOMIC_RELEASE);
-               VkResult empty_res = queue_submit_empty(dev, queue, submit);
+               VkResult empty_res =
+                  queue_submit_empty_ex(dev, queue, submit, empty_job);
                if (empty_res != VK_SUCCESS) {
                   hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
                   free(strip_mask_heap);
