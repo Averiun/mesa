@@ -311,30 +311,9 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
    uint32_t keyval_size = state->config.u64_keys ? sizeof(struct key64_id_pair) :
                           state->config.packed_u64_keys ? sizeof(struct key_packed64_pair) :
                           sizeof(struct key32_id_pair);
-   uint32_t morton_wg_size = args->morton_sort_workgroup_size;
-   uint32_t morton_kvs_per_thread = args->morton_sort_kvs_per_thread;
-   if (!state->config.u64_keys) {
-      uint32_t single_kvs = args->morton_sort_kvs_per_thread_8b
-                               ? args->morton_sort_kvs_per_thread_8b
-                               : args->morton_sort_kvs_per_thread;
-      uint32_t single_cap = args->morton_sort_workgroup_size * single_kvs;
-      if (leaf_count <= single_cap) {
-         morton_kvs_per_thread = single_kvs;
-      } else if (args->morton_sort_workgroup_size_8b_multi) {
-         morton_wg_size = args->morton_sort_workgroup_size_8b_multi;
-      } else if (args->morton_sort_kvs_per_thread_8b) {
-         morton_kvs_per_thread = args->morton_sort_kvs_per_thread_8b;
-      }
-   }
-   state->morton_sort_wg_size = morton_wg_size;
-   state->morton_sort_kvs = morton_kvs_per_thread;
-   uint32_t morton_keyvals_per_workgroup = morton_wg_size * morton_kvs_per_thread;
+   uint32_t morton_keyvals_per_workgroup = args->morton_sort_workgroup_size * args->morton_sort_kvs_per_thread;
    state->morton_sort_dispatch_size = DIV_ROUND_UP(leaf_count, morton_keyvals_per_workgroup);
-   uint32_t morton_log2_wgs = util_logbase2_ceil(state->morton_sort_dispatch_size);
-   /* Phase-dispatched Morton sort merges four sorted runs per pass instead of
-    * two, halving merge dispatches and compute barriers. */
-   state->morton_sort_passes =
-      (args->morton_phase_dispatch ? (morton_log2_wgs + 1) / 2 : morton_log2_wgs) + 1;
+   state->morton_sort_passes = util_logbase2_ceil(state->morton_sort_dispatch_size) + 1;
    uint32_t morton_sort_internal_size = state->morton_sort_passes * sizeof(struct morton_ready_count);
 
    uint32_t ir_leaf_size = vk_ir_node_size(vk_get_as_geometry_type(build_info), state->config.build_flags);
@@ -426,8 +405,6 @@ struct vk_bvh_build_pipeline_layout_key {
 struct vk_bvh_build_pipeline_key {
    enum vk_meta_object_key_type type;
    uint32_t flags;
-   uint32_t morton_sort_workgroup_size;
-   uint32_t morton_sort_kvs_per_thread;
    uint32_t morton_phase_dispatch;
 };
 
@@ -449,14 +426,13 @@ vk_get_bvh_build_pipeline_layout(struct vk_device *device, struct vk_meta_device
       device, meta, NULL, &push_constant_range, &key, sizeof(key), layout);
 }
 
-static VkResult
-vk_get_bvh_build_pipeline_spv_ex(struct vk_device *device, struct vk_meta_device *meta,
-                                 enum vk_meta_object_key_type type, const uint32_t *spv,
-                                 uint32_t spv_size, unsigned push_constant_size,
-                                 const struct vk_acceleration_structure_build_args *args,
-                                 uint32_t flags, uint32_t morton_wg_size,
-                                 uint32_t morton_kvs_per_thread,
-                                 VkPipeline *pipeline, bool unaligned_dispatch)
+VkResult
+vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *meta,
+                              enum vk_meta_object_key_type type, const uint32_t *spv,
+                              uint32_t spv_size, unsigned push_constant_size,
+                              const struct vk_acceleration_structure_build_args *args,
+                              uint32_t flags, VkPipeline *pipeline,
+                              bool unaligned_dispatch)
 {
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_layout(device, meta, push_constant_size, &layout);
@@ -466,8 +442,6 @@ vk_get_bvh_build_pipeline_spv_ex(struct vk_device *device, struct vk_meta_device
    struct vk_bvh_build_pipeline_key key = {
       .type = type,
       .flags = flags,
-      .morton_sort_workgroup_size = morton_wg_size,
-      .morton_sort_kvs_per_thread = morton_kvs_per_thread,
       .morton_phase_dispatch = args->morton_phase_dispatch,
    };
 
@@ -530,8 +504,8 @@ vk_get_bvh_build_pipeline_spv_ex(struct vk_device *device, struct vk_meta_device
       args->bvh_bounds_offset,
       flags,
       args->root_flags_offset,
-      morton_wg_size,
-      morton_kvs_per_thread,
+      args->morton_sort_workgroup_size,
+      args->morton_sort_kvs_per_thread,
       args->morton_phase_dispatch,
    };
 
@@ -575,24 +549,6 @@ vk_get_bvh_build_pipeline_spv_ex(struct vk_device *device, struct vk_meta_device
 
    return vk_meta_create_compute_pipeline(device, meta, &pipeline_info,
                                           &key, sizeof(key), pipeline);
-}
-
-VkResult
-vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *meta,
-                              enum vk_meta_object_key_type type, const uint32_t *spv,
-                              uint32_t spv_size, unsigned push_constant_size,
-                              const struct vk_acceleration_structure_build_args *args,
-                              uint32_t flags, VkPipeline *pipeline,
-                              bool unaligned_dispatch)
-{
-   uint32_t morton_kvs_per_thread =
-      (!(flags & VK_BUILD_FLAG_64BIT_KEYS) && args->morton_sort_kvs_per_thread_8b)
-         ? args->morton_sort_kvs_per_thread_8b
-         : args->morton_sort_kvs_per_thread;
-   return vk_get_bvh_build_pipeline_spv_ex(
-      device, meta, type, spv, spv_size, push_constant_size, args, flags,
-      args->morton_sort_workgroup_size, morton_kvs_per_thread, pipeline,
-      unaligned_dispatch);
 }
 
 static uint32_t
@@ -1092,21 +1048,34 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
                 struct vk_acceleration_structure_build_state *states,
                 uint32_t build_count, uint32_t build_flags)
 {
+   VkPipeline pipeline;
    VkPipelineLayout layout;
-   const uint32_t *spv;
-   uint32_t spv_size;
+
+   VkResult result;
    if (build_flags & VK_BUILD_FLAG_PACKED_64BIT_KEYS) {
-      spv = morton_packed64_spv;
-      spv_size = sizeof(morton_packed64_spv);
+      result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_MORTON,
+                                             morton_packed64_spv, sizeof(morton_packed64_spv),
+                                             sizeof(struct morton_sort_args), args,
+                                             build_flags, &pipeline,
+                                             false /* unaligned_dispatch */);
    } else if (build_flags & VK_BUILD_FLAG_64BIT_KEYS) {
-      spv = morton64_spv;
-      spv_size = sizeof(morton64_spv);
+      result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_MORTON,
+                                             morton64_spv, sizeof(morton64_spv),
+                                             sizeof(struct morton_sort_args), args,
+                                             build_flags, &pipeline,
+                                             false /* unaligned_dispatch */);
    } else {
-      spv = morton32_spv;
-      spv_size = sizeof(morton32_spv);
+      result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_MORTON,
+                                             morton32_spv, sizeof(morton32_spv),
+                                             sizeof(struct morton_sort_args), args,
+                                             build_flags, &pipeline,
+                                             false /* unaligned_dispatch */);
    }
 
-   VkResult result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(struct morton_sort_args), &layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(struct morton_sort_args), &layout);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1118,7 +1087,8 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
    }
 
    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
-   VkPipeline bound_pipeline = VK_NULL_HANDLE;
+   disp->CmdBindPipeline(
+      commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 
    if (args->morton_phase_dispatch) {
       unsigned max_passes = 0;
@@ -1142,20 +1112,6 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
                continue;
             if (pass >= states[i].morton_sort_passes)
                continue;
-
-            VkPipeline pipeline;
-            result = vk_get_bvh_build_pipeline_spv_ex(
-               device, meta, VK_META_OBJECT_KEY_MORTON, spv, spv_size,
-               sizeof(struct morton_sort_args), args, build_flags,
-               states[i].morton_sort_wg_size, states[i].morton_sort_kvs,
-               &pipeline, false /* unaligned_dispatch */);
-            if (result != VK_SUCCESS)
-               return result;
-            if (pipeline != bound_pipeline) {
-               disp->CmdBindPipeline(
-                  commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-               bound_pipeline = pipeline;
-            }
 
             uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
             struct morton_sort_args consts = {
@@ -1191,20 +1147,6 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
             continue;
          if ((states[i].config.build_flags & VK_MORTON_BUILD_FLAGS) != build_flags)
             continue;
-
-         VkPipeline pipeline;
-         result = vk_get_bvh_build_pipeline_spv_ex(
-            device, meta, VK_META_OBJECT_KEY_MORTON, spv, spv_size,
-            sizeof(struct morton_sort_args), args, build_flags,
-            states[i].morton_sort_wg_size, states[i].morton_sort_kvs,
-            &pipeline, false /* unaligned_dispatch */);
-         if (result != VK_SUCCESS)
-            return result;
-         if (pipeline != bound_pipeline) {
-            disp->CmdBindPipeline(
-               commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-            bound_pipeline = pipeline;
-         }
 
          uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
          struct morton_sort_args consts = {

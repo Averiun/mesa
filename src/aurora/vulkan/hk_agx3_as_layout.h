@@ -227,18 +227,14 @@ hk_agx3_refit_needs_prepare(bool direct_leaf, uint32_t leaf_node_count)
    return !direct_leaf;
 }
 
-/* Dispatch small-to-medium direct-refit batches directly without a GPU grid
- * sizing pass, eliminating the direct_grid dispatch, indirect-read wide
- * visibility flush, and indirect command fetch. Larger batches keep exact
- * GPU grid sizing so up to 8x worst-case leaf_node_count bounds do not
- * over-dispatch thousands of excess empty workgroups. */
-#define HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS 512u
-
+/* Size every multi-BLAS or multi-workgroup direct-refit batch exactly on the
+ * GPU from retained leaf_jobs, avoiding up to 8x over-dispatch from worst-case
+ * leaf_node_count bounds. A single tiny BLAS (<= 4 triangles, 1 workgroup)
+ * dispatches directly with zero grid pass and zero barrier. */
 static inline bool
 hk_agx3_refit_uses_direct_grid(uint32_t direct_count, uint64_t total_groups)
 {
-   return direct_count > 0u &&
-          total_groups > HK_AGX3_REFIT_DIRECT_NOGRID_MAX_GROUPS;
+   return direct_count > 1u || (direct_count == 1u && total_groups > 1u);
 }
 
 /* Fused small-build planning dispatches node encoding directly with a host

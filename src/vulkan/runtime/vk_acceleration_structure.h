@@ -161,8 +161,6 @@ struct vk_acceleration_structure_build_state {
 
    uint32_t morton_sort_dispatch_size;
    uint32_t morton_sort_passes;
-   uint32_t morton_sort_wg_size;
-   uint32_t morton_sort_kvs;
 
    uint32_t last_encode_pass;
 };
@@ -173,17 +171,6 @@ struct vk_acceleration_structure_build_args {
    uint32_t root_flags_offset;
    uint32_t morton_sort_workgroup_size;
    uint32_t morton_sort_kvs_per_thread;
-   /* Optional higher keys/thread count for single-workgroup 8-byte key builds
-    * (key32 and packed64) when leaf_count <= morton_sort_workgroup_size *
-    * morton_sort_kvs_per_thread_8b so they finish in 1 pass with 0 merge
-    * barriers. 0 = reuse morton_sort_kvs_per_thread. */
-   uint32_t morton_sort_kvs_per_thread_8b;
-   /* Optional compact workgroup size for multi-workgroup 8-byte key sorts
-    * (leaf_count > single-WG 8-byte capacity). Uses morton_sort_kvs_per_thread
-    * keys/thread so 4-way merge dispatches fill every GPU core at high
-    * occupancy instead of under-filling with 32 KiB 512x8 workgroups.
-    * 0 = reuse morton_sort_workgroup_size. */
-   uint32_t morton_sort_workgroup_size_8b_multi;
    bool propagate_cull_flags;
    bool emit_markers;
    bool has_update;
