@@ -1553,6 +1553,8 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->rt_batch_end = NULL;
+         cs->rt_batch_count = 0;
          cs->alias_pin = cs->current;
          return;
       }
@@ -1563,6 +1565,8 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * if the trace is empty. Then the strong barrier before the link is the
     * last record. Patch it and the templates. */
    if (cs->current == cs->link_weak_end) {
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
       if (cs->current == cs->alias_pin) {
          if (flags & (HK_ALIAS_SITE_RO_SHADOW | HK_ALIAS_SITE_OPT_IMG)) {
             const uint32_t count = cs->link_template_count + 1;

@@ -4076,6 +4076,19 @@ struct hk_cs {
    uint32_t *link_template_tails;
    uint32_t link_template_count;
 
+   /* AGX3B CDM: retroactive coalescing state for consecutive unbarriered
+    * hk_trace_rays_single_kick() calls. Rewrites select1[strong]+Link1 +
+    * select2[strong]+Link2 into select1[weak]+select2[strong]+Link1+Link2 so
+    * back-to-back traces share one strong CDM barrier instead of draining and
+    * flushing between every raygen launch. */
+   void *rt_batch_end;
+   uint32_t *rt_batch_links_start;
+   uint32_t *rt_batch_tail;
+   uint64_t rt_batch_slots[16];
+   uint8_t rt_batch_count;
+   uint8_t rt_batch_rq_profile;
+   bool rt_batch_writes_images;
+
    /* AGX3 CDM: weak_barrier_end (or link_weak_end) kept in place for a pure
     * compute SSBO barrier. Upgraded to a strong flush if the immediately
     * following launch accesses images, textures, samplers, indirect args, or
@@ -6000,6 +6013,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          : (a_memory && b_skip && a->current == dst) ? dst
                                                      : NULL;
       a->link_weak_end = NULL;
+      a->rt_batch_end = NULL;
+      a->rt_batch_count = 0;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
       a->query_copy_end = NULL;
@@ -6065,6 +6080,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       if (b->lazy_twin_sites && a->cmd == b->cmd)
          hk_cmd_buffer_move_lazy_twin_sites(a, b, NULL, 0, 0);
       a->link_weak_end = NULL;
+      a->rt_batch_end = NULL;
+      a->rt_batch_count = 0;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
       a->query_copy_end = NULL;
@@ -13396,6 +13413,8 @@ hk_g18_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          hk_cmd_alias_scope(cmd) || cs->has_unflushed_sparse_xfer_dst;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
       if (cs->current == cs->strong_flush_end) {
          hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, flush_mem);
