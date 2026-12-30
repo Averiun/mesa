@@ -10838,6 +10838,37 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             I->src[2] = agx_mov_imm(&b, 32, I->src[2].value);
       }
 
+      if ((I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL) &&
+          I->nr_dests == 1 && I->nr_srcs == 3 &&
+          I->dest[0].size == AGX_SIZE_16 &&
+          I->src[2].type == AGX_INDEX_IMMEDIATE) {
+         const bool immediate_shift =
+            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+            I->bfi_mask == 0 && I->src[0].type == AGX_INDEX_IMMEDIATE &&
+            I->src[0].value == 0 && !I->src[0].abs && !I->src[0].neg &&
+            !I->src[0].memory &&
+            (I->src[1].size == AGX_SIZE_16 ||
+             I->src[1].type == AGX_INDEX_IMMEDIATE) &&
+            !I->src[2].abs && !I->src[2].neg && !I->src[2].memory &&
+            ((I->op == AGX_OPCODE_BFI && I->src[2].value <= 15) ||
+             (I->op == AGX_OPCODE_BFEIL && I->src[2].value >= 1 &&
+              I->src[2].value <= 15));
+         if (!immediate_shift) {
+            I->src[2] = agx_mov_imm(
+               &b, agx_is_agx3d(&ctx->key->dev) ? 16 : 32, I->src[2].value);
+         }
+      }
+
+      if (I->op == AGX_OPCODE_ASR && I->nr_dests == 1 && I->nr_srcs == 2 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
+          I->src[1].type == AGX_INDEX_IMMEDIATE) {
+         const unsigned max_shift = I->src[0].size == AGX_SIZE_16 ? 15 : 31;
+         if (I->src[1].value == 0 || I->src[1].value > max_shift ||
+             I->src[1].abs || I->src[1].neg || I->src[1].memory)
+            I->src[1] = agx_mov_imm(&b, 32, I->src[1].value);
+      }
+
       /* Register-selected shifts have no general immediate value operand;
        * only `1 << count32` has an immediate-one form
        * (agx3_alu_sll_one_{reg32,m5}). AGX3C writes either result width with
@@ -11615,6 +11646,17 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_mul_high_to(b, dst, s0, s1, true);
 
    case nir_op_ishl:
+      /* Constant 16-bit logical left shifts mask to 0..15 and encode natively
+       * across AGX3 (1..8 via one/two shift-adds, 9..15 via agx3_alu_sll_imm16).
+       * Emit the immediate directly before the dynamic half-count subdivision
+       * on G18G so the constant is not materialized into a register. */
+      if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
+          sz == 16 && nir_src_is_const(instr->src[1].src)) {
+         const unsigned shift = nir_alu_src_as_uint(instr->src[1]) & 15;
+         if (shift == 0)
+            return agx_mov_to(b, dst, s0);
+         return agx_bfi_to(b, dst, i0, s0, agx_immediate(shift), 0);
+      }
       /* NIR masks a half-value shift count to its low four bits. An
        * explicit low-half SSA value therefore preserves every defined count,
        * and selects native905's witnessed half-count G18G encoding.
@@ -11660,11 +11702,12 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       }
       return agx_bfi_to(b, dst, i0, s0, s1, 0);
    case nir_op_ushr: {
-      /* On G18G (AGX3D), constant 16-bit logical right shifts encode natively
-       * via agx3_alu_srl_imm16() (witnessed by m6-sample-mask-in, srl #8).
-       * Emit the immediate directly before the dynamic half-count subdivision
-       * below so the constant is not materialized into a loop-live register. */
-      if (agx_is_agx3d(&b->shader->key->dev) &&
+      /* Constant 16-bit logical right shifts mask to 0..15 and encode natively
+       * via agx3_alu_srl_imm16() across AGX3 (witnessed by G17P/G17G/G18G
+       * sample_mask extraction). Emit the immediate directly before dynamic
+       * count legalization so the constant is not materialized into a register
+       * or fed to shift-boundary lowering with an out-of-range/zero count. */
+      if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
           sz == 16 && nir_src_is_const(instr->src[1].src)) {
          const unsigned shift = nir_alu_src_as_uint(instr->src[1]) & 15;
          if (shift == 0)
