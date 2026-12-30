@@ -10,6 +10,7 @@
  */
 
 #include "sm5_to_nir.h"
+#include "aurora/compiler/agx_nir.h"
 #include "sm5_tokens.h"
 
 #include <stdio.h>
@@ -5588,6 +5589,16 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
       }
    }
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   /* Direct3D has no word for it, but applications draw a mesh again with
+    * another shader and test for the same depth: a pass for depth alone and
+    * then colour, or one more light. That needs the same bits from the same
+    * instructions, whatever else the shaders compute. */
+   nir_foreach_shader_out_variable(var, nir) {
+      if (stage != MESA_SHADER_FRAGMENT &&
+          var->data.location == VARYING_SLOT_POS)
+         var->data.invariant = true;
+   }
+   NIR_PASS(_, nir, agx_nir_contract_invariant);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_constant_folding);
