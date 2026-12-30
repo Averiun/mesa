@@ -7917,6 +7917,58 @@ hk_g17p_copy_plane_format(const struct hk_image *image, VkImageAspectFlags aspec
    return ycbcr->planes[plane].format;
 }
 
+static VkFormat
+hk_g17p_copy_buffer_to_image_region_format(const struct hk_image *image,
+                                           VkImageAspectFlags aspect)
+{
+   VkFormat plane_vk_format = hk_g17p_copy_plane_format(image, aspect);
+   /* Match hk_meta_copy_get_image_properties(): D32/D16 uploads use a raw
+    * R32_UINT/R16_UINT color view, not a depth fragment output. Query the
+    * format the graphics copy actually renders, preserving every bit. */
+   if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      /* The depth plane of a split depth/stencil image. */
+      plane_vk_format = hk_depth_stencil_plane_format(plane_vk_format, 0);
+      if (plane_vk_format == VK_FORMAT_D32_SFLOAT)
+         plane_vk_format = VK_FORMAT_R32_UINT;
+      else if (plane_vk_format == VK_FORMAT_D16_UNORM)
+         plane_vk_format = VK_FORMAT_R16_UINT;
+   } else if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      /* Likewise the stencil plane renders through its raw R8_UINT view. */
+      plane_vk_format = VK_FORMAT_R8_UINT;
+   }
+   return plane_vk_format;
+}
+
+/* Generic vk_meta_copy_buffer_to_image emits global loads whose align_mul is
+ * 1 << (ffs(block_B) - 1); check whether bufferOffset meets that alignment. */
+static bool
+hk_g17p_copy_buffer_to_image_region_aligned(VkFormat plane_vk_format,
+                                            VkDeviceSize buffer_offset)
+{
+   if (plane_vk_format == VK_FORMAT_UNDEFINED)
+      return false;
+   const uint32_t plane_block_B = vk_format_get_blocksize(plane_vk_format);
+   const uint32_t load_align_B = plane_block_B & (0u - plane_block_B);
+   return load_align_B && (buffer_offset % load_align_B) == 0;
+}
+
+static bool
+hk_g17p_copy_buffer_to_image_has_unaligned_region(
+   const struct hk_image *image, const VkCopyBufferToImageInfo2 *info)
+{
+   for (uint32_t i = 0; i < info->regionCount; ++i) {
+      const VkBufferImageCopy2 *region = &info->pRegions[i];
+      const VkFormat plane_vk_format =
+         hk_g17p_copy_buffer_to_image_region_format(
+            image, region->imageSubresource.aspectMask);
+      if (plane_vk_format != VK_FORMAT_UNDEFINED &&
+          !hk_g17p_copy_buffer_to_image_region_aligned(plane_vk_format,
+                                                       region->bufferOffset))
+         return true;
+   }
+   return false;
+}
+
 static bool
 hk_g17p_copy_buffer_to_image_supported(
    struct hk_device *dev, const struct hk_image *image,
@@ -7928,28 +7980,17 @@ hk_g17p_copy_buffer_to_image_supported(
        * hk_get_format_features() reports from ail_pixel_format[].renderable.
        * For a multi-planar destination the core selects the plane format and
        * this is the aspect's own plane; ask about that one. */
-      VkFormat plane_vk_format = hk_g17p_copy_plane_format(
-         image, region->imageSubresource.aspectMask);
-      /* Match hk_meta_copy_get_image_properties(): D32/D16 uploads use a raw
-       * R32_UINT/R16_UINT color view, not a depth fragment output. Query the
-       * format the graphics copy actually renders, preserving every bit. */
-      if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
-         /* The depth plane of a split depth/stencil image. */
-         plane_vk_format = hk_depth_stencil_plane_format(plane_vk_format, 0);
-         if (plane_vk_format == VK_FORMAT_D32_SFLOAT)
-            plane_vk_format = VK_FORMAT_R32_UINT;
-         else if (plane_vk_format == VK_FORMAT_D16_UNORM)
-            plane_vk_format = VK_FORMAT_R16_UINT;
-      } else if (region->imageSubresource.aspectMask ==
-                 VK_IMAGE_ASPECT_STENCIL_BIT) {
-         /* Likewise the stencil plane renders through its raw R8_UINT view. */
-         plane_vk_format = VK_FORMAT_R8_UINT;
-      }
+      const VkFormat plane_vk_format =
+         hk_g17p_copy_buffer_to_image_region_format(
+            image, region->imageSubresource.aspectMask);
       const enum pipe_format plane_pipe =
          hk_format_to_pipe_format(plane_vk_format);
       const bool plane_renderable =
          plane_pipe != PIPE_FORMAT_NONE &&
          ail_pixel_format[plane_pipe].renderable;
+      if (!hk_g17p_copy_buffer_to_image_region_aligned(plane_vk_format,
+                                                       region->bufferOffset))
+         return false;
       if (!hk_g17p_buffer_to_image_copy_supported(
       &(const struct hk_g17p_buffer_to_image_copy){
          .chip = dev->dev.chip,
@@ -9251,6 +9292,8 @@ hk_g17p_copy_uncompressed_buffer_to_image_supported(
          hk_g17p_buffer_upload_desc(dev, image, info, region, plane, format);
       struct hk_g17p_uncompressed_copy_plan plan;
       if (!hk_g17p_uncompressed_buffer_to_image_copy_plan(
+             &copy, region->bufferOffset, buffer->vk.size, &plan) &&
+          !hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
              &copy, region->bufferOffset, buffer->vk.size, &plan))
          return false;
    }
@@ -9314,7 +9357,11 @@ hk_g17p_copy_uncompressed_buffer_to_image(
       const struct hk_g17p_buffer_to_image_copy copy =
          hk_g17p_buffer_upload_desc(dev, image, info, region, plane, format);
       struct hk_g17p_uncompressed_copy_plan plan;
-      if (!hk_g17p_uncompressed_buffer_to_image_copy_plan(
+      const bool aligned_plan =
+         hk_g17p_uncompressed_buffer_to_image_copy_plan(
+            &copy, region->bufferOffset, buffer->vk.size, &plan);
+      if (!aligned_plan &&
+          !hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
              &copy, region->bufferOffset, buffer->vk.size, &plan)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
@@ -9356,9 +9403,13 @@ hk_g17p_copy_uncompressed_buffer_to_image(
          dst_slice0 | (plan.slice_count > 1 ? layout->layer_stride_B : 0);
       struct hk_g17p_tiled_upload_key tiled_key;
       uint32_t tiled_groups[3];
-      const bool tiled = hk_g17p_tiled_upload_shape(
-         dev, dest_tiled, &tile_config, &plan, src_align, dst_align,
-         &tiled_key, tiled_groups);
+      /* Keep the aligned tiled-upload fast path strictly for spec-aligned
+       * uploads; spec-invalid unaligned bufferOffset regions bypass it and
+       * run through the byte-safe libagx_copy_image fallback below. */
+      const bool tiled = aligned_plan &&
+         hk_g17p_tiled_upload_shape(
+            dev, dest_tiled, &tile_config, &plan, src_align, dst_align,
+            &tiled_key, tiled_groups);
 
       const uint32_t max_groups_z =
          dev->vk.physical->properties.maxComputeWorkGroupCount[2];
@@ -9960,6 +10011,33 @@ hk_agx3_compressed_buffer_to_image(struct hk_cmd_buffer *cmd,
    }
 }
 
+static struct hk_g17p_buffer_to_image_copy
+hk_g17p_compressed_copy_desc(const struct hk_device *dev,
+                             const struct hk_image *image,
+                             VkImageLayout layout,
+                             const VkBufferImageCopy2 *region)
+{
+   return (struct hk_g17p_buffer_to_image_copy){
+      .chip = dev->dev.chip,
+      .format = image->vk.format,
+      .layout = layout,
+      .image_type = image->vk.image_type,
+      .samples = image->vk.samples,
+      .plane_count = image->plane_count,
+      .mip_levels = image->vk.mip_levels,
+      .array_layers = image->vk.array_layers,
+      .image_extent = image->vk.extent,
+      .aspect = region->imageSubresource.aspectMask,
+      .mip_level = region->imageSubresource.mipLevel,
+      .base_array_layer = region->imageSubresource.baseArrayLayer,
+      .layer_count = region->imageSubresource.layerCount,
+      .image_offset = region->imageOffset,
+      .copy_extent = region->imageExtent,
+      .buffer_row_length = region->bufferRowLength,
+      .buffer_image_height = region->bufferImageHeight,
+   };
+}
+
 static bool
 hk_g17p_copy_compressed_buffer_to_image(
    struct hk_cmd_buffer *cmd, struct hk_image *image,
@@ -9974,33 +10052,34 @@ hk_g17p_copy_compressed_buffer_to_image(
 
    VK_FROM_HANDLE(hk_buffer, buffer, info->srcBuffer);
 
+   /* Validate all regions before emitting commands so an invalid or
+    * out-of-bounds region fails closed without partial dispatches. */
+   for (unsigned r = 0; r < info->regionCount; ++r) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      const struct hk_g17p_buffer_to_image_copy copy =
+         hk_g17p_compressed_copy_desc(dev, image, info->dstImageLayout, region);
+      struct hk_g17p_compressed_copy_plan plan;
+      if (!hk_g17p_compressed_buffer_to_image_copy_plan(
+             &copy, region->bufferOffset, buffer->vk.size, &plan) &&
+          !hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+             &copy, region->bufferOffset, buffer->vk.size, &plan))
+         return false;
+   }
+
    for (unsigned r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
       const uint32_t level = region->imageSubresource.mipLevel;
+      const struct hk_g17p_buffer_to_image_copy copy =
+         hk_g17p_compressed_copy_desc(dev, image, info->dstImageLayout, region);
       struct hk_g17p_compressed_copy_plan plan;
-      if (!hk_g17p_compressed_buffer_to_image_copy_plan(
-             &(const struct hk_g17p_buffer_to_image_copy){
-                .chip = dev->dev.chip,
-                .format = image->vk.format,
-                .layout = info->dstImageLayout,
-                .image_type = image->vk.image_type,
-                .samples = image->vk.samples,
-                .plane_count = image->plane_count,
-                .mip_levels = image->vk.mip_levels,
-                .array_layers = image->vk.array_layers,
-                .image_extent = image->vk.extent,
-                .aspect = region->imageSubresource.aspectMask,
-                .mip_level = level,
-                .base_array_layer =
-                   region->imageSubresource.baseArrayLayer,
-                .layer_count = region->imageSubresource.layerCount,
-                .image_offset = region->imageOffset,
-                .copy_extent = region->imageExtent,
-                .buffer_row_length = region->bufferRowLength,
-                .buffer_image_height = region->bufferImageHeight,
-             },
-             region->bufferOffset, buffer->vk.size, &plan))
-         return false;
+      const bool aligned_plan = hk_g17p_compressed_buffer_to_image_copy_plan(
+         &copy, region->bufferOffset, buffer->vk.size, &plan);
+      if (!aligned_plan) {
+         ASSERTED const bool compat_ok =
+            hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+               &copy, region->bufferOffset, buffer->vk.size, &plan);
+         assert(compat_ok);
+      }
 
       const uint64_t base_src =
          hk_buffer_address_ro(buffer, region->bufferOffset);
@@ -10033,7 +10112,10 @@ hk_g17p_copy_compressed_buffer_to_image(
          base_dst + ail_get_layer_level_B(layout, plan.first_slice, level);
       struct hk_g17p_tiled_upload_key tiled_key;
       uint32_t tiled_groups[3];
-      if (plan.slice_count == 1 &&
+      /* Fast block-aligned tiled upload path stays untouched for spec-valid
+       * regions. Spec-invalid unaligned bufferOffset regions bypass it and
+       * fall through to the byte-safe libagx_copy_image kernel below. */
+      if (aligned_plan && plan.slice_count == 1 &&
           (plan.block_size_B == 8 || plan.block_size_B == 16) &&
           hk_g17p_tiled_upload_shape_raw(
              dev, true, &tile_config, plan.block_size_B, plan.base_x_el,
@@ -10122,31 +10204,29 @@ hk_g17p_copy_compressed_image_to_buffer(
 
    for (unsigned r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
-      const uint32_t level = region->imageSubresource.mipLevel;
+      const struct hk_g17p_buffer_to_image_copy copy =
+         hk_g17p_compressed_copy_desc(dev, image, info->srcImageLayout, region);
       struct hk_g17p_compressed_copy_plan plan;
       if (!hk_g17p_compressed_image_to_buffer_copy_plan(
-             &(const struct hk_g17p_buffer_to_image_copy){
-                .chip = dev->dev.chip,
-                .format = image->vk.format,
-                .layout = info->srcImageLayout,
-                .image_type = image->vk.image_type,
-                .samples = image->vk.samples,
-                .plane_count = image->plane_count,
-                .mip_levels = image->vk.mip_levels,
-                .array_layers = image->vk.array_layers,
-                .image_extent = image->vk.extent,
-                .aspect = region->imageSubresource.aspectMask,
-                .mip_level = level,
-                .base_array_layer =
-                   region->imageSubresource.baseArrayLayer,
-                .layer_count = region->imageSubresource.layerCount,
-                .image_offset = region->imageOffset,
-                .copy_extent = region->imageExtent,
-                .buffer_row_length = region->bufferRowLength,
-                .buffer_image_height = region->bufferImageHeight,
-             },
-             region->bufferOffset, buffer->vk.size, &plan))
+             &copy, region->bufferOffset, buffer->vk.size, &plan) &&
+          !hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+             &copy, region->bufferOffset, buffer->vk.size, &plan))
          return false;
+   }
+
+   for (unsigned r = 0; r < info->regionCount; ++r) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      const uint32_t level = region->imageSubresource.mipLevel;
+      const struct hk_g17p_buffer_to_image_copy copy =
+         hk_g17p_compressed_copy_desc(dev, image, info->srcImageLayout, region);
+      struct hk_g17p_compressed_copy_plan plan;
+      if (!hk_g17p_compressed_image_to_buffer_copy_plan(
+             &copy, region->bufferOffset, buffer->vk.size, &plan)) {
+         ASSERTED const bool compat_ok =
+            hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+               &copy, region->bufferOffset, buffer->vk.size, &plan);
+         assert(compat_ok);
+      }
 
       const uint64_t base_src = hk_image_base_address(image, 0);
       const uint64_t base_dst =
@@ -10173,6 +10253,193 @@ hk_g17p_copy_compressed_image_to_buffer(
          .blocksize_B = plan.block_size_B,
          .dest_tiled = false,
          .src_tiled = true,
+      };
+
+      const uint32_t max_groups_z =
+         dev->vk.physical->properties.maxComputeWorkGroupCount[2];
+      if (plan.slice_count > 1 && plan.slice_count <= max_groups_z) {
+         struct libagx_copy_image_args args = args_template;
+         args.dest = base_dst;
+         args.src = base_src +
+                    ail_get_layer_level_B(layout, plan.first_slice, level);
+         args.slice_count = plan.slice_count;
+         args.dest_slice_stride_B = plan.buffer_slice_stride_B;
+         args.src_slice_stride_B = layout->layer_stride_B;
+         hk_dispatch_raw_image_copy(cmd, args);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return true;
+         continue;
+      }
+
+      for (uint32_t slice = 0; slice < plan.slice_count; ++slice) {
+         const uint32_t src_slice = plan.first_slice + slice;
+         struct libagx_copy_image_args args = args_template;
+         args.dest = base_dst + slice * plan.buffer_slice_stride_B;
+         args.src = base_src + ail_get_layer_level_B(layout, src_slice, level);
+
+         hk_dispatch_raw_image_copy(cmd, args);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return true;
+      }
+   }
+
+   return true;
+}
+
+/* Bounded app-compatibility fallback for spec-invalid element-unaligned
+ * uncompressed image-to-buffer readbacks on AGX3 non-compressed AIL layouts.
+ * Spec-valid aligned readbacks return false with *rejected_out = false so the
+ * existing aligned hk_meta_copy_image_to_buffer2 path stays untouched. */
+static bool
+hk_g17p_copy_uncompressed_image_to_buffer_unaligned_compat(
+   struct hk_cmd_buffer *cmd, struct hk_image *image,
+   const VkCopyImageToBufferInfo2 *info, bool *rejected_out)
+{
+   *rejected_out = false;
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0)
+      return false;
+
+   VK_FROM_HANDLE(hk_buffer, buffer, info->dstBuffer);
+
+   /* Detect any spec-invalid unaligned bufferOffset across all regions before
+    * filtering out compressed layouts, non-uploadable aspects (e.g. depth), or
+    * unsupported srcImageLayout so unsupported unaligned readbacks fail closed
+    * instead of falling through to hk_meta_copy_image_to_buffer2(). */
+   bool has_unaligned = false;
+   for (uint32_t r = 0; r < info->regionCount; ++r) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      const VkFormat plane_vk_format =
+         hk_g17p_copy_buffer_to_image_region_format(
+            image, region->imageSubresource.aspectMask);
+      if (plane_vk_format == VK_FORMAT_UNDEFINED)
+         continue;
+      const uint32_t block_B = vk_format_get_blocksize(plane_vk_format);
+      if (block_B > 1 && (region->bufferOffset % block_B) != 0) {
+         has_unaligned = true;
+         break;
+      }
+   }
+   if (!has_unaligned)
+      return false;
+
+   if (!hk_g17p_transfer_src_layout_supported(info->srcImageLayout)) {
+      *rejected_out = true;
+      return false;
+   }
+
+   for (uint32_t r = 0; r < info->regionCount; ++r) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      uint8_t plane;
+      VkFormat format;
+      if (!hk_g17p_buffer_upload_plane(
+             image, region->imageSubresource.aspectMask, &plane, &format)) {
+         *rejected_out = true;
+         return false;
+      }
+      const struct ail_layout *layout = &image->planes[plane].layout;
+      if ((layout->tiling != AIL_TILING_GPU &&
+           layout->tiling != AIL_TILING_LINEAR) ||
+          layout->compressed ||
+          (layout->tiling == AIL_TILING_LINEAR && image->vk.mip_levels != 1)) {
+         *rejected_out = true;
+         return false;
+      }
+      const struct hk_g17p_buffer_to_image_copy copy = {
+         .chip = dev->dev.chip,
+         .plane_format_renderable = true,
+         .format = format,
+         .layout = info->srcImageLayout,
+         .image_type = image->vk.image_type,
+         .samples = image->vk.samples,
+         .plane_count = 1,
+         .mip_levels = image->vk.mip_levels,
+         .array_layers = image->vk.array_layers,
+         .image_extent = {layout->width_px, layout->height_px,
+                          image->vk.extent.depth},
+         .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mip_level = region->imageSubresource.mipLevel,
+         .base_array_layer = region->imageSubresource.baseArrayLayer,
+         .layer_count = region->imageSubresource.layerCount,
+         .image_offset = region->imageOffset,
+         .copy_extent = region->imageExtent,
+         .buffer_row_length = region->bufferRowLength,
+         .buffer_image_height = region->bufferImageHeight,
+      };
+      struct hk_g17p_uncompressed_copy_plan plan;
+      if (!hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
+             &copy, region->bufferOffset, buffer->vk.size, &plan)) {
+         *rejected_out = true;
+         return false;
+      }
+   }
+
+   for (uint32_t r = 0; r < info->regionCount; ++r) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      uint8_t plane;
+      VkFormat format;
+      ASSERTED const bool plane_ok = hk_g17p_buffer_upload_plane(
+         image, region->imageSubresource.aspectMask, &plane, &format);
+      assert(plane_ok);
+
+      const struct ail_layout *layout = &image->planes[plane].layout;
+      const uint32_t level = region->imageSubresource.mipLevel;
+      const bool src_tiled = layout->tiling == AIL_TILING_GPU;
+      const struct hk_g17p_buffer_to_image_copy copy = {
+         .chip = dev->dev.chip,
+         .plane_format_renderable = true,
+         .format = format,
+         .layout = info->srcImageLayout,
+         .image_type = image->vk.image_type,
+         .samples = image->vk.samples,
+         .plane_count = 1,
+         .mip_levels = image->vk.mip_levels,
+         .array_layers = image->vk.array_layers,
+         .image_extent = {layout->width_px, layout->height_px,
+                          image->vk.extent.depth},
+         .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mip_level = level,
+         .base_array_layer = region->imageSubresource.baseArrayLayer,
+         .layer_count = region->imageSubresource.layerCount,
+         .image_offset = region->imageOffset,
+         .copy_extent = region->imageExtent,
+         .buffer_row_length = region->bufferRowLength,
+         .buffer_image_height = region->bufferImageHeight,
+      };
+      struct hk_g17p_uncompressed_copy_plan plan;
+      ASSERTED const bool planned =
+         hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
+            &copy, region->bufferOffset, buffer->vk.size, &plan);
+      assert(planned);
+
+      struct hk_g17p_tile_address_config tile_config = {0};
+      if (src_tiled) {
+         const struct ail_tile tile = layout->tilesize_el[level];
+         if (!hk_g17p_tile_address_config_init(
+                layout->stride_el[level], tile.width_el, tile.height_el,
+                &tile_config)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+            return true;
+         }
+      }
+
+      const uint64_t base_src = hk_image_base_address(image, plane);
+      const uint64_t base_dst =
+         hk_buffer_address_rw(buffer, region->bufferOffset);
+      const struct libagx_copy_image_args args_template = {
+         .width_el = plan.width_el,
+         .height_el = plan.height_el,
+         .src_x_el = plan.base_x_el,
+         .src_y_el = plan.base_y_el,
+         .dest_pitch_B = plan.buffer_row_stride_B,
+         .src_pitch_B =
+            src_tiled ? 0 : ail_get_linear_stride_B(layout, level),
+         .src_tiles_per_row = tile_config.tiles_per_row,
+         .src_tile_width_log2 = tile_config.tile_width_log2,
+         .src_tile_height_log2 = tile_config.tile_height_log2,
+         .blocksize_B = plan.block_size_B,
+         .dest_tiled = false,
+         .src_tiled = src_tiled,
       };
 
       const uint32_t max_groups_z =
@@ -12892,6 +13159,8 @@ hk_m5_copy_compressed_r11_buffer_to_image(struct hk_cmd_buffer *cmd,
          hk_g17p_buffer_upload_desc(dev, image, info, region, 0, format);
       struct hk_g17p_uncompressed_copy_plan plan;
       if (!hk_g17p_uncompressed_buffer_to_image_copy_plan(
+             &copy, region->bufferOffset, buffer->vk.size, &plan) &&
+          !hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
              &copy, region->bufferOffset, buffer->vk.size, &plan))
          return false;
    }
@@ -12914,8 +13183,11 @@ hk_m5_copy_compressed_r11_buffer_to_image(struct hk_cmd_buffer *cmd,
          hk_g17p_buffer_upload_desc(dev, image, info, region, 0,
                                     image->vk.format);
       struct hk_g17p_uncompressed_copy_plan plan;
-      ASSERTED const bool ok = hk_g17p_uncompressed_buffer_to_image_copy_plan(
-         &copy, region->bufferOffset, buffer->vk.size, &plan);
+      ASSERTED const bool ok =
+         hk_g17p_uncompressed_buffer_to_image_copy_plan(
+            &copy, region->bufferOffset, buffer->vk.size, &plan) ||
+         hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+            &copy, region->bufferOffset, buffer->vk.size, &plan);
       assert(ok);
 
       if (ail_is_level_logically_compressed(layout, level)) {
@@ -13704,6 +13976,14 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
          cmd->state.xfer_upload_recording = was_xfer_upload;
          return;
       }
+      /* No downstream path (compressed upload or generic vk_meta) can safely
+       * execute an unaligned bufferOffset; fail closed before splitting so
+       * multi-region OOB or unsupported unaligned uploads emit zero commands. */
+      if (hk_g17p_copy_buffer_to_image_has_unaligned_region(
+             dst_image, pCopyBufferToImageInfo)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
       /* The raw path takes all regions or none. A depth/stencil upload
        * whose depth plane is compressed mixes a graphics-only region with a
        * raw stencil region, so route each region on its own. */
@@ -13869,8 +14149,17 @@ hk_xfer_copyimagetobuffer2(VkCommandBuffer commandBuffer,
                  cmd, src_image, pCopyImageToBufferInfo)) {
       /* Handled read-only and bit-exact via hybrid metadata/raw-body copy. */
    } else {
-      hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta,
-                                    pCopyImageToBufferInfo);
+      bool unaligned_rejected = false;
+      if (hk_g17p_copy_uncompressed_image_to_buffer_unaligned_compat(
+             cmd, src_image, pCopyImageToBufferInfo, &unaligned_rejected)) {
+         /* Bounded app-compatibility fallback for spec-invalid unaligned
+          * bufferOffset readbacks via byte-safe libagx_copy_image. */
+      } else if (unaligned_rejected) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      } else {
+         hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta,
+                                       pCopyImageToBufferInfo);
+      }
    }
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }

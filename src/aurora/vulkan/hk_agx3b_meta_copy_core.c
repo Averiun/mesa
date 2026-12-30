@@ -214,7 +214,8 @@ static bool
 hk_g17p_compressed_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
-   bool image_is_source, struct hk_g17p_compressed_copy_plan *plan)
+   bool image_is_source, bool allow_unaligned_buffer_offset,
+   struct hk_g17p_compressed_copy_plan *plan)
 {
    if (plan)
       memset(plan, 0, sizeof(*plan));
@@ -304,7 +305,7 @@ hk_g17p_compressed_copy_plan(
        (copy->buffer_image_height &&
         (copy->buffer_image_height < height ||
          copy->buffer_image_height % block_h)) ||
-       buffer_offset % block_B)
+       (!allow_unaligned_buffer_offset && (buffer_offset % block_B)))
       return false;
 
    const uint32_t row_px =
@@ -361,7 +362,17 @@ hk_g17p_compressed_buffer_to_image_copy_plan(
    struct hk_g17p_compressed_copy_plan *plan)
 {
    return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
-                                       false, plan);
+                                       false, false, plan);
+}
+
+bool
+hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan)
+{
+   return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
+                                       false, true, plan);
 }
 
 bool
@@ -371,7 +382,17 @@ hk_g17p_compressed_image_to_buffer_copy_plan(
    struct hk_g17p_compressed_copy_plan *plan)
 {
    return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
-                                       true, plan);
+                                       true, false, plan);
+}
+
+bool
+hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan)
+{
+   return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
+                                       true, true, plan);
 }
 
 static bool
@@ -397,10 +418,11 @@ hk_g17p_uncompressed_upload_format(VkFormat format)
            block_B == 16);
 }
 
-bool
-hk_g17p_uncompressed_buffer_to_image_copy_plan(
+static bool
+hk_g17p_uncompressed_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   bool image_is_source, bool allow_unaligned_buffer_offset,
    struct hk_g17p_uncompressed_copy_plan *plan)
 {
    if (plan)
@@ -411,14 +433,22 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
         copy->image_type != VK_IMAGE_TYPE_2D &&
         copy->image_type != VK_IMAGE_TYPE_3D) ||
        copy->plane_count != 1 ||
-       copy->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
-       !hk_g17p_buffer_to_image_copy_supported(copy))
+       copy->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
+      return false;
+
+   struct hk_g17p_buffer_to_image_copy validated = *copy;
+   if (image_is_source) {
+      if (!hk_g17p_transfer_src_layout_supported(copy->layout))
+         return false;
+      validated.layout = VK_IMAGE_LAYOUT_GENERAL;
+   }
+   if (!hk_g17p_buffer_to_image_copy_supported(&validated))
       return false;
 
    const uint32_t block_B = vk_format_get_blocksize(copy->format);
    if ((block_B != 1 && block_B != 2 && block_B != 4 && block_B != 8 &&
         block_B != 16) ||
-       buffer_offset % block_B)
+       (!allow_unaligned_buffer_offset && (buffer_offset % block_B)))
       return false;
 
    const uint32_t width = copy->copy_extent.width;
@@ -489,6 +519,36 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
       .buffer_span_B = span,
    };
    return true;
+}
+
+bool
+hk_g17p_uncompressed_buffer_to_image_copy_plan(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan)
+{
+   return hk_g17p_uncompressed_copy_plan(copy, buffer_offset, buffer_size,
+                                         false, false, plan);
+}
+
+bool
+hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan)
+{
+   return hk_g17p_uncompressed_copy_plan(copy, buffer_offset, buffer_size,
+                                         false, true, plan);
+}
+
+bool
+hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan)
+{
+   return hk_g17p_uncompressed_copy_plan(copy, buffer_offset, buffer_size,
+                                         true, true, plan);
 }
 
 bool

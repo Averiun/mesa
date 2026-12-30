@@ -177,22 +177,65 @@ bool hk_g17p_buffer_to_image_copy_supported(
  * layer/slice coordinates. This is shared by BC, ETC2/EAC and ASTC LDR: only
  * their Vulkan block geometry differs. The returned byte span reaches the
  * final source byte read and therefore covers padding gaps between rows and
- * slices. */
+ * slices.
+ *
+ * Enforces Vulkan VUID-VkCopyBufferToImageInfo2-dstImage-07975
+ * (buffer_offset must be a multiple of the texel block size). */
 bool hk_g17p_compressed_buffer_to_image_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
    struct hk_g17p_compressed_copy_plan *plan);
 
-/* Resolve the same block geometry for a raw compressed image readback. */
+/* Bounded app-compatibility fallback for spec-invalid block-unaligned
+ * bufferOffset values (violating VUID-VkCopyBufferToImageInfo2-dstImage-07975,
+ * e.g. stock RTX Remix / HL2 RTX streaming .rtex.dds staging buffers with a
+ * 148-byte DDS+DX10 header). Keeps all extent, mip, layer, row/height stride,
+ * overflow, and buffer-size bounds checks intact; callers must route
+ * unaligned offsets exclusively to a byte-safe raw copy path. */
+bool hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan);
+
+/* Resolve the same block geometry for a raw compressed image readback.
+ * Enforces VUID-VkCopyImageToBufferInfo2-srcImage-07975 (buffer_offset must
+ * be a multiple of the texel block size). */
 bool hk_g17p_compressed_image_to_buffer_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
    struct hk_g17p_compressed_copy_plan *plan);
 
-/* Resolve an R8/RGBA8/BGRA8 upload into one raw compute copy per 2D array
- * layer.  The returned byte span includes row and layer padding and is checked
- * against the source buffer before any command is emitted. */
+/* Bounded app-compatibility fallback for spec-invalid block-unaligned
+ * compressed image-to-buffer readbacks; callers must route unaligned offsets
+ * exclusively to a byte-safe raw copy path. */
+bool hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan);
+
+/* Resolve an uncompressed power-of-two color upload into raw compute copy
+ * geometry. The returned byte span includes row and layer padding and is
+ * checked against the source buffer before any command is emitted. Enforces
+ * VUID-VkCopyBufferToImageInfo2-dstImage-07975 (buffer_offset must be a
+ * multiple of the texel block size). */
 bool hk_g17p_uncompressed_buffer_to_image_copy_plan(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan);
+
+/* Bounded app-compatibility fallback for spec-invalid element-unaligned
+ * uncompressed buffer-to-image uploads. Keeps all extent, mip, layer,
+ * row/height stride, overflow, and buffer-size bounds checks intact; callers
+ * must bypass aligned-only tiled upload / storage-PBE fast paths and route
+ * unaligned offsets exclusively to the byte-safe raw copy kernel. */
+bool hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan);
+
+/* Bounded app-compatibility fallback for spec-invalid element-unaligned
+ * uncompressed image-to-buffer readbacks on non-compressed AIL layouts. */
+bool hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
    struct hk_g17p_uncompressed_copy_plan *plan);
