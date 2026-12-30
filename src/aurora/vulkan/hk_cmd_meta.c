@@ -10297,26 +10297,24 @@ hk_g17p_copy_uncompressed_image_to_buffer_unaligned_compat(
 {
    *rejected_out = false;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0 ||
-       !hk_g17p_transfer_src_layout_supported(info->srcImageLayout))
+   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0)
       return false;
 
    VK_FROM_HANDLE(hk_buffer, buffer, info->dstBuffer);
 
+   /* Detect any spec-invalid unaligned bufferOffset across all regions before
+    * filtering out compressed layouts, non-uploadable aspects (e.g. depth), or
+    * unsupported srcImageLayout so unsupported unaligned readbacks fail closed
+    * instead of falling through to hk_meta_copy_image_to_buffer2(). */
    bool has_unaligned = false;
    for (uint32_t r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
-      uint8_t plane;
-      VkFormat format;
-      if (!hk_g17p_buffer_upload_plane(
-             image, region->imageSubresource.aspectMask, &plane, &format))
+      const VkFormat plane_vk_format =
+         hk_g17p_copy_buffer_to_image_region_format(
+            image, region->imageSubresource.aspectMask);
+      if (plane_vk_format == VK_FORMAT_UNDEFINED)
          continue;
-      const struct ail_layout *layout = &image->planes[plane].layout;
-      if ((layout->tiling != AIL_TILING_GPU &&
-           layout->tiling != AIL_TILING_LINEAR) ||
-          layout->compressed)
-         continue;
-      const uint32_t block_B = vk_format_get_blocksize(format);
+      const uint32_t block_B = vk_format_get_blocksize(plane_vk_format);
       if (block_B > 1 && (region->bufferOffset % block_B) != 0) {
          has_unaligned = true;
          break;
@@ -10324,6 +10322,11 @@ hk_g17p_copy_uncompressed_image_to_buffer_unaligned_compat(
    }
    if (!has_unaligned)
       return false;
+
+   if (!hk_g17p_transfer_src_layout_supported(info->srcImageLayout)) {
+      *rejected_out = true;
+      return false;
+   }
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];

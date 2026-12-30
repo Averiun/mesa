@@ -3702,7 +3702,8 @@ test_agx3_unaligned_buffer_offset_compat(enum agx_chip chip)
          .arrayLayers = 1,
          .samples = VK_SAMPLE_COUNT_1_BIT,
          .tiling = VK_IMAGE_TILING_OPTIMAL,
-         .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
       };
       VkImage img_h = VK_NULL_HANDLE;
@@ -3760,7 +3761,117 @@ test_agx3_unaligned_buffer_offset_compat(enum agx_chip chip)
       assert(agx2_compute_dispatches == 1);
       assert(vk_meta_copy_buf2img_gfx_calls == 0);
 
+      /* Mirroring the upload gate: Gen10 losslessly-compressed RGBA8 readbacks
+       * with unaligned bufferOffset must fail closed with zero dispatches
+       * instead of falling through to hk_meta_copy_image_to_buffer2. */
+      for (uint64_t off = 1; off <= 3; ++off) {
+         const VkBufferImageCopy2 reg = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = off,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { 64, 64, 1 },
+         };
+         const VkCopyImageToBufferInfo2 i2b = {
+            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+            .srcImage = img_h,
+            .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .dstBuffer = hk_buffer_to_handle(&dst_buf),
+            .regionCount = 1,
+            .pRegions = &reg,
+         };
+         reset_counters();
+         free(cmd->tiled_upload_regions);
+         free(cmd->tiled_upload_attach);
+         init_cmd(cmd, pool, dev);
+         hk_CmdCopyImageToBuffer2(hk_cmd_buffer_to_handle(cmd), &i2b);
+         assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+         assert(agx2_compute_dispatches == 0);
+         assert(compute_dispatch_count == 0);
+         assert(copy_image_dispatches == 0);
+      }
+
+      /* Unsupported srcImageLayout with unaligned bufferOffset must also fail
+       * closed instead of falling through to hk_meta_copy_image_to_buffer2. */
+      {
+         const VkBufferImageCopy2 reg = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = 1,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { 64, 64, 1 },
+         };
+         const VkCopyImageToBufferInfo2 i2b_bad_layout = {
+            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+            .srcImage = img_h,
+            .srcImageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .dstBuffer = hk_buffer_to_handle(&dst_buf),
+            .regionCount = 1,
+            .pRegions = &reg,
+         };
+         reset_counters();
+         free(cmd->tiled_upload_regions);
+         free(cmd->tiled_upload_attach);
+         init_cmd(cmd, pool, dev);
+         hk_CmdCopyImageToBuffer2(hk_cmd_buffer_to_handle(cmd), &i2b_bad_layout);
+         assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+         assert(agx2_compute_dispatches == 0);
+         assert(compute_dispatch_count == 0);
+         assert(copy_image_dispatches == 0);
+      }
+
       hk_DestroyImage(device, img_h, NULL);
+
+      /* Gen10 losslessly-compressed B10G11R11 and depth (D32_SFLOAT) readbacks
+       * with unaligned bufferOffset must also fail closed with zero dispatches. */
+      const struct {
+         VkFormat format;
+         VkImageUsageFlags usage;
+         VkImageAspectFlags aspect;
+      } extra_reject[] = {
+         { VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+           VK_IMAGE_ASPECT_COLOR_BIT },
+         { VK_FORMAT_D32_SFLOAT,
+           VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+           VK_IMAGE_ASPECT_DEPTH_BIT },
+      };
+      for (unsigned e = 0; e < ARRAY_SIZE(extra_reject); ++e) {
+         VkImageCreateInfo eci = ci;
+         eci.format = extra_reject[e].format;
+         eci.usage = extra_reject[e].usage;
+         VkImage eimg_h = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &eci, NULL, &eimg_h) == VK_SUCCESS);
+         struct hk_image *eimg = hk_image_from_handle(eimg_h);
+         eimg->planes[0].addr = 0x20000000ull;
+
+         for (uint64_t off = 1; off <= 3; ++off) {
+            const VkBufferImageCopy2 reg = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+               .bufferOffset = off,
+               .imageSubresource = { extra_reject[e].aspect, 0, 0, 1 },
+               .imageExtent = { 64, 64, 1 },
+            };
+            const VkCopyImageToBufferInfo2 i2b = {
+               .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+               .srcImage = eimg_h,
+               .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               .dstBuffer = hk_buffer_to_handle(&dst_buf),
+               .regionCount = 1,
+               .pRegions = &reg,
+            };
+            reset_counters();
+            free(cmd->tiled_upload_regions);
+            free(cmd->tiled_upload_attach);
+            init_cmd(cmd, pool, dev);
+            hk_CmdCopyImageToBuffer2(hk_cmd_buffer_to_handle(cmd), &i2b);
+            assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+            assert(agx2_compute_dispatches == 0);
+            assert(compute_dispatch_count == 0);
+            assert(copy_image_dispatches == 0);
+         }
+         hk_DestroyImage(device, eimg_h, NULL);
+      }
    }
 
    free(cmd->tiled_upload_regions);
