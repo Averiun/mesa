@@ -16707,6 +16707,10 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
       NIR_PASS(_, nir, nir_opt_cse);
    }
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
+   bool cmat_f16_chain = false;
+   NIR_PASS(cmat_f16_chain, nir, agx_nir_opt_cmat_f16_accum_chain);
+   if (cmat_f16_chain)
+      NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
 

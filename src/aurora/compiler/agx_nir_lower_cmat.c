@@ -2259,9 +2259,10 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       }
       /* f32matmad8x8 and the 16x16 GEMM accumulate in f32: a narrower
        * accumulator is widened into them and the result rounded back once
-       * per product. The rounding is the accumulator's type, so keep it
-       * exact: fast-math folding of f2f32(f2f16(x)) to x would carry f32
-       * accumulators of twice the registers from one product to the next. */
+       * per product. Keep the conversion exact during lowering so generic
+       * algebraic folding does not carry wider f32 accumulators across loops
+       * or multiple live tiles; agx_nir_opt_cmat_f16_accum_chain() selectively
+       * folds strictly consecutive single-consumer 16x16 chains within a block. */
       b->fp_math_ctrl = nir_fp_exact;
       /* AGX2's simd_matrix_fmadd16 and AGX3B's f16matmad8x8 take an f16
        * accumulator as it is */
@@ -6138,4 +6139,129 @@ agx_nir_lower_cmat_dimensions(nir_shader *nir, unsigned *sg_m, unsigned *sg_n,
    }
    util_dynarray_fini(&exchanges);
    return wg || split;
+}
+
+static bool
+def_only_used_by(nir_def *def, nir_instr *const *allowed, unsigned count)
+{
+   nir_foreach_use_including_if(u, def) {
+      if (nir_src_is_if(u))
+         return false;
+      nir_instr *ui = nir_src_use_instr(u);
+      bool matched = false;
+      for (unsigned i = 0; i < count; ++i) {
+         if (ui == allowed[i]) {
+            matched = true;
+            break;
+         }
+      }
+      if (!matched)
+         return false;
+   }
+   return true;
+}
+
+/* Fold consecutive same-block 16x16 floating-point GEMM chains whose f16
+ * accumulator was narrowed to f16 and immediately widened back to f32 for the
+ * very next cmat_muladd_agx. Requiring no intervening cmat_muladd_agx or
+ * barrier and single-chain ownership guarantees the live f32 accumulator count
+ * never increases, while eliminating 16 f32<->f16 conversion instructions per
+ * K-step (e.g. FlashAttention P*V accumulation chains). */
+bool
+agx_nir_opt_cmat_f16_accum_chain(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         nir_intrinsic_instr *last_muladd = NULL;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_barrier) {
+               last_muladd = NULL;
+               continue;
+            }
+            if (intr->intrinsic != nir_intrinsic_cmat_muladd_agx)
+               continue;
+
+            nir_intrinsic_instr *prev = last_muladd;
+            last_muladd = intr;
+
+            if (!prev || intr->def.bit_size != 32 ||
+                intr->def.num_components != 8 || prev->def.bit_size != 32 ||
+                prev->def.num_components != 8)
+               continue;
+
+            const nir_alu_type ta = nir_intrinsic_src_type(intr);
+            const nir_alu_type prev_ta = nir_intrinsic_src_type(prev);
+            if (ta == nir_type_int8 || ta == nir_type_uint8 ||
+                prev_ta == nir_type_int8 || prev_ta == nir_type_uint8)
+               continue;
+
+            nir_def *c_def = intr->src[2].ssa;
+            nir_def *mid_defs[8] = {0};
+            nir_instr *widen_instrs[8] = {0};
+            bool ok = true;
+
+            for (unsigned k = 0; k < 8; ++k) {
+               nir_scalar w = nir_scalar_resolved(c_def, k);
+               if (!nir_scalar_is_alu(w) ||
+                   nir_scalar_alu_op(w) != nir_op_f2f32) {
+                  ok = false;
+                  break;
+               }
+               nir_scalar h = nir_scalar_chase_alu_src(w, 0);
+               if (!nir_scalar_is_alu(h) || h.def->bit_size != 16) {
+                  ok = false;
+                  break;
+               }
+               nir_op hop = nir_scalar_alu_op(h);
+               if (hop != nir_op_f2f16 && hop != nir_op_f2f16_rtne &&
+                   hop != nir_op_f2f16_rtz) {
+                  ok = false;
+                  break;
+               }
+               nir_scalar p = nir_scalar_chase_alu_src(h, 0);
+               if (p.def != &prev->def || p.comp != k) {
+                  ok = false;
+                  break;
+               }
+               mid_defs[k] = h.def;
+               widen_instrs[k] = nir_def_instr(w.def);
+            }
+            if (!ok)
+               continue;
+
+            nir_instr *c_instr = nir_def_instr(c_def);
+            nir_instr *intr_ptr = &intr->instr;
+            if (!def_only_used_by(c_def, &intr_ptr, 1))
+               continue;
+
+            for (unsigned k = 0; k < 8 && ok; ++k) {
+               if (!def_only_used_by(mid_defs[k], widen_instrs, 8))
+                  ok = false;
+               nir_def *w_def = nir_instr_def(widen_instrs[k]);
+               if (w_def != c_def && !def_only_used_by(w_def, &c_instr, 1))
+                  ok = false;
+            }
+            if (!ok)
+               continue;
+
+            nir_src_rewrite(&intr->src[2], &prev->def);
+            impl_progress = true;
+         }
+      }
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+   return progress;
 }
