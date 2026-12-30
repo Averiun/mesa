@@ -1510,7 +1510,7 @@ hk_get_device_properties(const struct agx_device *dev,
           hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) ?
             HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
-      .shaderGroupBaseAlignment = 64,
+      .shaderGroupBaseAlignment = HK_MIN_SBT_ALIGNMENT,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
       .maxRayDispatchInvocationCount = 1u << 30,
       .shaderGroupHandleAlignment = 32,

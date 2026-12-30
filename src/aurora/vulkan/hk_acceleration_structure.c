@@ -482,6 +482,17 @@ hk_gen1_as_bound_va(const struct vk_acceleration_structure *as)
 #define HK_GEN1_AS_PAGE_SLOTS (HK_GEN1_AS_WINDOW_PAGE / LIBAGX_GEN1_AS_SLOT_BYTES)
 #define HK_GEN1_AS_REACH ((UINT64_C(1) << 32) * LIBAGX_GEN1_AS_SLOT_BYTES)
 
+static_assert(HK_MIN_AS_STORAGE_ALIGNMENT % LIBAGX_GEN1_AS_SLOT_BYTES == 0,
+              "AS storage alignment must be a multiple of the Gen1 AS slot size");
+
+static inline uint32_t
+hk_gen1_as_slot_delta(uint64_t address, uint64_t base)
+{
+   assert(address >= base);
+   assert((address - base) % LIBAGX_GEN1_AS_SLOT_BYTES == 0);
+   return (uint32_t)((address - base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+}
+
 /* A one-child internal node whose box covers [-2^126, 2^126] on each axis:
  * base -2^126 (upper half 0xfe80), exponent 254 (a 2^127 grid), child cells
  * 0..1, in the encoding agx3_leaf.comp uses for internal nodes. */
@@ -597,6 +608,11 @@ hk_gen1_as_window_assign(struct hk_device *dev, struct hk_gen1_as_slot *slot,
 {
    if (!address || !(address % HK_GEN1_AS_WINDOW_PAGE))
       return address;
+   /* Child slot references in trampolines and BVH nodes are 64-byte slot
+    * offsets from a 16 KiB-aligned base; fail closed rather than silently
+    * truncating a misaligned VA back into a corrupt root slot. */
+   if (address % LIBAGX_GEN1_AS_SLOT_BYTES)
+      return 0;
    const uint32_t count = util_dynarray_num_elements(&dev->gen1_as_windows,
                                                      struct hk_gen1_as_window);
    for (uint32_t k = 0; k <= count; ++k) {
@@ -616,7 +632,7 @@ hk_gen1_as_window_assign(struct hk_device *dev, struct hk_gen1_as_slot *slot,
       uint8_t *trampolines = agx_bo_map(window->trampolines);
       hk_gen1_as_forward_node(
          (uint32_t *)(trampolines + j * LIBAGX_GEN1_AS_SLOT_BYTES),
-         (uint32_t)((address - base) / LIBAGX_GEN1_AS_SLOT_BYTES));
+         hk_gen1_as_slot_delta(address, base));
       util_post_flush_fence();
       slot->window = index;
       slot->window_base = j;
@@ -671,7 +687,7 @@ hk_gen1_as_slot_bias(struct hk_device *dev, struct vk_acceleration_structure *as
          hk_gen1_as_id_to_index((uint32_t)(uintptr_t)entry->data));
       const uint64_t address = hk_gen1_as_bound_va(as);
       if (slot->base && address >= slot->base)
-         bias = (uint32_t)((address - slot->base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+         bias = hk_gen1_as_slot_delta(address, slot->base);
    }
    simple_mtx_unlock(&dev->gen1_as_lock);
    return bias;
@@ -2495,8 +2511,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                   hk_gen1_as_id_to_index(resource_id));
                const uint64_t address = hk_gen1_as_bound_va(dst);
                if (slot->base && address >= slot->base)
-                  slot_bias =
-                     (uint32_t)((address - slot->base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+                  slot_bias = hk_gen1_as_slot_delta(address, slot->base);
             }
          }
          if (!metadata) {
@@ -3055,7 +3070,7 @@ hk_gen1_refit_resolve_items(struct hk_cmd_buffer *cmd, struct hk_device *dev,
       const uint64_t address = hk_gen1_as_bound_va(dst);
       uint32_t bias = 0;
       if (slot->base && address >= slot->base)
-         bias = (uint32_t)((address - slot->base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+         bias = hk_gen1_as_slot_delta(address, slot->base);
       items[i] = (struct hk_gen1_refit_item){
          .dst_id = dst_id,
          .slot_bias = bias,
