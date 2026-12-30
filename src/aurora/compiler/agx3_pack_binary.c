@@ -3086,8 +3086,12 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
             return false;
          wait_mask = 0;
       } else {
-         uint16_t retire = bank_retire | wait_mask;
-         if (!agx3_cached_array_waits(emission, enc, I, &retire))
+         /* A direct X cannot carry the wait. Only a fetch with its level in a
+          * register gets here with one, so carry the whole mask on the level:
+          * the fetch's own wait covers every pending write of it. */
+         if (!agx3_src_is_register(I->src[1]) ||
+             !agx3_retire_wait_on(emission, enc, I->src[1],
+                                  bank_retire | wait_mask))
             return false;
          wait_mask = 0;
       }

@@ -9860,6 +9860,69 @@ TEST_F(AGX3PackBinary, M5FetchRetiresTheBankReadItTakesBeforeStaging)
    }
 }
 
+/* B takes A's operand bank with x and y staged straight from an immediate or a
+ * uniform and its level in a register, as texelFetch(t, ivec2(0, 0), i) in a
+ * loop does. No coordinate register can carry the wait for A then, so the level
+ * does, for A and for a load that still writes the level. Without the wait B
+ * overwrites the coordinates A is still reading. */
+TEST_F(AGX3PackBinary, M5DirectCoordFetchRetiresTheBankReadItTakes)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   for (unsigned variant = 0; variant < 8; ++variant) {
+      const bool uniform = variant & 1;
+      const bool load_level = variant & 2;
+      const bool half_level = variant & 4;
+      SCOPED_TRACE(variant);
+      agx_builder *b = builder(enc);
+      key.dev.chip = AGX_CHIP_G17S;
+      key.dev.emit_agx3d = false;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 127;
+      const agx_index level =
+         agx_register(12, half_level ? AGX_SIZE_16 : AGX_SIZE_32);
+      m5_plain_fetch(b, 32, 8, 10, 16);
+      if (load_level)
+         agx_device_load_to(b, level, agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(0),
+                            half_level ? AGX_FORMAT_I16 : AGX_FORMAT_I32, 1, 0,
+                            false);
+      agx_instr *B = m5_plain_fetch(b, 40, 8, 10, 20);
+      for (unsigned s : {0u, 6u}) {
+         B->src[s] =
+            uniform ? agx_uniform(24 + s, AGX_SIZE_32) : agx_immediate(0);
+         B->src[s].size = AGX_SIZE_32;
+      }
+      B->src[1] = level;
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_m5_tex_ops(code.data(), code.size());
+      ASSERT_EQ(ops.size(), 2u);
+      EXPECT_EQ(ops[1].coord, ops[0].coord);
+
+      const unsigned a_bit = 1u << (ops[0].slot - 1);
+      unsigned carriers = 0;
+      for (unsigned mask = 1; mask < 256; ++mask) {
+         if (!(mask & a_bit) || util_bitcount(mask) != 1u + load_level)
+            continue;
+         /* The halfword identity always waits for slot 8 too. */
+         uint8_t retire[AGX3_ALU_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(half_level
+                        ? agx3_alu_bit_imm(enc, AGX3_ALU_BOR, true, 12, 12, 0,
+                                           AGX3_ALU_HINT_NONE, mask | 1u << 7,
+                                           retire, &len)
+                        : agx3_alu_band_identity_wait(enc, 12, mask, retire,
+                                                      &len));
+         const auto first = code.begin() + ops[0].end;
+         const auto last = code.begin() + ops[1].end;
+         carriers += std::search(first, last, retire, retire + len) != last;
+      }
+      EXPECT_EQ(carriers, 1u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+   }
+}
+
 /* The same shape on AGX3B (G15S, G16G, G17P), which shares the bank
  * allocator and the repeated x COPY: A fetches one channel into r40 at
  * r8/r9, B fetches at A's result and a y loaded into r42 by an earlier load,
