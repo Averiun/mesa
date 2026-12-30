@@ -607,6 +607,104 @@ test_domain_tri(void)
    ralloc_free(ds);
 }
 
+/* The arithmetic that a value depends on, and how much of it is exact */
+static void
+count_arithmetic(nir_def *def, struct set *seen, unsigned *all, unsigned *exact);
+
+static bool
+count_source(nir_src *src, void *data)
+{
+   void **d = data;
+   count_arithmetic(src->ssa, d[0], d[1], d[2]);
+   return true;
+}
+
+static void
+count_arithmetic(nir_def *def, struct set *seen, unsigned *all, unsigned *exact)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (_mesa_set_search(seen, instr))
+      return;
+   _mesa_set_add(seen, instr);
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_fmul || alu->op == nir_op_fadd ||
+          alu->op == nir_op_ffma || alu->op == nir_op_ffma_weak) {
+         ++*all;
+         *exact += (alu->fp_math_ctrl & nir_fp_exact) == nir_fp_exact;
+      }
+   }
+   void *data[] = {seen, all, exact};
+   nir_foreach_src(instr, count_source, data);
+}
+
+/* A mesh that is drawn again with another shader must get the same depth, for
+ * a test against equal depth. So the compiler may not rearrange what a position
+ * is computed from, as it does by what else needs the parts. Here o1 needs one.
+ * It stays free to rearrange o2, which position has nothing to do with. */
+static void
+test_position_is_invariant(void)
+{
+   uint32_t code[] = {
+      0x00010040u, 0,
+      TOK_OP(SM5_OP_DCL_CONSTANT_BUFFER, 4, 0), TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 4,
+      TOK_OP(SM5_OP_DCL_INPUT, 3, 0), TOK_MASK(SM5_OPERAND_INPUT, 0xf, 1), 0,
+      TOK_OP(SM5_OP_DCL_OUTPUT_SIV, 4, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+         SM5_NAME_POSITION,
+      TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 1,
+      TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 2,
+      TOK_OP(SM5_OP_DCL_TEMPS, 2, 0), 1,
+      /* r0 = v0.y * c1; r0 = c0 * v0.x + r0; o1 = r0; o0 = r0 + c3 */
+      TOK_OP(SM5_OP_MUL, 8, 0), TOK_MASK(SM5_OPERAND_TEMP, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_INPUT, SWZ(1, 1, 1, 1), 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 1,
+      TOK_OP(SM5_OP_MAD, 10, 0), TOK_MASK(SM5_OPERAND_TEMP, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 0,
+         TOK_SWZ(SM5_OPERAND_INPUT, XXXX, 1), 0,
+         TOK_SWZ(SM5_OPERAND_TEMP, XYZW, 1), 0,
+      TOK_OP(SM5_OP_MOV, 5, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 1,
+         TOK_SWZ(SM5_OPERAND_TEMP, XYZW, 1), 0,
+      TOK_OP(SM5_OP_ADD, 8, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_TEMP, XYZW, 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 3,
+      TOK_OP(SM5_OP_ADD, 8, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 2,
+         TOK_SWZ(SM5_OPERAND_INPUT, XYZW, 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 2,
+      TOK_OP(SM5_OP_RET, 1, 0),
+   };
+   code[1] = ARRAY_SIZE(code);
+   nir_shader *vs = aurora_sm5_to_nir(code, code[1], NULL, 0, NULL, 0,
+                                      &agx_nir_options, NULL);
+   CHECK(vs != NULL);
+   nir_validate_shader(vs, "position");
+
+   unsigned all[2] = {0}, exact[2] = {0};
+   nir_foreach_block(block, nir_shader_get_entrypoint(vs)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_store_deref)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         const int slot = nir_intrinsic_get_var(store, 0)->data.location;
+         if (slot != VARYING_SLOT_POS && slot != VARYING_SLOT_VAR2)
+            continue;
+         const unsigned i = slot == VARYING_SLOT_VAR2;
+         struct set *seen = _mesa_pointer_set_create(NULL);
+         count_arithmetic(store->src[1].ssa, seen, &all[i], &exact[i]);
+         _mesa_set_destroy(seen, NULL);
+      }
+   }
+   if (!all[0] || exact[0] != all[0] || !all[1] || exact[1]) {
+      fprintf(stderr, "FAIL: %u of %u operations for the position are exact, "
+                      "%u of %u for another output\n",
+              exact[0], all[0], exact[1], all[1]);
+      exit(1);
+   }
+   ralloc_free(vs);
+   printf("PASS: positions are invariant\n");
+}
+
 static void
 test_geometry_emit_cut(void)
 {
@@ -732,6 +830,7 @@ main(void)
    test_hull_passthrough();
    test_domain_tri();
    test_geometry_emit_cut();
+   test_position_is_invariant();
    glsl_type_singleton_decref();
    printf("ALL SM5-TO-NIR + AGX G17G/G15S/G18G HOST TESTS PASSED!\n");
    return 0;
