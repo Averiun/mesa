@@ -1737,3 +1737,102 @@ TEST(OptAffineFP, NonAdditiveMulCancelPairFmaAndSquaredHorner)
       ralloc_free(b.shader);
    }
 }
+
+TEST(OptTrigIdentities, PairedRcpPostHoistOrderAndFpMathCtrl)
+{
+   /* 1. Post-hoist ordering: pairing cands[0] (r0) with cands[2] (r2) hoists
+    * an unvisited intermediate frcp candidate cands[1] (r1) because cands[2]
+    * depends on r1. Later pairing must not emit a use-before-def. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "paired_rcp_post_hoist");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x0 = nir_fclamp(&b, nir_load_global(&b, 1, 32, addr, .align_mul = 4),
+                               nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+      nir_def *x1 = nir_fclamp(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4), .align_mul = 4),
+                               nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+      nir_def *x2 = nir_fclamp(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 8), .align_mul = 4),
+                               nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+
+      /* r0 = frcp(x0) */
+      nir_def *r0 = nir_frcp(&b, x0);
+      /* Barrier op (load) keeps r1 from being paired with r0 directly. */
+      nir_def *ld = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 12), .align_mul = 4);
+      nir_def *k_in = nir_fclamp(&b, ld, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+      /* cands[1] = rk = frcp(k_in), cannot hoist above ld */
+      nir_def *rk = nir_frcp(&b, k_in);
+      /* cands[2] = rm = frcp(x1), pure */
+      nir_def *rm = nir_frcp(&b, x1);
+      /* cands[3] = rj = frcp(fadd(rm, 1.0)): pairing r0 with rj hoists rm above rk */
+      nir_def *j_in = nir_fadd_imm(&b, rm, 1.0f);
+      nir_def *rj = nir_frcp(&b, j_in);
+      /* Extra pure rcp so rk tries to pair with rm */
+      nir_def *extra = nir_frcp(&b, x2);
+
+      nir_def *sum = nir_fadd(&b, nir_fadd(&b, r0, rk),
+                              nir_fadd(&b, nir_fadd(&b, rm, rj), extra));
+      nir_store_global(&b, sum, addr, .align_mul = 4);
+
+      agx_nir_opt_trig_identities(b.shader, false);
+      nir_validate_shader(b.shader, "paired_rcp_post_hoist");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. fp_math_ctrl union: nir_fp_preserve_signed_zero on one frcp must be
+    * preserved on the paired replacement ops via bitwise OR. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "paired_rcp_fp_math_ctrl");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x0 = nir_fclamp(&b, nir_load_global(&b, 1, 32, addr, .align_mul = 4),
+                               nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+      nir_def *x1 = nir_fclamp(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4), .align_mul = 4),
+                               nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+      b.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *r0 = nir_frcp(&b, x0);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *r1 = nir_frcp(&b, x1);
+      nir_store_global(&b, nir_fadd(&b, r0, r1), addr, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "paired_rcp_fp_math_ctrl");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 1u);
+      bool found_rcp_with_sz = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_frcp) {
+                  found_rcp_with_sz =
+                     (nir_instr_as_alu(instr)->fp_math_ctrl &
+                      nir_fp_preserve_signed_zero) != 0;
+               }
+            }
+         }
+      }
+      EXPECT_TRUE(found_rcp_with_sz);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. nir_fp_no_reassoc prevents pairing. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "paired_rcp_no_reassoc");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x0 = nir_fclamp(&b, nir_load_global(&b, 1, 32, addr, .align_mul = 4),
+                               nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+      nir_def *x1 = nir_fclamp(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4), .align_mul = 4),
+                               nir_imm_float(&b, 1.0f), nir_imm_float(&b, 4.0f));
+      b.fp_math_ctrl = nir_fp_no_reassoc;
+      nir_def *r0 = nir_frcp(&b, x0);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *r1 = nir_frcp(&b, x1);
+      nir_store_global(&b, nir_fadd(&b, r0, r1), addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_trig_identities(b.shader, false));
+      nir_validate_shader(b.shader, "paired_rcp_no_reassoc");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 2u);
+      ralloc_free(b.shader);
+   }
+}

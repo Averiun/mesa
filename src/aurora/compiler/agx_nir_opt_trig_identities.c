@@ -1088,8 +1088,8 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
          if ((alu->op != nir_op_frcp && alu->op != nir_op_fdiv) ||
              alu->def.num_components != 1 || alu->def.bit_size != 32)
             continue;
-         if (alu->fp_math_ctrl &
-             (nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan))
+         if (alu->fp_math_ctrl & (nir_fp_exact | nir_fp_preserve_inf |
+                                  nir_fp_preserve_nan | nir_fp_no_reassoc))
             continue;
 
          nir_def *denom = div_entry_denom(alu);
@@ -1508,7 +1508,8 @@ decompose_unit_affine(nir_def *d, const struct fp_interval *ivs, unsigned n_ssa,
 
 static bool
 quarter_phases_exact_match(const struct quarter_phase *a,
-                           const struct quarter_phase *b)
+                           const struct quarter_phase *b,
+                           bool fp16_rtz)
 {
    if (a->base != b->base)
       return false;
@@ -1517,12 +1518,13 @@ quarter_phases_exact_match(const struct quarter_phase *a,
 
    /* Single-rounded binary16 sums in the uniform [1, 2] / [-2, -1] exponent
     * bin (2^-10 ULP) satisfy exact IEEE round-to-nearest-even reflection:
-    * rn16(1 + fh) + rn16(2 - fh) == 3.0 bit-exactly for all fh in [0, 1]. */
+    * rn16(1 + fh) + rn16(2 - fh) == 3.0 bit-exactly for all fh in [0, 1].
+    * Skip reflection symmetry under FP16 RTZ where rounding can drift 1 ULP. */
    if (a->bits == 16 && b->bits == 16 && a->fp16_bin == 0 && b->fp16_bin == 0 &&
        a->fp16_adds == 1 && b->fp16_adds == 1 && a->base_iv.lo >= 0.0 &&
        a->base_iv.hi <= 1.0) {
       int sum_k = a->k + b->k;
-      return (a->sign == -b->sign &&
+      return (!fp16_rtz && a->sign == -b->sign &&
               (sum_k == 3 || sum_k == -3 || sum_k == 0)) ||
              (a->sign == b->sign && a->k == b->k);
    }
@@ -1713,6 +1715,9 @@ opt_quarter_turn_phase_shift_trig(nir_function_impl *impl,
       return false;
    }
 
+   const bool fp16_rtz =
+      (impl->function->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16) != 0;
    nir_builder b = nir_builder_create(impl);
    bool progress = false;
 
@@ -1731,7 +1736,7 @@ opt_quarter_turn_phase_shift_trig(nir_function_impl *impl,
          struct phase_trig_entry *e1 = &entries[j];
          if (e1->mult != e2->mult)
             continue;
-         if (!quarter_phases_exact_match(&e1->qp, &e2->qp))
+         if (!quarter_phases_exact_match(&e1->qp, &e2->qp, fp16_rtz))
             continue;
 
          nir_block *b1 = e1->alu->instr.block;
@@ -1797,7 +1802,7 @@ opt_quarter_turn_phase_shift_trig(nir_function_impl *impl,
 static bool
 all_uses_after_in_block_or_dominated(nir_def *def, const nir_instr *target)
 {
-   nir_foreach_use(use, def) {
+   nir_foreach_use_including_if(use, def) {
       if (nir_src_is_if(use)) {
          nir_if *nif = nir_src_use_if(use);
          nir_block *if_pred = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
@@ -1939,31 +1944,43 @@ opt_paired_bounded_rcp(nir_function_impl *impl, const struct fp_interval *ivs,
          if (a == b_val)
             continue;
 
+         /* Earlier pairings may have hoisted an unvisited candidate above ea,
+          * so re-verify current block/instruction order and dominance before
+          * choosing an insertion point. */
          nir_block *bb = eb->instr.block;
-         if (ba != bb &&
-             (ba->cf_node.parent != bb->cf_node.parent ||
-              !nir_block_dominates(ba, bb)))
-            continue;
-
-         nir_instr *insert_before = NULL;
-         if (def_dominates_instr(b_val, &ea->instr)) {
-            insert_before = &ea->instr;
-         } else if (ba == bb && ensure_dominates(b_val, &ea->instr)) {
-            insert_before = &ea->instr;
-         } else if (ba != bb &&
-                    can_hoist_pure_cross_block(nir_def_instr(b_val), &ea->instr,
-                                               3)) {
-            hoist_pure_cross_block_rec(nir_def_instr(b_val), &ea->instr);
-            insert_before = &ea->instr;
-         } else if (all_uses_after_in_block_or_dominated(&ea->def,
-                                                         &eb->instr)) {
-            insert_before = &eb->instr;
-         } else {
+         if (ba == bb) {
+            if (!instr_precedes_in_block(&ea->instr, &eb->instr))
+               continue;
+         } else if (ba->cf_node.parent != bb->cf_node.parent ||
+                    !nir_block_dominates(ba, bb)) {
             continue;
          }
 
+         nir_instr *insert_before = NULL;
+         if (all_uses_after_in_block_or_dominated(&eb->def, &ea->instr)) {
+            if (def_dominates_instr(b_val, &ea->instr)) {
+               insert_before = &ea->instr;
+            } else if (ba == bb && ensure_dominates(b_val, &ea->instr)) {
+               insert_before = &ea->instr;
+            } else if (ba != bb &&
+                       can_hoist_pure_cross_block(nir_def_instr(b_val),
+                                                  &ea->instr, 3)) {
+               hoist_pure_cross_block_rec(nir_def_instr(b_val), &ea->instr);
+               insert_before = &ea->instr;
+            }
+         }
+         if (!insert_before) {
+            if (def_dominates_instr(a, &eb->instr) &&
+                all_uses_after_in_block_or_dominated(&ea->def, &eb->instr) &&
+                all_uses_after_in_block_or_dominated(&eb->def, &eb->instr)) {
+               insert_before = &eb->instr;
+            } else {
+               continue;
+            }
+         }
+
          b.cursor = nir_before_instr(insert_before);
-         b.fp_math_ctrl = ea->fp_math_ctrl & eb->fp_math_ctrl;
+         b.fp_math_ctrl = ea->fp_math_ctrl | eb->fp_math_ctrl;
          nir_def *prod = nir_fmul(&b, a, b_val);
          nir_def *inv = nir_frcp(&b, prod);
          nir_def *rcp_a = nir_fmul(&b, b_val, inv);

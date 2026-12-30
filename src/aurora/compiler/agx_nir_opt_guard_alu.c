@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <float.h>
 #include <math.h>
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -852,6 +853,11 @@ opt_sqrt_cmp_to_sq_impl(nir_function_impl *impl)
 
          double c_sq = c * c;
          if (!isfinite(c_sq))
+            continue;
+         /* Reject subnormal c^2: under DenormFlushToZero (standard in DXIL /
+          * VKD3D-Proton), subnormal c^2 flushes to 0.0 and flips comparisons
+          * against x == 0.0 (e.g. sqrt(0.0) >= 0x1p-64f). */
+         if (c_sq != 0.0 && c_sq < (bits == 32 ? (double)FLT_MIN : 0x1p-14))
             continue;
          if (bits == 32) {
             float fsq = (float)c_sq;

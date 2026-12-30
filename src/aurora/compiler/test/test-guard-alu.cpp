@@ -875,3 +875,37 @@ TEST(GuardAlu, MultiSelectDivergentGuards)
       ralloc_free(b.shader);
    }
 }
+
+TEST(GuardAlu, SqrtThresholdCmpRejectsSubnormalSquare)
+{
+   /* FP32: c = 2^-64 is normal, but c^2 = 2^-128 is subnormal and flushes to
+    * 0.0 under DenormFlushToZero, flipping sqrt(0.0) >= c from false to true. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fp32_subnormal_sq");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_fge(&b, sq, nir_imm_float(&b, 0x1p-64f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fp32_subnormal_sq");
+      ralloc_free(b.shader);
+   }
+
+   /* FP16: c = 2^-8 is normal, but c^2 = 2^-16 is subnormal in fp16. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fp16_subnormal_sq");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 16, addr, .align_mul = 2);
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_fge(&b, sq, nir_imm_float16(&b, 0x1p-8f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fp16_subnormal_sq");
+      ralloc_free(b.shader);
+   }
+}
