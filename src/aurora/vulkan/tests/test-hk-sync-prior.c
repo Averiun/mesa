@@ -2725,6 +2725,7 @@ test_g17p_tiling_order(void)
    /* Staging for the tiling render prefix alone. */
    const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
    const uint64_t retired = DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   const uint64_t ordered_pr = DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    T("a narrower tiling render prefix is staged when ta does not wait prev",
      hk_drm_g17p_stage_render_prefix(v2, false, true, 41, 40));
    T("an unsplit or equal tiling render prefix is not staged",
@@ -2734,6 +2735,13 @@ test_g17p_tiling_order(void)
      !hk_drm_g17p_stage_render_prefix(0, false, true, 41, 40));
    T("no staged render where only fragment barriers let tiling overlap",
      !hk_drm_g17p_stage_render_prefix(v2 | retired, false, true, 41, 40));
+   T("Classic ordered partial renders stages partial VDM prefix despite retired stamps",
+     hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, true, 41, 40));
+   T("Classic ordered partial renders still respects ta_waits_previous",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, true, true, 41, 40));
+   T("Classic ordered partial renders does not stage unsplit or equal prefix",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, false, 41, 40) &&
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, true, 41, 41));
    T("no staged render when ta_waits_previous holds on HAL200",
      !hk_drm_g17p_stage_render_prefix(v2, true, true, 41, 40));
 
@@ -21990,7 +21998,7 @@ test_agx2_aurora_v2_overlap(void)
         r1->sync.resolved.ta_split);
    }
 
-   /* Non-HAL300 staged tiling prefix helper allows AGX2 drm/aurora to emit
+   /* Non-HAL300 staged tiling prefix helper allows AGX2/AGX3 drm/aurora to emit
     * g17p_staged when vertex < whole and !ta_waits_prev. */
    struct hk_drm_tiling_prefix_state st = {0};
    uint64_t ta_cover = 0, ta_cover_at = 0, ta_waited = 0;
@@ -22005,6 +22013,89 @@ test_agx2_aurora_v2_overlap(void)
       &st, &ta_cover, &ta_cover_at, &ta_waited);
    T("non-HAL300 staged tiling prefix upgrades partial TA split to g17p_staged",
      st.g17p_staged && ta_cover == 1 && ta_cover_at == 3);
+
+   /* Classic 27.2 (G15/G16) sets RETIRED_RENDER_STAMPS alongside
+    * ORDERED_PARTIAL_RENDERS: partial VDM TA prefix (ta=v1, bar=v2, no CDM
+    * split) must upgrade to g17p_staged while preserving FRAGMENT_BARRIERS
+    * promotion for covered/zero vertex prefixes and keeping legacy retired
+    * kernels without ORDERED_PARTIAL_RENDERS unstaged. */
+   const uint64_t classic_feats = feats |
+                                  DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS |
+                                  DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+   {
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 0, c_cover_at = 0, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 partial VDM TA prefix upgrades to g17p_staged",
+        cst.g17p_staged &&
+        !(cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        cst.ta_vdm_barrier == 1 && cst.ta_vdm_prior == 0 &&
+        c_cover == 1 && c_cover_at == 3);
+   }
+   {
+      /* Already-covered vertex prefix still promotes to FRAGMENT_BARRIERS. */
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 1, c_cover_at = 2, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 covered partial VDM TA prefix still takes FRAGMENT_BARRIERS",
+        !cst.g17p_staged &&
+        (cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) != 0);
+   }
+   {
+      /* keep_ta_render_prefix (vertex TPS) stays unstaged and raises cover to whole. */
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 0, c_cover_at = 0, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/true, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 keep_ta_render_prefix stays unstaged",
+        !cst.g17p_staged &&
+        !(cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        c_cover == 2 && c_cover_at == 3);
+   }
+   {
+      /* Legacy Classic / Tier 3 (RETIRED_RENDER_STAMPS without
+       * ORDERED_PARTIAL_RENDERS) stays unstaged and raises cover to whole. */
+      const uint64_t legacy_retired =
+         feats | DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+      struct hk_drm_tiling_prefix_state lst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t l_cover = 0, l_cover_at = 0, l_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         legacy_retired, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/false,
+         /*load_hazard_frag=*/false, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &lst, &l_cover, &l_cover_at, &l_waited);
+      T("retired render stamps without ordered partial renders stays unstaged",
+        !lst.g17p_staged &&
+        !(lst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        l_cover == 2 && l_cover_at == 3);
+   }
 }
 
 static void
