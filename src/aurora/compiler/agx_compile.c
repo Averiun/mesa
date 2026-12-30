@@ -29237,6 +29237,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    if (!post_lower) {
       NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
       /* Chips with a native sinc keep it on every stage, internal
        * shaders included; everywhere else the exact lowering runs first
        * and the stock approximation lowers whatever it skipped (all of it

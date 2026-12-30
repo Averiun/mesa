@@ -330,9 +330,11 @@ TEST(OptTrigIdentities, Lanczos4TapNativeAndNonNative)
        * shrink to direct fsinc_agx3 without frcp so peephole_select flattens
        * all 4 taps completely branchless. */
       EXPECT_EQ(count_ifs(b.shader), 0u);
-      /* 8 frcps collapse to 2 (d1 and d2 use direct Q1 fsinc_agx3; d0 and d3
-       * share 1 frcp each via power-of-2 scaling). */
-      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 2u);
+      /* 8 frcps collapse to 1 (d1 and d2 use direct Q1 fsinc_agx3; d0 and d3
+       * share 1 frcp via pow2 scaling + bounded reciprocal pairing), and exact
+       * fp16 d0 + d3 == 3.0 phase-shift symmetry drops fsinc_agx3 from 8 to 6. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fsinc_agx3), 6u);
       /* Zero 4-quadrant bittest selects remain. */
       EXPECT_EQ(count_alu_op(b.shader, nir_op_bittest_select_agx3), 0u);
 
@@ -389,7 +391,10 @@ TEST(OptTrigIdentities, Lanczos4TapNativeAndNonNative)
       nir_opt_dce(b.shader);
 
       EXPECT_EQ(count_ifs(b.shader), 0u);
-      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 2u);
+      /* Pure FP32 4-tap Lanczos2 collapses all 4 taps onto 2 fsinc_agx3 ops
+       * (fsinc_agx3(f) and fsinc_agx3(1-f)) and 1 paired outer frcp. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fsinc_agx3), 2u);
       EXPECT_EQ(count_alu_op(b.shader, nir_op_bittest_select_agx3), 0u);
 
       const float samples[] = {0.0f, 1e-6f, 0.0001f, 0.01f, 0.25f, 0.5f,
@@ -438,7 +443,175 @@ TEST(OptTrigIdentities, Lanczos4TapNativeAndNonNative)
       EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
       nir_opt_dce(b.shader);
       EXPECT_EQ(count_ifs(b.shader), 2u);
-      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 4u);
+      /* d0 and d3 pair their bounded outer reciprocals (4 -> 3 frcps), and
+       * d3 reuses sin(pi*d0) via d0 + d3 == 3.0 phase-shift symmetry. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 3u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(OptTrigIdentities, QuarterTurnPhaseShiftAllQuadrantsAndGuards)
+{
+   /* Verify all 8 quarter-turn shift/reflection signs (s2 == s1 and s2 == -s1,
+    * mod 4) reuse dominating sin/cos without accuracy loss. */
+   {
+      nir_builder b = make_compute_shader("phase_shift_all");
+      nir_def *x = load_in(&b, 0);
+      nir_def *f = nir_fsub(&b, x, nir_ffloor(&b, x));
+      nir_def *hpi = nir_imm_float(&b, uif(0x3fc90fdbu));
+
+      nir_def *base_arg = nir_fmul(&b, f, hpi);
+      nir_def *s0 = nir_fsin(&b, base_arg);
+      nir_def *c0 = nir_fcos(&b, base_arg);
+      store_out(&b, 0, s0);
+      store_out(&b, 1, c0);
+
+      unsigned slot = 2;
+      for (int sgn : {1, -1}) {
+         for (int k = 1; k <= 3; k++) {
+            nir_def *d = sgn > 0 ? nir_fadd_imm(&b, f, (float)k)
+                                 : nir_fsub(&b, nir_imm_float(&b, (float)k), f);
+            nir_def *arg = nir_fmul(&b, d, hpi);
+            store_out(&b, slot++, nir_fsin(&b, arg));
+            store_out(&b, slot++, nir_fcos(&b, arg));
+         }
+      }
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fsin), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fcos), 1u);
+
+      for (float sx : {0.0f, 0.13f, 0.5f, 0.87f, 1.0f - 1e-4f}) {
+         auto out = eval_shader(b.shader, {sx});
+         double fv = (double)sx - floor((double)sx);
+         EXPECT_NEAR(out[0], sin(fv * M_PI * 0.5), 1e-6);
+         EXPECT_NEAR(out[1], cos(fv * M_PI * 0.5), 1e-6);
+         unsigned s = 2;
+         for (int sgn : {1, -1}) {
+            for (int k = 1; k <= 3; k++) {
+               double dv = (double)k + (double)sgn * fv;
+               EXPECT_NEAR(out[s++], sin(dv * M_PI * 0.5), 1.5e-6)
+                  << "x=" << sx << " sgn=" << sgn << " k=" << k;
+               EXPECT_NEAR(out[s++], cos(dv * M_PI * 0.5), 1.5e-6)
+                  << "x=" << sx << " sgn=" << sgn << " k=" << k;
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Negative guards: exact trig and fp16 [0, 1] sub-unit complements (where
+    * f16(1 - fh) rounds differently from 1 - fh) must NOT be rewritten. */
+   {
+      nir_builder b = make_compute_shader("phase_shift_guards");
+      nir_def *x = load_in(&b, 0);
+      nir_def *f = nir_fsub(&b, x, nir_ffloor(&b, x));
+      nir_def *fh = nir_f2f16(&b, f);
+      nir_def *hpi = nir_imm_float(&b, uif(0x3fc90fdbu));
+
+      nir_def *d1 = nir_f2f32(&b, fh);
+      nir_def *d2 = nir_f2f32(&b, nir_fsub(&b, nir_imm_float16(&b, 1.0f), fh));
+      nir_def *s1 = nir_fsin(&b, nir_fmul(&b, d1, hpi));
+      nir_def *c1 = nir_fcos(&b, nir_fmul(&b, d1, hpi));
+      nir_def *s2 = nir_fsin(&b, nir_fmul(&b, d2, hpi));
+      nir_def *c2 = nir_fcos(&b, nir_fmul(&b, d2, hpi));
+
+      /* Exact shifted sin(pi/2*(1+f)) must stay untouched. */
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *exact_s = nir_fsin(&b, nir_fmul(&b, nir_fadd_imm(&b, f, 1.0f), hpi));
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      store_out(&b, 0, s1);
+      store_out(&b, 1, c1);
+      store_out(&b, 2, s2);
+      store_out(&b, 3, c2);
+      store_out(&b, 4, exact_s);
+
+      EXPECT_FALSE(agx_nir_opt_trig_identities(b.shader, false));
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fsin), 3u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fcos), 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(OptTrigIdentities, PairedBoundedReciprocalPositiveAndNegativeGuards)
+{
+   /* Two independent bounded positive frcps in [1, 2] pair into one frcp. */
+   {
+      nir_builder b = make_compute_shader("paired_rcp_pos");
+      nir_def *x = load_in(&b, 0);
+      nir_def *y = load_in(&b, 1);
+      nir_def *cx =
+         nir_fmin(&b, nir_fmax(&b, x, nir_imm_float(&b, 0.0f)),
+                  nir_imm_float(&b, 1.0f));
+      nir_def *cy =
+         nir_fmin(&b, nir_fmax(&b, y, nir_imm_float(&b, 0.0f)),
+                  nir_imm_float(&b, 1.0f));
+      nir_def *a = nir_fadd_imm(&b, cx, 1.0f);
+      nir_def *bv = nir_fadd_imm(&b, cy, 1.0f);
+      store_out(&b, 0, nir_frcp(&b, a));
+      store_out(&b, 1, nir_frcp(&b, bv));
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 1u);
+
+      for (float sx : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f}) {
+         for (float sy : {0.0f, 0.33f, 0.8f, 1.0f}) {
+            auto out = eval_shader(b.shader, {sx, sy});
+            EXPECT_NEAR(out[0], 1.0 / (1.0 + sx), 1e-6);
+            EXPECT_NEAR(out[1], 1.0 / (1.0 + sy), 1e-6);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Negative guards: unbounded [1, +inf), potentially-NaN, exact/preserve_inf,
+    * and dependent b = f(frcp(a)) must NOT be paired. */
+   {
+      nir_builder b = make_compute_shader("paired_rcp_neg");
+      nir_def *x = load_in(&b, 0);
+      nir_def *y = load_in(&b, 1);
+
+      /* Unbounded HDR [1, +inf): a*b could overflow to +inf -> NaN. */
+      nir_def *hdr_a = nir_fadd_imm(&b, nir_fmax(&b, x, nir_imm_float(&b, 0.0f)), 1.0f);
+      nir_def *hdr_b = nir_fadd_imm(&b, nir_fmax(&b, y, nir_imm_float(&b, 0.0f)), 1.0f);
+      store_out(&b, 0, nir_frcp(&b, hdr_a));
+      store_out(&b, 1, nir_frcp(&b, hdr_b));
+
+      /* Bounded [1, 2] but dependent: b uses frcp(a). */
+      nir_def *cx =
+         nir_fmin(&b, nir_fmax(&b, x, nir_imm_float(&b, 0.0f)),
+                  nir_imm_float(&b, 1.0f));
+      nir_def *ba = nir_fadd_imm(&b, cx, 1.0f);
+      nir_def *ra = nir_frcp(&b, ba);
+      nir_def *cra =
+         nir_fmin(&b, nir_fmax(&b, ra, nir_imm_float(&b, 0.0f)),
+                  nir_imm_float(&b, 1.0f));
+      nir_def *bb = nir_fadd_imm(&b, cra, 1.0f);
+      nir_def *rb = nir_frcp(&b, bb);
+      store_out(&b, 2, ra);
+      store_out(&b, 3, rb);
+
+      /* Exact frcp must not be paired. */
+      nir_def *cy =
+         nir_fmin(&b, nir_fmax(&b, y, nir_imm_float(&b, 0.0f)),
+                  nir_imm_float(&b, 1.0f));
+      nir_def *c = nir_fadd_imm(&b, cy, 2.0f);
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *rc = nir_frcp(&b, c);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      store_out(&b, 4, rc);
+
+      /* Potentially-NaN fsat(unknown) + 1 must not be paired. */
+      nir_def *ns_a = nir_fadd_imm(&b, nir_fsat(&b, x), 1.0f);
+      nir_def *ns_b = nir_fadd_imm(&b, nir_fsat(&b, y), 1.0f);
+      store_out(&b, 5, nir_frcp(&b, ns_a));
+      store_out(&b, 6, nir_frcp(&b, ns_b));
+
+      EXPECT_FALSE(agx_nir_opt_trig_identities(b.shader, false));
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_frcp), 7u);
       ralloc_free(b.shader);
    }
 }
