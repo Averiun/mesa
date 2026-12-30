@@ -345,6 +345,12 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                       VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT))
       alignment = MAX2(alignment, HK_MIN_UBO_ALIGNMENT);
 
+   if (usage_flags & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR)
+      alignment = MAX2(alignment, HK_MIN_AS_STORAGE_ALIGNMENT);
+
+   if (usage_flags & VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR)
+      alignment = MAX2(alignment, HK_MIN_SBT_ALIGNMENT);
+
    if (usage_flags & (VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR |
                       VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR))
       alignment = MAX2(alignment, 64);
