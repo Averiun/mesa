@@ -3880,3 +3880,178 @@ TEST_F(Agx3bComputeOccupancySchedule,
 
    EXPECT_TRUE(ctx->out->m5_matmad_ilp_capped);
 }
+
+TEST_F(Agx3bComputeOccupancySchedule,
+       G18GDirectMatmadLoopHoistsTrailingBarrier)
+{
+   /* Raw direct-load matmad loops on G18G (f16/bf16) skip full ILP load
+    * hoisting to keep their pre-barrier copy waves intact, but must still
+    * hoist a trailing threadgroup barrier ahead of the final register-only
+    * matmad16 pair. Narrowing f2f16 loops (f32) and barriers preceded by a
+    * local_store must keep the barrier in place. */
+   enum case_kind {
+      CASE_RAW_DIRECT,
+      CASE_LEADING_BARRIER,
+      CASE_LEADING_MOV_BARRIER,
+      CASE_F2F16_NARROW,
+      CASE_POST_MATMAD_LOCAL_STORE,
+   };
+
+   auto run_case = [&](case_kind kind, bool expect_hoisted) {
+      struct agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block *latch = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, latch);
+      agx_block_add_successor(latch, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index laddr = agx_preload(b, agx_register(4, AGX_SIZE_16));
+      agx_index seed = agx_mov_imm(b, 32, 0);
+
+      b->cursor = agx_after_block(loop);
+      if (kind == CASE_LEADING_BARRIER) {
+         agx_scoped_barrier_agx3(b, 0x1);
+      } else if (kind == CASE_LEADING_MOV_BARRIER) {
+         seed = agx_mov(b, seed);
+         agx_scoped_barrier_agx3(b, 0x1);
+      }
+      agx_index idx = seed;
+      agx_index acc = agx_mov_imm(b, 32, 0);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(i * 16), 0);
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+         if (kind == CASE_F2F16_NARROW) {
+            agx_instr *sp = agx_split(b, 4, v);
+            for (unsigned c = 0; c < 4; ++c)
+               sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+            agx_index h0 = agx_temp(ctx, AGX_SIZE_16);
+            agx_index h1 = agx_temp(ctx, AGX_SIZE_16);
+            agx_fadd_to(b, h0, sp->dest[0], agx_negzero());
+            agx_fadd_to(b, h1, sp->dest[1], agx_negzero());
+            agx_index st_val = agx_vec_temp(ctx, AGX_SIZE_16, 2);
+            agx_instr *col = agx_collect_to(b, st_val, 2);
+            col->src[0] = h0;
+            col->src[1] = h1;
+            agx_local_store(b, st_val, agx_immediate(i * 4), laddr,
+                            AGX_FORMAT_I16, 0x3);
+            acc = agx_fadd(b, acc, sp->dest[2]);
+         } else {
+            agx_local_store(b, v, agx_immediate(i * 16), laddr,
+                            AGX_FORMAT_I32, 0xf);
+         }
+      }
+      agx_scoped_barrier_agx3(b, 0x1);
+
+      agx_index la0 = agx_vec_temp(ctx, AGX_SIZE_16, 4);
+      agx_index la1 = agx_vec_temp(ctx, AGX_SIZE_16, 4);
+      agx_index lb0 = agx_vec_temp(ctx, AGX_SIZE_16, 4);
+      agx_index lb1 = agx_vec_temp(ctx, AGX_SIZE_16, 4);
+      agx_local_load_to(b, la0, agx_immediate(0), laddr, AGX_FORMAT_I16, 0xf);
+      agx_local_load_to(b, la1, agx_immediate(8), laddr, AGX_FORMAT_I16, 0xf);
+      agx_local_load_to(b, lb0, agx_immediate(16), laddr, AGX_FORMAT_I16, 0xf);
+      agx_local_load_to(b, lb1, agx_immediate(24), laddr, AGX_FORMAT_I16, 0xf);
+      agx_instr *spa0 = agx_split(b, 4, la0);
+      agx_instr *spa1 = agx_split(b, 4, la1);
+      agx_instr *spb0 = agx_split(b, 4, lb0);
+      agx_instr *spb1 = agx_split(b, 4, lb1);
+      agx_index mat_a = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+      agx_index mat_b = agx_vec_temp(ctx, AGX_SIZE_16, 8);
+      agx_instr *col_a = agx_collect_to(b, mat_a, 8);
+      agx_instr *col_b = agx_collect_to(b, mat_b, 8);
+      for (unsigned c = 0; c < 4; ++c) {
+         spa0->dest[c] = agx_temp(ctx, AGX_SIZE_16);
+         spa1->dest[c] = agx_temp(ctx, AGX_SIZE_16);
+         spb0->dest[c] = agx_temp(ctx, AGX_SIZE_16);
+         spb1->dest[c] = agx_temp(ctx, AGX_SIZE_16);
+         col_a->src[c] = spa0->dest[c];
+         col_a->src[4 + c] = spa1->dest[c];
+         col_b->src[c] = spb0->dest[c];
+         col_b->src[4 + c] = spb1->dest[c];
+      }
+
+      const unsigned f16_type =
+         AGX3_MATRIX_INPUT_F16 | (AGX3_MATRIX_INPUT_F16 << 4) |
+         AGX3_MATRIX_ZERO_ACCUM;
+      agx_index mm0 = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+      agx_index mm1 = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+      agx_matmad16_agx3_to(b, mm0, mat_a, mat_b, agx_null(), f16_type);
+      agx_instr *sp0 = agx_split(b, 8, mm0);
+      for (unsigned c = 0; c < 8; ++c)
+         sp0->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      agx_matmad16_agx3_to(b, mm1, mat_a, mat_b, agx_null(), f16_type);
+      agx_instr *sp1 = agx_split(b, 8, mm1);
+      for (unsigned c = 0; c < 8; ++c)
+         sp1->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+
+      if (kind == CASE_POST_MATMAD_LOCAL_STORE) {
+         agx_local_store(b, sp1->dest[0], agx_immediate(64), laddr,
+                         AGX_FORMAT_I32, 0x1);
+      }
+      agx_scoped_barrier_agx3(b, 0x1);
+
+      acc = agx_fadd(b, acc, sp0->dest[0]);
+      acc = agx_fadd(b, acc, sp1->dest[0]);
+      agx_unit_test(b, acc);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, acc);
+
+      agx_validate(ctx, "before g18g trailing matmad barrier hoist");
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g trailing matmad barrier hoist");
+
+      unsigned loads_before_first_store = 0;
+      agx_foreach_instr_in_block(loop, I) {
+         if (I->op == AGX_OPCODE_LOCAL_STORE)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_first_store++;
+      }
+      EXPECT_EQ(loads_before_first_store, 1u);
+
+      const bool has_leading_bar =
+         kind == CASE_LEADING_BARRIER || kind == CASE_LEADING_MOV_BARRIER;
+      const unsigned expected_barriers = has_leading_bar ? 3u : 2u;
+      if (kind == CASE_LEADING_BARRIER) {
+         agx_instr *first = agx_first_instr(loop);
+         ASSERT_NE(first, nullptr);
+         EXPECT_EQ(first->op, AGX_OPCODE_SCOPED_BARRIER_AGX3);
+      }
+
+      unsigned barriers_seen = 0;
+      unsigned matmads_after_last_bar = 0;
+      agx_foreach_instr_in_block(loop, I) {
+         if (I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3) {
+            barriers_seen++;
+         } else if (barriers_seen == expected_barriers &&
+                    I->op == AGX_OPCODE_MATMAD16_AGX3) {
+            matmads_after_last_bar++;
+         }
+      }
+      EXPECT_EQ(barriers_seen, expected_barriers);
+      if (expect_hoisted)
+         EXPECT_EQ(matmads_after_last_bar, 2u);
+      else
+         EXPECT_EQ(matmads_after_last_bar, 0u);
+   };
+
+   run_case(CASE_RAW_DIRECT, true);
+   run_case(CASE_LEADING_BARRIER, true);
+   run_case(CASE_LEADING_MOV_BARRIER, true);
+   run_case(CASE_F2F16_NARROW, false);
+   run_case(CASE_POST_MATMAD_LOCAL_STORE, false);
+}

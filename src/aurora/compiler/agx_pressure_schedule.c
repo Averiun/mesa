@@ -6518,6 +6518,45 @@ g18_block_has_direct_matmad_local_stores(agx_context *ctx,
           direct_local_stores * 2u >= total_local_stores;
 }
 
+/* Direct-load matmad loops (f16/bf16) skip full ILP scheduling to keep their
+ * pre-barrier device_load/local_store copy waves intact, which otherwise leaves
+ * a trailing threadgroup barrier stranded after the final register-only matmad
+ * pair. Hoist such a barrier directly ahead of the trailing matmad instructions
+ * (right after the local_loads feeding them), matching quantized matmad loops.
+ */
+static void
+g18_hoist_trailing_matmad_barrier(agx_block *block)
+{
+   agx_foreach_instr_in_block_safe(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op != AGX_OPCODE_SCOPED_BARRIER_AGX3 &&
+          I->op != AGX_OPCODE_THREADGROUP_BARRIER)
+         continue;
+
+      agx_instr *target = NULL;
+      for (struct list_head *n = I->link.prev; n != &block->instructions;
+           n = n->prev) {
+         agx_instr *P = list_entry(n, agx_instr, link);
+         if (P->op == AGX_OPCODE_MATMAD16_AGX3 ||
+             P->op == AGX_OPCODE_MATMAD8_AGX3) {
+            target = P;
+            continue;
+         }
+         if (P->op == AGX_OPCODE_COLLECT || P->op == AGX_OPCODE_SPLIT ||
+             (P->op == AGX_OPCODE_MOV && !P->dest[0].memory &&
+              !P->src[0].memory))
+            continue;
+         break;
+      }
+
+      if (target) {
+         list_del(&I->link);
+         list_addtail(&I->link, &target->link);
+      }
+   }
+}
+
 void
 agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
 {
@@ -7369,6 +7408,12 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                g18_compute && in_loop[block->index] && loads &&
                g18_block_has_direct_matmad_local_stores(
                   ctx, block, memctx, &g18_direct_defs, true);
+            const bool g18_raw_direct_matmad_stores =
+               g18_direct_matmad_stores &&
+               g18_block_has_direct_matmad_local_stores(
+                  ctx, block, memctx, &g18_direct_defs, false);
+            if (g18_raw_direct_matmad_stores)
+               g18_hoist_trailing_matmad_barrier(block);
             signed g18_matmad_ra_cap = 0;
             signed g18_matmad_ra_peak = 0;
             if (g18_compute && in_loop[block->index] && loads &&
