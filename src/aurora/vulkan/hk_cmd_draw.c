@@ -25690,8 +25690,9 @@ hk_g17p_pack_fs_record_inline(enum agx_chip chip, struct hk_graphics_state *gfx,
 }
 
 static __attribute__((hot)) bool
-hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                           uint8_t **out, uint64_t fragment_program)
+hk_g17p_emit_fs_ppp_update_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              uint8_t **out, uint64_t fragment_program,
+                              bool fresh_program)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -25706,7 +25707,7 @@ hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cmd->m5_superset.tracking && cmd->m5_superset.cs == cs;
    uint64_t record_gpu = 0;
    uint32_t cache_slot = HK_PPP_RECORD_CACHE_SIZE;
-   if (fs_late_lazy || superset_track ||
+   if (fresh_program || fs_late_lazy || superset_track ||
        !hk_ppp_record_cache_lookup_slot(cmd, fs_words, sizeof(fs_words),
                                         &cache_slot, &record_gpu)) {
       /* Match the 64-byte alignment of the bind tail's state block. */
@@ -25731,7 +25732,7 @@ hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_m5_superset_note_fs_site(cmd, cs, HK_M5_SUPERSET_SITE_HAL200_PPP_FS,
                                      state.cpu, fragment_program, &fs_fields);
       }
-      if (!fs_late_lazy && !superset_track) {
+      if (!fresh_program && !fs_late_lazy && !superset_track) {
          hk_ppp_record_cache_insert_slot(cmd, cache_slot, fs_words,
                                          sizeof(fs_words), record_gpu);
       }
@@ -25761,6 +25762,13 @@ hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (unlikely(dev->frame_anatomy))
       cs->anatomy_ppp++;
    return true;
+}
+
+static __attribute__((hot)) bool
+hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           uint8_t **out, uint64_t fragment_program)
+{
+   return hk_g17p_emit_fs_ppp_update_ex(cmd, cs, out, fragment_program, false);
 }
 
 static __attribute__((hot)) bool
@@ -37079,6 +37087,9 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Only a draw that patches the vertex program reads its template. The first
     * one makes it (hk_agx3_fast_make_vs_template()). */
    fast->vs_template_pending = fast->root_bypass_ok || uses_base_param;
+   fast->fs_template_pending = fast->root_bypass_ok && fast->desc_rebind_ready;
+   fast->fs_template_stale = false;
+   fast->fs_template_ready = false;
 
    fast->vb_attribs_read = sw_vs->info.vs.attribs_read;
    fast->vb_needs_unaligned_check =
@@ -37300,6 +37311,10 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
          if (unlikely(!hk_m5_emit_ppp_fragment_program(cmd, cs, &out, fs_prog)))
             return false;
       }
+      if (fast->fs_template_ready)
+         fast->fs_template_stale = true;
+   } else if (uploaded_root && fast->fs_template_ready) {
+      fast->fs_template_stale = true;
    }
 
    if (vs_changed) {
@@ -37583,14 +37598,273 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint8_t *out = *out_p;
    const uint64_t prev_fs_program = hk_agx3_fast_fs_program(cs, fast);
    if (fs_reads_dirty) {
-      const uint64_t fs_program = hk_agx3_try_root_bypass_fs_program(
-         cmd, fast->fs, fast->linked_fs, fast->hw_vs);
+      if (unlikely(!hk_root_bypass_dirty(desc)))
+         return HK_AGX3_BYPASS_UNSUPPORTED;
+
+      if (unlikely(fast->fs_template_pending)) {
+         hk_agx3_fs_bypass_ioto_prepare(cmd, fast->fs, fast->linked_fs,
+                                        fast->hw_vs, fast);
+         fast->fs_template_pending = false;
+         fast->fs_template_stale = false;
+      } else if (unlikely(fast->fs_template_stale)) {
+         hk_agx3_fast_sync_fs_template(cmd, fast);
+         fast->fs_template_stale = false;
+      }
+
+      uint64_t fs_program = 0;
+      bool fs_program_fresh = false;
+      bool fs_fast_ok = false;
+      struct hk_graphics_ioto_cache_entry *fs_cached = &gfx->g17p_ioto[1];
+      if (likely(fast->fs_template_ready && !cmd->m5_superset.tracking &&
+                 !((dirty_mask & HK_ROOT_DIRTY_DYNBUF) &&
+                   hk_cmd_late_lazy_fs_api(cmd) != NULL) &&
+                 fs_cached->loader == fast->fs_arm_loader &&
+                 fs_cached->loader_linked == fast->linked_fs &&
+                 fs_cached->loader_program != 0)) {
+         uint64_t fs_dynbuf_addrs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+         bool fs_dynbuf_changed = false;
+         bool fs_dynbuf_ok = true;
+         for (unsigned d = 0; d < fast->fs_dynbuf_range_count; ++d) {
+            const struct hk_agx3_dynbuf_range_sync *dr =
+               &fast->fs_dynbuf_ranges[d];
+            struct hk_buffer_address buf;
+            memcpy(&buf, (const uint8_t *)&desc->root + dr->descriptor_B,
+                   sizeof(buf));
+            const uint64_t span_B = (uint64_t)dr->size_halfs * 2u;
+            if (unlikely(!dr->size_halfs || !buf.base_addr ||
+                         (buf.base_addr & 3u) != 0 || (dr->offset & 3u) != 0 ||
+                         dr->offset > UINT64_MAX - span_B)) {
+               fs_dynbuf_ok = false;
+               break;
+            }
+            const uint64_t end_B = dr->offset + span_B;
+            if (unlikely(ALIGN_POT((uint64_t)buf.size, UINT64_C(4)) < end_B ||
+                         buf.base_addr > UINT64_MAX - end_B)) {
+               fs_dynbuf_ok = false;
+               break;
+            }
+            const uint64_t addr = buf.base_addr + dr->offset;
+            fs_dynbuf_addrs[d] = addr;
+            if (addr != fs_cached->loader_ranges[dr->range].address)
+               fs_dynbuf_changed = true;
+         }
+
+         if (likely(fs_dynbuf_ok)) {
+            const bool slice =
+               !hk_root_spans_empty(&fast->fs_root_copy) &&
+               (fast->fs_root_header_B || (dirty_mask & HK_ROOT_DIRTY_PUSH));
+            if (slice && unlikely(!hk_agx3_fs_root_slice_ensure(
+                            cmd, &fast->fs_root_copy, fast->fs_root_header_B)))
+               return HK_AGX3_BYPASS_UNSUPPORTED;
+
+            const uint64_t fs_push_base =
+               slice ? gfx->fs_root_slice.root : gfx->root;
+            bool fs_push_changed = false;
+            for (unsigned i = 0; i < fast->fs_push_range_count; ++i) {
+               const struct hk_agx3_push_range_sync *pr =
+                  &fast->fs_push_ranges[i];
+               if (fs_push_base + pr->rel_offset !=
+                   fs_cached->loader_ranges[pr->range].address)
+                  fs_push_changed = true;
+            }
+
+            const uint64_t fs_header_va =
+               (slice && fast->fs_root_header_B)
+                  ? gfx->fs_root_slice.header
+                  : (gfx->root + fast->fs_header_root_offset);
+            const bool fs_header_changed =
+               fast->fs_has_header_range &&
+               fs_header_va !=
+                  fs_cached->loader_ranges[fast->fs_header_range].address;
+
+            if (!fs_dynbuf_changed && !fs_push_changed && !fs_header_changed) {
+               fs_program = fs_cached->loader_program;
+               fs_program_fresh = false;
+               fs_fast_ok = true;
+            } else {
+               bool fits = true;
+               if (fs_dynbuf_changed) {
+                  for (unsigned r = 0; r < fast->fs_dynbuf_reloc_count; ++r) {
+                     const struct hk_agx3_dynbuf_ioto_reloc *rel =
+                        &fast->fs_dynbuf_relocs[r];
+                     if (unlikely(rel->short_mask) &&
+                         !hk_ioto_patch_reloc_fits(
+                            rel->short_mask,
+                            fs_dynbuf_addrs[rel->dynbuf_idx] + rel->delta)) {
+                        fits = false;
+                        break;
+                     }
+                  }
+               }
+               if (fits && fs_push_changed) {
+                  for (unsigned r = 0; r < fast->fs_push_reloc_count; ++r) {
+                     const struct hk_agx3_push_ioto_reloc *rel =
+                        &fast->fs_push_relocs[r];
+                     if (unlikely(rel->short_mask) &&
+                         !hk_ioto_patch_reloc_fits(rel->short_mask,
+                                                   fs_push_base + rel->delta)) {
+                        fits = false;
+                        break;
+                     }
+                  }
+               }
+               if (fits && fs_header_changed) {
+                  for (unsigned r = 0; r < fast->fs_header_reloc_count; ++r) {
+                     const struct hk_agx3_push_ioto_reloc *rel =
+                        &fast->fs_header_relocs[r];
+                     if (unlikely(rel->short_mask) &&
+                         !hk_ioto_patch_reloc_fits(rel->short_mask,
+                                                   fs_header_va + rel->delta)) {
+                        fits = false;
+                        break;
+                     }
+                  }
+               }
+
+               if (likely(fits)) {
+                  struct hk_ioto_arena *arena = &cmd->ioto;
+                  const uint32_t fs_ioto_len = fast->fs_ioto_length;
+                  const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
+                  if (unlikely(!arena->map || arena->cursor > arena->capacity ||
+                               arena->cursor > UINT32_MAX - mask)) {
+                     if (unlikely(!hk_ioto_arena_try_grow(cmd, fs_ioto_len) ||
+                                  !arena->map ||
+                                  arena->cursor > arena->capacity ||
+                                  arena->cursor > UINT32_MAX - mask))
+                        return HK_AGX3_BYPASS_NO_SPACE;
+                  }
+                  uint32_t fs_ioto_off = (arena->cursor + mask) & ~mask;
+                  if (unlikely(fs_ioto_off > arena->capacity ||
+                               fs_ioto_len > arena->capacity - fs_ioto_off)) {
+                     if (unlikely(!hk_ioto_arena_try_grow(cmd, fs_ioto_len) ||
+                                  !arena->map ||
+                                  arena->cursor > arena->capacity ||
+                                  arena->cursor > UINT32_MAX - mask))
+                        return HK_AGX3_BYPASS_NO_SPACE;
+                     fs_ioto_off = (arena->cursor + mask) & ~mask;
+                     if (unlikely(fs_ioto_off > arena->capacity ||
+                                  fs_ioto_len > arena->capacity - fs_ioto_off))
+                        return HK_AGX3_BYPASS_NO_SPACE;
+                  }
+                  const uint64_t fs_ioto_va = arena->base + fs_ioto_off;
+                  if (likely(fs_ioto_va && fs_ioto_va < (UINT64_C(1) << 48) &&
+                             (fs_ioto_va & UINT64_C(0x3f)) == 0)) {
+                     uint8_t *fs_ioto_cpu = arena->map + fs_ioto_off;
+                     arena->cursor = fs_ioto_off + fs_ioto_len;
+                     arena->programs++;
+                     arena->program_bytes += fs_ioto_len;
+                     if (unlikely(!fast->cached_cmd_mem))
+                        agx_bo_assert_range(arena->bo, fs_ioto_off,
+                                            fs_ioto_len);
+
+                     const bool fs_sync_template =
+                        ((unsigned)(fast->fs_dynbuf_reloc_count != 0) +
+                         (unsigned)(fast->fs_push_reloc_count != 0) +
+                         (unsigned)(fast->fs_header_reloc_count != 0)) > 1u;
+                     if (!fs_sync_template)
+                        hk_copy_small_inline(fs_ioto_cpu, fast->fs_ioto_bytes,
+                                             fs_ioto_len);
+                     uint8_t *const fs_patch_dst =
+                        fs_sync_template ? fast->fs_ioto_bytes : fs_ioto_cpu;
+
+                     if (fs_dynbuf_changed) {
+                        for (unsigned r = 0; r < fast->fs_dynbuf_reloc_count;
+                             ++r) {
+                           const struct hk_agx3_dynbuf_ioto_reloc *rel =
+                              &fast->fs_dynbuf_relocs[r];
+                           hk_ioto_patch_reloc_apply(
+                              fs_patch_dst, rel->offset, rel->short_mask,
+                              rel->dest[0], rel->dest[1],
+                              fs_dynbuf_addrs[rel->dynbuf_idx] + rel->delta);
+                        }
+                        for (unsigned d = 0; d < fast->fs_dynbuf_range_count;
+                             ++d) {
+                           fs_cached
+                              ->loader_ranges[fast->fs_dynbuf_ranges[d].range]
+                              .address = fs_dynbuf_addrs[d];
+                        }
+                     }
+                     if (fs_push_changed) {
+                        for (unsigned r = 0; r < fast->fs_push_reloc_count; ++r) {
+                           const struct hk_agx3_push_ioto_reloc *rel =
+                              &fast->fs_push_relocs[r];
+                           hk_ioto_patch_reloc_apply(
+                              fs_patch_dst, rel->offset, rel->short_mask,
+                              rel->dest[0], rel->dest[1],
+                              fs_push_base + rel->delta);
+                        }
+                        for (unsigned i = 0; i < fast->fs_push_range_count; ++i) {
+                           fs_cached
+                              ->loader_ranges[fast->fs_push_ranges[i].range]
+                              .address =
+                              fs_push_base + fast->fs_push_ranges[i].rel_offset;
+                        }
+                     }
+                     if (fs_header_changed) {
+                        for (unsigned r = 0; r < fast->fs_header_reloc_count;
+                             ++r) {
+                           const struct hk_agx3_push_ioto_reloc *rel =
+                              &fast->fs_header_relocs[r];
+                           hk_ioto_patch_reloc_apply(
+                              fs_patch_dst, rel->offset, rel->short_mask,
+                              rel->dest[0], rel->dest[1],
+                              fs_header_va + rel->delta);
+                        }
+                        fs_cached->loader_ranges[fast->fs_header_range]
+                           .address = fs_header_va;
+                     }
+                     if (fs_sync_template)
+                        hk_copy_small_inline(fs_ioto_cpu, fast->fs_ioto_bytes,
+                                             fs_ioto_len);
+
+                     fs_cached->loader = fast->fs_loader;
+                     fast->fs_arm_loader = fast->fs_loader;
+                     fs_cached->inline_push_loader = NULL;
+                     fs_cached->loader_program = fs_ioto_va;
+                     fs_cached->mru_digest_program = 0;
+                     fs_cached->loader_range_count =
+                        fast->fs_loader_range_count;
+                     fs_cached->inline_push_count = 0;
+                     fs_cached->inline_has_draw_params = false;
+                     fs_program = fs_ioto_va;
+                     fs_program_fresh = true;
+                     fs_fast_ok = true;
+                  }
+               }
+            }
+
+            if (likely(fs_fast_ok)) {
+               hk_gfx_reset_fs_slices(gfx);
+               gfx->fs_root_slice.launched = slice;
+               hk_gfx_invalidate_fs_root(gfx);
+               hk_gfx_note_lazy_fs_root(gfx, false);
+               if (unlikely(fast->is_agx3d && fast->linked_fs)) {
+                  hk_g18_note_render_stage_resources(
+                     &cs->g18_render_resources, true, fast->linked_fs->b.nr_gprs,
+                     MAX2(fast->linked_fs->b.scratch_size,
+                          fast->linked_fs->b.agx3_spectpr_scratch_size),
+                     DIV_ROUND_UP(fast->linked_fs->b.g17p_compiler_d, 2u));
+               }
+            }
+         }
+      }
+
+      if (unlikely(!fs_fast_ok)) {
+         fs_program = hk_agx3_try_root_bypass_fs_program(
+            cmd, fast->fs, fast->linked_fs, fast->hw_vs);
+         fs_program_fresh = false;
+         if (fast->fs_template_ready)
+            fast->fs_template_stale = true;
+      }
+
       if (unlikely(!fs_program || (fs_program & UINT64_C(0x3f)) != 0 ||
                    fs_program >= (UINT64_C(1) << 48)))
          return HK_AGX3_BYPASS_UNSUPPORTED;
       if (fs_program != prev_fs_program &&
           unlikely(!(fast->is_native_agx3
-                        ? hk_g17p_emit_fs_ppp_update(cmd, cs, &out, fs_program)
+                        ? hk_g17p_emit_fs_ppp_update_ex(cmd, cs, &out,
+                                                        fs_program,
+                                                        fs_program_fresh)
                         : hk_m5_emit_ppp_fragment_program(cmd, cs, &out,
                                                           fs_program))))
          return HK_AGX3_BYPASS_UNSUPPORTED;
@@ -38494,6 +38768,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          return false;
       new_fs_program = fs_prog;
       fs_blend_emit = new_fs_program != cs->g17p_bind_tail.fs_program;
+      if (fast->fs_template_ready)
+         fast->fs_template_stale = true;
    }
 
    struct {

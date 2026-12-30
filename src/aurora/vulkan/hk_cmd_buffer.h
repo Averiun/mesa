@@ -2621,6 +2621,37 @@ struct hk_agx3_direct_draw_fast {
    struct hk_agx3_vb_slot vb_slots[AGX_MAX_VBUFS];
    /* Pre-baked vertex-stage Ioto program with all static relocations applied. */
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+
+   /* Lazy pre-baked fragment-stage root-bypass Ioto template and relocations.
+    * Prepared on the first fs_reads_dirty bypass draw and synced on descriptor
+    * rebinds or blend-constant FS program updates. */
+   const struct hk_ioto_gfx_loader *fs_loader;
+   const struct hk_ioto_gfx_loader *fs_arm_loader;
+   struct hk_root_spans fs_root_copy;
+   uint32_t fs_buf_set_mask;
+   uint32_t fs_buf_static_check_mask;
+   uint16_t fs_ioto_length;
+   uint16_t fs_header_root_offset;
+   uint8_t fs_loader_range_count;
+   uint8_t fs_root_header_B;
+   uint8_t fs_dynbuf_reloc_count;
+   uint8_t fs_dynbuf_range_count;
+   uint8_t fs_push_reloc_count;
+   uint8_t fs_push_range_count;
+   uint8_t fs_header_reloc_count;
+   uint8_t fs_header_range;
+   bool fs_template_pending;
+   bool fs_template_stale;
+   bool fs_template_ready;
+   bool fs_has_header_range;
+   bool fs_buf_root_static_check;
+   struct hk_agx3_dynbuf_ioto_reloc fs_dynbuf_relocs[HK_IOTO_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_range_sync
+      fs_dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_push_ioto_reloc fs_push_relocs[HK_IOTO_PATCH_MAX_RELOCS];
+   struct hk_agx3_push_range_sync fs_push_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_push_ioto_reloc fs_header_relocs[4];
+   uint8_t fs_ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
 /* shortcut: more active occlusion queries fail the command buffer; grow the
  * set if a workload nests deeper. */
@@ -12373,6 +12404,44 @@ bool hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
 
 void hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
                                    struct hk_agx3_direct_draw_fast *fast);
+
+bool hk_agx3_fs_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
+                                    struct hk_shader *s,
+                                    struct hk_linked_shader *linked,
+                                    const struct hk_shader *hw_vs,
+                                    struct hk_agx3_direct_draw_fast *fast);
+
+void hk_agx3_fast_sync_fs_template(struct hk_cmd_buffer *cmd,
+                                   struct hk_agx3_direct_draw_fast *fast);
+
+bool hk_agx3_fs_root_slice_upload_slow(struct hk_cmd_buffer *cmd,
+                                       const struct hk_root_spans *spans,
+                                       unsigned header_B);
+
+static inline bool
+hk_agx3_fs_root_slice_ensure(struct hk_cmd_buffer *cmd,
+                             const struct hk_root_spans *spans,
+                             unsigned header_B)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_root_descriptor_table *table = &gfx->descriptors.root;
+   const uint8_t *root = (const uint8_t *)table;
+   const unsigned start0 = spans->start_B[0], start1 = spans->start_B[1];
+   const unsigned size0 = spans->end_B[0] - start0;
+   const unsigned size1 = spans->end_B[1] - start1;
+   const unsigned sets_B = header_B ? header_B - sizeof(uint64_t) : 0;
+   const uint8_t *bytes = gfx->fs_root_slice.bytes;
+
+   if (likely(gfx->fs_root_slice.cpu &&
+              gfx->fs_root_slice.header_B == header_B &&
+              memcmp(&gfx->fs_root_slice.spans, spans, sizeof(*spans)) == 0 &&
+              memcmp(bytes, table->sets, sets_B) == 0 &&
+              memcmp(bytes + sets_B, root + start0, size0) == 0 &&
+              memcmp(bytes + sets_B + size0, root + start1, size1) == 0))
+      return true;
+
+   return hk_agx3_fs_root_slice_upload_slow(cmd, spans, header_B);
+}
 
 bool hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
                                        struct hk_agx3_direct_draw_fast *fast,

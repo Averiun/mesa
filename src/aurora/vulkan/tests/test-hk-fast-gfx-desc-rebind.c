@@ -3143,6 +3143,166 @@ test_bypass_dynbuf_sync_and_2slot_fail_mask(void)
    printf("PASS test_bypass_dynbuf_sync_and_2slot_fail_mask\n");
 }
 
+static void
+test_fs_bypass_ioto_template_and_fresh_ppp(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   /* Configure FS reading BOTH a dynamic UBO (dynamic_buffers[0]) AND push
+    * constants (dwords 4..6) plus static set 1 (from fixture_init), and VS
+    * reading push dwords 0..4. */
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   const unsigned fs_push_B = hk_root_descriptor_offset(push) + 16;
+   fs->info.agx3_root_reads = HK_ROOT_READS_PUSH | HK_ROOT_READS_DYNAMIC_BUFFERS;
+   fs->info.agx3_dynbuf_reads = BITFIELD64_BIT(0);
+   fs->info.agx3_push_read_dwords = BITFIELD64_RANGE(4, 3);
+   fs->root_descriptor_size =
+      hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_uniform_dma_count = 2;
+   fs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = fs->info.agx3_root_uniform,
+      .offset_B = fs_push_B,
+      .dest = 40,
+      .halfs = 6,
+   };
+   fs->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = fs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 16,
+      .dest = 56,
+      .halfs = 8,
+   };
+
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   vs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+   vs->info.agx3_push_read_dwords = BITFIELD64_RANGE(0, 5);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x40000000),
+      .size = 65536,
+   };
+   const uint32_t initial[7] = {10, 11, 12, 13, 14, 15, 16};
+   push_dwords(&f, 0, 7, initial);
+   bind_initial_and_arm(&f, false);
+
+   /* FS template preparation is strictly lazy until the first fs_reads_dirty
+    * bypass draw. */
+   CHECK(fast->valid && fast->desc_rebind_ready);
+   CHECK(fast->fs_template_pending && !fast->fs_template_ready);
+
+   const uint64_t root0 = gfx->root;
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+
+   /* 1. FS dynamic-buffer update lazily prepares the FS template, emits a
+    * fresh FS program matching hk_agx3_try_root_bypass_fs_program() bit-for-bit,
+    * and skips ppp_record_cache insertion for the unique fresh program. */
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000200);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   cmd->ppp_record_cache_valid_mask[0] = 0;
+   cmd->ppp_record_cache_valid_mask[1] = 0;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(!fast->fs_template_pending && fast->fs_template_ready);
+   CHECK(fast->fs_dynbuf_range_count == 1 && fast->fs_push_range_count == 1);
+   CHECK(gfx->root == root0 &&
+         cmd->state.upload_stats.root_uploads == root_uploads0);
+   CHECK(cmd->ppp_record_cache_valid_mask[0] == 0 &&
+         cmd->ppp_record_cache_valid_mask[1] == 0);
+   const uint64_t fs_prog1 = f.cs.g17p_bind_tail.fs_program;
+   CHECK(fs_prog1 == gfx->g17p_ioto[1].loader_program);
+   {
+      uint8_t fast_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+      memcpy(fast_bytes, f.ioto_map + (fs_prog1 - f.arena_va.addr),
+             fast->fs_ioto_length);
+      struct hk_graphics_ioto_cache_entry saved_fs = gfx->g17p_ioto[1];
+      const uint32_t saved_ioto = cmd->ioto.cursor;
+      gfx->g17p_ioto[1].loader_program = 0;
+      const uint64_t ref_prog =
+         hk_agx3_try_root_bypass_fs_program(cmd, fs, &f.linked_fs, vs);
+      CHECK(ref_prog != 0);
+      CHECK(memcmp(fast_bytes, f.ioto_map + (ref_prog - f.arena_va.addr),
+                   fast->fs_ioto_length) == 0);
+      gfx->g17p_ioto[1] = saved_fs;
+      cmd->ioto.cursor = saved_ioto;
+   }
+
+   /* 2. Subsequent FS push-constant update must preserve the updated dynbuf
+    * address inside fast->fs_ioto_bytes (fs_sync_template) and upload the
+    * push slice with bit-for-bit parity against the fallback path. */
+   push_dwords(&f, 5, 1, (const uint32_t[]){99});
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   const uint64_t fs_prog2 = f.cs.g17p_bind_tail.fs_program;
+   CHECK(fs_prog2 != fs_prog1);
+   CHECK(gfx->g17p_ioto[1].loader_ranges[fast->fs_dynbuf_ranges[0].range].address ==
+         UINT64_C(0x40000200) + 16u);
+   CHECK(fs_push_4(&f, false)[1] == 99);
+   {
+      uint8_t fast_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+      memcpy(fast_bytes, f.ioto_map + (fs_prog2 - f.arena_va.addr),
+             fast->fs_ioto_length);
+      struct hk_graphics_ioto_cache_entry saved_fs = gfx->g17p_ioto[1];
+      const uint32_t saved_ioto = cmd->ioto.cursor;
+      gfx->g17p_ioto[1].loader_program = 0;
+      const uint64_t ref_prog =
+         hk_agx3_try_root_bypass_fs_program(cmd, fs, &f.linked_fs, vs);
+      CHECK(ref_prog != 0);
+      CHECK(memcmp(fast_bytes, f.ioto_map + (ref_prog - f.arena_va.addr),
+                   fast->fs_ioto_length) == 0);
+      gfx->g17p_ioto[1] = saved_fs;
+      cmd->ioto.cursor = saved_ioto;
+   }
+
+   /* 3. VS-only push update leaves FS push bytes and dynbuf unchanged: zero
+    * new FS Ioto program and zero FS PPP record emitted. */
+   push_dwords(&f, 0, 1, (const uint32_t[]){77});
+   uint8_t *before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == AGX_VDM_STATE_UPDATE_LENGTH + 28);
+   CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog2);
+
+   /* 4. Descriptor set rebind marks fast->fs_template_stale, and the next FS
+    * dynbuf bypass draw syncs the template with set1_b cleanly. */
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(fast->fs_template_stale);
+
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000400);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(!fast->fs_template_stale && fast->fs_template_ready);
+   const uint64_t fs_prog3 = f.cs.g17p_bind_tail.fs_program;
+   {
+      uint8_t fast_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+      memcpy(fast_bytes, f.ioto_map + (fs_prog3 - f.arena_va.addr),
+             fast->fs_ioto_length);
+      struct hk_graphics_ioto_cache_entry saved_fs = gfx->g17p_ioto[1];
+      const uint32_t saved_ioto = cmd->ioto.cursor;
+      gfx->g17p_ioto[1].loader_program = 0;
+      const uint64_t ref_prog =
+         hk_agx3_try_root_bypass_fs_program(cmd, fs, &f.linked_fs, vs);
+      CHECK(ref_prog != 0);
+      CHECK(memcmp(fast_bytes, f.ioto_map + (ref_prog - f.arena_va.addr),
+                   fast->fs_ioto_length) == 0);
+      gfx->g17p_ioto[1] = saved_fs;
+      cmd->ioto.cursor = saved_ioto;
+   }
+
+   fixture_fini(&f);
+   printf("PASS test_fs_bypass_ioto_template_and_fresh_ppp\n");
+}
+
 int
 main(void)
 {
@@ -3165,5 +3325,6 @@ main(void)
    test_multi_material_sets_slice_and_fs_ioto_cache();
    test_ioto_base_groups_prevent_shape_blowout();
    test_bypass_dynbuf_sync_and_2slot_fail_mask();
+   test_fs_bypass_ioto_template_and_fresh_ppp();
    return 0;
 }
