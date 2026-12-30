@@ -528,7 +528,9 @@ agx_bo_mark_cpu_written(struct agx_bo *bo, uint64_t offset, uint64_t size)
          size < bo->size - offset ? size : bo->size - offset;
       bo->dev->ops.mark_va_cpu_written(
          bo->dev, bo->va->addr + offset, clamped, bo->va->addr,
-         bo->va->addr + bo->size, (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0,
+         bo->va->addr + bo->size,
+         (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0 ||
+            bo->d3dkmt_kmd_explicit_sync,
          (bo->flags & AGX_BO_WRITEBACK) != 0);
    }
 }

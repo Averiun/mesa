@@ -246,6 +246,7 @@ struct agx_d3dkmt_allocation_record {
    /* True once freshly allocated OS-zeroed MmCached pages were cleaned+invalidated
     * to PoC in d3dkmt_create_allocation() prior to GPU VA bind / publication. */
    bool wb_initial_cleaned;
+   uint64_t size_bytes;
 };
 
 struct agx_d3dkmt_handle_pool {
