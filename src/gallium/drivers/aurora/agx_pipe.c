@@ -5572,6 +5572,8 @@ agx_destroy_screen(struct pipe_screen *pscreen)
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
+   if (util_queue_is_initialized(&screen->inline_blend_queue))
+      util_queue_destroy(&screen->inline_blend_queue);
 
    const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
 #ifdef _WIN32
@@ -5862,6 +5864,8 @@ agx_screen_init_common(struct agx_screen *agx_screen)
 #endif
    util_queue_init(&agx_screen->shader_compiler_queue, "agx_sh", 64,
                    num_threads, queue_flags, NULL);
+   util_queue_init(&agx_screen->inline_blend_queue, "agx_bl", 64,
+                   MIN2(num_threads, 2u), queue_flags, NULL);
 
    /* TODO: Refactor readonly data? */
    {
