@@ -19289,14 +19289,19 @@ agx_ensure_cmdbuf_has_space(struct agx_batch *batch, struct agx_encoder *enc,
    enc->end = enc->current + size;
 }
 
-/* M5 submits each dispatch from where it was recorded, so the compute stream of
- * a batch cannot be continued in another buffer. A draw that launches kernels
- * goes in a new batch if this one has little room left. */
+/* Whether to start a new batch for a draw that launches kernels, because the
+ * compute stream has little room left. M5 submits each dispatch from where it
+ * was recorded, so its stream cannot be continued in another buffer, and the
+ * tessellation of the other chips does not try. Its kernels take less than
+ * 1 KiB for a draw. */
 static bool
-agx_m5_compute_stream_full(const struct agx_batch *batch)
+agx_compute_stream_full(const struct agx_batch *batch)
 {
-   return agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) &&
-          batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
+   const size_t room =
+      agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) ? 0x10000
+                                                                 : 0x1000;
+
+   return batch->cdm.bo && (size_t)(batch->cdm.end - batch->cdm.current) < room;
 }
 
 /* Whether to count the input assembly statistics of this draw. This is before
@@ -19422,8 +19427,8 @@ agx_ia_update_without_draw(struct agx_context *ctx,
    }
 
    struct agx_batch *batch = agx_get_batch(ctx);
-   if (unlikely(batch && agx_m5_compute_stream_full(batch))) {
-      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+   if (unlikely(batch && agx_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "Compute stream full");
       batch = agx_get_batch(ctx);
    }
    if (unlikely(!batch))
@@ -20417,14 +20422,16 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       return;
 
    const bool m5 = agx_chip_g17_m5(dev->chip);
-   if (agx_m5_compute_stream_full(batch)) {
-      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+   if (agx_compute_stream_full(batch)) {
+      agx_flush_batch_for_reason(ctx, batch, "Compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
-      /* Still a render of its own (agx_draw_vbo()). */
-      batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
-      batch->g17g_small_budget = true;
+      if (m5) {
+         /* Still a render of its own (agx_draw_vbo()). */
+         batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
+         batch->g17g_small_budget = true;
+      }
    }
 
    agx_batch_init_state(batch);
@@ -24407,8 +24414,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    const bool count_ia = agx_draw_needs_ia_update(ctx);
    const bool needs_ia_update =
       count_ia && agx_ia_update_needs_kernel(info, indirect);
-   if (unlikely(needs_ia_update && agx_m5_compute_stream_full(batch))) {
-      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+   if (unlikely(needs_ia_update && agx_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "Compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
